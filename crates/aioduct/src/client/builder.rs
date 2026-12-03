@@ -31,9 +31,11 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) address_family: crate::address_family::AddressFamily,
     pub(super) pool_idle_timeout: Duration,
     pub(super) pool_max_lifetime: Option<Duration>,
-    pub(super) pool_max_idle_per_host: usize,
-    pub(super) pool_max_active_per_host: Option<NonZeroUsize>,
-    pub(super) pool_max_active_streams_per_connection: Option<NonZeroUsize>,
+    pub(super) pool_max_idle_connections_per_key: usize,
+    pub(super) pool_wait_timeout: Duration,
+    pub(super) pool_max_waiters: usize,
+    pub(super) pool_max_connections_per_key: Option<NonZeroUsize>,
+    pub(super) pool_max_in_flight_requests_per_connection: Option<NonZeroUsize>,
     pub(super) no_connection_reuse: bool,
     pub(super) tcp_fast_open: bool,
     pub(super) redirect_policy: RedirectPolicy,
@@ -95,7 +97,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     #[cfg(feature = "rustls")]
     pub(super) danger_accept_invalid_hostnames: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) h3_endpoint: Option<quinn::Endpoint>,
+    pub(super) h3_enabled: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -116,9 +118,11 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             address_family: crate::address_family::AddressFamily::Any,
             pool_idle_timeout: Duration::from_secs(90),
             pool_max_lifetime: None,
-            pool_max_idle_per_host: 10,
-            pool_max_active_per_host: None,
-            pool_max_active_streams_per_connection: None,
+            pool_max_idle_connections_per_key: 10,
+            pool_wait_timeout: Duration::ZERO,
+            pool_max_waiters: crate::pool::DEFAULT_MAX_WAITERS,
+            pool_max_connections_per_key: None,
+            pool_max_in_flight_requests_per_connection: None,
             no_connection_reuse: false,
             tcp_fast_open: false,
             redirect_policy: RedirectPolicy::default(),
@@ -179,7 +183,7 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             #[cfg(feature = "rustls")]
             danger_accept_invalid_hostnames: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: None,
+            h3_enabled: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -202,9 +206,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             address_family: self.address_family,
             pool_idle_timeout: self.pool_idle_timeout,
             pool_max_lifetime: self.pool_max_lifetime,
-            pool_max_idle_per_host: self.pool_max_idle_per_host,
-            pool_max_active_per_host: self.pool_max_active_per_host,
-            pool_max_active_streams_per_connection: self.pool_max_active_streams_per_connection,
+            pool_max_idle_connections_per_key: self.pool_max_idle_connections_per_key,
+            pool_wait_timeout: self.pool_wait_timeout,
+            pool_max_waiters: self.pool_max_waiters,
+            pool_max_connections_per_key: self.pool_max_connections_per_key,
+            pool_max_in_flight_requests_per_connection: self
+                .pool_max_in_flight_requests_per_connection,
             no_connection_reuse: self.no_connection_reuse,
             tcp_fast_open: self.tcp_fast_open,
             redirect_policy: self.redirect_policy,
@@ -265,7 +272,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             #[cfg(feature = "rustls")]
             danger_accept_invalid_hostnames: self.danger_accept_invalid_hostnames,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: self.h3_endpoint,
+            h3_enabled: self.h3_enabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: self.prefer_h3,
             #[cfg(all(feature = "http3", feature = "rustls"))]

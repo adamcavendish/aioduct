@@ -34,10 +34,8 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 pub fn crypto_provider_value() -> rustls::crypto::CryptoProvider {
-    #[cfg(feature = "rustls")]
-    {
-        rustls::crypto::ring::default_provider()
-    }
+    #[allow(deprecated, reason = "the TLS test peer explicitly uses ring")]
+    rustls::crypto::ring::default_provider()
 }
 
 pub fn install_crypto_provider() {

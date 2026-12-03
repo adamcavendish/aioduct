@@ -18,7 +18,7 @@ use http_body::Body;
 use http_body_util::BodyExt;
 
 use crate::body::RequestBodySend;
-use crate::client::{BodyReplayability, FreshConnectionRequired, HttpEngineSend};
+use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngineSend};
 use crate::error::{BuilderError, Error};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
@@ -529,7 +529,8 @@ where
 
     /// Set a timeout for receiving response headers from the upstream.
     ///
-    /// The timer starts after the terminal request bytes reach the transport.
+    /// The timer starts when the transport consumes the end of the upload
+    /// source. An empty body starts the timer at the first send.
     /// Use [`Self::write_timeout`] or [`Self::timeout`] to bound a stalled
     /// request upload.
     pub fn first_byte_timeout(mut self, duration: Duration) -> Self {
@@ -798,7 +799,6 @@ where
         let response_header_policy = plan.response_header_policy();
 
         // Convert body to RequestBodySend.
-        let connect_timeout = self.connect_timeout;
         let first_byte_timeout = self.first_byte_timeout;
         let write_timeout = self.write_timeout;
         let read_timeout = self.read_timeout;
@@ -867,6 +867,7 @@ where
         // Bound the stack footprint of concurrent broker handlers. The
         // forwarding lifecycle includes dispatch and response finalization,
         // but callers should retain only one pointer per in-flight request.
+        let timeouts = AttemptTimeouts::new(self.connect_timeout, timeout);
         let send_fut = Box::pin(async move {
             project_deferred_headers_for_signature(&mut request);
             if sign_final_request
@@ -883,7 +884,7 @@ where
                     &full_uri,
                     protocol_hint,
                     None,
-                    connect_timeout,
+                    timeouts,
                     write_timeout,
                     first_byte_timeout,
                     None,
@@ -936,7 +937,7 @@ where
                 let response_status = resp.status();
                 let upgrade_selection =
                     response_header_policy.upgrade_selection(response_status, resp.headers())?;
-                resp.run_hook_preserving_dispatch_extensions(hook);
+                resp.run_hook_preserving_upgrade(hook);
                 resp.set_version(response_header_policy.downstream_version());
                 response_header_policy
                     .validate_response_hook_status(response_status, resp.status())?;

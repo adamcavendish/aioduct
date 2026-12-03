@@ -2,7 +2,9 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use rustls::pki_types::ServerName;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName};
 
 use super::stream::{TlsStream, poll_flush_retry, read_tls, write_tls};
 use super::verifier::{NoHostnameVerifier, NoVerifier};
@@ -14,14 +16,21 @@ use crate::tls::{Certificate, Identity, TlsConnect, crypto_provider};
 #[derive(Clone)]
 pub struct RustlsConnector {
     pub(super) config: Arc<rustls::ClientConfig>,
+    coalescing_verifier: Option<Arc<WebPkiServerVerifier>>,
 }
 
 impl RustlsConnector {
     const DEFAULT_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 
     /// Create a connector from a rustls client config.
+    ///
+    /// Connections use exact-origin pooling. The verifier in a caller-supplied
+    /// config is opaque, so aioduct cannot authenticate a second origin on it.
     pub fn new(config: Arc<rustls::ClientConfig>) -> Self {
-        Self { config }
+        Self {
+            config,
+            coalescing_verifier: None,
+        }
     }
 
     pub(super) fn set_default_alpn(config: &mut rustls::ClientConfig) {
@@ -36,8 +45,30 @@ impl RustlsConnector {
     }
 
     /// Get a mutable reference to the underlying rustls config (clones if shared).
+    ///
+    /// Calling this switches the connector to exact-origin pooling because the
+    /// verifier may be replaced through the returned reference.
     pub fn config_mut(&mut self) -> &mut rustls::ClientConfig {
+        self.coalescing_verifier = None;
         Arc::make_mut(&mut self.config)
+    }
+
+    pub(crate) fn can_verify_coalesced(&self) -> bool {
+        self.coalescing_verifier.is_some()
+    }
+
+    pub(crate) fn verifies_origin(&self, chain: &[CertificateDer<'_>], host: &str) -> bool {
+        let (Some(verifier), Some((leaf, intermediates)), Ok(name), Some(now)) = (
+            &self.coalescing_verifier,
+            chain.split_first(),
+            ServerName::try_from(super::super::server_name_host(host)),
+            self.config.time_provider.current_time(),
+        ) else {
+            return false;
+        };
+        verifier
+            .verify_server_cert(leaf, intermediates, &name, &[], now)
+            .is_ok()
     }
 
     /// Create a connector using WebPKI root certificates.
@@ -55,13 +86,8 @@ impl RustlsConnector {
         // supports TLS 1.2 and 1.3, which are the only versions callers can
         // request through the public SupportedProtocolVersion constants.
         #[allow(clippy::expect_used)]
-        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(versions)
+        Self::build_configured(root_store, versions, Vec::new(), false, None)
             .expect("configured rustls provider does not support the requested TLS versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Self::set_default_alpn(&mut config);
-        Self::new(Arc::new(config))
     }
 
     /// Create a connector with WebPKI roots plus additional trusted CA certificates.
@@ -86,13 +112,8 @@ impl RustlsConnector {
         }
         // SAFETY: the default crypto provider always supports TLS 1.2 and 1.3.
         #[allow(clippy::expect_used)]
-        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(versions)
+        Self::build_configured(root_store, versions, Vec::new(), false, None)
             .expect("configured rustls provider does not support the requested TLS versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Self::set_default_alpn(&mut config);
-        Self::new(Arc::new(config))
     }
 
     /// Create a connector with WebPKI roots, extra CAs, and a client identity for mutual TLS.
@@ -118,16 +139,13 @@ impl RustlsConnector {
         for cert in certs {
             root_store.add(cert.der.clone()).map_err(io::Error::other)?;
         }
-        // SAFETY: the default crypto provider always supports TLS 1.2 and 1.3.
-        #[allow(clippy::expect_used)]
-        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(versions)
-            .expect("configured rustls provider does not support the requested TLS versions")
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(identity.certs, identity.key)
-            .map_err(io::Error::other)?;
-        Self::set_default_alpn(&mut config);
-        Ok(Self::new(Arc::new(config)))
+        Self::build_configured(
+            root_store,
+            versions,
+            Vec::new(),
+            false,
+            Some((identity.certs, identity.key)),
+        )
     }
 
     /// Create a connector using the system's native root certificates.
@@ -157,13 +175,8 @@ impl RustlsConnector {
         }
         // SAFETY: the default crypto provider always supports TLS 1.2 and 1.3.
         #[allow(clippy::expect_used)]
-        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(versions)
+        Self::build_configured(root_store, versions, Vec::new(), false, None)
             .expect("configured rustls provider does not support the requested TLS versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Self::set_default_alpn(&mut config);
-        Self::new(Arc::new(config))
     }
 
     /// Create a connector that accepts any server certificate (INSECURE — testing only).
@@ -192,53 +205,48 @@ impl RustlsConnector {
             rustls::pki_types::PrivateKeyDer<'static>,
         )>,
     ) -> std::result::Result<Self, io::Error> {
-        if !crls.is_empty() || skip_hostname_verification {
-            let mut server_verifier_builder =
-                rustls::client::WebPkiServerVerifier::builder_with_provider(
+        let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(versions)
+            .map_err(io::Error::other)?;
+        // An empty native trust store still permits building an exact-origin client.
+        let (builder, coalescing_verifier) =
+            if root_store.is_empty() && crls.is_empty() && !skip_hostname_verification {
+                (builder.with_root_certificates(root_store), None)
+            } else {
+                let verifier = WebPkiServerVerifier::builder_with_provider(
                     Arc::new(root_store),
                     crypto_provider(),
-                );
-            if !crls.is_empty() {
-                server_verifier_builder = server_verifier_builder.with_crls(crls);
-            }
-            let verifier = server_verifier_builder.build().map_err(io::Error::other)?;
-
-            let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                )
+                .with_crls(crls)
+                .build()
+                .map_err(io::Error::other)?;
                 if skip_hostname_verification {
-                    Arc::new(NoHostnameVerifier { inner: verifier })
+                    (
+                        builder
+                            .dangerous()
+                            .with_custom_certificate_verifier(Arc::new(NoHostnameVerifier {
+                                inner: verifier,
+                            })),
+                        None,
+                    )
                 } else {
-                    verifier
-                };
-
-            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
-                .with_protocol_versions(versions)
-                .map_err(io::Error::other)?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier);
-
-            let mut config = match identity {
-                Some((certs, key)) => config
-                    .with_client_auth_cert(certs, key)
-                    .map_err(io::Error::other)?,
-                None => config.with_no_client_auth(),
+                    (
+                        builder.with_webpki_verifier(verifier.clone()),
+                        Some(verifier),
+                    )
+                }
             };
-            Self::set_default_alpn(&mut config);
-            Ok(Self::new(Arc::new(config)))
-        } else {
-            let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
-                .with_protocol_versions(versions)
-                .map_err(io::Error::other)?
-                .with_root_certificates(root_store);
-
-            let mut config = match identity {
-                Some((certs, key)) => builder
-                    .with_client_auth_cert(certs, key)
-                    .map_err(io::Error::other)?,
-                None => builder.with_no_client_auth(),
-            };
-            Self::set_default_alpn(&mut config);
-            Ok(Self::new(Arc::new(config)))
-        }
+        let mut config = match identity {
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .map_err(io::Error::other)?,
+            None => builder.with_no_client_auth(),
+        };
+        Self::set_default_alpn(&mut config);
+        Ok(Self {
+            config: Arc::new(config),
+            coalescing_verifier,
+        })
     }
 
     pub(crate) fn negotiated_http_protocol(

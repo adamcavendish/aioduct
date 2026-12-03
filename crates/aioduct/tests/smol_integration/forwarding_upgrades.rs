@@ -1,6 +1,9 @@
 use super::*;
 
+use aioduct::runtime::smol_rt::TcpConnector as SmolTcpConnector;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::Poll;
 
 use futures_channel::oneshot;
 use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -511,7 +514,7 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
     let upstream = server.address;
     let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
-        .pool_max_active_streams_per_connection(2)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
         .build()
         .unwrap();
     let mut forward = client
@@ -526,20 +529,8 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
 
     let mut tunnel = await_with_timeout(response.upgrade(), "Smol H2 CONNECT upgrade")
         .await
-        .unwrap();
-    let echoed = await_with_timeout(
-        async {
-            hyper_write_all(&mut tunnel, DOWNSTREAM_PAYLOAD).await?;
-            let mut echoed = [0_u8; DOWNSTREAM_PAYLOAD.len()];
-            hyper_read_exact(&mut tunnel, &mut echoed).await?;
-            Ok::<_, String>(echoed)
-        },
-        "Smol H2 CONNECT tunnel echo",
-    )
-    .await
-    .unwrap();
-    assert_eq!(&echoed, DOWNSTREAM_PAYLOAD);
-
+        .unwrap()
+        .into_inner();
     let ordinary = client
         .get(&format!("http://{upstream}/ordinary"))
         .unwrap()
@@ -553,14 +544,27 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
         1,
         "an open Smol H2 CONNECT tunnel must leave spare stream capacity reusable"
     );
+    drop(client);
+    let echoed = await_with_timeout(
+        async {
+            hyper_write_all(&mut tunnel, DOWNSTREAM_PAYLOAD).await?;
+            let mut echoed = [0_u8; DOWNSTREAM_PAYLOAD.len()];
+            hyper_read_exact(&mut tunnel, &mut echoed).await?;
+            Ok::<_, String>(echoed)
+        },
+        "Smol H2 CONNECT tunnel echo after client drop",
+    )
+    .await
+    .unwrap();
+    assert_eq!(&echoed, DOWNSTREAM_PAYLOAD);
 }
 
-async fn assert_raw_h2_connect_response_retires_transport(expected_protocol: Option<&'static str>) {
+async fn assert_converted_h2_response_closes_tunnel(expected_protocol: Option<&'static str>) {
     let server = start_h2_connect_echo_server(expected_protocol).await;
     let upstream = server.address;
     let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
-        .pool_max_active_streams_per_connection(1)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
         .build()
         .unwrap();
     let response = client
@@ -571,27 +575,17 @@ async fn assert_raw_h2_connect_response_retires_transport(expected_protocol: Opt
         .await
         .unwrap();
 
+    let extensions = response.extensions().clone();
     let mut raw = response.into_http_response();
-    let upgraded = await_with_timeout(hyper::upgrade::on(&mut raw), "raw Smol H2 CONNECT upgrade")
-        .await
-        .unwrap();
-    drop(raw);
-    let mut tunnel = aioduct::UpgradedSend::from(upgraded);
-    hyper_write_all(&mut tunnel, DOWNSTREAM_PAYLOAD)
-        .await
-        .unwrap();
-    let mut echoed = [0_u8; DOWNSTREAM_PAYLOAD.len()];
-    hyper_read_exact(&mut tunnel, &mut echoed).await.unwrap();
-    assert_eq!(&echoed, DOWNSTREAM_PAYLOAD);
-    hyper_shutdown(&mut tunnel).await.unwrap();
-    drop(tunnel);
+    assert!(extensions.get::<hyper::upgrade::OnUpgrade>().is_none());
+    assert!(hyper::upgrade::on(&mut raw).await.is_err());
     await_with_timeout(
         async {
             while server.closed_tunnels.load(Ordering::SeqCst) == 0 {
                 async_io::Timer::after(Duration::from_millis(1)).await;
             }
         },
-        "raw Smol H2 CONNECT stream release",
+        "peer closure of the unclaimed H2 tunnel",
     )
     .await;
 
@@ -606,8 +600,9 @@ async fn assert_raw_h2_connect_response_retires_transport(expected_protocol: Opt
     assert_eq!(
         server.connections.load(Ordering::SeqCst),
         2,
-        "raw Smol H2 upgrade extraction must retire the transport after stream capacity is released"
+        "abandoning the last tunnel retires its H2 connection"
     );
+    drop((raw, extensions));
 }
 
 async fn await_report(report: TunnelReport, description: &str) -> Vec<u8> {
@@ -707,13 +702,13 @@ fn smol_forward_real_incoming_h2_extended_connect_round_trips_tunnel_bytes() {
 }
 
 #[test]
-fn smol_raw_h2_ordinary_connect_response_retires_transport() {
-    smol::block_on(assert_raw_h2_connect_response_retires_transport(None));
+fn smol_converted_h2_ordinary_connect_closes_tunnel() {
+    smol::block_on(assert_converted_h2_response_closes_tunnel(None));
 }
 
 #[test]
-fn smol_raw_h2_extended_connect_response_retires_transport() {
-    smol::block_on(assert_raw_h2_connect_response_retires_transport(Some(
+fn smol_converted_h2_extended_connect_closes_tunnel() {
+    smol::block_on(assert_converted_h2_response_closes_tunnel(Some(
         "websocket",
     )));
 }

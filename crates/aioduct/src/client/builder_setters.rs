@@ -51,6 +51,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     }
 
     /// Set the idle connection timeout (default: 90s).
+    /// A zero timeout retires a connection as soon as it becomes idle.
     pub fn pool_idle_timeout(mut self, timeout: Duration) -> Self {
         self.pool_idle_timeout = timeout;
         self
@@ -58,46 +59,58 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
 
     /// Set the maximum lifetime for pooled connections.
     ///
-    /// Connections older than this are not reused once they return idle.
-    /// In-flight requests are not interrupted.
+    /// Native connections age from the physical dial candidate's reservation,
+    /// including connection setup. At expiry the pool stops granting new
+    /// requests on that connection. The initiating request and any HTTP/2 or
+    /// HTTP/3 requests already admitted can finish, even while waiting for
+    /// the peer to allow another stream.
     pub fn pool_max_lifetime(mut self, lifetime: Duration) -> Self {
         self.pool_max_lifetime = Some(lifetime);
         self
     }
 
-    /// Set the max idle connections per host (default: 10).
-    pub fn pool_max_idle_per_host(mut self, max: usize) -> Self {
-        self.pool_max_idle_per_host = max;
+    /// Maximum idle connections kept per lookup key (default 10).
+    /// Zero disables idle retention. A ready sender can still pass directly to a waiter.
+    pub fn pool_max_idle_connections_per_key(mut self, max: usize) -> Self {
+        self.pool_max_idle_connections_per_key = max;
         self
     }
 
-    /// Set the max active connections per host.
-    ///
-    /// When `max` is 0, the cap is disabled (unlimited). Limits the number of
-    /// concurrently checked-out pool handles and in-progress fresh connection
-    /// attempts for the same pool key.
-    ///
-    /// # Panics
-    ///
-    /// Does **not** panic on 0 — 0 is treated as unlimited.
-    pub fn pool_max_active_per_host(mut self, max: usize) -> Self {
-        self.pool_max_active_per_host = NonZeroUsize::new(max);
+    /// Maximum physical dial candidates and transports per capacity key.
+    /// Each Happy Eyeballs candidate occupies a slot through disposal. The owner
+    /// key is shared across negotiated protocol hints. Zero (the default) is unlimited.
+    pub fn pool_max_connections_per_key(mut self, max: usize) -> Self {
+        self.pool_max_connections_per_key = NonZeroUsize::new(max);
         self
     }
 
-    /// Set the maximum active multiplexed streams per HTTP/2 or HTTP/3 connection.
-    ///
-    /// The default is unlimited. This does not affect HTTP/1.1 connections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `max` is 0.
-    pub fn pool_max_active_streams_per_connection(mut self, max: usize) -> Self {
-        assert!(
-            max > 0,
-            "pool_max_active_streams_per_connection must be greater than 0"
-        );
-        self.pool_max_active_streams_per_connection = NonZeroUsize::new(max);
+    /// Maximum time to wait for a native TCP or direct QUIC dial, a ready HTTP/1
+    /// sender, or an exchange on a managed HTTP/2 or stream-limited HTTP/3 connection.
+    /// Requires a physical connection cap. The default is `Duration::ZERO`.
+    /// A shorter request or connection deadline still applies.
+    pub fn pool_connection_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.pool_wait_timeout = timeout;
+        self
+    }
+
+    /// Maximum queued or assigned, unclaimed waiters across all pool keys.
+    /// The default is 256. Zero disables queueing. This bound applies when
+    /// pool waiting is enabled.
+    pub fn pool_max_waiters(mut self, max: usize) -> Self {
+        self.pool_max_waiters = max;
+        self
+    }
+
+    /// Maximum local exchanges per HTTP/2 or HTTP/3 connection, including the
+    /// initiating request. The defaults are 256 for HTTP/2 and 1,024 for HTTP/3.
+    /// An explicit limit applies to both protocols. Each HTTP/1 connection
+    /// serves one exchange at a time.
+    /// An H2 upload, response or tunnel can keep an exchange charged. An opened
+    /// H3 stream stays charged until connection disposal, including after EOF.
+    /// Once this budget is exhausted and all exchanges end, H3 retires the
+    /// connection. A limit of one requires a new handshake for each request.
+    pub fn pool_max_in_flight_requests_per_connection(mut self, max: NonZeroUsize) -> Self {
+        self.pool_max_in_flight_requests_per_connection = Some(max);
         self
     }
 
@@ -211,7 +224,8 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// Route all requests through a Unix domain socket (e.g. Docker socket).
     ///
     /// The URI host is still sent in the `Host` header but the TCP connection
-    /// is replaced by a connection to the given socket path.
+    /// is replaced by a connection to the given socket path. Tokio and smol Send
+    /// clients support this option. Local clients return an error at build time.
     pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.unix_socket = Some(path.into());
         self
@@ -527,9 +541,10 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
 
     /// Enable or disable HTTP/2 and HTTP/3 connection coalescing (default: enabled).
     ///
-    /// When enabled, reuses connections whose TLS certificate SANs cover the
-    /// target domain, provided DNS resolves to the same IP address.
-    /// Matches browser behavior (RFC 7540 §9.1.1).
+    /// A direct native Send connection can serve another HTTPS origin after
+    /// its peer certificate chain validates for that origin and its remote
+    /// address matches DNS. HTTP/3 also checks the selected alternative service.
+    /// A coalesced 421 excludes the rejected origin on that connection.
     pub fn connection_coalescing(mut self, enabled: bool) -> Self {
         self.connection_coalescing = enabled;
         self

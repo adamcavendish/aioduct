@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Response;
 
 use aioduct::HttpEngineSend;
-use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
+use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, SocketConfig, TokioRuntime};
 
 fn expected_ocr_multipart(boundary: &str, file: &[u8]) -> Bytes {
@@ -125,7 +125,7 @@ impl DeferredWriteErrorConnector {
 }
 
 struct DeferredWriteErrorStream {
-    inner: TokioIo<tokio::net::TcpStream>,
+    inner: <TcpConnector as ConnectorSend>::Stream,
     fail_next_write: Arc<AtomicBool>,
 }
 
@@ -178,11 +178,16 @@ impl SocketConfig for DeferredWriteErrorStream {
 impl ConnectorSend for DeferredWriteErrorConnector {
     type Stream = DeferredWriteErrorStream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let fail_next_write = Arc::clone(&self.fail_next_write);
         let connections = Arc::clone(&self.connections);
         async move {
-            let inner = <TcpConnector as ConnectorSend>::connect(&TcpConnector, addr).await?;
+            let inner =
+                <TcpConnector as ConnectorSend>::connect(&TcpConnector, addr, lifetime).await?;
             connections.fetch_add(1, Ordering::SeqCst);
             Ok(DeferredWriteErrorStream {
                 inner,
@@ -219,7 +224,7 @@ async fn https_deferred_write_error_evicts_pooled_connection() {
     let response = client.get(&url).unwrap().send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), "ok");
     assert_eq!(connector.connections(), 1);
-    assert_eq!(client.pool_stats().idle_pool_entries, 1);
+    assert_eq!(client.pool_stats().reusable_connections, 1);
 
     connector.fail_next_write();
     let result = client
@@ -236,7 +241,7 @@ async fn https_deferred_write_error_evicts_pooled_connection() {
 
     for _ in 0..100 {
         let stats = client.pool_stats();
-        if stats.idle_pool_entries == 0 && stats.checked_out_pool_handles == 0 {
+        if stats.reusable_connections == 0 && stats.in_flight_requests == 0 {
             break;
         }
         tokio::task::yield_now().await;
@@ -246,8 +251,8 @@ async fn https_deferred_write_error_evicts_pooled_connection() {
         failed_stats.checkout_hits, 1,
         "the failed POST must use the pool"
     );
-    assert_eq!(failed_stats.idle_pool_entries, 0);
-    assert_eq!(failed_stats.checked_out_pool_handles, 0);
+    assert_eq!(failed_stats.reusable_connections, 0);
+    assert_eq!(failed_stats.in_flight_requests, 0);
 
     let response = client.get(&url).unwrap().send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), "ok");

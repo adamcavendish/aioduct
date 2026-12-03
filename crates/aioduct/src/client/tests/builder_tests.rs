@@ -192,34 +192,24 @@ async fn builder_pool_max_lifetime() {
 }
 
 #[tokio::test]
-async fn builder_pool_max_active_streams_per_connection() {
+async fn builder_pool_max_in_flight_requests_per_connection() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(4)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(4).unwrap())
         .build()
         .unwrap();
-    assert_eq!(
-        client
-            .core
-            .pool
-            .max_active_streams_per_connection()
-            .map(|max| max.get()),
-        Some(4)
-    );
+    for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        assert_eq!(client.core.pool.exchange_limit(version).get(), 4);
+    }
 }
 
 #[tokio::test]
-async fn builder_pool_max_active_streams_per_connection_default_unlimited() {
+async fn builder_pool_max_in_flight_requests_per_connection_defaults_by_protocol() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
-    assert_eq!(client.core.pool.max_active_streams_per_connection(), None);
-}
-
-#[test]
-#[should_panic(expected = "pool_max_active_streams_per_connection must be greater than 0")]
-fn builder_pool_max_active_streams_per_connection_rejects_zero() {
-    let _ = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(0);
+    let pool = &client.core.pool;
+    assert_eq!(pool.exchange_limit(http::Version::HTTP_2).get(), 256);
+    assert_eq!(pool.exchange_limit(http::Version::HTTP_3).get(), 1024);
 }
 
 #[tokio::test]
@@ -512,7 +502,7 @@ async fn execute_rejects_http_when_https_only() {
             http::HeaderMap::new(),
             None,
             None,
-            None,
+            crate::client::AttemptTimeouts::default(),
             None,
             None,
             false,
@@ -547,7 +537,7 @@ async fn execute_allows_https_when_https_only() {
             http::HeaderMap::new(),
             None,
             None,
-            None,
+            crate::client::AttemptTimeouts::default(),
             None,
             None,
             false,

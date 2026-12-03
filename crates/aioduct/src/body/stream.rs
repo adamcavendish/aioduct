@@ -18,9 +18,8 @@ use crate::response::ResponseBodySend;
 
 /// Async iterator over response body data frames.
 pub struct BodyStreamSend {
-    body: RequestBodySend,
+    body: Option<RequestBodySend>,
     owner: Option<SendObservationHandle>,
-    done: bool,
     /// Trailer headers captured from the body's trailer frame, if any.
     trailers: Option<http::HeaderMap>,
 }
@@ -51,9 +50,8 @@ impl BodyStreamSend {
     #[cfg(test)]
     pub(crate) fn new(body: RequestBodySend) -> Self {
         Self {
-            body,
+            body: Some(body),
             owner: None,
-            done: false,
             trailers: None,
         }
     }
@@ -62,9 +60,8 @@ impl BodyStreamSend {
     pub(crate) fn from_response_body(body: ResponseBodySend) -> Self {
         let (body, owner) = body.into_parts();
         Self {
-            body,
+            body: Some(body),
             owner,
-            done: false,
             trailers: None,
         }
     }
@@ -84,16 +81,16 @@ impl BodyStreamSend {
     }
 
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
-        if self.done {
+        let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
-        }
+        };
 
         loop {
-            match Pin::new(&mut self.body).poll_frame(cx) {
+            match Pin::new(&mut *body).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Some(owner) = &self.owner
-                        && self.body.is_end_stream()
+                        && body.is_end_stream()
                     {
                         owner.finish(BodyEnd::Complete);
                     }
@@ -120,17 +117,17 @@ impl BodyStreamSend {
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    self.done = true;
                     if let Some(owner) = &self.owner {
                         owner.fail(&e);
                     }
+                    self.body = None;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
-                    self.done = true;
                     if let Some(owner) = &self.owner {
                         owner.finish(BodyEnd::Complete);
                     }
+                    self.body = None;
                     return Poll::Ready(None);
                 }
             }
@@ -141,11 +138,10 @@ impl BodyStreamSend {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for BodyStreamSend {
     fn drop(&mut self) {
-        if !self.done {
-            self.done = true;
-            if let Some(owner) = &self.owner {
-                owner.finish(BodyEnd::Abandoned);
-            }
+        if self.body.is_some()
+            && let Some(owner) = &self.owner
+        {
+            owner.finish(BodyEnd::Abandoned);
         }
     }
 }
@@ -157,8 +153,7 @@ impl Drop for BodyStreamSend {
 /// Used by completion-based runtimes (compio) where the response body is not `Send`.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct BodyStreamLocal {
-    body: ResponseBodyLocal,
-    done: bool,
+    body: Option<ResponseBodyLocal>,
     trailers: Option<http::HeaderMap>,
 }
 
@@ -197,8 +192,7 @@ impl std::fmt::Debug for BodyStreamLocal {
 impl BodyStreamLocal {
     pub(crate) fn from_response_body(body: ResponseBodyLocal) -> Self {
         Self {
-            body,
-            done: false,
+            body: Some(body),
             trailers: None,
         }
     }
@@ -217,12 +211,12 @@ impl BodyStreamLocal {
     }
 
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
-        if self.done {
+        let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
-        }
+        };
 
         loop {
-            match Pin::new(&mut self.body).poll_frame(cx) {
+            match Pin::new(&mut *body).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                     Ok(data) => {
@@ -242,23 +236,14 @@ impl BodyStreamLocal {
                     },
                 },
                 Poll::Ready(Some(Err(e))) => {
-                    self.done = true;
+                    self.body = None;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
-                    self.done = true;
+                    self.body = None;
                     return Poll::Ready(None);
                 }
             }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for BodyStreamLocal {
-    fn drop(&mut self) {
-        if !self.done {
-            self.done = true;
         }
     }
 }

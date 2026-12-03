@@ -196,5 +196,4 @@ pub(super) type SendSseContinuation = SseContinuation<SendObservationHandle>;
 pub(super) type LocalSseContinuation = SseContinuation<LocalObservationHandle>;
 
 #[cfg(test)]
-#[path = "observation_tests.rs"]
 mod tests;

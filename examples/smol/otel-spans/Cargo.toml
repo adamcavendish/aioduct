@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["smol", "rustls", "rustls-ring"] }
+aioduct-example-support.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace", "rt-tokio"] }
 opentelemetry-stdout = { workspace = true, features = ["trace"] }

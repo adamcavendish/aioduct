@@ -24,31 +24,59 @@ async fn dns_resolution_uses_the_connection_deadline() {
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn coalescing_dns_uses_the_connection_deadline() {
+    let (addr, der, peer) = aioduct_test_server::tls::tls_h2_server().await;
     let observer = RecordingObserver::default();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .resolver(PendingResolver)
+        .add_root_certificates(&[aioduct::tls::Certificate::from_der(der.to_vec())])
+        .resolver(
+            move |_: &str,
+                  port: u16|
+                  -> futures_util::future::BoxFuture<'static, io::Result<SocketAddr>> {
+                if port == addr.port() {
+                    Box::pin(async move { Ok(addr) })
+                } else {
+                    Box::pin(pending())
+                }
+            },
+        )
         .observer(observer.clone())
-        .connect_timeout(Duration::from_millis(60))
-        .timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(3))
         .build()
         .unwrap();
 
-    let error = client
-        .get("https://pending.test/")
+    let warm = client
+        .get(&format!("https://localhost:{}/", addr.port()))
         .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(warm.version(), http::Version::HTTP_2);
+    warm.bytes().await.unwrap();
+    let observed = observer.phases().len();
+    let misses = client.pool_stats().checkout_misses;
+    // The same certificate name on a different port is a different origin.
+    // It has a real SAN candidate, but its DNS resolution never completes.
+    let error = client
+        .get(&format!("https://localhost:{}/", addr.port() - 1))
+        .unwrap()
+        .connect_timeout(Duration::from_millis(60))
         .send()
         .await
         .unwrap_err();
 
     assert_connect_timeout(&error);
     assert!(
-        observer
-            .phases()
+        observer.phases()[observed..]
             .iter()
             .any(|phase| phase == "PoolLookup(Miss)"),
         "coalescing timeout must complete the pool checkout observer phase"
     );
+    assert_eq!(
+        client.pool_stats().checkout_misses,
+        misses,
+        "alias DNS expired before a fresh dial"
+    );
+    assert_eq!(peer.connections(), 1);
 }
 
 #[tokio::test]
@@ -103,16 +131,18 @@ async fn dns_and_tcp_share_one_connection_budget() {
 
 #[tokio::test]
 async fn connection_deadline_ends_before_response_waiting() {
-    let (addr, _counter) = aioduct_test_server::h1::h1_server_with(|_request| async {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+    let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_request| async {
+        // The peer has received the request. Hold its headers past the full setup budget.
+        tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(100)).await;
         Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from_static(
             b"ok",
         ))))
     })
     .await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .connect_timeout(Duration::from_millis(50))
-        .timeout(Duration::from_secs(1))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(3))
         .build()
         .unwrap();
 
@@ -124,6 +154,7 @@ async fn connection_deadline_ends_before_response_waiting() {
         .unwrap();
 
     assert_eq!(response.text().await.unwrap(), "ok");
+    assert_eq!(counter.requests(), 1);
 }
 
 #[cfg(feature = "rustls")]

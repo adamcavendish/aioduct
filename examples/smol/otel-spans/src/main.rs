@@ -1,5 +1,4 @@
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::smol_threads;
 use std::time::Duration;
 
 use aioduct::SmolClient;
@@ -51,6 +50,7 @@ async fn run() -> Result<(), aioduct::Error> {
 }
 
 fn main() -> Result<(), aioduct::Error> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     smol::block_on(run())
 }

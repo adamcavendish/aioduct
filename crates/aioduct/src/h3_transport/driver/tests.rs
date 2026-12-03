@@ -1,0 +1,197 @@
+use std::error::Error as _;
+use std::sync::Barrier;
+use std::time::Duration;
+
+use super::*;
+use crate::h3_transport::test_peer::endpoint;
+use crate::runtime::{RuntimePoll, TokioRuntime};
+use futures_util::future::join;
+use quinn::Runtime as _;
+
+async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn::SendStream) {
+    let (send, mut recv) = peer.accept_bi().await.unwrap();
+    let mut mark = [0];
+    recv.read_exact(&mut mark).await.unwrap();
+    (mark[0], peer, send)
+}
+
+async fn concurrent_dials<R: RuntimePoll>(inner: Arc<dyn quinn::Runtime>) {
+    let test = async {
+        let endpoint = endpoint(inner, 16, 16);
+        let remote = endpoint.local_addr().unwrap();
+        let gate = Barrier::new(2);
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let dial = || {
+            let _enter = handle.as_ref().map(tokio::runtime::Handle::enter);
+            gate.wait();
+            endpoint.connect(remote, "localhost").unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(dial);
+            let second = dial();
+            (first.join().unwrap(), second)
+        });
+        let (clients, peers) = join(join(a, b), async {
+            let first = endpoint.accept().await.unwrap().accept().unwrap();
+            let second = endpoint.accept().await.unwrap().accept().unwrap();
+            join(first, second).await
+        })
+        .await;
+        let (a, b) = (clients.0.unwrap(), clients.1.unwrap());
+        let (mut tx_a, _rx_a) = a.open_bi().await.unwrap();
+        let (mut tx_b, mut rx_b) = b.open_bi().await.unwrap();
+        tx_a.write_all(b"A").await.unwrap();
+        tx_b.write_all(b"B").await.unwrap();
+        let (first, second) = join(
+            marked_stream(peers.0.unwrap()),
+            marked_stream(peers.1.unwrap()),
+        )
+        .await;
+        let (peer_a, mut peer_b) = if first.0 == b'A' {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!((peer_a.0, peer_b.0), (b'A', b'B'));
+        peer_a.1.close(0x110u32.into(), b"A");
+        assert!(matches!(&*a.driver.terminated().await,
+            DriverExit::Finished(Some(quinn::ConnectionError::ApplicationClosed(close)))
+            if close.error_code == 0x110u32.into() && close.reason.as_ref() == b"A"
+        ));
+        assert!(b.driver.outcome().is_none());
+        assert!(endpoint.driver.outcome().is_none());
+        peer_b.2.write_all(b"B").await.unwrap();
+        let mut reply = [0];
+        rx_b.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"B");
+    };
+    crate::timeout::race_deadline(test, R::sleep(Duration::from_secs(15)))
+        .await
+        .expect("concurrent QUIC dials stalled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_address_dials_have_independent_drivers() {
+    concurrent_dials::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_concurrent_same_address_dials_have_independent_drivers() {
+    smol::block_on(concurrent_dials::<crate::runtime::SmolRuntime>(Arc::new(
+        quinn::SmolRuntime,
+    )));
+}
+
+#[test]
+fn construction_requires_one_driver_and_discards_unsubmitted_work_on_error() {
+    let runtime = DriverRuntime {
+        inner: Arc::new(quinn::TokioRuntime),
+        server: false,
+    };
+    for n in [0, 2] {
+        let owners = Arc::new(());
+        let driver = Driver::endpoint();
+        let result = runtime.construct(&driver, || -> io::Result<()> {
+            for _ in 0..n {
+                let owner = owners.clone();
+                runtime.spawn(Box::pin(async move { drop(owner) }));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&owners), 1);
+    }
+}
+
+#[test]
+fn udp_errors_follow_quinn_operation_and_actual_poll_owner() {
+    let endpoint = Driver::endpoint();
+    let a = endpoint.connection();
+    let b = endpoint.connection();
+    let check = |driver: &Driver, operation: SocketOperation, kind| {
+        POLLING.set(driver, || {
+            assert_eq!(operation.record(io::Error::from(kind)).kind(), kind);
+        });
+    };
+    check(
+        &endpoint,
+        SocketOperation::Send,
+        io::ErrorKind::PermissionDenied,
+    );
+    check(
+        &endpoint,
+        SocketOperation::Receive,
+        io::ErrorKind::ConnectionReset,
+    );
+    check(&a, SocketOperation::Send, io::ErrorKind::WouldBlock);
+    assert!(a.outcome().is_none() && b.outcome().is_none() && endpoint.outcome().is_none());
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("injected socket write")]
+    struct WriteError;
+    POLLING.set(&a, || {
+        SocketOperation::Send.record(io::Error::new(io::ErrorKind::PermissionDenied, WriteError));
+    });
+    let exit = a.outcome().unwrap();
+    let original = exit.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    assert!(original.get_ref().unwrap().is::<WriteError>());
+    assert!(b.outcome().is_none() && endpoint.outcome().is_none());
+    POLLING.set(&endpoint, || {
+        let error = SocketOperation::Receive.record(io::Error::from_raw_os_error(13));
+        assert_eq!(error.raw_os_error(), Some(13));
+    });
+    assert!(
+        matches!(&*b.outcome().unwrap(), DriverExit::EndpointLost(root)
+        if matches!(&**root, DriverExit::Io(error) if error.raw_os_error() == Some(13)))
+    );
+    assert!(Arc::ptr_eq(&exit, &a.outcome().unwrap()));
+}
+
+#[test]
+fn cancellation_wakes_parked_work_before_a_blocked_driver_destructor_returns() {
+    use std::sync::mpsc;
+    use std::task::{Wake, Waker};
+
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct BlockDrop(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Drop for BlockDrop {
+        fn drop(&mut self) {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv_timeout(Duration::from_secs(5));
+        }
+    }
+    let (entered, entering_drop) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let guard = BlockDrop(entered, released);
+    let driver = Driver::endpoint();
+    let task = DriverTask {
+        driver: driver.clone(),
+        future: Some(Box::pin(async move {
+            std::future::pending::<()>().await;
+            drop(guard);
+        })),
+    };
+    let wake = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut ended = std::pin::pin!(driver.terminated());
+    let mut disposed = std::pin::pin!(driver.disposed());
+    assert!(ended.as_mut().poll(&mut cx).is_pending());
+    assert!(disposed.as_mut().poll(&mut cx).is_pending());
+    let stopping = std::thread::spawn(move || drop(task));
+    entering_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(wake.0.load(Ordering::Acquire));
+    assert!(
+        matches!(ended.as_mut().poll(&mut cx), Poll::Ready(exit) if matches!(*exit, DriverExit::Stopped))
+    );
+    assert!(disposed.as_mut().poll(&mut cx).is_pending());
+    release.send(()).unwrap();
+    stopping.join().unwrap();
+    assert!(disposed.as_mut().poll(&mut cx).is_ready());
+}

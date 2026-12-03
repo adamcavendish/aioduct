@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["smol", "tower", "rustls", "rustls-ring"] }
+aioduct-example-support.workspace = true
 tower-service.workspace = true
 tower-layer.workspace = true
 smol.workspace = true

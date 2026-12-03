@@ -1,6 +1,5 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::pool::ConnectionPool;
 use crate::runtime::{ConnectorSend, Resolve, RuntimePoll};
@@ -50,7 +49,7 @@ where
     /// like metrics, tracing, or connection-level rate limiting.
     pub fn connector_layer<L>(mut self, layer: L) -> Self
     where
-        L: tower_layer::Layer<crate::connector::ConnectorServiceSend<C>>,
+        L: tower_layer::Layer<crate::connector::ConnectorServiceSend<C, R>>,
         L::Service: tower_service::Service<
                 crate::connector::ConnectInfo,
                 Response = C::Stream,
@@ -63,7 +62,7 @@ where
             Send + 'static,
     {
         self.tower_connector = Some(crate::connector::TowerConnectorSendSlot::new(
-            crate::connector::apply_layer_send(self.connector.clone(), layer),
+            crate::connector::apply_layer_send::<R, _, _>(self.connector.clone(), layer),
         ));
         self
     }
@@ -72,10 +71,10 @@ where
     /// Enable or disable HTTP/3 for all HTTPS requests.
     pub fn http3(mut self, enable: bool) -> Result<Self, crate::error::Error> {
         if enable {
-            self = self.ensure_h3_endpoint()?;
+            self.enable_h3()?;
             self.prefer_h3 = true;
         } else {
-            self.h3_endpoint = None;
+            self.h3_enabled = false;
             self.prefer_h3 = false;
         }
         Ok(self)
@@ -85,9 +84,9 @@ where
     /// Enable automatic HTTP/3 upgrade via Alt-Svc headers.
     pub fn alt_svc_h3(mut self, enable: bool) -> Result<Self, crate::error::Error> {
         if enable {
-            self = self.ensure_h3_endpoint()?;
+            self.enable_h3()?;
         } else if !self.prefer_h3 {
-            self.h3_endpoint = None;
+            self.h3_enabled = false;
         }
         Ok(self)
     }
@@ -107,24 +106,14 @@ where
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn ensure_h3_endpoint(mut self) -> Result<Self, crate::error::Error> {
-        if self.h3_endpoint.is_none() {
-            let tls_config = self
-                .tls
-                .as_ref()
-                .ok_or_else(|| {
-                    crate::error::Error::Other(
-                        "HTTP/3 requires a TLS connector — call .tls() before .http3(true)".into(),
-                    )
-                })?
-                .config()
-                .clone();
-            let endpoint =
-                crate::h3_transport::build_quinn_endpoint(tls_config, self.local_address)
-                    .map_err(|e| crate::error::Error::Other(Box::new(e)))?;
-            self.h3_endpoint = Some(endpoint);
+    fn enable_h3(&mut self) -> Result<(), crate::error::Error> {
+        if self.tls.is_none() {
+            return Err(crate::error::Error::Other(
+                "HTTP/3 requires a TLS connector — call .tls() before enabling HTTP/3".into(),
+            ));
         }
-        Ok(self)
+        self.h3_enabled = true;
+        Ok(())
     }
 
     #[allow(unreachable_code)]
@@ -160,23 +149,24 @@ where
         let self_ = this;
 
         let pool = if self_.no_connection_reuse {
-            ConnectionPool::new()
-                .with_max_idle_per_host(0)
-                .with_idle_timeout(Duration::ZERO)
+            ConnectionPool::new().without_connection_reuse()
         } else {
-            let mut pool = ConnectionPool::new()
-                .with_max_idle_per_host(self_.pool_max_idle_per_host)
-                .with_max_active_per_host(self_.pool_max_active_per_host)
+            let pool = ConnectionPool::new()
+                .with_max_idle_per_host(self_.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self_.pool_idle_timeout);
-            if let Some(max_active) = self_.pool_max_active_streams_per_connection {
-                pool = pool.with_max_active_streams_per_connection(max_active);
-            }
             if let Some(max_lifetime) = self_.pool_max_lifetime {
                 pool.with_max_lifetime(max_lifetime)
             } else {
                 pool
             }
-        };
+        }
+        .with_max_active_streams_per_connection(self_.pool_max_in_flight_requests_per_connection)
+        .with_max_active_per_host(self_.pool_max_connections_per_key)
+        .with_tcp_wait(
+            self_.pool_wait_timeout,
+            self_.pool_max_waiters,
+            ConnectionPool::ensure_reaper::<R>,
+        );
 
         #[cfg(feature = "rustls")]
         let tls = {
@@ -270,6 +260,20 @@ where
             connector
         };
 
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let h3_endpoint = if self_.h3_enabled {
+            let tls = tls
+                .as_ref()
+                .ok_or_else(|| crate::error::Error::Other("HTTP/3 requires TLS".into()))?;
+            Some(crate::h3_transport::Endpoints::new(
+                tls.config().clone(),
+                self_.local_address,
+                self_.pool_max_connections_per_key.is_some(),
+            )?)
+        } else {
+            None
+        };
+
         Ok(HttpEngineSend {
             core: HttpEngineCore {
                 pool,
@@ -330,7 +334,7 @@ where
                 #[cfg(feature = "rustls")]
                 tls,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                h3_endpoint: self_.h3_endpoint,
+                h3_endpoint,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 prefer_h3: self_.prefer_h3,
                 #[cfg(all(feature = "http3", feature = "rustls"))]

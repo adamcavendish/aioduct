@@ -9,7 +9,8 @@ use http::{Method, Uri, Version};
 use crate::body::RequestBody;
 use crate::body::RequestBodySend;
 use crate::client::{
-    BodyReplayability, FinalizedRequestState, HttpEngineSend, ReplayReason, RequestReplayPolicy,
+    AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineSend, ReplayReason,
+    RequestReplayPolicy,
 };
 use crate::error::{BuilderError, Error, SendError};
 use crate::pool::ProtocolHint;
@@ -19,6 +20,32 @@ use crate::runtime::{ConnectorSend, RuntimePoll};
 use crate::timeout::Timeout;
 
 use super::EngineRef;
+
+// Consume only immediately available wire frames when discarding a coalesced
+// 421. Reaching EOF preserves reuse of the healthy multiplexed connection.
+// A streaming error response must neither delay recovery nor monopolize a poll.
+fn discard_ready_frames(response: &mut Response) -> (Result<bool, Error>, u64) {
+    use http_body::Body;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let body = response.body_mut();
+    let mut bytes = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..16 {
+        match Pin::new(&mut *body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    bytes += data.len() as u64;
+                }
+            }
+            Poll::Ready(None) => return (Ok(true), bytes),
+            Poll::Ready(Some(Err(error))) => return (Err(error), bytes),
+            Poll::Pending => return (Ok(false), bytes),
+        }
+    }
+    (Ok(body.is_end_stream()), bytes)
+}
 
 /// Builder for configuring and sending an HTTP request.
 #[must_use = "a RequestBuilder does nothing unless you call `.send()` or `.build()`"]
@@ -376,6 +403,10 @@ where
     }
 
     /// Force a specific HTTP version.
+    ///
+    /// On an HTTP/3-enabled client, `Version::HTTP_3` uses an eligible
+    /// Alt-Svc endpoint or dials the HTTPS origin over QUIC. DNS and QUIC
+    /// setup errors propagate to the caller for that attempt.
     pub fn version(mut self, version: Version) -> Self {
         self.version = Some(version);
         self
@@ -716,14 +747,14 @@ where
         let automatic_content_digest = self
             .automatic_content_digest
             .unwrap_or(self.client.core.automatic_content_digest);
-        let attempt_start = effective_timeout.map(|_| crate::clock::Instant::now());
+        let timeouts = AttemptTimeouts::new(effective_connect_timeout, effective_timeout);
         let execute_fut = self.client.execute_send(
             self.method,
             self.uri,
             self.headers,
             self.body,
             self.version,
-            effective_connect_timeout,
+            timeouts,
             effective_write_timeout,
             effective_read_timeout,
             self.no_decompression,
@@ -759,7 +790,7 @@ where
                 error,
             );
         }
-        result.map(|pending| pending.with_remaining_timeout(effective_timeout, attempt_start))
+        result.map(|pending| pending.with_remaining_timeout(timeouts))
     }
 
     async fn send_with_retry(
@@ -795,6 +826,9 @@ where
             config.budget.clone(),
         ));
         let mut attempt = 0;
+        // A coalesced 421 recovery keeps the first attempt's absolute timeout,
+        // including backoff. Other configured retries retain their per-attempt timeout.
+        let mut recovery_timeouts: Option<AttemptTimeouts> = None;
 
         loop {
             if attempt > 0 {
@@ -804,6 +838,13 @@ where
                 let backoff = attempt_observer
                     .as_ref()
                     .and_then(|observer| observer.backoff(delay));
+                if let Some(remaining) =
+                    recovery_timeouts.and_then(AttemptTimeouts::request_remaining)
+                    && delay >= remaining
+                {
+                    R::sleep(remaining).await;
+                    return Err(Error::Timeout);
+                }
                 R::sleep(delay).await;
                 if let Some(backoff) = backoff {
                     backoff.complete();
@@ -816,14 +857,21 @@ where
                 None => None,
             };
 
-            let attempt_start = effective_timeout.map(|_| crate::clock::Instant::now());
+            let recovering = recovery_timeouts.is_some();
+            let timeouts = recovery_timeouts.take().unwrap_or_else(|| {
+                AttemptTimeouts::new(effective_connect_timeout, effective_timeout)
+            });
+            let attempt_timeout = timeouts.request_remaining();
+            if recovering && attempt_timeout == Some(Duration::ZERO) {
+                return Err(Error::Timeout);
+            }
             let execute_fut = self.client.execute_send(
                 self.method.clone(),
                 self.uri.clone(),
                 self.headers.clone(),
                 body_for_attempt,
                 self.version,
-                effective_connect_timeout,
+                timeouts,
                 effective_write_timeout,
                 effective_read_timeout,
                 self.no_decompression,
@@ -836,22 +884,30 @@ where
                 attempt_observer.as_ref(),
             );
 
-            let result = match effective_timeout {
-                Some(duration) => {
-                    Timeout::WithTimeout {
-                        future: execute_fut,
-                        sleep: R::sleep(duration),
-                    }
+            let result = match attempt_timeout {
+                Some(duration) => crate::timeout::race_deadline(execute_fut, R::sleep(duration))
                     .await
-                }
-                None => {
-                    Timeout::<_, R::Sleep>::NoTimeout {
-                        future: execute_fut,
-                    }
-                    .await
-                }
+                    .unwrap_or(Err(Error::Timeout)),
+                None => execute_fut.await,
             };
-            let (wire_method, replay_policy, has_replay_snapshot, current_attempt) = {
+            // The inherited deadline ends a 421 recovery even when the queue
+            // reports it before the outer timer gets polled.
+            if recovering
+                && result
+                    .as_ref()
+                    .is_err_and(|error| timeouts.request_timed_out(error))
+            {
+                if let Some(observer) = &attempt_observer {
+                    observer.failed(
+                        counter
+                            .as_ref()
+                            .map_or(0, crate::observer::RequestAttemptCounter::current),
+                        &Error::Timeout,
+                    );
+                }
+                return Err(Error::Timeout);
+            }
+            let (wire_method, replay_policy, has_replay_snapshot, current_attempt, recovered_421) = {
                 let finalized_request = finalized_request
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
@@ -860,17 +916,25 @@ where
                     RequestReplayPolicy::new(finalized_request.method(), finalized_request.body()),
                     finalized_request.has_replay_snapshot(),
                     finalized_request.retry_attempt(),
+                    finalized_request.rejected_alias.is_some(),
                 )
             };
             attempt = current_attempt;
 
-            let result = result
-                .map(|pending| pending.with_remaining_timeout(effective_timeout, attempt_start));
+            let result = result.map(|pending| pending.with_remaining_timeout(timeouts));
             match result {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    let rejected = resp
+                        .response
+                        .extensions()
+                        .get::<std::sync::Arc<crate::pool::RejectedAlias>>();
+                    if recovered_421 && resp.status() == http::StatusCode::MISDIRECTED_REQUEST {
+                        return Ok(resp);
+                    }
                     let default_should_retry = config.retry_on_status
-                        && crate::retry::is_retryable_status(resp.status())
-                        && crate::retry::is_idempotent(&wire_method);
+                        && (rejected.is_some()
+                            || (crate::retry::is_retryable_status(resp.status())
+                                && crate::retry::is_idempotent(&wire_method)));
                     let should_retry =
                         match config.classify_status(resp.status(), &wire_method, attempt) {
                             crate::retry::RetryDecision::Retry => true,
@@ -882,10 +946,15 @@ where
                             method_authorized: should_retry,
                         });
                     let next_attempt = if can_retry {
-                        finalized_request
+                        let mut state = finalized_request
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .try_start_configured_retry()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let next = state.try_start_configured_retry();
+                        if let (Some(attempt), Some(alias)) = (next, rejected) {
+                            state.rejected_alias = Some((attempt, alias.clone()));
+                            recovery_timeouts = Some(timeouts);
+                        }
+                        next
                     } else {
                         None
                     };
@@ -911,13 +980,25 @@ where
                             );
                         }
 
-                        if let Some(cleanup) = attempt_observer.as_ref().and_then(|observer| {
+                        let cleanup = attempt_observer.as_ref().and_then(|observer| {
                             observer.cleanup(
                                 counter
                                     .as_ref()
                                     .map_or(0, crate::observer::RequestAttemptCounter::current),
                             )
-                        }) {
+                        });
+                        if rejected.is_some() {
+                            let (result, bytes) = discard_ready_frames(&mut resp.response);
+                            if let Some(cleanup) = cleanup {
+                                use crate::observer::CleanupState;
+                                let state = match &result {
+                                    Ok(true) => CleanupState::Drained,
+                                    Ok(false) => CleanupState::Stopped,
+                                    Err(error) => CleanupState::Failed { error },
+                                };
+                                cleanup.finish(state, Some(bytes));
+                            }
+                        } else if let Some(cleanup) = cleanup {
                             cleanup.finish(crate::observer::CleanupState::Stopped, None);
                         }
                         drop(resp);

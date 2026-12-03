@@ -321,6 +321,14 @@ macro_rules! attempt_diagnostics {
         }
 
         impl $ty {
+            pub(crate) fn transport_retry(&self, error: &crate::Error, reason: RetryReason<'_>) {
+                if self.0.interest.contains(Interest::ATTEMPT) {
+                    let attempt = self.current_attempt();
+                    self.failed(attempt, error);
+                    self.retry_scheduled(attempt, attempt.saturating_add(1), reason);
+                }
+            }
+
             pub(crate) fn rate_limit(&self) -> Option<RateLimitAdmission<'_, Self>> {
                 if !self.0.interest.contains(Interest::ATTEMPT) {
                     return None;
@@ -485,18 +493,6 @@ impl SendAttemptObserver {
         }
     }
 
-    pub(crate) fn stale_retry(&self, error: &crate::error::Error) {
-        if self.0.interest.contains(Interest::ATTEMPT) {
-            let attempt = self.current_attempt();
-            self.failed(attempt, error);
-            self.retry_scheduled(
-                attempt,
-                attempt.saturating_add(1),
-                RetryReason::StaleConnection,
-            );
-        }
-    }
-
     pub(crate) fn current_attempt(&self) -> u64 {
         self.0
             .attempt_count
@@ -536,35 +532,6 @@ impl SendAttemptObserver {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
                 &super::ConnectionAcquisitionEvent::PhaseCompleted {
-                    attempt: self.current_attempt(),
-                    phase,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_failed(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        error: &crate::error::Error,
-    ) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::Failed {
-                    attempt: self.current_attempt(),
-                    phase,
-                    error,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_cancelled(&self, phase: super::ConnectionAcquisitionPhase) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::Cancelled {
                     attempt: self.current_attempt(),
                     phase,
                     at: Instant::now(),
@@ -709,18 +676,6 @@ impl LocalAttemptObserver {
         }
     }
 
-    pub(crate) fn stale_retry(&self, error: &crate::error::Error) {
-        if self.0.interest.contains(Interest::ATTEMPT) {
-            let attempt = self.current_attempt();
-            self.failed(attempt, error);
-            self.retry_scheduled(
-                attempt,
-                attempt.saturating_add(1),
-                RetryReason::StaleConnection,
-            );
-        }
-    }
-
     pub(crate) fn current_attempt(&self) -> u64 {
         self.0
             .attempt_count
@@ -760,35 +715,6 @@ impl LocalAttemptObserver {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
                 &super::ConnectionAcquisitionEvent::PhaseCompleted {
-                    attempt: self.current_attempt(),
-                    phase,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_failed(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        error: &crate::error::Error,
-    ) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::Failed {
-                    attempt: self.current_attempt(),
-                    phase,
-                    error,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_cancelled(&self, phase: super::ConnectionAcquisitionPhase) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::Cancelled {
                     attempt: self.current_attempt(),
                     phase,
                     at: Instant::now(),

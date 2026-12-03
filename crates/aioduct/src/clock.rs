@@ -27,6 +27,7 @@
 //! `duration_since()` always return `std::time::Duration`, so callers don't
 //! need to handle `coarsetime::Duration` conversion.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Returns a monotonic nanosecond count suitable for token-bucket timing.
@@ -35,21 +36,8 @@ use std::time::Duration;
 /// `std::time::Instant` when `precise-timing` is enabled.
 #[inline]
 pub(crate) fn monotonic_nanos() -> u64 {
-    #[cfg(not(feature = "precise-timing"))]
-    {
-        use std::sync::OnceLock;
-        static EPOCH: OnceLock<coarsetime::Instant> = OnceLock::new();
-        let epoch = EPOCH.get_or_init(coarsetime::Instant::now);
-        let elapsed: Duration = epoch.elapsed().into();
-        elapsed.as_nanos() as u64
-    }
-    #[cfg(feature = "precise-timing")]
-    {
-        use std::sync::OnceLock;
-        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-        let epoch = EPOCH.get_or_init(std::time::Instant::now);
-        epoch.elapsed().as_nanos() as u64
-    }
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 #[derive(Clone, Copy, Debug)]

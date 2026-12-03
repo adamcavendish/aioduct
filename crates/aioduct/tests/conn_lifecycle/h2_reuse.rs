@@ -1,5 +1,29 @@
 use super::*;
 
+#[tokio::test]
+async fn h2_lifetime_at_publication_with_zero_idle_retention() {
+    let (addr, peer) = aioduct_test_server::h2::h2_server().await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .pool_max_idle_connections_per_key(0)
+        .pool_max_lifetime(Duration::ZERO)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/");
+    for count in 1..=2 {
+        let response = client
+            .get(&url)
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+        assert_eq!((peer.connections(), peer.requests()), (count, count));
+        assert_eq!(client.pool_stats().max_lifetime_evictions, count as u64);
+    }
+}
+
 // Concurrent H2 requests must multiplex over a single TCP connection
 // rather than opening a new connection for each concurrent request.
 #[tokio::test]
@@ -152,7 +176,7 @@ async fn h2_pool_eviction_should_not_discard_active_connections() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_connections_per_key(2)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();

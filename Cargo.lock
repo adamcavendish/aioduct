@@ -31,7 +31,9 @@ name = "aioduct"
 version = "0.2.6"
 dependencies = [
  "aioduct-test-server",
+ "aioduct-test-support",
  "async-io",
+ "atomic-waker",
  "base64 0.23.1",
  "brotli",
  "bytes",
@@ -41,6 +43,7 @@ dependencies = [
  "compio-net",
  "compio-runtime",
  "encoding_rs",
+ "event-listener",
  "flate2",
  "futures-channel",
  "futures-core",
@@ -54,8 +57,11 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
+ "httpdate",
  "hyper",
  "js-sys",
+ "libc",
+ "lru",
  "memchr",
  "mime",
  "parking_lot 0.13.0",
@@ -67,6 +73,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "scoped-tls",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -90,6 +97,7 @@ dependencies = [
  "wasmtime-wasi-http",
  "web-sys",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "x509-parser",
  "zstd",
 ]
@@ -140,6 +148,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioduct-example-support"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "http",
+ "hyper",
+ "nu-ansi-term",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wasmtime-wasi-http",
+]
+
+[[package]]
 name = "aioduct-test-server"
 version = "0.2.6"
 dependencies = [
@@ -153,6 +174,22 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rcgen",
+ "rustls",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "aioduct-test-support"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "aioduct-test-server",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
  "rustls",
  "socket2",
  "tokio",
@@ -1746,13 +1783,13 @@ name = "example-compio-observability"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "compio-runtime",
  "futures-util",
  "http",
  "http-body-util",
  "hyper",
- "nu-ansi-term",
 ]
 
 [[package]]
@@ -1882,6 +1919,7 @@ name = "example-smol-basic-get"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -1890,6 +1928,7 @@ name = "example-smol-blocking-client"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -1898,6 +1937,7 @@ name = "example-smol-chunk-download"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -1906,6 +1946,7 @@ name = "example-smol-cookies"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "smol",
 ]
@@ -1915,6 +1956,7 @@ name = "example-smol-custom-cache-store"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -1923,6 +1965,7 @@ name = "example-smol-custom-headers"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "smol",
 ]
@@ -1932,6 +1975,7 @@ name = "example-smol-decompression"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "smol",
 ]
@@ -1941,6 +1985,7 @@ name = "example-smol-error-handling"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -1949,6 +1994,7 @@ name = "example-smol-forward-http"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -1962,6 +2008,7 @@ name = "example-smol-forward-multipart"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -1974,6 +2021,7 @@ name = "example-smol-forward-sse"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -1987,6 +2035,7 @@ name = "example-smol-forward-websocket-h1"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2000,6 +2049,7 @@ name = "example-smol-forward-websocket-h2"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http",
  "http-body-util",
@@ -2013,6 +2063,7 @@ name = "example-smol-http-cache"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2021,6 +2072,7 @@ name = "example-smol-http2-prior"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2029,6 +2081,7 @@ name = "example-smol-https-rustls"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2037,6 +2090,7 @@ name = "example-smol-json-roundtrip"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "serde",
  "serde_json",
  "smol",
@@ -2047,6 +2101,7 @@ name = "example-smol-multipart-upload"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2055,12 +2110,12 @@ name = "example-smol-observability"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "futures-util",
  "http",
  "http-body-util",
  "hyper",
- "nu-ansi-term",
  "smol",
 ]
 
@@ -2069,6 +2124,7 @@ name = "example-smol-otel-spans"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "opentelemetry",
  "opentelemetry-http",
@@ -2082,6 +2138,7 @@ name = "example-smol-post-form"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2090,6 +2147,7 @@ name = "example-smol-proxy-chain"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2098,6 +2156,7 @@ name = "example-smol-proxy-connect"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2106,6 +2165,7 @@ name = "example-smol-proxy-routing"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2114,6 +2174,7 @@ name = "example-smol-proxy-socks"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2122,6 +2183,7 @@ name = "example-smol-query-params"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "serde",
  "smol",
 ]
@@ -2131,6 +2193,7 @@ name = "example-smol-rate-limiter"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2139,6 +2202,7 @@ name = "example-smol-redirects"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2147,6 +2211,7 @@ name = "example-smol-sse-stream"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "smol",
 ]
@@ -2156,6 +2221,7 @@ name = "example-smol-streaming-body"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
 ]
 
@@ -2164,6 +2230,7 @@ name = "example-smol-timeout-and-retry"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "bytes",
  "http-body-util",
  "smol",
@@ -2174,6 +2241,7 @@ name = "example-smol-tower-connector"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
  "tower-layer",
  "tower-service",
@@ -2184,6 +2252,7 @@ name = "example-smol-tracing-logs"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "smol",
  "tracing",
  "tracing-subscriber",
@@ -2194,6 +2263,7 @@ name = "example-smol-upgrade-websocket"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "http",
  "smol",
 ]
@@ -2369,6 +2439,16 @@ dependencies = [
  "aioduct",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "example-tokio-linux-fdtable-warmup"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "aioduct-test-server",
+ "rustix",
  "tokio",
 ]
 
@@ -2570,13 +2650,8 @@ name = "example-wasmtime-host-compio"
 version = "0.2.6"
 dependencies = [
  "aioduct",
+ "aioduct-example-support",
  "compio-runtime",
- "http",
- "hyper",
- "nu-ansi-term",
- "wasmtime",
- "wasmtime-wasi",
- "wasmtime-wasi-http",
 ]
 
 [[package]]
@@ -2584,13 +2659,8 @@ name = "example-wasmtime-host-smol"
 version = "0.2.6"
 dependencies = [
  "aioduct",
- "http",
- "hyper",
- "nu-ansi-term",
+ "aioduct-example-support",
  "smol",
- "wasmtime",
- "wasmtime-wasi",
- "wasmtime-wasi-http",
 ]
 
 [[package]]
@@ -2598,13 +2668,8 @@ name = "example-wasmtime-host-tokio"
 version = "0.2.6"
 dependencies = [
  "aioduct",
- "http",
- "hyper",
- "nu-ansi-term",
+ "aioduct-example-support",
  "tokio",
- "wasmtime",
- "wasmtime-wasi",
- "wasmtime-wasi-http",
 ]
 
 [[package]]
@@ -4404,9 +4469,9 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
+source = "git+https://github.com/quinn-rs/quinn?rev=6cbe088396c45e7e443295966b463814d467f90a#6cbe088396c45e7e443295966b463814d467f90a"
 dependencies = [
+ "async-io",
  "bytes",
  "cfg_aliases",
  "futures-io",
@@ -4415,6 +4480,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
+ "smol",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -4425,8 +4491,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+source = "git+https://github.com/quinn-rs/quinn?rev=6cbe088396c45e7e443295966b463814d467f90a#6cbe088396c45e7e443295966b463814d467f90a"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -4448,15 +4513,14 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+source = "git+https://github.com/quinn-rs/quinn?rev=6cbe088396c45e7e443295966b463814d467f90a#6cbe088396c45e7e443295966b463814d467f90a"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

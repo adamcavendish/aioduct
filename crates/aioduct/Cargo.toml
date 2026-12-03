@@ -29,7 +29,7 @@ blocking = []
 tokio = ["dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:smol", "dep:async-io", "dep:futures-io"]
 compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:async-io", "dep:futures-io"]
-http3 = ["dep:h3", "dep:quinn", "dep:futures-util"]
+http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:futures-util", "dep:libc", "dep:lru", "dep:windows-sys"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -73,14 +73,17 @@ x509-parser = { workspace = true, optional = true }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+httpdate = { workspace = true, optional = true }
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
+lru = { workspace = true, optional = true }
 js-sys = { workspace = true, optional = true }
 memchr.workspace = true
 mime = { workspace = true, optional = true }
 percent-encoding.workspace = true
 pin-project-lite.workspace = true
 quinn = { workspace = true, optional = true }
+scoped-tls = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["std", "tls12"], optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
@@ -107,11 +110,19 @@ zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-io = { workspace = true, optional = true }
+atomic-waker.workspace = true
+event-listener.workspace = true
 parking_lot.workspace = true
 socket2.workspace = true
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, features = ["p2"], optional = true }
 wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
+
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 http.workspace = true
@@ -121,6 +132,7 @@ wasm-bindgen-test.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 aioduct-test-server = { workspace = true, features = ["http3"] }
+aioduct-test-support.workspace = true
 async-io.workspace = true
 flate2.workspace = true
 futures-io.workspace = true
@@ -128,12 +140,13 @@ futures-util.workspace = true
 h3-quinn.workspace = true
 hyper = { workspace = true, features = ["server"] }
 paste.workspace = true
-quinn = { workspace = true, features = ["runtime-tokio"] }
+# Explicitly injected endpoints exercise H3 ownership on both test runtimes.
+quinn = { workspace = true, features = ["runtime-tokio", "runtime-smol"] }
 rcgen.workspace = true
 rustls = { workspace = true, features = ["std", "tls12"] }
 smol.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "io-util", "sync"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "test-util", "macros", "io-util", "sync"] }
 tokio-rustls.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 wasmtime = { workspace = true, features = ["cranelift"] }

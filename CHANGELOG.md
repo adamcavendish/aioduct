@@ -5,9 +5,175 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased — 0.3 middleware removal
+## Unreleased — 0.3
 
 ### Changed
+- A fixed Unix socket takes precedence over HTTP/3 preference and Alt-Svc
+  throughout redirects. A smol client can dial that socket when its caller
+  runs inside Tokio. A Local client configured with `unix_socket` now returns
+  `Error::Unsupported` from `build_local()`.
+- HTTP/1.0 connections close after the response unless keep-alive was
+  negotiated. A waiter whose assigned H1 connection expires has first claim
+  on a spare sender for the same key. The idle-eviction counter also covers
+  multiplexed connections that become idle after their last exchange. A zero
+  idle timeout retires an idle sender immediately without a periodic wakeup.
+- A standalone HTTP/2 GOAWAY permits transparent replay of a submitted
+  request only for an idempotent method with a reproducible body. Readmission
+  and re-signing respect the original request deadline on both new and reused
+  connections. Each configured Digest replay refreshes its nonce count. HTTP/3
+  waits for the final response following interim headers and rejects status
+  101 on that stream. A first Alt-Svc advertisement can redirect a pending
+  direct HTTP/3 dial before its next address starts.
+- **Breaking** Replace `pool_max_active_per_host(n)` with
+  `pool_max_connections_per_key(n)`. It counts each physical dial candidate
+  and transport through disposal. Zero keeps physical capacity unlimited.
+  Match `PoolLimitKind::MaxConnectionsPerKey` in place of `MaxActivePerHost`.
+  Replace `pool_max_idle_per_host(n)` with `pool_max_idle_connections_per_key(n)`.
+  Zero disables idle retention. Ready connections can still pass to waiting requests.
+- **Breaking** Replace `pool_max_active_streams_per_connection(n)` with
+  `pool_max_in_flight_requests_per_connection(NonZeroUsize::new(n).unwrap())`
+  for known-positive values. Validate user-supplied values with `NonZeroUsize::new`.
+  The local budget defaults to 256 for HTTP/2 and 1,024 for HTTP/3.
+  An explicit value applies to both protocols. On HTTP/3 the current Quinn pin
+  retains opened stream charges through disposal, including after a successful response.
+- **Breaking** Migrate `PoolStats::idle_pool_entries` and
+  `PoolHostStats::idle` to `reusable_connections` for available capacity.
+  Replace `checked_out_pool_handles` and per-host `active` with
+  `connections` for physical occupancy or `in_flight_requests` for
+  exchange occupancy. Totals and host rows also report `draining_connections`
+  and `waiters`. A busy H2/H3 connection can remain reusable. HTTP/3 counts
+  each started QUIC candidate, including candidates on a shared UDP endpoint.
+- When a pooled HTTP/2 sender goes stale or a successful CONNECT response
+  fails tunnel validation, the pool withdraws only that physical connection.
+  Other connections sharing the key keep their assigned requests. If Hyper
+  returns the original request intact, it can use a spare stream on a
+  replacement connection, even for a one-shot POST with retries disabled.
+  Recovery can queue once under the original request and first-byte deadlines.
+  A certificate name leaves the coalescing index when its last covering
+  sender is withdrawn.
+- **Breaking** Native `ConnectorSend` and `ConnectorLocal` implementations now
+  receive a unique `TransportLifetime` in `connect` and `connect_bound`. Pass it
+  to the underlying connector or finish it after actual transport disposal,
+  including failed dials. The TCP conversion hooks `from_std_tcp` and
+  `into_std_tcp` have been removed. Tokio and smol return a managed stream
+  that can be named through the connector's associated `Stream` type.
+- **Breaking** Tower connector layers forward a single-use `ConnectInfo` and
+  inspect its `uri()` and `addr()` accessors. Explicit base-service type names
+  take the runtime as their second type parameter. Cancellation may return
+  while an already-started dial is still cleaning up.
+- Native HTTP/1 and HTTP/2 over TCP support opt-in FIFO acquisition with
+  `pool_connection_wait_timeout` and `pool_max_waiters`.
+  Waiters can claim an H1 sender, a reserved H2 exchange or a dial slot.
+  A ready connection passes to eligible waiters before idle trimming,
+  including at idle limit zero. The default wait timeout is zero.
+  A configured physical TCP limit now also applies with `no_connection_reuse()`.
+- A pending or assigned FIFO ticket expires at the earliest request, connection
+  or pool deadline. A forwarded request returned intact by HTTP/1.1, HTTP/2
+  or HTTP/3 also keeps its running first-byte deadline. The pool wakes the
+  next eligible waiter even when it belongs to another origin and the expired
+  caller stays unpolled.
+- Native `pool_max_lifetime` includes dial and handshake time. Expiry stops
+  reuse even on busy HTTP/2 and HTTP/3 connections. Requests that already
+  claimed an exchange can finish when the peer grants stream credit.
+- Pooled HTTP/2 over native TCP, including explicit TLS H2 and cleartext h2c,
+  reserves one local exchange until the response, upload body and buffered
+  upload DATA complete. The stream limit applies with zero pool wait and
+  defaults to 256. Abandoning the last live exchange retires a connection
+  with unreclaimed slots. A claimed CONNECT tunnel retains its exchange.
+- Native TCP pooling now charges every live dial candidate, including losing
+  Happy Eyeballs and adaptive-fallback candidates, against
+  `pool_max_connections_per_key` until disposal is confirmed. The winning physical
+  identity is retained through proxy/TLS/Hyper setup and H1 reuse. A later
+  candidate can wait for capacity while an earlier candidate continues
+  cleaning up. Successive Happy Eyeballs attempts start at least 10 ms apart,
+  including after an immediate failure. Removing an idle HTTP/1.1 connection
+  explicitly requests driver shutdown and keeps the physical slot charged through
+  connector disposal and task teardown.
+- Direct HTTP/3 connections with a finite physical cap reserve each address
+  candidate before binding an exclusive UDP socket. With spare capacity, slow
+  candidates can still win after the next handshake starts. The winner keeps
+  its slot through idle reuse. Losing candidates and connections whose Quinn
+  driver stops unexpectedly release their slots after confirmed local disposal.
+  Affected requests retain the driver error. At `build()`, uncapped clients
+  bind one shared Quinn endpoint per available address family, up to two.
+  An explicit local IP selects one family. Native IPv4 sockets prevent
+  misdelivery of QUIC handshake replies on macOS. HTTP/3 also accepts
+  bracketed IPv6 URL literals and routes IPv4-mapped addresses over IPv4.
+  Finite-cap clients bind during the request, after admission.
+- Equivalent IPv6 spellings share one HTTP/3 pool key and physical limit.
+  Alt-Svc advertisements and clearing use the same HTTPS
+  origin across equivalent host spellings and explicit or omitted default ports.
+- The next request can immediately use the current HTTP/3 Alt-Svc advertisement
+  after a DNS, QUIC handshake or established connection failure. This removes
+  the 60-second origin-wide backoff. A late failure on an old connection
+  also preserves a newly advertised endpoint.
+- HTTPS redirects, configured status retries and Digest authentication can
+  use the HTTP/3 service advertised by the preceding response. A network
+  304 or 5xx can update the origin's advertisement even when the caller
+  receives a cached body.
+- Alt-Svc discovery accounts for the age of each HTTPS response and accepts
+  quoted lifetimes, quoted-pairs and mixed-case `ma` names. An expired
+  advertisement takes effect immediately, including on a redirect.
+  A semicolon inside a quoted extension value stays part of that value.
+- The Alt-Svc cache now shares a 5,000-alternative limit across an engine
+  and its clones. Insertion evicts the oldest advertisements first, even
+  when they are still fresh. An origin that loses its last HTTP/3 alternative
+  falls back to TCP on its next automatically routed request in Alt-Svc mode.
+- Queued requests keep their FIFO position when an Alt-Svc advertisement
+  changes. Before starting a fresh QUIC dial or another address candidate,
+  the native Send client checks the current service. An unsent request
+  that changes route joins the destination queue with its original deadlines.
+- The native Send client applies an HTTPS 421 response's `Alt-Svc` header
+  before deciding whether to retry. An absent field or one with only invalid
+  ports or unknown protocols preserves the advertised services. A 421 with
+  `clear` clears the origin's current list. Separate `Alt-Svc` lines replace
+  the list in wire order. Alternatives on one line retain their priority. The
+  libcurl behavior and the differences from RFC 7838 §6 and RFC 9110 §5.2
+  are documented in the [HTTP/3 guide](docs/src/http3.md#alt-svc-protocol-upgrade).
+- A configured HTTP/3 stream limit now includes the first request on each
+  connection. Cancelling before QUIC stream allocation returns the reservation.
+  Opened streams stay charged until connection disposal with the current
+  Quinn pin. After exhausting its stream budget, the pool closes the
+  connection once the last exchange ends. A queued caller at the physical
+  cap can then dial within its original deadlines. Receiving GOAWAY also
+  drains the connection while preserving unclaimed waiters' FIFO positions
+  and deadlines. Early responses remain readable while the client finishes
+  delivering the upload. A stream limit
+  of one requires a fresh handshake for each successive request.
+- Native Send HTTP/2 and HTTP/3 clients verify the peer chain for each
+  coalesced target origin. Opaque or mutated rustls configurations retain
+  exact-origin pooling. HTTP/3 also checks the resolved UDP endpoint and
+  selected Alt-Svc service. A coalesced 421 excludes that origin on that
+  physical connection. A configured retry can replay an empty or buffered
+  request once on a different connection within the original attempt deadline
+  and retry budget. Cancellation or expiry before submission refunds the
+  reserved retry token. One-shot uploads return the original 421.
+  With FIFO waiting enabled, a newly available H2 or finite-budget H3
+  stream can also serve the oldest eligible request queued for another
+  origin. An optional DNS lookup starts when a plausible cross-origin sender
+  appears. Exact-origin requests can take available streams during resolution.
+  The waiting request keeps its FIFO position and deadline. A 421 revokes
+  unclaimed handoffs for that connection and origin. At zero pool wait, if
+  DNS is pending and the target is at its connection and stream limits, the
+  request returns `MaxConnectionsPerKey` immediately. A verified cross-origin
+  connection with spare capacity can still serve the request.
+- Ordinary one-shot HTTP/3 uploads can share a connection with a live SSE
+  response. If the selected connection closes before accepting any request
+  bytes, the client can recover the original body within the request deadline.
+  A stream-specific refusal permits one retry when the request is still
+  available. The original request deadline covers re-signing, replacement
+  dials and waits for QUIC stream credit. Replacement DNS and dialing honor
+  the earliest request, first-byte or connect deadline when the caller
+  resumes. Expiry stops further address attempts. A request or first-byte
+  timeout during setup preserves the Alt-Svc advertisement. An ambiguous
+  failure after a partial HEADERS write is terminal for a one-shot upload.
+- Pin the HTTP/3 transport directly to official Quinn 0.11.x at
+  `6cbe088396c45e7e443295966b463814d467f90a`. Source consumers inherit
+  the pin. Aioduct tracks driver completion, preserves fatal UDP errors and
+  waits for surviving connection and stream handles before releasing capacity.
+  The [HTTP/3 guide](docs/src/http3.md#quinn-revision-for-the-03-source-tree)
+  documents the constructor behavior checked on each upgrade and the
+  separate crates.io release requirement.
 - Refresh workspace and Cloudflare Worker dependencies, including the HTTP
   transports, compression libraries, synchronization primitives, and telemetry
   examples.
@@ -32,10 +198,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Update the locked smol executor dependency to async-executor 1.14.1, which
   fixes a use-after-free when a Waker fires during executor destruction.
+- Native HTTP/2 clients can recover once from a peer's `REFUSED_STREAM` on
+  the first request or a reused connection. A reproducible POST can retry on
+  a new stream alongside a live response, including with a one-connection
+  limit. The retry follows pool queue order and the original request deadline.
+- Native HTTPS requests with `.version(HTTP_3)` select QUIC before pool
+  checkout. They use an eligible Alt-Svc endpoint or the origin's UDP port
+  and preserve DNS and QUIC setup errors. An unsupported HTTP/3 route
+  returns `Error::Unsupported` before dialing.
+- An eligible Alt-Svc request receiving `H3_VERSION_FALLBACK` retries once
+  over HTTP/1.1. The retry can reuse the idle origin connection that advertised
+  H3, including at a physical cap of one. A stream reset preserves sibling
+  requests. A connection close retires that connection. Subsequent requests
+  can use the advertised H3 route in either case.
+- A conflicting outgoing HTTP/3 `Host` returns `Error::InvalidHeader` before
+  opening a request stream. Other requests on the connection can continue.
+- Preserve the HTTP/3 response when the server stops a request upload with
+  an unknown stream error code. The client stops polling the upload body
+  and reads the response, including an early HTTP 413 and its body.
+- Forwarded requests count the first-byte timeout from upload completion even
+  while the caller is parked. Compio wakes the task waiting for HTTP/1.1 or
+  HTTP/2 headers when the upload finishes. When a stale HTTP/1.1 sender
+  returns the original request, replacement DNS and proxy negotiation now
+  report the earliest timeout and stop before the next dial or handshake
+  step. On HTTP/3, expiry stops recovery before another dial or stream
+  starts. A final response already available to the caller still takes
+  precedence.
+- Close a native HTTP/1.1 connection after its final response when either side
+  sends `Connection: close`. A stalled upload could previously keep the last
+  physical slot occupied and cause a queued request to time out.
+- The default uncapped HTTP/3 client keeps earlier QUIC handshakes alive
+  when starting another address. With `pool_max_connections_per_key(1)`, the first
+  handshake can complete after the 250 ms stagger without starting another dial.
+- Keep native HTTP/1 connection observation open across a successful upgrade
+  or CONNECT handoff while the managed tunnel can still perform I/O.
+- Revoke H3 pool senders and request-opening state after terminal cleanup,
+  including retained futures that were never polled, await stream credit, or
+  have partially written request headers. Keep the request body and transport
+  registered through destruction and upload/response handoff.
+- Observe Quinn driver loss during QUIC/H3 setup, request opening, and established
+  H3 operation. Preserve typed I/O and Endpoint failure causes through the error
+  source chain without replacing complete buffered responses. Driver future
+  disposal remains distinct from protocol-core and route disposal.
+- Track H3 driver and upload task destruction, explicitly close abandoned H3
+  handshakes, and detach receive owners after H3 driver termination. Retained
+  header waits, response bodies, and SSE wrappers preserve buffered complete
+  responses or a terminal error without retaining their receive stream.
+- Cancel Hyper's background tasks when a native H1/H2 handshake is abandoned
+  or fails, on both Send and Local runtimes. Track task disposal independently
+  of retained sender clones.
 - Upgrade async-trait to 0.1.92 and remove a redundant formatting borrow for
   Rust 1.99 Clippy compatibility.
 
 ### Removed
+- **Breaking** Remove `RawUpgraded::downcast<T>()` and `RawUpgradedParts<T>`.
+  Use `response.upgrade().await?` for a bidirectional stream. On Send runtimes,
+  `into_inner()` detaches channel observation and returns a `RawUpgraded`
+  handle implementing Hyper's `Read` and `Write`. Read previously buffered
+  bytes directly from that handle.
+  Hyper 1.12.0 has a known limitation with
+  [HTTP/1.1 CONNECT returning 204](docs/src/upgrade.md#http11-connect-with-status-204).
+- **Breaking** Native HTTP/1 upgrades and HTTP/2 CONNECT tunnels are claimed
+  through `response.upgrade().await?`. Migrate H2 callers using
+  `hyper::upgrade::on(&mut converted_response)` to this method, including
+  extended CONNECT. Converting to `http::Response` abandons an unclaimed
+  tunnel. On Send runtimes, `upgraded.into_inner()` keeps its stream
+  reservation with the returned I/O handle.
 - Remove `Middleware`, `.middleware(...)`, `TracingMiddleware`, `OtelMiddleware`,
   and `NetrcMiddleware`, including middleware-only body proxies and replay audits.
 - Remove the `otel` feature. Keep `tracing` for transport diagnostic events.

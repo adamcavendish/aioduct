@@ -2,7 +2,12 @@ pub(crate) mod executor;
 mod fallback_resolver;
 #[cfg(not(target_arch = "wasm32"))]
 mod system_resolver;
+pub(crate) mod task_group;
+#[cfg(any(test, feature = "tokio", feature = "smol"))]
+pub(crate) mod tcp_transport;
 mod traits;
+pub(crate) mod transport;
+pub use transport::TransportLifetime;
 
 pub use fallback_resolver::FallbackResolver;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -282,8 +287,12 @@ mod tests {
         fn connect(
             &self,
             _addr: SocketAddr,
+            lifetime: TransportLifetime,
         ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-            async { Err(io::Error::other("dummy")) }
+            async move {
+                lifetime.finish(Ok(()));
+                Err(io::Error::other("dummy"))
+            }
         }
     }
 
@@ -292,7 +301,12 @@ mod tests {
     impl ConnectorLocal for DummyLocalConnector {
         type Stream = DummyStream;
 
-        async fn connect(&self, _addr: SocketAddr) -> io::Result<Self::Stream> {
+        async fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            lifetime.finish(Ok(()));
             Err(io::Error::other("dummy"))
         }
     }
@@ -310,17 +324,10 @@ mod tests {
         let connector = DummyConnectorSend;
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let err = connector.connect_bound(addr, ip).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    }
-
-    #[tokio::test]
-    async fn connector_send_default_from_std_tcp_returns_unsupported() {
-        let connector = DummyConnectorSend;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let local_addr = listener.local_addr().unwrap();
-        let stream = std::net::TcpStream::connect(local_addr).unwrap();
-        let err = connector.from_std_tcp(stream).unwrap_err();
+        let err = connector
+            .connect_bound(addr, ip, crate::runtime::transport::test_lifetime())
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -329,7 +336,10 @@ mod tests {
         let connector = DummyLocalConnector;
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let err = connector.connect_bound(addr, ip).await.unwrap_err();
+        let err = connector
+            .connect_bound(addr, ip, crate::runtime::transport::test_lifetime())
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -404,7 +414,10 @@ mod tests {
     async fn dummy_connector_send_connect_returns_error() {
         let connector = DummyConnectorSend;
         let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        let err = ConnectorSend::connect(&connector, addr).await.unwrap_err();
+        let err =
+            ConnectorSend::connect(&connector, addr, crate::runtime::transport::test_lifetime())
+                .await
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("dummy"));
     }
@@ -415,7 +428,10 @@ mod tests {
     async fn dummy_local_connector_connect_returns_error() {
         let connector = DummyLocalConnector;
         let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        let err = ConnectorLocal::connect(&connector, addr).await.unwrap_err();
+        let err =
+            ConnectorLocal::connect(&connector, addr, crate::runtime::transport::test_lifetime())
+                .await
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("dummy"));
     }

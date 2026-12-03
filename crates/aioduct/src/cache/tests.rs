@@ -7,13 +7,9 @@ use bytes::Bytes;
 use http::header::{CACHE_CONTROL, ETAG, EXPIRES, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode, Uri};
 
-#[path = "tests/expires_freshness.rs"]
 mod expires_freshness;
-#[path = "tests/helpers.rs"]
 mod helpers;
-#[path = "tests/store_behavior.rs"]
 mod store_behavior;
-#[path = "tests/vary.rs"]
 mod vary;
 
 #[test]

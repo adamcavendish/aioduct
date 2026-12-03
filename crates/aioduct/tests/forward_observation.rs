@@ -113,34 +113,26 @@ async fn upstream_with_request_body() -> String {
 }
 
 async fn upstream_with_request_body_retry(counter: Arc<AtomicUsize>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        http1::Builder::new()
-            .serve_connection(
-                TokioIo::new(stream),
-                service_fn(move |request: Request<hyper::body::Incoming>| {
-                    let counter = counter.clone();
-                    async move {
-                        let _ = request.into_body().collect().await.unwrap();
-                        let status = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                            http::StatusCode::INTERNAL_SERVER_ERROR
-                        } else {
-                            http::StatusCode::OK
-                        };
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(status)
-                                .body(Full::new(Bytes::from_static(b"ok")))
-                                .unwrap(),
-                        )
-                    }
-                }),
+    // An unread intermediate HTTP/1 body can retire its connection. Both
+    // wire attempts must reach the same service on either connection.
+    let (address, _) = aioduct_test_server::h1::h1_server_with(move |request| {
+        let counter = counter.clone();
+        async move {
+            let _ = request.into_body().collect().await.unwrap();
+            let status = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                http::StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                http::StatusCode::OK
+            };
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(status)
+                    .body(Full::new(Bytes::from_static(b"ok")))
+                    .unwrap(),
             )
-            .await
-            .unwrap();
-    });
+        }
+    })
+    .await;
     format!("http://{address}/")
 }
 

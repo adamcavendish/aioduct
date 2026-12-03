@@ -166,3 +166,24 @@ fn test_compio_headers_bulk() {
         assert_eq!(resp.text().await.unwrap(), "1,2");
     });
 }
+
+#[test]
+fn explicit_h3_on_local_returns_unsupported_before_dialing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let error = client
+            .get_local(&format!("https://{}/", listener.local_addr().unwrap()))
+            .unwrap()
+            .version(http::Version::HTTP_3)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, aioduct::Error::Unsupported(_)), "{error:?}");
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

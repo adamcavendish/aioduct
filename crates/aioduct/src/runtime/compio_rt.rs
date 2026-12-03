@@ -8,7 +8,9 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimeLocal};
+use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimeLocal, TransportLifetime};
+use compio_driver::{SharedFd, ToSharedFd, op::CloseSocket};
+use compio_runtime::FutureExt;
 
 type CompioPollFd = compio_runtime::fd::PollFd<socket2::Socket>;
 
@@ -156,84 +158,116 @@ pub struct TcpConnector;
 impl ConnectorLocal for TcpConnector {
     type Stream = CompioTcpStream;
 
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
-        let stream = compio_net::TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-        CompioTcpStream::new(stream)
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, None, lifetime).await
     }
 
     async fn connect_bound(
         &self,
         addr: SocketAddr,
         local: std::net::IpAddr,
+        lifetime: TransportLifetime,
     ) -> io::Result<Self::Stream> {
-        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        connect_tcp(addr, Some(local), lifetime).await
+    }
+}
 
-        let std_stream = compio_runtime::spawn_blocking(move || {
-            let domain = if addr.is_ipv4() {
-                Domain::IPV4
+async fn connect_tcp(
+    addr: SocketAddr,
+    local: Option<std::net::IpAddr>,
+    mut lifetime: TransportLifetime,
+) -> io::Result<CompioTcpStream> {
+    let created = if addr.is_ipv4() {
+        compio_net::TcpSocket::new_v4().await
+    } else {
+        compio_net::TcpSocket::new_v6().await
+    };
+    let socket = match created {
+        Ok(socket) => socket,
+        Err(error) => {
+            lifetime.finish(Ok(()));
+            return Err(error);
+        }
+    };
+    // Register the single close owner on the originating runtime before any
+    // fallible bind, connect, option setting or readiness registration.
+    let fd = socket.to_shared_fd();
+    let cancel = compio_runtime::CancelToken::new();
+    let cancel_dial = cancel.clone();
+    let stream_close = lifetime.close_on_drop();
+    CompioRuntime::spawn_local(async move {
+        lifetime.close_requested().await;
+        cancel_dial.cancel();
+        // The readiness handle and any pending operations must first release
+        // their fd references. Cleanup runs on this runtime even if a stream
+        // is dropped between calls to the blocking client.
+        let result = close_socket(fd).await;
+        lifetime.finish(result);
+    });
+
+    async move {
+        // Windows ConnectEx requires a bound socket even for an unbound dial.
+        #[cfg(windows)]
+        let local = local.or_else(|| {
+            Some(if addr.is_ipv4() {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
             } else {
-                Domain::IPV6
-            };
-            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-            socket.bind(&SockAddr::from(std::net::SocketAddr::new(local, 0)))?;
-            socket.connect(&SockAddr::from(addr))?;
-            socket.set_tcp_nodelay(true)?;
-            Ok::<std::net::TcpStream, io::Error>(socket.into())
-        })
-        .await
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let std_stream = std_stream?;
-        std_stream.set_nonblocking(true)?;
-        let compio_stream = compio_net::TcpStream::from_std(std_stream)?;
-        CompioTcpStream::new(compio_stream)
-    }
-
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        stream.set_nonblocking(true)?;
+                std::net::Ipv6Addr::UNSPECIFIED.into()
+            })
+        });
+        if let Some(ip) = local {
+            socket.bind(SocketAddr::new(ip, 0)).await?;
+        }
+        let stream = socket.connect(addr).await?;
         stream.set_nodelay(true)?;
-        let compio_stream = compio_net::TcpStream::from_std(stream)?;
-        CompioTcpStream::new(compio_stream)
+        CompioTcpStream::new(stream, stream_close)
     }
+    .with_cancel(cancel)
+    .await
+}
 
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        use socket2::SockRef;
-        let sock = SockRef::from(&stream.socket_handle).try_clone()?;
-        drop(stream);
-        let std_stream: std::net::TcpStream = sock.into();
-        std_stream.set_nonblocking(false)?;
-        Ok(std_stream)
-    }
+async fn close_socket(fd: SharedFd<socket2::Socket>) -> io::Result<()> {
+    // take() stores its waker in the shared fd. A waker carrying a Compio
+    // cancel token owns the driver, which may still own a readiness operation
+    // on this fd. Keep that wait outside with_cancel so teardown breaks the
+    // ownership chain even when the runtime never polls another completion.
+    let socket = fd
+        .take()
+        .await
+        .ok_or_else(|| io::Error::other("TCP socket has another close owner"))?;
+    compio_runtime::submit(CloseSocket::new(socket.into()))
+        .with_cancel(compio_runtime::CancelToken::new())
+        .await
+        .into_parts()
+        .0
+        .map(|_| ())
 }
 
 // ── CompioTcpStream ──────────────────────────────────────────────────────────
 
 pin_project! {
     /// Compio TCP stream backed by direct readiness I/O on the native socket.
-    ///
-    /// `compio_net::TcpStream` is clone-cheap (shared fd), so this is essentially
-    /// free. The `socket_handle` is used by `set_tcp_keepalive` etc. to access the
-    /// raw socket via `AsFd`.
-    ///
+    /// Socket configuration and the readiness adapter share one underlying fd.
     pub struct CompioTcpStream {
-        pub(crate) socket_handle: compio_net::TcpStream,
+        socket_handle: compio_net::TcpStream,
         #[pin]
         poll_fd: CompioPollFd,
+        close: super::transport::DialGuard,
     }
 }
 
 impl CompioTcpStream {
     /// Create a stream with one native readiness handle for all HTTP I/O.
-    ///
-    /// The readiness handle owns the socket operation state; the cloned
-    /// `TcpStream` is retained only for socket configuration and conversion
-    /// back to a standard stream.
-    pub(crate) fn new(stream: compio_net::TcpStream) -> io::Result<Self> {
-        let socket_handle = stream.clone();
-        let poll_fd = socket_handle.to_poll_fd()?;
+    fn new(stream: compio_net::TcpStream, close: super::transport::DialGuard) -> io::Result<Self> {
+        let poll_fd = stream.to_poll_fd()?;
         Ok(Self {
-            socket_handle,
+            socket_handle: stream,
             poll_fd,
+            close,
         })
     }
 }
@@ -473,15 +507,122 @@ impl<F: Future> Future for AssertSend<F> {
 mod tests {
     use super::*;
 
+    async fn start_pending_read(stream: &mut CompioTcpStream) {
+        std::future::poll_fn(|cx| {
+            let mut buf = [0];
+            let mut buf = rt::ReadBuf::new(&mut buf);
+            assert!(
+                Pin::new(&mut *stream)
+                    .poll_read(cx, buf.unfilled())
+                    .is_pending()
+            );
+            Poll::Ready(())
+        })
+        .await
+    }
+
     #[test]
     fn connector_connect_works() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let connector = TcpConnector;
-            let stream = connector.connect(addr).await.unwrap();
+            let stream = connector
+                .connect(addr, crate::runtime::transport::test_lifetime())
+                .await
+                .unwrap();
             assert!(Write::is_write_vectored(&stream));
         });
+    }
+
+    #[test]
+    fn receipt_waits_for_retained_fd_after_readiness_drop() {
+        use crate::runtime::transport::{DialTicket, connect_local};
+        use std::io::Read as _;
+
+        CompioRuntime::block_on(async {
+            compio_runtime::time::timeout(Duration::from_secs(5), async {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let (ticket, receipt) = DialTicket::new();
+                let addr = listener.local_addr().unwrap();
+                let mut stream =
+                    connect_local::<CompioRuntime, _>(&TcpConnector, addr, None, ticket)
+                        .await
+                        .unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                let retained = stream.socket_handle.to_shared_fd();
+                start_pending_read(&mut stream).await;
+                drop(stream);
+                let mut receipt = std::pin::pin!(receipt.disposed());
+                assert!(
+                    crate::timeout::race_deadline(
+                        receipt.as_mut(),
+                        compio_runtime::time::sleep(Duration::from_millis(1))
+                    )
+                    .await
+                    .is_none()
+                );
+                drop(retained);
+                receipt.await.unwrap();
+                // A successful local close can precede delivery of FIN to the peer.
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            })
+            .await
+            .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn runtime_teardown_drops_a_pending_close_without_confirming_disposal() {
+        use crate::runtime::transport::{DialTicket, connect_local};
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (retained, receipt) = CompioRuntime::block_on(async {
+            let (ticket, receipt) = DialTicket::new();
+            let mut stream = connect_local::<CompioRuntime, _>(&TcpConnector, addr, None, ticket)
+                .await
+                .unwrap();
+            let retained = stream.socket_handle.to_shared_fd();
+            start_pending_read(&mut stream).await;
+            drop(stream);
+            (retained, receipt)
+        })
+        .unwrap();
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::pin!(receipt.disposed()).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        let (mut peer, _) = listener.accept().unwrap();
+        drop(retained);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn native_bind_error_confirms_disposal_without_a_stream() {
+        use crate::runtime::transport::{DialTicket, connect_local};
+
+        CompioRuntime::block_on(async {
+            let (ticket, receipt) = DialTicket::new();
+            let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9));
+            let bad_bind = std::net::Ipv6Addr::LOCALHOST.into();
+            assert!(
+                connect_local::<CompioRuntime, _>(&TcpConnector, addr, Some(bad_bind), ticket)
+                    .await
+                    .is_err()
+            );
+            compio_runtime::time::timeout(Duration::from_secs(5), receipt.disposed())
+                .await
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
     }
 
     // ── New trait tests (v0.2) ──────────────────────────────────────────────
@@ -519,21 +660,14 @@ mod tests {
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let connector = TcpConnector;
             let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorLocal::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorLocal::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
-        });
-    }
-
-    #[test]
-    fn connector_from_std_tcp_works() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let std_stream = std::net::TcpStream::connect(addr).unwrap();
-        compio_runtime::Runtime::new().unwrap().block_on(async {
-            let connector = TcpConnector;
-            let result = crate::runtime::ConnectorLocal::from_std_tcp(&connector, std_stream);
-            assert!(result.is_ok());
         });
     }
 
@@ -549,8 +683,13 @@ mod tests {
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let connector = TcpConnector;
             let local: std::net::IpAddr = "::1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorLocal::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorLocal::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
         });
     }

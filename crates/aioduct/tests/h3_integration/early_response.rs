@@ -79,13 +79,16 @@ async fn h3_no_reuse_returns_early_response_and_continues_upload() {
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<Bytes>();
     let (received_tx, received_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
     let received_tx = Arc::new(std::sync::Mutex::new(Some(received_tx)));
+    let (headers_tx, mut headers_rx) = tokio::sync::mpsc::unbounded_channel();
     let (addr, _, _) = aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| {
         let received_tx = received_tx.clone();
+        let headers_tx = headers_tx.clone();
         async move {
             stream
                 .send_response(http::Response::builder().status(200).body(()).unwrap())
                 .await
                 .unwrap();
+            headers_tx.send(tokio::time::Instant::now()).unwrap();
             stream
                 .send_data(Bytes::from_static(b"accepted"))
                 .await
@@ -109,17 +112,23 @@ async fn h3_no_reuse_returns_early_response_and_continues_upload() {
     }))
     .boxed_unsync();
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(1),
+    let sending = tokio::spawn(async move {
         no_reuse_client()
             .post(&format!("https://127.0.0.1:{}/accepted", addr.port()))
             .unwrap()
             .body_stream(body)
-            .send(),
-    )
-    .await
-    .expect("early response waited for the unfinished upload")
-    .unwrap();
+            .send()
+            .await
+    });
+    let headers_at = tokio::time::timeout(Duration::from_secs(5), headers_rx.recv())
+        .await
+        .expect("H3 handshake or request headers did not reach the server")
+        .unwrap();
+    let response = tokio::time::timeout_at(headers_at + Duration::from_secs(1), sending)
+        .await
+        .expect("early response waited for the unfinished upload")
+        .unwrap()
+        .unwrap();
 
     let upload = Bytes::from_static(b"body sent after final response");
     release_tx.send(upload.clone()).unwrap();
@@ -278,10 +287,16 @@ async fn h3_request_timeout_cancels_pending_upload() {
 }
 
 #[tokio::test]
-async fn h3_no_error_stop_sending_preserves_early_response() {
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<Bytes>();
-    let (addr, _, _) =
-        aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
+async fn h3_peer_stop_preserves_early_response() {
+    for code in [h3::error::Code::H3_NO_ERROR, 0x21.into(), 0xdead.into()] {
+        early_response_after_stop(code).await;
+    }
+}
+
+async fn early_response_after_stop(code: h3::error::Code) {
+    let (mut release_tx, release_rx) = tokio::sync::oneshot::channel::<Bytes>();
+    let (addr, _, counter) =
+        aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| async move {
             stream
                 .send_response(http::Response::builder().status(413).body(()).unwrap())
                 .await
@@ -291,7 +306,7 @@ async fn h3_no_error_stop_sending_preserves_early_response() {
                 .await
                 .unwrap();
             stream.finish().await.unwrap();
-            stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+            stream.stop_sending(code);
         })
         .await;
     let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
@@ -300,22 +315,20 @@ async fn h3_no_error_stop_sending_preserves_early_response() {
     }))
     .boxed_unsync();
 
-    let response = client(None)
+    let client = client(None);
+    let response = client
         .post(&format!("https://127.0.0.1:{}/reject", addr.port()))
         .unwrap()
         .body_stream(body)
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        release_tx
-            .send(Bytes::from_static(b"ignored after peer stop"))
-            .unwrap_err(),
-        Bytes::from_static(b"ignored after peer stop")
-    );
-
     assert_eq!(response.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(response.text().await.unwrap(), "upload rejected");
+    tokio::time::timeout(Duration::from_secs(1), release_tx.closed())
+        .await
+        .expect("peer stop did not release the upload producer");
+    assert_eq!(counter.requests(), 1);
 }
 
 #[tokio::test]
@@ -364,4 +377,130 @@ async fn h3_detached_producer_timeout_resets_upload_without_replacing_response()
     );
     assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(response.text().await.unwrap(), "queued");
+}
+
+#[tokio::test]
+async fn informational_heads_precede_the_final_h3_response() {
+    let (addr, cert, count) =
+        aioduct_test_server::h3::h3_server_streaming(|req, mut stream| async move {
+            let path = req.uri().path();
+            for status in [100, 103, 103] {
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(status)
+                            .header("x-intermediate", "yes")
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if path == "/incomplete" {
+                stream.finish().await.unwrap();
+                return;
+            }
+            let status = if path == "/switch" { 101 } else { 200 };
+            stream
+                .send_response(http::Response::builder().status(status).body(()).unwrap())
+                .await
+                .unwrap();
+            if status == 200 {
+                stream
+                    .send_data(Bytes::from_static(b"final"))
+                    .await
+                    .unwrap();
+            }
+            stream.finish().await.unwrap();
+        })
+        .await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .resolve("localhost", addr)
+        .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(Duration::from_secs(3))
+        .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
+            aioduct::tls::Certificate::from_der(cert.to_vec()),
+        ]))
+        .http3(true)
+        .unwrap()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap();
+    let get = |path| {
+        client
+            .get(&format!("https://localhost:{}/{path}", addr.port()))
+            .unwrap()
+            .send()
+    };
+    // Keep a live sibling so the accepted abandoned-stream retirement policy
+    // cannot retire the physical connection between these requests.
+    let sibling = get("complete").await.unwrap();
+    assert!(
+        get("switch")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("H3_MESSAGE_ERROR")
+    );
+    let response = get("complete").await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert!(response.headers().get("x-intermediate").is_none());
+    assert_eq!(response.text().await.unwrap(), "final");
+    assert_eq!(sibling.text().await.unwrap(), "final");
+    assert_eq!((count.connections(), count.requests()), (1, 3));
+    let incomplete = get("incomplete").await.unwrap_err();
+    assert!(
+        incomplete.to_string().contains("H3_FRAME_UNEXPECTED"),
+        "{incomplete:?}"
+    );
+}
+
+#[tokio::test]
+async fn informational_h3_heads_leave_the_first_byte_deadline_armed() {
+    let sent = Arc::new(AtomicBool::new(false));
+    let interim = sent.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let done = release.clone();
+    let (addr, cert, _) = aioduct_test_server::h3::h3_server_streaming(move |_, mut stream| {
+        let sent = interim.clone();
+        let done = done.clone();
+        async move {
+            // Each interim head arrives within the gap. Restarting the timer on
+            // each one would keep this request alive until its total timeout.
+            while stream
+                .send_response(http::Response::builder().status(103).body(()).unwrap())
+                .await
+                .is_ok()
+            {
+                sent.store(true, Ordering::Release);
+                tokio::select! {
+                    _ = done.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        }
+    })
+    .await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
+            aioduct::tls::Certificate::from_der(cert.to_vec()),
+        ]))
+        .resolve("localhost", addr)
+        .http3(true)
+        .unwrap()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let incoming = http::Request::get("/interim")
+        .header(http::header::HOST, "downstream.example")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let forward = client
+        .forward(incoming)
+        .upstream(format!("https://localhost:{}", addr.port()))
+        .first_byte_timeout(Duration::from_millis(250));
+    let error = forward.send().await.unwrap_err();
+    release.notify_one();
+    assert!(sent.load(Ordering::Acquire));
+    assert!(matches!(error, aioduct::Error::ReadTimeout), "{error:?}");
 }

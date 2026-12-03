@@ -31,9 +31,9 @@ let client = TokioClient::builder()
     .max_redirects(5)
     .pool_idle_timeout(Duration::from_secs(90))
     .pool_max_lifetime(Duration::from_secs(600))
-    .pool_max_idle_per_host(10)
-    .pool_max_active_per_host(64)
-    .pool_max_active_streams_per_connection(100)
+    .pool_max_idle_connections_per_key(10)
+    .pool_max_connections_per_key(64)
+    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(100).unwrap())
     .auto_tune(aioduct::AutoTuneConfig::default())
     .build()?;
 ```
@@ -77,9 +77,11 @@ All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>
 | `https_only(bool)`      | false       | Reject non-HTTPS URLs                |
 | `pool_idle_timeout(Duration)` | 90s  | Idle connection lifetime             |
 | `pool_max_lifetime(Duration)` | None | Maximum connection age before reuse stops |
-| `pool_max_idle_per_host(usize)` | 10 | Max idle connections per origin      |
-| `pool_max_active_per_host(usize)` | Unlimited | Max checked-out handles and fresh connection attempts per pool key; 0 disables the cap |
-| `pool_max_active_streams_per_connection(usize)` | Unlimited | Max active HTTP/2 or HTTP/3 streams per pooled connection |
+| `pool_max_idle_connections_per_key(usize)` | 10 | Idle connections per lookup key (0 disables idle retention)      |
+| `pool_max_connections_per_key(usize)` | Unlimited | Physical dial candidates and transports per capacity key, including disposal (0 is unlimited) |
+| `pool_max_in_flight_requests_per_connection(NonZeroUsize)` | H2 256, H3 1,024 | Local exchange budget per connection. An explicit value applies to both protocols. |
+| `pool_connection_wait_timeout(Duration)` | Zero | Maximum time in the native pool queue at a finite physical cap |
+| `pool_max_waiters(usize)` | 256 | Global bound on queued and assigned tickets awaiting claim |
 | `default_headers(HeaderMap)` | User-Agent | Headers applied to every request |
 | `no_default_headers()`  | —           | Remove all default headers           |
 | `tls(RustlsConnector)`  | None        | Custom rustls configuration, including caller-built ECH configs |

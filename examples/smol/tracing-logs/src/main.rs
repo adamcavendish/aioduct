@@ -1,10 +1,10 @@
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::smol_threads;
 
 use aioduct::SmolClient;
 
 fn main() -> Result<(), aioduct::Error> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     smol::block_on(async {
         // Initialize tracing subscriber
         tracing_subscriber::fmt()

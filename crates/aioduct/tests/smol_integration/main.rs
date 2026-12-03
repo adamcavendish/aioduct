@@ -1,0 +1,1015 @@
+#![cfg(feature = "smol")]
+
+mod connection_deadline;
+mod forwarding_upgrades;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime};
+
+#[test]
+fn explicit_h3_without_a_smol_endpoint_returns_unsupported_before_dialing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    smol::block_on(async {
+        let client = aioduct::SmolClient::new();
+        let error = client
+            .get(&format!("https://{}/", listener.local_addr().unwrap()))
+            .unwrap()
+            .version(http::Version::HTTP_3)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            "{error:?}"
+        );
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+async fn hello(_req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    Ok(Response::new(Full::new(Bytes::from("hello aioduct"))))
+}
+
+async fn start_server() -> SocketAddr {
+    start_server_with(|req| async { hello(req).await }).await
+}
+
+async fn start_server_with<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
+{
+    let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    smol::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = SmolIo::new(stream);
+            let handler = handler.clone();
+            smol::spawn(async move {
+                let _ = server_http1::Builder::new()
+                    .serve_connection(io, service_fn(handler))
+                    .await;
+            })
+            .detach();
+        }
+    })
+    .detach();
+
+    addr
+}
+
+#[test]
+fn test_smol_get_request() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_post_request() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+
+        let resp = client
+            .post(&format!("http://{addr}/"))
+            .unwrap()
+            .body("request body")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+}
+
+#[test]
+fn test_smol_connection_reuse() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let url = format!("http://{addr}/");
+
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp1.status(), http::StatusCode::OK);
+        let _ = resp1.text().await.unwrap();
+
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp2.status(), http::StatusCode::OK);
+        let body = resp2.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_redirect_302() {
+    smol::block_on(async {
+        let final_addr = start_server().await;
+        let redirect_addr = start_server_with(move |_req| {
+            let target = format!("http://{final_addr}/");
+            async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(302)
+                        .header("location", target)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            }
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let resp = client
+            .get(&format!("http://{redirect_addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_timeout_triggers() {
+    smol::block_on(async {
+        let addr = start_server_with(|_req| async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("slow"))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let result = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await;
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().is_timeout(), "expected Timeout error");
+    });
+}
+
+#[test]
+fn test_smol_custom_header() {
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            let custom = req
+                .headers()
+                .get("x-custom")
+                .map(|v| v.to_str().unwrap_or(""))
+                .unwrap_or("missing");
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(custom.to_string()))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .header_str("x-custom", "smol-value")
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "smol-value");
+    });
+}
+
+#[derive(Clone)]
+struct SmolExec;
+
+impl<F> hyper::rt::Executor<F> for SmolExec
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        smol::spawn(fut).detach();
+    }
+}
+
+async fn start_h2_server_with<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
+{
+    use hyper::server::conn::http2 as server_http2;
+
+    let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    smol::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = SmolIo::new(stream);
+            let handler = handler.clone();
+            smol::spawn(async move {
+                let _ = server_http2::Builder::new(SmolExec)
+                    .serve_connection(io, service_fn(handler))
+                    .await;
+            })
+            .detach();
+        }
+    })
+    .detach();
+
+    addr
+}
+
+#[test]
+fn test_smol_h2_prior_knowledge() {
+    smol::block_on(async {
+        let addr = start_h2_server_with(|_req| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 smol"))))
+        })
+        .await;
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .build()
+                .unwrap();
+
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "h2 smol");
+    });
+}
+
+#[test]
+fn test_smol_h2_multiple_requests() {
+    smol::block_on(async {
+        let addr = start_h2_server_with(|_req| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 ok"))))
+        })
+        .await;
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .build()
+                .unwrap();
+        let url = format!("http://{addr}/");
+
+        let resp1 = client
+            .get(&url)
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), http::StatusCode::OK);
+        assert_eq!(resp1.text().await.unwrap(), "h2 ok");
+
+        let resp2 = client
+            .get(&url)
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), http::StatusCode::OK);
+        assert_eq!(resp2.text().await.unwrap(), "h2 ok");
+    });
+}
+
+#[test]
+fn test_smol_large_body() {
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            let body = req.collect().await.unwrap().to_bytes();
+            let len = body.len();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!("{len}")))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let payload = "x".repeat(1024 * 1024);
+        let resp = client
+            .post(&format!("http://{addr}/"))
+            .unwrap()
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "1048576");
+    });
+}
+
+#[test]
+fn test_smol_h2_large_body() {
+    smol::block_on(async {
+        let addr = start_h2_server_with(|req| async move {
+            let body = req.collect().await.unwrap().to_bytes();
+            let len = body.len();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!("{len}")))))
+        })
+        .await;
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .build()
+                .unwrap();
+        let payload = "x".repeat(1024 * 1024);
+        let resp = client
+            .post(&format!("http://{addr}/"))
+            .unwrap()
+            .h2c_prior_knowledge()
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "1048576");
+    });
+}
+
+#[test]
+fn test_smol_large_response_body() {
+    smol::block_on(async {
+        let addr = start_server_with(|_req| async move {
+            let body = "y".repeat(512 * 1024);
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body.len(), 512 * 1024);
+    });
+}
+
+#[test]
+fn test_smol_connection_pool_reuse_after_body_consumed() {
+    smol::block_on(async {
+        let addr = start_server_with(|_req| async move {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("pool test"))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let url = format!("http://{addr}/");
+
+        for _ in 0..5 {
+            let resp = client.get(&url).unwrap().send().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(resp.text().await.unwrap(), "pool test");
+        }
+    });
+}
+
+#[test]
+fn test_smol_head_request() {
+    smol::block_on(async {
+        let addr = start_server_with(|_req| async move {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-length", "1000")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let resp = client
+            .request(http::Method::HEAD, &format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "1000"
+        );
+        assert_eq!(resp.text().await.unwrap(), "");
+    });
+}
+
+#[test]
+fn test_smol_multiple_headers_same_name() {
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            let vals: Vec<&str> = req
+                .headers()
+                .get_all("x-multi")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(vals.join(",")))))
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let mut headers = http::HeaderMap::new();
+        headers.append("x-multi", "a".parse().unwrap());
+        headers.append("x-multi", "b".parse().unwrap());
+
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "a,b");
+    });
+}
+
+#[test]
+fn test_smol_proxy_auth_for_plain_http() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let auth_seen = Arc::new(AtomicBool::new(false));
+    let auth_seen_clone = auth_seen.clone();
+
+    // Build a CONNECT proxy on a background tokio thread
+    let (tx, rx) = mpsc::channel();
+    let auth = auth_seen_clone;
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let auth = auth.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = client.read(&mut buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if !req_str.starts_with("CONNECT") {
+                        return;
+                    }
+                    if req_str.contains("proxy-authorization:")
+                        || req_str.contains("Proxy-Authorization:")
+                    {
+                        auth.store(true, Ordering::SeqCst);
+                    }
+                    let target = req_str.split_whitespace().nth(1).unwrap_or("");
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let mut upstream = match tokio::net::TcpStream::connect(target).await {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+    });
+    let proxy_addr = rx.recv().unwrap();
+
+    smol::block_on(async {
+        let target_addr = start_server().await;
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .proxy(
+                    aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
+                        .unwrap()
+                        .basic_auth("user", "pass"),
+                )
+                .build()
+                .unwrap();
+
+        let resp = client
+            .get(&format!("http://{target_addr}/test"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert!(
+            auth_seen.load(Ordering::SeqCst),
+            "CONNECT request should include Proxy-Authorization header"
+        );
+    });
+}
+
+#[test]
+fn test_smol_redirect_follows() {
+    smol::block_on(async {
+        let final_addr = start_server().await;
+
+        let redirect_addr = start_server_with(move |_req| {
+            let target = format!("http://{final_addr}/");
+            async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(302)
+                        .header("location", target)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            }
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+
+        let resp = client
+            .get(&format!("http://{redirect_addr}/start"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_default_headers() {
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            let val = req
+                .headers()
+                .get("x-custom-default")
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(val))))
+        })
+        .await;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HeaderName::from_static("x-custom-default"),
+            http::header::HeaderValue::from_static("smol-default"),
+        );
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .default_headers(headers)
+                .build()
+                .unwrap();
+
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.text().await.unwrap(), "smol-default");
+    });
+}
+
+#[test]
+fn test_smol_tcp_keepalive_request() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .tcp_keepalive(Duration::from_secs(60))
+                .tcp_keepalive_interval(Duration::from_secs(10))
+                .tcp_keepalive_retries(3)
+                .build()
+                .unwrap();
+
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+    });
+}
+
+// ── Smol TLS integration tests ─────────────────────────────────────
+#[cfg(all(feature = "smol", feature = "tokio", feature = "rustls"))]
+mod smol_tls_tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::Response;
+    use hyper::service::service_fn;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    use aioduct::HttpEngineSend;
+    use aioduct::runtime::smol_rt::{SmolRuntime, TcpConnector};
+
+    use aioduct_test_server::tls::{crypto_provider, install_crypto_provider as install_crypto};
+
+    struct CaBundle {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert_der: CertificateDer<'static>,
+    }
+
+    fn generate_ca() -> CaBundle {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        CaBundle {
+            params,
+            key,
+            cert_der,
+        }
+    }
+
+    fn generate_signed_cert(
+        ca: &CaBundle,
+        domains: Vec<String>,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(domains).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        (cert_der, key_der)
+    }
+
+    fn start_tls_h1_server(
+        cert_der: CertificateDer<'static>,
+        key_der: PrivateKeyDer<'static>,
+    ) -> SocketAddr {
+        let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let config = Arc::new(config);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tx.send(addr).unwrap();
+
+                loop {
+                    let (stream, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let tls_stream = match acceptor.accept(stream).await {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                io,
+                                service_fn(|_req| async {
+                                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                        Bytes::from("hello smol tls"),
+                                    )))
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            });
+        });
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn smol_tls_basic_h1_get() {
+        install_crypto();
+        let ca = generate_ca();
+        let (cert, key) = generate_signed_cert(&ca, vec!["localhost".into()]);
+        let addr = start_tls_h1_server(cert, key);
+
+        smol::block_on(async {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.add(ca.cert_der.clone()).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            let tls_config = aioduct::tls::RustlsConnector::new(Arc::new(config));
+
+            let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+                .tls(tls_config)
+                .timeout(std::time::Duration::from_secs(5))
+                .resolve("localhost", addr)
+                .build()
+                .unwrap();
+
+            let resp = client
+                .get(&format!("https://localhost:{}/", addr.port()))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), 200);
+            let body = resp.text().await.unwrap();
+            assert_eq!(body, "hello smol tls");
+        });
+    }
+
+    #[test]
+    fn smol_tls_connection_reuse() {
+        install_crypto();
+        let ca = generate_ca();
+        let (cert, key) = generate_signed_cert(&ca, vec!["localhost".into()]);
+        let addr = start_tls_h1_server(cert, key);
+
+        smol::block_on(async {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.add(ca.cert_der.clone()).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            let tls_config = aioduct::tls::RustlsConnector::new(Arc::new(config));
+
+            let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+                .tls(tls_config)
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(5))
+                .resolve("localhost", addr)
+                .build()
+                .unwrap();
+
+            let url = format!("https://localhost:{}/", addr.port());
+
+            let resp1 = client.get(&url).unwrap().send().await.unwrap();
+            assert_eq!(resp1.status(), 200);
+            let _ = resp1.text().await.unwrap();
+
+            let resp2 = client.get(&url).unwrap().send().await.unwrap();
+            assert_eq!(resp2.status(), 200);
+            assert_eq!(resp2.text().await.unwrap(), "hello smol tls");
+        });
+    }
+}
+
+// ── Smol DNS / resolver tests ────────────────────────────────────────
+
+#[test]
+fn test_smol_force_addr_skips_dns() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let resp = client
+            .get(&format!("http://127.0.0.1:{}/", addr.port()))
+            .unwrap()
+            .force_addr(addr)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_force_addr_with_resolve_all_workflow() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let addrs = client.resolve_all("127.0.0.1", addr.port()).await.unwrap();
+        let chosen = addrs.into_iter().next().unwrap();
+
+        let resp = client
+            .get(&format!("http://127.0.0.1:{}/", addr.port()))
+            .unwrap()
+            .force_addr(chosen)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+#[test]
+fn test_smol_system_resolver_resolves_localhost() {
+    smol::block_on(async {
+        let addr = start_server().await;
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .resolver(aioduct::SystemResolver)
+                .build()
+                .unwrap();
+
+        let resp = client
+            .get(&format!("http://127.0.0.1:{}/", addr.port()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "hello aioduct");
+    });
+}
+
+// ── Smol cancellation tests ────────────────────────────────────────────────
+
+#[test]
+fn drop_send_future_after_poll_evicts_connection_smol() {
+    smol::block_on(async {
+        use smol::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count2 = accept_count.clone();
+
+        let _server = smol::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = accept_count2.fetch_add(1, Ordering::SeqCst);
+
+                smol::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+
+                    if n == 0 {
+                        let _ = stream.read(&mut [0u8; 1]).await;
+                    } else {
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        let _ = stream.write_all(resp).await;
+                    }
+                })
+                .detach();
+            }
+        });
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .pool_idle_timeout(Duration::from_secs(60))
+                .timeout(Duration::from_millis(200))
+                .build()
+                .unwrap();
+
+        let url = format!("http://{addr}/");
+
+        let result = client.get(&url).unwrap().send().await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().is_timeout());
+
+        smol::Timer::after(Duration::from_millis(100)).await;
+
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let count = accept_count.load(Ordering::SeqCst);
+        assert!(
+            count >= 2,
+            "expected >= 2 accepted connections, got {count}"
+        );
+    });
+}
+
+#[test]
+fn drop_body_stream_after_one_chunk_no_hang_smol() {
+    smol::block_on(async {
+        use smol::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count2 = accept_count.clone();
+
+        let _server = smol::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = accept_count2.fetch_add(1, Ordering::SeqCst);
+
+                smol::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+
+                    if n == 0 {
+                        let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5\r\npedia\r\n";
+                        let _ = stream.write_all(resp).await;
+                        let _ = stream.read(&mut [0u8; 1]).await;
+                    } else {
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        let _ = stream.write_all(resp).await;
+                    }
+                })
+                .detach();
+            }
+        });
+
+        let client =
+            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+                .pool_idle_timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+
+        let url = format!("http://{addr}/");
+
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let mut stream = resp.into_bytes_stream();
+        let chunk = stream.next().await;
+        assert!(chunk.is_some());
+        let data = chunk.unwrap().unwrap();
+        assert_eq!(&data[..], b"wiki");
+
+        drop(stream);
+
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp2.status(), 200);
+        assert_eq!(resp2.text().await.unwrap(), "ok");
+
+        let count = accept_count.load(Ordering::SeqCst);
+        assert!(
+            count >= 2,
+            "expected >= 2 accepted connections, got {count}"
+        );
+    });
+}

@@ -1,5 +1,4 @@
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::smol_threads;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -59,7 +58,8 @@ impl CacheStore for LoggingCacheStore {
 }
 
 fn main() -> Result<(), aioduct::Error> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     smol::block_on(async {
         let store = LoggingCacheStore::new();
         let cache = HttpCache::with_store(store);

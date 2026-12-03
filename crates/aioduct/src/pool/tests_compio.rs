@@ -34,11 +34,18 @@ async fn make_h1_conn() -> PooledConnection<RequestBodyLocal> {
         .await
         .expect("h1 handshake should succeed");
 
-    CompioRuntime::spawn_local(async move {
-        let _ = conn.await;
-    });
+    let group = crate::runtime::task_group::TaskGroup::default();
+    CompioRuntime::spawn_local(
+        group
+            .track(async move {
+                let _ = conn.await;
+            })
+            .unwrap(),
+    );
 
-    PooledConnection::new_h1(sender)
+    let mut connection = PooledConnection::new_h1(sender);
+    connection.task_group = Some(group);
+    connection
 }
 
 fn key(host: &str) -> PoolKey {
@@ -233,7 +240,9 @@ fn local_reaper_removes_expired_connections() {
             ConnectionPool::<RequestBodyLocal>::new().with_idle_timeout(Duration::from_millis(50));
         pool.ensure_reaper_local::<CompioRuntime>();
         let k = key("example.com:80");
-        pool.checkin(k.clone(), make_h1_conn().await);
+        let conn = make_h1_conn().await;
+        let group = conn.task_group.clone().unwrap();
+        pool.checkin(k.clone(), conn);
 
         CompioRuntime::sleep(Duration::from_millis(150)).await;
 
@@ -241,6 +250,7 @@ fn local_reaper_removes_expired_connections() {
             !pool.inner.lock().unwrap().idle.contains_key(&k),
             "the local reaper should evict expired connections without checkout"
         );
+        assert!(group.is_closing());
     });
 }
 

@@ -11,11 +11,36 @@ pub(crate) use connector_local::{TowerConnectorLocalSlot, apply_layer_local};
 pub use connector_send::ConnectorServiceSend;
 pub(crate) use connector_send::{TowerConnectorSendSlot, apply_layer_send};
 
-/// A connector request containing the target address info.
-#[derive(Debug, Clone)]
+use crate::runtime::transport::DialTicket;
+
+/// A single TCP candidate. Layers may inspect it and forward it once.
 pub struct ConnectInfo {
-    /// The target URI being connected to.
-    pub uri: Uri,
-    /// The resolved socket address.
-    pub addr: SocketAddr,
+    uri: Uri,
+    addr: SocketAddr,
+    ticket: DialTicket,
+}
+
+impl ConnectInfo {
+    pub(crate) fn new(uri: Uri, addr: SocketAddr, ticket: DialTicket) -> Self {
+        Self { uri, addr, ticket }
+    }
+
+    /// The target URI for this dial.
+    pub fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// The resolved address selected for this candidate.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl std::fmt::Debug for ConnectInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectInfo")
+            .field("uri", &self.uri)
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
 }

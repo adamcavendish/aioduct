@@ -66,7 +66,7 @@ async fn extra_bytes_after_content_length_skip_on_reuse() {
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .build()
         .unwrap();
     let url = format!("http://{addr}/");
@@ -155,7 +155,7 @@ async fn head_request_extra_bytes_not_consumed_as_body() {
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .build()
         .unwrap();
     let url = format!("http://{addr}/");
@@ -225,7 +225,7 @@ async fn dual_content_length_evicts_connection() {
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .build()
         .unwrap();
     let url = format!("http://{addr}/");

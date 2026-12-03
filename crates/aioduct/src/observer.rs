@@ -412,15 +412,6 @@ pub enum ConnectionObservationEvent<'a> {
     },
 }
 
-/// Internal projection used by the transport race to report candidate facts
-/// without exposing connection-owner state to the runtime connector.
-pub(crate) trait ConnectAttemptObserver {
-    fn connect_attempt_started(&self, attempt: ConnectAttempt);
-    fn connect_attempt_succeeded(&self, attempt: ConnectAttempt);
-    fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &crate::error::Error);
-    fn connect_attempt_cancelled(&self, attempt: ConnectAttempt);
-}
-
 /// A connection-level observation owned by the pool/connection layer.
 pub trait ConnectionObservation: 'static {
     /// Reports one low-frequency physical connection fact.
@@ -435,7 +426,8 @@ mod host;
 pub(crate) mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use connection_owner::{
-    ConnectionObservationOwner, EligibilityChange, LocalConnectionObservationOwner,
+    ConnectAttemptObserver, ConnectionObservationOwner, EligibilityChange,
+    LocalConnectionObservationOwner,
 };
 #[cfg(any(target_arch = "wasm32", feature = "wasm", feature = "wasi-p2"))]
 pub(crate) use host::HostRequestObservation;
@@ -856,7 +848,7 @@ impl Observer for NoopObserver {
 mod continuation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use continuation::{
-    AcquisitionPhases, AttemptStartObserver, LocalAttemptObserver, LocalRequestObservationHandle,
-    NoopAttemptStartObserver, RequestAttemptCounter, SendAttemptObserver,
-    SendRequestObservationHandle,
+    AcquisitionPhases, AttemptDiagnostics, AttemptStartObserver, LocalAttemptObserver,
+    LocalRequestObservationHandle, NoopAttemptStartObserver, RequestAttemptCounter,
+    SendAttemptObserver, SendRequestObservationHandle,
 };

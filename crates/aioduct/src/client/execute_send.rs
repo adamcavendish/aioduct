@@ -5,7 +5,7 @@ use http_body_util::BodyExt;
 use std::time::Duration;
 
 use super::replay::{FinalizedCacheState, FinalizedRequestSnapshot, RetryEligibilityPermit};
-use super::{BodyReplayability, FinalizedRequestState, HttpEngineSend};
+use super::{AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineSend};
 use crate::body::{RequestBody, RequestBodySend};
 use crate::digest_fields::ContentDigestBody;
 use crate::error::Error;
@@ -28,7 +28,7 @@ where
         headers: http::HeaderMap,
         body: Option<RequestBody>,
         version: Option<http::Version>,
-        connect_timeout: Option<Duration>,
+        timeouts: AttemptTimeouts,
         write_timeout: Option<Duration>,
         read_timeout: Option<Duration>,
         no_decompression: bool,
@@ -40,12 +40,24 @@ where
         counter: Option<&crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
     ) -> Result<PendingResponse, Error> {
-        let mut replay_snapshot = finalized_request.and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take_pending_replay()
-        });
+        let ((mut replay_snapshot, retry_token), rejected_alias) = finalized_request
+            .map(|state| {
+                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                (
+                    state.take_send_replay(),
+                    state
+                        .rejected_alias
+                        .as_ref()
+                        .map(|(_, alias)| alias.clone()),
+                )
+            })
+            .unwrap_or_default();
+        let recovery_deadline = if rejected_alias.is_some() && replay_snapshot.is_some() {
+            timeouts.request_deadline()
+        } else {
+            super::DispatchDeadline::default()
+        };
+        recovery_deadline.check()?;
         if let (Some(snapshot), Some(digest)) =
             (replay_snapshot.as_mut(), self.core.digest_auth.as_ref())
         {
@@ -88,17 +100,19 @@ where
                 .apply_default_headers_with(&mut current_headers, no_decompression);
         }
 
+        // Transport recovery owns its own request. Only configured retries and
+        // Digest authentication consume a finalized snapshot above dispatch.
+        let needs_replay_snapshot = finalized_request.is_some() || self.core.digest_auth.is_some();
         for _ in 0..=self.core.redirect_policy.max_redirects() {
             let (
                 mut request,
                 body_for_replay,
                 body_replayability,
-                replay_bytes_for_snapshot,
                 mut cache_entry,
                 stale_if_error,
                 mut cache_request_headers,
                 finalized_cache_state,
-            ) = if let Some(snapshot) = replay_snapshot.take() {
+            ) = if let Some(snapshot) = replay_snapshot.as_ref() {
                 current_uri = snapshot.effective_uri().clone();
                 current_headers = snapshot.headers().clone();
                 let applied_cookie_header = self.core.refresh_replay_headers(
@@ -120,7 +134,7 @@ where
                     }
                     None => req_body,
                 };
-                let finalized_cache_state = snapshot.cache_state().clone();
+                let finalized_cache_state = snapshot.cache_state();
                 let cache_entry = finalized_cache_state.cache_entry();
                 let stale_if_error = finalized_cache_state.stale_if_error();
                 let mut cache_request_headers = finalized_cache_state.request_headers().clone();
@@ -140,17 +154,15 @@ where
                         .insert(super::replay::AppliedCookieHeader(applied_cookie_header));
                 }
                 let body_for_replay = snapshot.stale_replay_bytes().map(RequestBody::Buffered);
-                let replay_bytes_for_snapshot = snapshot.stale_replay_bytes();
 
                 (
                     request,
                     body_for_replay,
                     snapshot.body_replayability(),
-                    replay_bytes_for_snapshot,
                     cache_entry,
                     stale_if_error,
                     cache_request_headers,
-                    finalized_cache_state,
+                    None,
                 )
             } else {
                 if let Some(finalized_request) = finalized_request {
@@ -222,10 +234,6 @@ where
                         .extensions_mut()
                         .insert(super::replay::AppliedCookieHeader(applied_cookie_header));
                 }
-                let replay_bytes_for_snapshot = match body_for_replay.as_ref() {
-                    Some(RequestBody::Buffered(body)) => Some(body.clone()),
-                    _ => None,
-                };
                 current_method = request.method().clone();
                 if let Some(finalized_request) = finalized_request {
                     finalized_request
@@ -261,17 +269,19 @@ where
                 };
                 sync_cache_validators(request.headers(), &mut current_headers);
                 let cache_request_headers = request.headers().clone();
-                let finalized_cache_state = FinalizedCacheState::new(
-                    cache_entry.clone(),
-                    stale_if_error,
-                    cache_request_headers.clone(),
-                );
+                let finalized_cache_state =
+                    (needs_replay_snapshot && body_replayability.can_reproduce()).then(|| {
+                        FinalizedCacheState::new(
+                            cache_entry.clone(),
+                            stale_if_error,
+                            cache_request_headers.clone(),
+                        )
+                    });
 
                 (
                     request,
                     body_for_replay,
                     body_replayability,
-                    replay_bytes_for_snapshot,
                     cache_entry,
                     stale_if_error,
                     cache_request_headers,
@@ -283,10 +293,15 @@ where
                 .core
                 .prepare_final_request_signature(&current_uri, &mut request)?
             {
-                let signature_headers = signature.sign_send().await?;
+                let signature_headers = recovery_deadline
+                    .before_dispatch(signature.sign_send())
+                    .await??;
                 signature_headers.insert_into(request.headers_mut())?;
             }
 
+            if let Some(alias) = &rejected_alias {
+                request.extensions_mut().insert(alias.clone());
+            }
             if let Some(counter) = counter {
                 request.extensions_mut().insert(counter.clone());
             }
@@ -298,14 +313,22 @@ where
                 Some(RequestBody::Buffered(b)) => Some(b.clone()),
                 _ => None,
             };
-            let finalized_snapshot = FinalizedRequestSnapshot::capture(
-                &request,
-                &current_uri,
-                replay_bytes_for_snapshot,
-                body_replayability,
-                finalized_cache_state,
-                original_fragment.clone(),
-            );
+            let finalized_snapshot = if let Some(mut snapshot) = replay_snapshot.take() {
+                // Only a replay of this exact hop inherits its Digest challenge.
+                snapshot.update_replay_head(&request);
+                Some(snapshot)
+            } else {
+                finalized_cache_state.and_then(|cache_state| {
+                    FinalizedRequestSnapshot::capture(
+                        &request,
+                        &current_uri,
+                        replay_bytes_for_stale.clone(),
+                        body_replayability,
+                        cache_state,
+                        original_fragment.clone(),
+                    )
+                })
+            };
             if let Some(finalized_request) = finalized_request {
                 finalized_request
                     .lock()
@@ -317,6 +340,9 @@ where
                     );
             }
 
+            if let Some(token) = &retry_token {
+                request.extensions_mut().insert(token.dispatch.clone());
+            }
             let selected_protocol_hint = super::auto_tune::select_protocol(
                 self.core.auto_tune.as_ref(),
                 version,
@@ -330,7 +356,7 @@ where
                     &current_uri,
                     selected_protocol_hint,
                     replay_bytes_for_stale,
-                    connect_timeout,
+                    timeouts,
                     write_timeout,
                     None,
                     force_addr,
@@ -341,6 +367,15 @@ where
                 .await
             {
                 Ok(resp) => {
+                    // A redirect, retry, or cached representation may consume this response.
+                    #[cfg(all(feature = "http3", feature = "rustls"))]
+                    if self.core.h3_endpoint.is_some() {
+                        self.core.cache_alt_svc(
+                            &current_uri,
+                            resp.headers(),
+                            crate::alt_svc::RequestTime::delay(&resp),
+                        );
+                    }
                     let attempt = counter.map(crate::observer::RequestAttemptCounter::current);
                     if resp.status().is_server_error()
                         && let Some(sie_duration) = stale_if_error
@@ -392,6 +427,10 @@ where
                             &e,
                         );
                     }
+                    // A waiter can report the overall deadline before the outer timer polls.
+                    if timeouts.request_timed_out(&e) {
+                        return Err(e);
+                    }
                     if let Some(sie_duration) = stale_if_error
                         && let Some(cached) = cache_entry
                         && cached.age <= sie_duration
@@ -413,7 +452,7 @@ where
                     resp,
                     &mut current_headers,
                     finalized_snapshot.as_ref(),
-                    connect_timeout,
+                    timeouts,
                     write_timeout,
                     force_addr,
                     selected_protocol_hint,
@@ -426,17 +465,12 @@ where
                 cache_request_headers.insert(AUTHORIZATION, value);
             }
 
-            let body_for_redirect = finalized_snapshot
-                .as_ref()
-                .and_then(FinalizedRequestSnapshot::stale_replay_bytes)
-                .map(RequestBody::Buffered)
-                .or(body_for_replay);
             match self.core.post_execute(
                 &resp,
                 &current_method,
                 &current_uri,
                 &mut current_headers,
-                body_for_redirect,
+                body_for_replay,
                 original_fragment.as_deref(),
             )? {
                 PostExecuteAction::Done => {
@@ -536,7 +570,7 @@ where
         resp: Response,
         headers: &mut HeaderMap,
         snapshot: Option<&FinalizedRequestSnapshot>,
-        connect_timeout: Option<Duration>,
+        timeouts: AttemptTimeouts,
         write_timeout: Option<Duration>,
         force_addr: Option<std::net::SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
@@ -576,6 +610,8 @@ where
             None
         };
 
+        let deadline = timeouts.request_deadline();
+        deadline.check()?;
         if let Some(observer) = attempt_observer {
             observer.response_disposition(
                 counter.map_or(0, crate::observer::RequestAttemptCounter::current),
@@ -587,19 +623,20 @@ where
         let cleanup = attempt_observer.and_then(|observer| {
             observer.cleanup(counter.map_or(0, crate::observer::RequestAttemptCounter::current))
         });
-        let drained = resp.bytes().await;
+        let drained = deadline
+            .before_dispatch(resp.bytes())
+            .await
+            .and_then(|body| body);
         if let Some(cleanup) = cleanup {
             cleanup.drained(&drained);
         }
         drained?;
+        deadline.check()?;
         let auth_value = digest
             .authorize_prepared(snapshot.method(), snapshot.request_uri(), &challenge)
             .ok_or_else(|| {
                 Error::Other("digest authorization failed after replay quiescence".into())
             })?;
-        if let Some(permit) = retry_eligibility {
-            permit.commit();
-        }
 
         let authenticated = snapshot.with_digest_authorization(auth_value, challenge);
         let replay_for_stale = authenticated.stale_replay_bytes();
@@ -617,13 +654,15 @@ where
             retry_request.extensions_mut().insert(observer.clone());
         }
         *headers = authenticated.headers().clone();
+        deadline.check()?;
         if let Some(signature) = self
             .core
             .prepare_final_request_signature(authenticated.effective_uri(), &mut retry_request)?
         {
-            let signature_headers = signature.sign_send().await?;
+            let signature_headers = deadline.before_dispatch(signature.sign_send()).await??;
             signature_headers.insert_into(retry_request.headers_mut())?;
         }
+        deadline.check()?;
         let authenticated = authenticated.with_request_head_from(&retry_request);
         if let Some(finalized_request) = finalized_request {
             finalized_request
@@ -638,26 +677,34 @@ where
 
         let effective_uri = authenticated.effective_uri().clone();
         let body_replayability = authenticated.body_replayability();
-        if let Some(finalized_request) = finalized_request {
-            finalized_request
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .commit_retry_reservation();
+        if let Some(permit) = retry_eligibility {
+            permit.commit();
         }
-        self.execute_single_with_hint_send(
-            retry_request,
-            &effective_uri,
-            protocol_hint,
-            replay_for_stale,
-            connect_timeout,
-            write_timeout,
-            None,
-            force_addr,
-            true,
-            body_replayability,
-            attempt_observer,
-        )
-        .await
+
+        let resp = self
+            .execute_single_with_hint_send(
+                retry_request,
+                &effective_uri,
+                protocol_hint,
+                replay_for_stale,
+                timeouts,
+                write_timeout,
+                None,
+                force_addr,
+                true,
+                body_replayability,
+                attempt_observer,
+            )
+            .await?;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if self.core.h3_endpoint.is_some() {
+            self.core.cache_alt_svc(
+                &effective_uri,
+                resp.headers(),
+                crate::alt_svc::RequestTime::delay(&resp),
+            );
+        }
+        Ok(resp)
     }
 
     pub(crate) async fn finalize_response_send(
@@ -669,11 +716,6 @@ where
         read_timeout: Option<Duration>,
         no_decompression: bool,
     ) -> Result<(Response, bool), Error> {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        if self.core.h3_endpoint.is_some() {
-            self.core.cache_alt_svc(&uri, resp.headers());
-        }
-
         let resp = if !no_decompression && !self.core.accept_encoding.is_empty() {
             resp.decompress(&self.core.accept_encoding)
         } else {

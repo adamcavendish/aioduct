@@ -6,10 +6,5 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["tokio", "rustls", "rustls-ring", "wasmtime"] }
-http.workspace = true
-hyper.workspace = true
-nu-ansi-term.workspace = true
+aioduct-example-support = { workspace = true, features = ["wasmtime-tokio"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-wasmtime = { workspace = true, features = ["cranelift"] }
-wasmtime-wasi = { workspace = true, features = ["p2"] }
-wasmtime-wasi-http = { workspace = true, features = ["p2"] }

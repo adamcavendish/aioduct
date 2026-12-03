@@ -1,0 +1,27 @@
+[package]
+name = "aioduct-example-support"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+observability = ["dep:aioduct", "dep:http", "dep:hyper", "dep:nu-ansi-term"]
+wasmtime-tokio = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/tokio"]
+wasmtime-smol = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/smol"]
+wasmtime-compio = ["wasmtime-deps", "aioduct/wasmtime", "aioduct/compio"]
+# Shared dependencies for the three native host examples.
+wasmtime-deps = [
+    "observability",
+    "dep:wasmtime",
+    "dep:wasmtime-wasi",
+    "dep:wasmtime-wasi-http",
+]
+
+[dependencies]
+aioduct = { workspace = true, optional = true, features = ["__internal-no-runtime"] }
+http = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+nu-ansi-term = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true, features = ["cranelift"] }
+wasmtime-wasi = { workspace = true, optional = true, features = ["p2"] }
+wasmtime-wasi-http = { workspace = true, optional = true, features = ["p2"] }

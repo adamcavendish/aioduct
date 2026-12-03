@@ -1,5 +1,4 @@
-#[path = "../../../common/observability/mod.rs"]
-mod observability;
+use aioduct_example_support::observability;
 
 use std::time::Duration;
 

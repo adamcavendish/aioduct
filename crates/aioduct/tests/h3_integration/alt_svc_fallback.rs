@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
+use http::Version;
 use http::header::ALT_SVC;
 use http_body_util::{BodyExt as _, Full};
 
@@ -35,6 +36,7 @@ impl Resolve for H3AttemptResolver {
 
 async fn alt_svc_tcp_server(
     h3_port: u16,
+    alpn: &[&[u8]],
 ) -> (
     SocketAddr,
     aioduct_test_server::ConnectionCounter,
@@ -43,80 +45,171 @@ async fn alt_svc_tcp_server(
     let uploads = Arc::new(AtomicUsize::new(0));
     let server_uploads = uploads.clone();
     let advertisement = format!("h3=\":{h3_port}\"; ma=3600");
-    let (addr, _, counter) =
-        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |request| {
-            let uploads = server_uploads.clone();
-            let advertisement = advertisement.clone();
-            async move {
-                let body = request.into_body().collect().await.unwrap().to_bytes();
-                if !body.is_empty() {
-                    assert_eq!(body, Bytes::from_static(b"one-shot upload"));
-                    uploads.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok::<_, Infallible>(
-                    http::Response::builder()
-                        .header(ALT_SVC, advertisement)
-                        .body(Full::new(Bytes::from_static(b"tcp")))
-                        .unwrap(),
-                )
+    let (addr, _, counter) = aioduct_test_server::tls::tls_server_with(alpn, move |request| {
+        let uploads = server_uploads.clone();
+        let advertisement = if request.uri().path() == "/fallback-and-clear" {
+            "clear".to_owned()
+        } else {
+            advertisement.clone()
+        };
+        async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            if !body.is_empty() {
+                assert_eq!(body, Bytes::from_static(b"one-shot upload"));
+                uploads.fetch_add(1, Ordering::SeqCst);
             }
-        })
-        .await;
+            Ok::<_, Infallible>(
+                http::Response::builder()
+                    .header(ALT_SVC, advertisement)
+                    .body(Full::new(Bytes::from_static(b"tcp")))
+                    .unwrap(),
+            )
+        }
+    })
+    .await;
     (addr, counter, uploads)
 }
 
-fn alt_svc_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
+fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
     HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
         .connect_timeout(Duration::from_millis(150))
         .timeout(Duration::from_secs(5))
-        .build()
+}
+
+#[tokio::test]
+async fn equivalent_default_ports_share_an_alt_svc_origin() {
+    use futures_util::future::BoxFuture;
+    let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
+    let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .alt_svc_h3(true)
         .unwrap()
+        .resolver(
+            move |_: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
+                let addr = if port == quic.port() { quic } else { tcp };
+                Box::pin(async move { Ok(addr) })
+            },
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (url, transport) in [
+        ("HTTPS://LOCALHOST/advertise", http::Version::HTTP_11),
+        ("https://localhost:443/alternate", http::Version::HTTP_3),
+        ("https://localhost:00443/padded", http::Version::HTTP_3),
+        ("https://localhost/again", http::Version::HTTP_3),
+    ] {
+        let response = client.get(url).unwrap().send().await.unwrap();
+        assert_eq!(
+            (response.status(), response.version()),
+            (http::StatusCode::OK, transport),
+            "{url}"
+        );
+        response.bytes().await.unwrap();
+    }
+    assert_eq!(
+        (
+            tcp_count.requests(),
+            h3_count.requests(),
+            h3_count.connections()
+        ),
+        (1, 3, 1)
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FallbackScope {
+    Stream,
+    Connection,
 }
 
 async fn version_fallback_h3_server(
-    succeed_first: bool,
+    scope: FallbackScope,
 ) -> (
     SocketAddr,
     aioduct_test_server::ConnectionCounter,
-    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
 ) {
-    let requests = Arc::new(AtomicUsize::new(0));
-    let server_requests = requests.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finish_event = release.clone();
     let (addr, _, counter) = aioduct_test_server::h3::h3_server_streaming_with_transport(
         Arc::new(quinn::TransportConfig::default()),
-        move |_request, mut stream, connection| {
-            let request_index = server_requests.fetch_add(1, Ordering::SeqCst);
+        move |request, mut stream, connection| {
+            let finish_event = finish_event.clone();
             async move {
-                if succeed_first && request_index == 0 {
-                    stream
-                        .send_response(http::Response::builder().status(200).body(()).unwrap())
-                        .await
-                        .unwrap();
-                    stream.finish().await.unwrap();
-                    return;
+                match request.uri().path() {
+                    "/events" => {
+                        stream
+                            .send_response(
+                                http::Response::builder()
+                                    .header("content-type", "text/event-stream")
+                                    .body(())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        // Produce the event only after the client's next request completes.
+                        finish_event.notified().await;
+                        if stream
+                            .send_data(Bytes::from_static(b"data: after\n\n"))
+                            .await
+                            .is_ok()
+                        {
+                            let _ = stream.finish().await;
+                        }
+                    }
+                    "/fallback" | "/fallback-and-clear" => {
+                        if request.method() != http::Method::GET {
+                            let mut body = Vec::new();
+                            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                                body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                            }
+                            assert_eq!(body, b"one-shot upload");
+                        }
+                        let code = h3::error::Code::H3_VERSION_FALLBACK;
+                        match scope {
+                            FallbackScope::Stream => stream.stop_stream(code),
+                            FallbackScope::Connection => connection.close(
+                                quinn::VarInt::from_u64(code.value()).unwrap(),
+                                b"requires HTTP/1.1",
+                            ),
+                        }
+                    }
+                    _ => {
+                        stream.send_response(http::Response::new(())).await.unwrap();
+                        stream.send_data(Bytes::from_static(b"h3")).await.unwrap();
+                        stream.finish().await.unwrap();
+                    }
                 }
-                connection.close(
-                    quinn::VarInt::from_u64(h3::error::Code::H3_VERSION_FALLBACK.value()).unwrap(),
-                    b"retry over an earlier HTTP version",
-                );
             }
         },
     )
     .await;
-    (addr, counter, requests)
+    (addr, counter, release)
 }
 
-async fn failing_h3_server() -> (SocketAddr, aioduct_test_server::ConnectionCounter) {
+async fn closing_h3_server(code: u32) -> (SocketAddr, aioduct_test_server::ConnectionCounter) {
     let (addr, _, counter) = aioduct_test_server::h3::h3_server_streaming_with_transport(
         Arc::new(quinn::TransportConfig::default()),
-        |_request, _stream, connection| async move {
-            connection.close(
-                quinn::VarInt::from_u64(h3::error::Code::H3_INTERNAL_ERROR.value()).unwrap(),
-                b"ambiguous connection failure",
-            );
+        move |request, mut stream, connection| async move {
+            if request.uri().path() == "/close" {
+                if request.method() == http::Method::POST {
+                    let mut body = Vec::new();
+                    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                    }
+                    assert_eq!(body, b"one-shot upload");
+                }
+                connection.close(quinn::VarInt::from_u32(code), b"peer close");
+            } else {
+                stream.send_response(http::Response::new(())).await.unwrap();
+                stream.send_data(Bytes::from_static(b"h3")).await.unwrap();
+                stream.finish().await.unwrap();
+            }
         },
     )
     .await;
@@ -129,75 +222,286 @@ async fn seed_alt_svc(client: &HttpEngineSend<TokioRuntime, TcpConnector>, url: 
     assert_eq!(response.text().await.unwrap(), "tcp");
 }
 
-#[tokio::test]
-async fn changed_alt_svc_endpoint_does_not_reuse_previous_h3_connection() {
-    let (second_addr, _, second_counter) =
-        aioduct_test_server::h3::h3_server_streaming_with_transport(
-            Arc::new(quinn::TransportConfig::default()),
-            |_request, mut stream, _connection| async move {
-                stream
-                    .send_response(http::Response::builder().status(200).body(()).unwrap())
-                    .await
-                    .unwrap();
+async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: usize, code: u32) {
+    let first_port = Arc::new(std::sync::OnceLock::<u16>::new());
+    let (second_addr, _, second) = aioduct_test_server::h3::h3_server_streaming({
+        let first_port = first_port.clone();
+        move |request, mut stream| {
+            let mut head = http::Response::builder();
+            if request.uri().path() == "/restore" {
+                head = head.header(ALT_SVC, format!("h3=\":{}\"", first_port.get().unwrap()));
+            }
+            async move {
+                stream.send_response(head.body(()).unwrap()).await.unwrap();
                 stream
                     .send_data(Bytes::from_static(b"second"))
                     .await
                     .unwrap();
                 stream.finish().await.unwrap();
-            },
-        )
-        .await;
-    let advertisement = format!("h3=\":{}\"; ma=3600", second_addr.port());
-    let (first_addr, _, first_counter) =
-        aioduct_test_server::h3::h3_server_streaming_with_transport(
-            Arc::new(quinn::TransportConfig::default()),
-            move |_request, mut stream, _connection| {
-                let advertisement = advertisement.clone();
+            }
+        }
+    })
+    .await;
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (first_addr, _, first) = aioduct_test_server::h3::h3_server_streaming_with_transport(
+        Arc::new(quinn::TransportConfig::default()),
+        {
+            let arrived = arrived.clone();
+            let release = release.clone();
+            move |request, mut stream, connection| {
+                let arrived = arrived.clone();
+                let release = release.clone();
                 async move {
-                    stream
-                        .send_response(
-                            http::Response::builder()
-                                .status(200)
-                                .header(ALT_SVC, advertisement)
-                                .body(())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
+                    let mut head = http::Response::builder();
+                    match request.uri().path() {
+                        "/held" => {
+                            arrived.notify_one();
+                            release.notified().await;
+                            connection.close(quinn::VarInt::from_u32(code), b"old connection");
+                            return;
+                        }
+                        "/rotate" => {
+                            head = head.header(ALT_SVC, format!("h3=\":{}\"", second_addr.port()))
+                        }
+                        "/warm" | "/next" => {}
+                        path => panic!("unexpected path on first peer: {path}"),
+                    }
+                    stream.send_response(head.body(()).unwrap()).await.unwrap();
                     stream
                         .send_data(Bytes::from_static(b"first"))
                         .await
                         .unwrap();
                     stream.finish().await.unwrap();
                 }
-            },
+            }
+        },
+    )
+    .await;
+    first_port.set(first_addr.port()).unwrap();
+    let (origin, tcp, _) = alt_svc_tcp_server(first_addr.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(physical_limit)
+        .pool_connection_wait_timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(4))
+        .retry(aioduct::RetryConfig::default().max_retries(0))
+        .build()
+        .unwrap();
+    let url = |path: &str| format!("https://{origin}{path}");
+    seed_alt_svc(&client, &url("/seed")).await;
+    let _active = if warm {
+        let response = client.get(&url("/warm")).unwrap().send().await.unwrap();
+        assert_eq!(response.version(), Version::HTTP_3);
+        Some(response)
+    } else {
+        None
+    };
+    let body = Full::new(Bytes::from_static(b"one-shot upload"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut held = Box::pin(client.post(&url("/held")).unwrap().body_stream(body).send());
+    tokio::select! {
+        result = &mut held => panic!("first peer closed before rotation: {result:?}"),
+        _ = arrived.notified() => {}
+    }
+    let rotate = client.get(&url("/rotate")).unwrap().send().await.unwrap();
+    assert_eq!(rotate.text().await.unwrap(), "first");
+    let path = if restore_first {
+        "/restore"
+    } else {
+        "/confirm"
+    };
+    let confirm = client.get(&url(path)).unwrap().send().await.unwrap();
+    assert_eq!(confirm.text().await.unwrap(), "second");
+    release.notify_one();
+    let error = held.await.unwrap_err();
+    assert!(
+        matches!(
+            error.root_cause().downcast_ref(),
+            Some(h3::error::ConnectionError::Remote(
+                h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
+            )) if *error_code == u64::from(code)
+        ),
+        "{error:?}"
+    );
+    let next = client.get(&url("/next")).unwrap().send().await.unwrap();
+    assert_eq!(next.version(), Version::HTTP_3);
+    assert_eq!(
+        next.text().await.unwrap(),
+        if restore_first { "first" } else { "second" }
+    );
+    assert_eq!(tcp.requests(), 1);
+    assert_eq!(
+        (first.connections(), first.requests()),
+        (
+            1 + usize::from(restore_first),
+            2 + usize::from(restore_first) + usize::from(warm)
         )
-        .await;
-    let (tcp_addr, tcp_counter, _) = alt_svc_tcp_server(first_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/endpoint-change", tcp_addr.port());
+    );
+    assert_eq!(
+        (second.connections(), second.requests()),
+        (1, 1 + usize::from(!restore_first))
+    );
+}
 
-    seed_alt_svc(&client, &url).await;
-    let first = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(first.version(), http::Version::HTTP_3);
-    assert_eq!(first.text().await.unwrap(), "first");
+#[tokio::test]
+async fn late_h3_close_preserves_the_current_alt_svc_advertisement() {
+    for restore_first in [false, true] {
+        check_late_h3_close(restore_first, false, 1, 0x102).await;
+    }
+}
 
-    let second = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(second.version(), http::Version::HTTP_3);
-    assert_eq!(second.text().await.unwrap(), "second");
+#[tokio::test]
+async fn late_close_on_a_shared_endpoint_preserves_the_replacement_service() {
+    check_late_h3_close(false, false, 0, 0x102).await;
+}
 
-    assert_eq!(tcp_counter.requests(), 1);
-    assert_eq!(first_counter.requests(), 1);
-    assert_eq!(second_counter.requests(), 1);
+#[tokio::test]
+async fn late_close_on_a_reused_connection_preserves_the_replacement_service() {
+    for code in [0x100, 0x102] {
+        check_late_h3_close(false, true, 1, code).await;
+    }
 }
 
 #[tokio::test]
 async fn failed_alt_svc_connect_falls_back_without_consuming_one_shot_body() {
+    check_one_shot_fallback(false).await;
+}
+
+#[tokio::test]
+async fn capped_alt_svc_connect_falls_back_to_the_existing_tcp_connection() {
+    check_one_shot_fallback(true).await;
+}
+
+#[tokio::test]
+async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertisement() {
+    use futures_util::future::BoxFuture;
+    use std::future::{pending, ready};
+
+    let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
+    let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let calls = lookups.clone();
+    let client = alt_svc_builder()
+        .connect_timeout(Duration::from_secs(3))
+        .retry(aioduct::RetryConfig::default().max_retries(0))
+        .resolver(
+            move |host: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
+                assert_eq!(host, "localhost");
+                if port == 443 {
+                    return Box::pin(ready(Ok(tcp)));
+                }
+                assert_eq!(port, quic.port());
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Box::pin(pending()),
+                    1 => Box::pin(ready(Ok(silent_addr))),
+                    _ => Box::pin(ready(Ok(quic))),
+                }
+            },
+        )
+        .build()
+        .unwrap();
+    let url = "https://localhost/alternate";
+    seed_alt_svc(&client, url).await;
+
+    let connect = Duration::from_millis(400);
+    for lookup in 1..=2 {
+        let mut get = Box::pin(
+            client
+                .get(url)
+                .unwrap()
+                .timeout(Duration::from_millis(150))
+                .connect_timeout(connect)
+                .send(),
+        );
+        assert!(futures_util::poll!(&mut get).is_pending());
+        assert_eq!(lookups.load(Ordering::SeqCst), lookup);
+        if lookup == 2 {
+            let mut packet = [0; 1500];
+            tokio::select! {
+                size = silent.recv(&mut packet) => assert!(size.unwrap() > 0),
+                result = &mut get => panic!("request finished before QUIC sent a packet: {result:?}"),
+            }
+        }
+        // Resume after both clocks expire. Only the request budget expired first.
+        tokio::time::sleep(connect).await;
+        let error = get.await.unwrap_err();
+        assert!(
+            matches!(error.error(), aioduct::Error::Timeout),
+            "{error:?}"
+        );
+        assert_eq!(tcp_count.requests(), 1);
+    }
+
+    let response = client.get(url).unwrap().send().await.unwrap();
+    assert_eq!(response.version(), Version::HTTP_3);
+    response.bytes().await.unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 3);
+    assert_eq!((h3_count.requests(), tcp_count.requests()), (1, 1));
+}
+
+#[tokio::test]
+async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fallback() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (addr, tcp, uploads) =
+        alt_svc_tcp_server(silent.local_addr().unwrap().port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(3))
+        .retry(aioduct::RetryConfig::default().max_retries(0))
+        .build()
+        .unwrap();
+    let url = format!("https://{addr}/fallback");
+    seed_alt_svc(&client, &url).await;
+    let total = Duration::from_millis(450);
+    let mut post = Box::pin(
+        client
+            .post(&url)
+            .unwrap()
+            .body("one-shot upload")
+            .connect_timeout(Duration::from_millis(150))
+            .timeout(total)
+            .send(),
+    );
+    let mut packet = [0; 1500];
+    tokio::select! {
+        size = silent.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut post => panic!("POST finished before QUIC sent a packet: {result:?}"),
+    }
+    tokio::time::sleep(total).await;
+    let error = post.await.unwrap_err();
+    assert!(
+        matches!(error.error(), aioduct::Error::Timeout),
+        "{error:?}"
+    );
+
+    // The next request tries the still-advertised silent peer with its own budget.
+    let next = client
+        .get(&url)
+        .unwrap()
+        .timeout(total)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(next.error(), aioduct::Error::Timeout), "{next:?}");
+    assert_eq!(
+        (
+            tcp.connections(),
+            tcp.requests(),
+            uploads.load(Ordering::SeqCst)
+        ),
+        (1, 1, 0)
+    );
+}
+
+async fn check_one_shot_fallback(capped: bool) {
     let held_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let h3_port = held_udp.local_addr().unwrap().port();
-    let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_port).await;
+    let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_port, &[b"http/1.1"]).await;
     let h3_attempts = Arc::new(AtomicUsize::new(0));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .resolver(H3AttemptResolver {
             h3_port,
@@ -206,9 +510,16 @@ async fn failed_alt_svc_connect_falls_back_without_consuming_one_shot_body() {
         .alt_svc_h3(true)
         .unwrap()
         .connect_timeout(Duration::from_millis(150))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+        .timeout(Duration::from_secs(5));
+    let builder = if capped {
+        builder
+            .pool_max_connections_per_key(1)
+            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_connection_wait_timeout(Duration::from_secs(2))
+    } else {
+        builder
+    };
+    let client = builder.build().unwrap();
     let url = format!("https://localhost:{}/fallback", tcp_addr.port());
     seed_alt_svc(&client, &url).await;
     let body = Full::new(Bytes::from_static(b"one-shot upload"))
@@ -225,116 +536,902 @@ async fn failed_alt_svc_connect_falls_back_without_consuming_one_shot_body() {
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert_eq!(response.text().await.unwrap(), "tcp");
 
-    let suppressed = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(suppressed.version(), http::Version::HTTP_11);
-    suppressed.bytes().await.unwrap();
-    assert_eq!(h3_attempts.load(Ordering::SeqCst), 1);
+    // Isolate route selection from the strict physical cap. The previous
+    // failed dial can outlive this fixture's 150 ms connect timeout.
+    if capped {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.pool_stats().connections > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed QUIC candidate did not release its slot");
+    }
+    let next = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(next.version(), http::Version::HTTP_11);
+    next.bytes().await.unwrap();
+    assert_eq!(h3_attempts.load(Ordering::SeqCst), 2);
     assert_eq!(tcp_counter.requests(), 3);
+    if capped {
+        assert_eq!(tcp_counter.connections(), 1);
+    }
     assert_eq!(uploads.load(Ordering::SeqCst), 1);
     drop(held_udp);
 }
 
-#[tokio::test]
-async fn fresh_h3_version_fallback_replays_safe_get_over_tcp() {
-    let (h3_addr, h3_counter, _) = version_fallback_h3_server(false).await;
-    let (tcp_addr, tcp_counter, _) = alt_svc_tcp_server(h3_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/version-fallback", tcp_addr.port());
-    seed_alt_svc(&client, &url).await;
+async fn check_version_fallback(scope: FallbackScope, warm: bool, cap: usize) {
+    let (quic, h3, release) = version_fallback_h3_server(scope).await;
+    let (addr, tcp, uploads) = alt_svc_tcp_server(quic.port(), &[b"h2", b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(cap)
+        .pool_connection_wait_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let get = |path: &str| client.get(&format!("https://{addr}{path}")).unwrap();
 
-    let response = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(response.version(), http::Version::HTTP_11);
-    assert_eq!(response.text().await.unwrap(), "tcp");
-    let suppressed = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(suppressed.version(), http::Version::HTTP_11);
+    let seed = get("/advertise").send().await.unwrap();
+    assert_eq!(seed.version(), Version::HTTP_2);
+    assert_eq!(seed.text().await.unwrap(), "tcp");
+    let sibling = if warm {
+        let response = get("/events").send().await.unwrap();
+        assert_eq!(response.version(), Version::HTTP_3);
+        Some(response)
+    } else {
+        None
+    };
 
-    assert_eq!(h3_counter.requests(), 1);
-    assert_eq!(tcp_counter.requests(), 3);
+    let retried = if warm {
+        client
+            .put(&format!("https://{addr}/fallback"))
+            .unwrap()
+            .body("one-shot upload")
+            .send()
+            .await
+            .unwrap()
+    } else {
+        get("/fallback").send().await.unwrap()
+    };
+    assert_eq!(retried.version(), Version::HTTP_11);
+    assert_eq!(retried.text().await.unwrap(), "tcp");
+
+    let next = get("/next").send().await.unwrap();
+    let stream_reset = scope == FallbackScope::Stream;
+    assert_eq!(next.version(), Version::HTTP_3);
+    assert_eq!(next.text().await.unwrap(), "h3");
+    if let Some(sibling) = sibling {
+        release.notify_one();
+        let event = tokio::time::timeout(Duration::from_secs(5), sibling.text())
+            .await
+            .unwrap();
+        if stream_reset {
+            assert_eq!(event.unwrap(), "data: after\n\n");
+        } else {
+            assert!(event.is_err());
+        }
+    }
+    assert_eq!(h3.connections(), if stream_reset && warm { 1 } else { 2 });
+    assert_eq!(h3.requests(), 2 + usize::from(warm));
+    assert_eq!(tcp.requests(), 2);
+    assert_eq!(uploads.load(Ordering::SeqCst), usize::from(warm));
 }
 
 #[tokio::test]
-async fn pooled_h3_version_fallback_replays_safe_get_over_tcp() {
-    let (h3_addr, h3_counter, _) = version_fallback_h3_server(true).await;
-    let (tcp_addr, tcp_counter, _) = alt_svc_tcp_server(h3_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/pooled-fallback", tcp_addr.port());
-    seed_alt_svc(&client, &url).await;
-
-    let pooled = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(pooled.version(), http::Version::HTTP_3);
-    pooled.bytes().await.unwrap();
-    let response = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(response.version(), http::Version::HTTP_11);
-    assert_eq!(response.text().await.unwrap(), "tcp");
-
-    assert_eq!(h3_counter.connections(), 1);
-    assert_eq!(h3_counter.requests(), 2);
-    assert_eq!(tcp_counter.requests(), 2);
+async fn stream_version_fallback_selects_http11_for_only_the_retried_request() {
+    for (warm, cap) in [(false, 0), (true, 0), (true, 1)] {
+        check_version_fallback(FallbackScope::Stream, warm, cap).await;
+    }
 }
 
 #[tokio::test]
-async fn h3_version_fallback_does_not_replay_buffered_post() {
-    let (h3_addr, h3_counter, _) = version_fallback_h3_server(false).await;
-    let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/buffered-post", tcp_addr.port());
-    seed_alt_svc(&client, &url).await;
+async fn connection_version_fallback_selects_http11_for_only_the_retried_request() {
+    for (warm, cap) in [(false, 0), (true, 0), (true, 1)] {
+        check_version_fallback(FallbackScope::Connection, warm, cap).await;
+    }
+}
+
+#[tokio::test]
+async fn version_fallback_requires_both_an_idempotent_method_and_a_reproducible_body() {
+    for scope in [FallbackScope::Stream, FallbackScope::Connection] {
+        for buffered in [true, false] {
+            let (quic, h3, _) = version_fallback_h3_server(scope).await;
+            let (addr, tcp, uploads) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+            let client = alt_svc_builder().build().unwrap();
+            let url = format!("https://{addr}/fallback");
+            seed_alt_svc(&client, &url).await;
+            let request = if buffered {
+                client.post(&url).unwrap().body("one-shot upload")
+            } else {
+                let body = Full::new(Bytes::from_static(b"one-shot upload"))
+                    .map_err(|never| match never {})
+                    .boxed_unsync();
+                client.put(&url).unwrap().body_stream(body)
+            };
+            let error = request.send().await.unwrap_err();
+            match scope {
+                FallbackScope::Stream => assert!(
+                    matches!(
+                        error.root_cause().downcast_ref(),
+                        Some(h3::error::StreamError::RemoteTerminate { code, .. })
+                            if *code == h3::error::Code::H3_VERSION_FALLBACK
+                    ),
+                    "{error:?}"
+                ),
+                FallbackScope::Connection => assert!(
+                    matches!(
+                        error.root_cause().downcast_ref(),
+                        Some(h3::error::ConnectionError::Remote(
+                            h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
+                        )) if *error_code == h3::error::Code::H3_VERSION_FALLBACK.value()
+                    ),
+                    "{error:?}"
+                ),
+            }
+            assert_eq!(
+                (
+                    h3.requests(),
+                    tcp.requests(),
+                    uploads.load(Ordering::SeqCst)
+                ),
+                (1, 1, 0)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_h3_uses_the_origin_until_an_alternative_is_advertised() {
+    let (direct, _, direct_count) = aioduct_test_server::h3::h3_server_with(|_, _| {
+        (http::StatusCode::OK, Bytes::from_static(b"origin h3"))
+    })
+    .await;
+    let (alt, _, alt_count) = aioduct_test_server::h3::h3_server_with(|_, _| {
+        (http::StatusCode::OK, Bytes::from_static(b"advertised h3"))
+    })
+    .await;
+    let (tcp, tcp_count, _) = alt_svc_tcp_server(alt.port(), &[b"h2", b"http/1.1"]).await;
+    let client = alt_svc_builder().build().unwrap();
+    let url = format!("https://{direct}/route");
+    let explicit = || client.get(&url).unwrap().version(Version::HTTP_3);
+    let first = explicit().send().await.unwrap();
+    assert_eq!(first.version(), Version::HTTP_3);
+    assert_eq!(first.remote_addr(), Some(direct));
+    assert_eq!(first.text().await.unwrap(), "origin h3");
+
+    // The normal request for the same origin can still discover Alt-Svc over TCP.
+    let seed = client
+        .get(&url)
+        .unwrap()
+        .force_addr(tcp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.version(), Version::HTTP_2);
+    assert_eq!(seed.text().await.unwrap(), "tcp");
+    for _ in 0..2 {
+        let next = explicit().send().await.unwrap();
+        assert_eq!(next.version(), Version::HTTP_3);
+        assert_eq!(next.remote_addr(), Some(alt));
+        assert_eq!(next.text().await.unwrap(), "advertised h3");
+    }
+    assert_eq!(
+        (direct_count.connections(), direct_count.requests()),
+        (1, 1)
+    );
+    assert_eq!((alt_count.connections(), alt_count.requests()), (1, 2));
+    assert_eq!(tcp_count.requests(), 1);
+}
+
+#[tokio::test]
+async fn explicit_and_automatic_requests_share_the_selected_h3_connection_at_capacity() {
+    for explicit in [true, false] {
+        let (quic, h3, release) = version_fallback_h3_server(FallbackScope::Stream).await;
+        let (origin, tcp, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+        let client = alt_svc_builder()
+            .pool_max_connections_per_key(1)
+            .build()
+            .unwrap();
+        let url = format!("https://{origin}");
+        seed_alt_svc(&client, &url).await;
+        let get = |path: &str, explicit: bool| {
+            let request = client.get(&format!("{url}{path}")).unwrap();
+            if explicit {
+                request.version(Version::HTTP_3)
+            } else {
+                request
+            }
+        };
+
+        let held = get("/events", !explicit).send().await.unwrap();
+        assert_eq!(held.version(), Version::HTTP_3);
+        let next = get("/warm", explicit).send().await.unwrap();
+        assert_eq!(next.version(), Version::HTTP_3);
+        assert_eq!(next.text().await.unwrap(), "h3");
+
+        let fallback = get("/fallback", explicit).send().await;
+        let tcp_requests = if explicit {
+            let error = fallback.unwrap_err();
+            assert!(
+                matches!(error.root_cause().downcast_ref(),
+                    Some(h3::error::StreamError::RemoteTerminate { code, .. })
+                        if *code == h3::error::Code::H3_VERSION_FALLBACK
+                ),
+                "{error:?}"
+            );
+            1
+        } else {
+            let retried = fallback.unwrap();
+            assert_eq!(retried.version(), Version::HTTP_11);
+            assert_eq!(retried.text().await.unwrap(), "tcp");
+            2
+        };
+        release.notify_one();
+        assert_eq!(held.text().await.unwrap(), "data: after\n\n");
+        assert_eq!(
+            (h3.connections(), h3.requests(), tcp.requests()),
+            (1, 3, tcp_requests)
+        );
+        assert_eq!(tcp.connections(), 1);
+    }
+}
+
+#[tokio::test]
+async fn version_fallback_reuses_idle_http11_and_preserves_its_pool_key() {
+    for seed_version in [Version::HTTP_11, Version::HTTP_2] {
+        for (cap, wait) in [
+            (0, Duration::ZERO),
+            (1, Duration::ZERO),
+            (1, Duration::from_secs(2)),
+            (2, Duration::ZERO),
+        ] {
+            let (quic, h3, _) = version_fallback_h3_server(FallbackScope::Connection).await;
+            let alpn: &[&[u8]] = if seed_version == Version::HTTP_11 {
+                &[b"http/1.1"]
+            } else {
+                &[b"h2", b"http/1.1"]
+            };
+            let (origin, tcp, _) = alt_svc_tcp_server(quic.port(), alpn).await;
+            let client = alt_svc_builder()
+                .pool_max_connections_per_key(cap)
+                .pool_connection_wait_timeout(wait)
+                .build()
+                .unwrap();
+            let get = |path: &str| client.get(&format!("https://{origin}{path}")).unwrap();
+            let seed = get("/advertise").send().await.unwrap();
+            assert_eq!(seed.version(), seed_version);
+            seed.bytes().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while client.pool_stats().reusable_connections != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the automatic TCP sender did not become reusable");
+            let fallback = get("/fallback-and-clear").send().await;
+            assert_eq!((h3.connections(), h3.requests()), (1, 1));
+            if seed_version == Version::HTTP_2 && cap == 1 && wait.is_zero() {
+                let error = fallback.unwrap_err();
+                assert_eq!(
+                    error.pool_limit().unwrap().kind(),
+                    aioduct::PoolLimitKind::MaxConnectionsPerKey
+                );
+                assert_eq!((tcp.connections(), tcp.requests()), (1, 1));
+            } else {
+                let replayed = fallback.unwrap();
+                assert_eq!(replayed.version(), Version::HTTP_11);
+                assert_eq!(replayed.text().await.unwrap(), "tcp");
+                assert_eq!(
+                    (tcp.connections(), tcp.requests()),
+                    (1 + usize::from(seed_version == Version::HTTP_2), 2)
+                );
+            }
+            if seed_version == Version::HTTP_11 {
+                // The H1 retry carried Alt-Svc: clear. Automatic checkout
+                // must find the borrowed H1 under its original key.
+                let follow_up = get("/after").send().await.unwrap();
+                assert_eq!(follow_up.version(), Version::HTTP_11);
+                assert_eq!(follow_up.text().await.unwrap(), "tcp");
+                assert_eq!(
+                    (tcp.connections(), tcp.requests(), h3.requests()),
+                    (1, 3, 1)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn version_fallback_keeps_a_forced_discovery_address_out_of_the_origin_pool() {
+    let (quic, h3, _) = version_fallback_h3_server(FallbackScope::Stream).await;
+    let (override_addr, discovery, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let (origin, tcp, _) = alt_svc_tcp_server(quic.port(), &[b"h2", b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(1)
+        .build()
+        .unwrap();
+    let url = format!("https://{origin}/fallback");
+    let seed = client
+        .get(&url)
+        .unwrap()
+        .force_addr(override_addr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (seed.remote_addr(), seed.version()),
+        (Some(override_addr), Version::HTTP_11)
+    );
+    seed.bytes().await.unwrap();
+
+    let retried = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(
+        (retried.remote_addr(), retried.version()),
+        (Some(origin), Version::HTTP_11)
+    );
+    assert_eq!(retried.text().await.unwrap(), "tcp");
+    assert_eq!((discovery.connections(), discovery.requests()), (1, 1));
+    assert_eq!(
+        (tcp.connections(), tcp.requests(), h3.requests()),
+        (1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn version_fallback_respects_an_older_waiter_for_the_discovery_connection() {
+    let (quic, h3, _) = version_fallback_h3_server(FallbackScope::Stream).await;
+    let (origin, tcp, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let get = |path: &str| client.get(&format!("https://{origin}{path}")).unwrap();
+    let discovery = get("/advertise").send().await.unwrap();
+    assert_eq!(discovery.version(), Version::HTTP_11);
+
+    // Explicitly forward the older request over H1 while discovery still
+    // owns the automatic sender. Leave its ticket unpolled during the retry.
+    let request = http::Request::get("/older")
+        .version(Version::HTTP_10)
+        .header("host", "downstream.example")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let origin_url = format!("https://{origin}");
+    let mut older = Box::pin(
+        client
+            .forward(request)
+            .upstream(origin_url.as_str())
+            .on_request(|parts| parts.version = Version::HTTP_11)
+            .send(),
+    );
+    assert!(futures_util::poll!(&mut older).is_pending());
+    assert_eq!(client.pool_stats().waiters, 1);
+    let mut fallback = Box::pin(get("/fallback").send());
+    poll_until_queued(&client, fallback.as_mut(), 2).await;
+    assert_eq!(
+        (tcp.connections(), tcp.requests(), h3.requests()),
+        (1, 1, 1)
+    );
+    discovery.bytes().await.unwrap();
+    let first = older.await.unwrap();
+    assert_eq!(tcp.requests(), 2);
+    assert!(futures_util::poll!(&mut fallback).is_pending());
+    assert_eq!(first.text().await.unwrap(), "tcp");
+    let next = fallback.await.unwrap();
+    assert_eq!(next.version(), Version::HTTP_11);
+    assert_eq!(next.text().await.unwrap(), "tcp");
+    assert_eq!(
+        (tcp.connections(), tcp.requests(), h3.requests()),
+        (2, 3, 1)
+    );
+}
+
+async fn poll_until_queued<F: Future>(
+    client: &aioduct::TokioClient,
+    mut request: Pin<&mut F>,
+    waiters: usize,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            if client.pool_stats().waiters == waiters {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("HTTP/1.1 retry did not reach its FIFO position");
+}
+
+#[tokio::test]
+async fn version_fallback_hands_the_tcp_slot_to_the_next_retry_when_cancelled_or_expired() {
+    for assigned in [false, true] {
+        for expire in [false, true] {
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                check_abandoned_version_fallback(assigned, expire),
+            )
+            .await
+            .expect("the surviving HTTP/1.1 retry did not finish");
+        }
+    }
+}
+
+async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
+    let (quic, h3, release) = version_fallback_h3_server(FallbackScope::Stream).await;
+    let (origin, tcp, uploads) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let upstream = format!("https://{origin}");
+    let get = |path| client.get(&format!("{upstream}{path}")).unwrap();
+    let mut discovery = Some(get("/advertise").send().await.unwrap());
+    let sse = get("/events").send().await.unwrap();
+    assert_eq!(sse.version(), Version::HTTP_3);
+
+    let incoming = http::Request::get("/fallback")
+        .header(http::header::HOST, "downstream.example")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let first_byte = Duration::from_millis(400);
+    let mut first = client
+        .forward(incoming)
+        .upstream(&upstream)
+        .first_byte_timeout(first_byte);
+    if expire {
+        first = first.timeout(Duration::from_millis(1500));
+    }
+    let mut first = Box::pin(first.send());
+    poll_until_queued(&client, first.as_mut(), 1).await;
+
+    // Give the successor its own waker, including across the explicit drop.
+    let next_client = client.clone();
+    let next_url = format!("{upstream}/fallback");
+    let next = tokio::spawn(async move {
+        next_client
+            .put(&next_url)
+            .unwrap()
+            .body("one-shot upload")
+            .send()
+            .await
+    });
+    while client.pool_stats().waiters != 2 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!((tcp.requests(), h3.requests()), (1, 3));
+
+    if assigned {
+        discovery.take().unwrap().bytes().await.unwrap();
+        // The reservation moves from Auto to Http1 only after disposal.
+        // The first caller is parked, so its dial has not started.
+        while !client
+            .pool_stats()
+            .hosts
+            .iter()
+            .any(|host| host.protocol_hint == "Http1" && host.connections == 1 && host.waiters == 2)
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(tcp.connections(), 1);
+    }
+    let expired = if expire {
+        // The H3 send ended on 0x110. The rebuilt request starts its next
+        // first-byte wait at the H1 send, so its ticket still has time left.
+        tokio::time::sleep(first_byte).await;
+        assert_eq!(client.pool_stats().waiters, 2);
+        Some(first)
+    } else {
+        drop(first);
+        None
+    };
+    if let Some(discovery) = discovery {
+        while client.pool_stats().waiters != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        discovery.bytes().await.unwrap();
+    }
+    let response = next.await.unwrap().unwrap();
+    assert_eq!(response.version(), Version::HTTP_11);
+    assert_eq!(response.text().await.unwrap(), "tcp");
+    if let Some(expired) = expired {
+        let error = expired.await.unwrap_err();
+        assert!(matches!(error, aioduct::Error::Timeout), "{error:?}");
+    }
+    release.notify_one();
+    assert_eq!(sse.text().await.unwrap(), "data: after\n\n");
+    assert_eq!((h3.connections(), h3.requests()), (1, 3));
+    assert_eq!(
+        (
+            tcp.connections(),
+            tcp.requests(),
+            uploads.load(Ordering::SeqCst)
+        ),
+        (2, 2, 1)
+    );
+    assert_eq!(client.pool_stats().waiters, 0);
+}
+
+#[tokio::test]
+async fn explicit_h3_preserves_the_advertised_quic_error() {
+    let (direct, _, direct_count) = aioduct_test_server::h3::h3_server().await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tcp, tcp_count, _) =
+        alt_svc_tcp_server(udp.local_addr().unwrap().port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder().build().unwrap();
+    let url = format!("https://{direct}/strict");
+    let seed = client
+        .get(&url)
+        .unwrap()
+        .force_addr(tcp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.text().await.unwrap(), "tcp");
+
+    let explicit = || client.get(&url).unwrap().version(Version::HTTP_3);
+    let error = explicit().send().await.unwrap_err();
+    assert!(
+        matches!(error.error(), aioduct::Error::ConnectTimeout),
+        "{error:?}"
+    );
+    let mut packet = [0; 1500];
+    assert!(udp.try_recv(&mut packet).unwrap() > 0);
+    assert_eq!((direct_count.connections(), tcp_count.requests()), (0, 1));
+
+    let next = explicit().send().await.unwrap_err();
+    assert!(
+        matches!(next.error(), aioduct::Error::ConnectTimeout),
+        "{next:?}"
+    );
+    assert_eq!((direct_count.connections(), tcp_count.requests()), (0, 1));
+}
+
+#[tokio::test]
+async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_requests() {
+    use futures_util::future::BoxFuture;
+
+    let (origin, _, tcp) =
+        aioduct_test_server::tls::tls_server_with(&[b"h2", b"http/1.1"], |_| async {
+            Ok::<_, Infallible>(
+                http::Response::builder()
+                    .header(ALT_SVC, r#"h3="alternate.test:443""#)
+                    .body(Full::new(Bytes::from_static(b"origin")))
+                    .unwrap(),
+            )
+        })
+        .await;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let resolve_count = lookups.clone();
+    let client = alt_svc_builder()
+        .pool_max_connections_per_key(1)
+        .resolver(
+            move |host: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
+                assert_eq!((host, port), ("alternate.test", 443));
+                resolve_count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(std::io::Error::other("test DNS failure")) })
+            },
+        )
+        .build()
+        .unwrap();
+    let url = format!("https://{origin}/");
+    let seed = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(seed.version(), Version::HTTP_2);
+    assert_eq!(seed.text().await.unwrap(), "origin");
 
     let error = client
-        .post(&url)
+        .get(&url)
         .unwrap()
-        .body("one-shot upload")
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.error(), aioduct::Error::InvalidUrl(detail)
+            if detail.contains("alternate.test:443") && detail.contains("test DNS failure")
+        ),
+        "{error:?}"
+    );
+    assert_eq!((tcp.connections(), tcp.requests()), (1, 1));
+
+    let ordinary = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(ordinary.version(), Version::HTTP_2);
+    assert_eq!(ordinary.text().await.unwrap(), "origin");
+    assert_eq!((tcp.connections(), tcp.requests()), (1, 2));
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn explicit_h3_without_a_quic_endpoint_returns_unsupported_before_dialing() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .build()
+        .unwrap();
+    let error = client
+        .get(&format!("https://{}/", listener.local_addr().unwrap()))
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.error(), aioduct::Error::Unsupported(_)),
+        "{error:?}"
+    );
+    assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+}
+
+#[tokio::test]
+async fn explicit_h3_respects_the_configured_route_before_dialing() {
+    let (quic, _, h3) = aioduct_test_server::h3::h3_server().await;
+    let url = format!("https://{quic}/");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy =
+        aioduct::ProxyConfig::http(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let via_proxy = alt_svc_builder().proxy(proxy).build().unwrap();
+    let proxy_error = via_proxy
+        .get(&url)
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(proxy_error.error(), aioduct::Error::Unsupported(_)),
+        "{proxy_error:?}"
+    );
+    assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+    #[cfg(unix)]
+    {
+        let via_socket = alt_svc_builder()
+            .unix_socket("unused-aioduct.sock")
+            .build()
+            .unwrap();
+        let error = via_socket
+            .get(&url)
+            .unwrap()
+            .version(Version::HTTP_3)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            "{error:?}"
+        );
+    }
+    let client = alt_svc_builder().build().unwrap();
+    for request in [
+        client
+            .get(&format!("http://{quic}/"))
+            .unwrap()
+            .version(Version::HTTP_3),
+        client
+            .get(&url)
+            .unwrap()
+            .h2c_prior_knowledge()
+            .version(Version::HTTP_3),
+    ] {
+        let error = request.send().await.unwrap_err();
+        assert!(
+            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            "{error:?}"
+        );
+    }
+    assert_eq!(h3.connections(), 0);
+}
+
+#[tokio::test]
+async fn version_fallback_is_terminal_when_http3_is_required() {
+    let (quic, h3, _) = version_fallback_h3_server(FallbackScope::Stream).await;
+    let always = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .unwrap()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let warm = always
+        .get(&format!("https://{quic}/warm"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(warm.text().await.unwrap(), "h3");
+    let strict = always
+        .get(&format!("https://{quic}/fallback"))
+        .unwrap()
         .send()
         .await
         .unwrap_err();
 
-    assert!(error.to_string().contains("HTTP/3"), "{error:?}");
-    assert_eq!(h3_counter.requests(), 1);
-    assert_eq!(tcp_counter.requests(), 1);
-    assert_eq!(uploads.load(Ordering::SeqCst), 0);
+    let (addr, tcp, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder().build().unwrap();
+    let origin = format!("https://{addr}");
+    seed_alt_svc(&client, &origin).await;
+    let forward = |path: &str| {
+        let request = http::Request::get(path)
+            .header("host", "downstream.example")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        client
+            .forward(request)
+            .upstream(origin.as_str())
+            .on_request(|parts| parts.version = Version::HTTP_3)
+    };
+    assert_eq!(
+        forward("/warm").send().await.unwrap().text().await.unwrap(),
+        "h3"
+    );
+    let forwarded = forward("/fallback").send().await.unwrap_err();
+    for path in ["/fallback", "/warm", "/fallback"] {
+        let result = client
+            .get(&format!("{origin}{path}"))
+            .unwrap()
+            .version(Version::HTTP_3)
+            .send()
+            .await;
+        if path == "/warm" {
+            assert_eq!(result.unwrap().text().await.unwrap(), "h3");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.root_cause().downcast_ref(),
+                    Some(h3::error::StreamError::RemoteTerminate { code, .. })
+                        if *code == h3::error::Code::H3_VERSION_FALLBACK
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    for cause in [strict.root_cause(), forwarded.root_cause()] {
+        assert!(
+            matches!(cause.downcast_ref(),
+                Some(h3::error::StreamError::RemoteTerminate { code, .. })
+                    if *code == h3::error::Code::H3_VERSION_FALLBACK
+            ),
+            "{cause:?}"
+        );
+    }
+    assert_eq!((h3.requests(), tcp.requests()), (7, 1));
 }
 
 #[tokio::test]
-async fn h3_version_fallback_does_not_replay_one_shot_body() {
-    let (h3_addr, h3_counter, _) = version_fallback_h3_server(false).await;
-    let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/one-shot", tcp_addr.port());
+async fn invalid_outgoing_h3_host_preserves_the_connection_and_alt_svc() {
+    let (quic, h3, release) = version_fallback_h3_server(FallbackScope::Stream).await;
+    let (addr, tcp, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder().build().unwrap();
+    let url = format!("https://{addr}/authority");
     seed_alt_svc(&client, &url).await;
-    let body = Full::new(Bytes::from_static(b"one-shot upload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
-
-    let error = client
-        .post(&url)
+    let sibling = client
+        .get(&format!("https://{addr}/events"))
         .unwrap()
-        .body_stream(body)
         .send()
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(sibling.version(), Version::HTTP_3);
 
-    assert!(error.to_string().contains("HTTP/3"), "{error:?}");
-    assert_eq!(h3_counter.requests(), 1);
-    assert_eq!(tcp_counter.requests(), 1);
-    assert_eq!(uploads.load(Ordering::SeqCst), 0);
+    let authority = http::HeaderValue::from_str(&addr.to_string()).unwrap();
+    for hosts in [
+        vec!["other.example".parse().unwrap()],
+        vec!["".parse().unwrap()],
+        vec![authority.clone(), authority.clone()],
+    ] {
+        let mut headers = http::HeaderMap::new();
+        for value in hosts {
+            headers.append(http::header::HOST, value);
+        }
+        let error = client
+            .get(&url)
+            .unwrap()
+            .headers(headers)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.error(), aioduct::Error::InvalidHeader(_)),
+            "{error:?}"
+        );
+    }
+    let valid = client
+        .get(&url)
+        .unwrap()
+        .header(http::header::HOST, authority)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.version(), Version::HTTP_3);
+    assert_eq!(valid.text().await.unwrap(), "h3");
+    release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sibling.text())
+            .await
+            .unwrap()
+            .unwrap(),
+        "data: after\n\n"
+    );
+    assert_eq!((h3.connections(), h3.requests(), tcp.requests()), (1, 2, 1));
 }
 
 #[tokio::test]
-async fn ambiguous_h3_connection_failure_is_terminal_and_suppresses_alt_svc() {
-    let (h3_addr, h3_counter) = failing_h3_server().await;
-    let (tcp_addr, tcp_counter, _) = alt_svc_tcp_server(h3_addr.port()).await;
-    let client = alt_svc_client();
-    let url = format!("https://127.0.0.1:{}/connection-loss", tcp_addr.port());
+async fn ambiguous_h3_connection_failure_is_terminal_and_preserves_alt_svc() {
+    let (h3_addr, h3_counter) = closing_h3_server(0x102).await;
+    let (tcp_addr, tcp_counter, _) = alt_svc_tcp_server(h3_addr.port(), &[b"http/1.1"]).await;
+    let client = alt_svc_builder().build().unwrap();
+    let url = format!("https://127.0.0.1:{}/close", tcp_addr.port());
     seed_alt_svc(&client, &url).await;
 
     let error = client.get(&url).unwrap().send().await.unwrap_err();
     assert!(error.to_string().contains("HTTP/3"), "{error:?}");
 
-    let suppressed = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(suppressed.version(), http::Version::HTTP_11);
-    suppressed.bytes().await.unwrap();
-    assert_eq!(h3_counter.requests(), 1);
-    assert_eq!(tcp_counter.requests(), 2);
+    let next = client
+        .get(&format!("https://{tcp_addr}/ok"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.version(), http::Version::HTTP_3);
+    assert_eq!(next.text().await.unwrap(), "h3");
+    assert_eq!((h3_counter.connections(), h3_counter.requests()), (2, 2));
+    assert_eq!(tcp_counter.requests(), 1);
+}
+
+#[tokio::test]
+async fn peer_close_codes_reach_the_caller_and_preserve_the_advertisement() {
+    for warm in [false, true] {
+        for code in [0x100, 0x21, 0xdead, 0x102] {
+            let (h3_addr, h3) = closing_h3_server(code).await;
+            let (tcp_addr, tcp, tcp_uploads) =
+                alt_svc_tcp_server(h3_addr.port(), &[b"http/1.1"]).await;
+            let client = alt_svc_builder().build().unwrap();
+            let origin = format!("https://{tcp_addr}");
+            let next = format!("{origin}/ok");
+            seed_alt_svc(&client, &next).await;
+            if warm {
+                let response = client.get(&next).unwrap().send().await.unwrap();
+                assert_eq!(response.version(), Version::HTTP_3);
+                assert_eq!(response.text().await.unwrap(), "h3");
+            }
+
+            let body = Full::new(Bytes::from_static(b"one-shot upload"))
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            let error = client
+                .post(&format!("{origin}/close"))
+                .unwrap()
+                .body_stream(body)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.root_cause().downcast_ref(),
+                    Some(h3::error::ConnectionError::Remote(
+                        h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
+                    )) if *error_code == u64::from(code)
+                ),
+                "{error:?}"
+            );
+
+            let response = client.get(&next).unwrap().send().await.unwrap();
+            assert_eq!(
+                response.version(),
+                Version::HTTP_3,
+                "code={code:#x}, warm={warm}"
+            );
+            assert_eq!(response.text().await.unwrap(), "h3");
+            assert_eq!(h3.connections(), 2);
+            assert_eq!(h3.requests(), 2 + usize::from(warm));
+            assert_eq!(tcp.requests(), 1);
+            assert_eq!(tcp_uploads.load(Ordering::SeqCst), 0);
+        }
+    }
 }
 
 #[tokio::test]

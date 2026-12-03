@@ -75,7 +75,7 @@ async fn chunked_body_trailers_then_pipelined_response_clean() {
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .build()
         .unwrap();
     let url = format!("http://{addr}/");
@@ -169,7 +169,7 @@ async fn connection_close_header_respected_not_reused() {
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .build()
         .unwrap();
     let url = format!("http://{addr}/");

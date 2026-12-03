@@ -8,7 +8,8 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimePoll};
+use super::tcp_transport::TcpTransport;
+use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimePoll, TransportLifetime};
 
 /// Tokio async runtime implementation.
 pub struct TokioRuntime;
@@ -161,86 +162,71 @@ impl super::SocketConfig for TokioIo<tokio::net::TcpStream> {
 #[derive(Clone, Copy, Default)]
 pub struct TcpConnector;
 
-impl ConnectorLocal for TcpConnector {
-    type Stream = TokioIo<tokio::net::TcpStream>;
-
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
-        let stream = tokio::net::TcpStream::connect(addr).await?;
+async fn connect_tcp(
+    addr: SocketAddr,
+    local: Option<std::net::IpAddr>,
+    mut lifetime: TransportLifetime,
+) -> io::Result<TcpTransport<TokioIo<tokio::net::TcpStream>>> {
+    let dial = async {
+        let stream = if let Some(local) = local {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            socket.bind(SocketAddr::new(local, 0))?;
+            socket.connect(addr).await?
+        } else {
+            tokio::net::TcpStream::connect(addr).await?
+        };
         stream.set_nodelay(true)?;
         Ok(TokioIo::new(stream))
+    };
+    let result = crate::timeout::race_deadline(dial, lifetime.close_requested())
+        .await
+        .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
+    TcpTransport::connected(result, lifetime)
+}
+
+impl ConnectorLocal for TcpConnector {
+    type Stream = TcpTransport<TokioIo<tokio::net::TcpStream>>;
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, None, lifetime).await
     }
 
     async fn connect_bound(
         &self,
         addr: SocketAddr,
         local: std::net::IpAddr,
+        lifetime: TransportLifetime,
     ) -> io::Result<Self::Stream> {
-        let socket = if addr.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-        socket.bind(std::net::SocketAddr::new(local, 0))?;
-        let stream = socket.connect(addr).await?;
-        stream.set_nodelay(true)?;
-        Ok(TokioIo::new(stream))
-    }
-
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
-        let tokio_stream = tokio::net::TcpStream::from_std(stream)?;
-        Ok(TokioIo::new(tokio_stream))
-    }
-
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        let std_stream = stream.into_inner().into_std()?;
-        std_stream.set_nonblocking(false)?;
-        Ok(std_stream)
+        connect_tcp(addr, Some(local), lifetime).await
     }
 }
 
-#[allow(clippy::manual_async_fn)]
 impl super::ConnectorSend for TcpConnector {
-    type Stream = TokioIo<tokio::net::TcpStream>;
+    type Stream = TcpTransport<TokioIo<tokio::net::TcpStream>>;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        async move {
-            let stream = tokio::net::TcpStream::connect(addr).await?;
-            stream.set_nodelay(true)?;
-            Ok(TokioIo::new(stream))
-        }
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, None, lifetime).await
     }
 
-    fn connect_bound(
+    async fn connect_bound(
         &self,
         addr: SocketAddr,
         local: std::net::IpAddr,
-    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        async move {
-            let socket = if addr.is_ipv4() {
-                tokio::net::TcpSocket::new_v4()?
-            } else {
-                tokio::net::TcpSocket::new_v6()?
-            };
-            socket.bind(std::net::SocketAddr::new(local, 0))?;
-            let stream = socket.connect(addr).await?;
-            stream.set_nodelay(true)?;
-            Ok(TokioIo::new(stream))
-        }
-    }
-
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
-        let tokio_stream = tokio::net::TcpStream::from_std(stream)?;
-        Ok(TokioIo::new(tokio_stream))
-    }
-
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        let std_stream = stream.into_inner().into_std()?;
-        std_stream.set_nonblocking(false)?;
-        Ok(std_stream)
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, Some(local), lifetime).await
     }
 }
 
@@ -417,7 +403,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connector = super::TcpConnector;
-        let stream = connector.connect(addr).await.unwrap();
+        let stream = connector
+            .connect(addr, crate::runtime::transport::test_lifetime())
+            .await
+            .unwrap();
         assert!(Write::is_write_vectored(&stream));
     }
 
@@ -428,9 +417,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connector = TcpConnector;
-        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(&connector, addr)
-            .await
-            .unwrap();
+        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+            &connector,
+            addr,
+            crate::runtime::transport::test_lifetime(),
+        )
+        .await
+        .unwrap();
         drop(stream);
     }
 
@@ -443,22 +436,11 @@ mod tests {
             &connector,
             addr,
             "127.0.0.1".parse().unwrap(),
+            crate::runtime::transport::test_lifetime(),
         )
         .await
         .unwrap();
         drop(stream);
-    }
-
-    #[tokio::test]
-    async fn connector_send_from_std_tcp_works() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let std_stream = std::net::TcpStream::connect(addr).unwrap();
-        std_stream.set_nonblocking(true).unwrap();
-        let connector = TcpConnector;
-        let result =
-            <TcpConnector as crate::runtime::ConnectorSend>::from_std_tcp(&connector, std_stream);
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -466,7 +448,11 @@ mod tests {
         fn assert_send<T: Send>(_: &T) {}
         let connector = TcpConnector;
         let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let fut = <TcpConnector as crate::runtime::ConnectorSend>::connect(&connector, addr);
+        let fut = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+            &connector,
+            addr,
+            crate::runtime::transport::test_lifetime(),
+        );
         assert_send(&fut);
     }
 
@@ -476,9 +462,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connector = TcpConnector;
-        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(&connector, addr)
-            .await
-            .unwrap();
+        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+            &connector,
+            addr,
+            crate::runtime::transport::test_lifetime(),
+        )
+        .await
+        .unwrap();
         let result = stream.set_keepalive(
             Duration::from_secs(60),
             Some(Duration::from_secs(10)),
@@ -493,9 +483,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connector = TcpConnector;
-        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(&connector, addr)
-            .await
-            .unwrap();
+        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+            &connector,
+            addr,
+            crate::runtime::transport::test_lifetime(),
+        )
+        .await
+        .unwrap();
         // On Linux this calls setsockopt(TCP_FASTOPEN_CONNECT) which may return
         // ENOPROTOOPT if the kernel doesn't support TFO. On other platforms the
         // default trait impl returns Ok. Either way, it must not panic.
@@ -655,10 +649,11 @@ mod tests {
             &connector,
             addr,
             "127.0.0.1".parse().unwrap(),
+            crate::runtime::transport::test_lifetime(),
         )
         .await
         .unwrap();
-        assert!(stream.inner().peer_addr().is_ok());
+        assert!(stream.stream.inner().peer_addr().is_ok());
     }
 
     // ── TokioSleep ─────────────────────────────────────────────────────
@@ -694,21 +689,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── ConnectorLocal from_std_tcp (ConnectorLocal trait, not ConnectorSend) ────
-
-    #[tokio::test]
-    async fn connector_trait_from_std_tcp_works() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let std_stream = std::net::TcpStream::connect(addr).unwrap();
-        let connector = TcpConnector;
-        let result =
-            <TcpConnector as crate::runtime::ConnectorLocal>::from_std_tcp(&connector, std_stream);
-        assert!(result.is_ok());
-        let stream = result.unwrap();
-        assert!(stream.inner().peer_addr().is_ok());
-    }
-
     // ── ConnectorLocal connect_bound IPv6 path ─────────────────────────────
 
     #[tokio::test]
@@ -724,11 +704,12 @@ mod tests {
             &connector,
             addr,
             "::1".parse().unwrap(),
+            crate::runtime::transport::test_lifetime(),
         )
         .await
         .unwrap();
-        assert!(stream.inner().peer_addr().is_ok());
-        assert!(stream.inner().peer_addr().unwrap().is_ipv6());
+        assert!(stream.stream.inner().peer_addr().is_ok());
+        assert!(stream.stream.inner().peer_addr().unwrap().is_ipv6());
     }
 
     // ── ConnectorSend connect_bound IPv6 path ─────────────────────────
@@ -746,10 +727,11 @@ mod tests {
             &connector,
             addr,
             "::1".parse().unwrap(),
+            crate::runtime::transport::test_lifetime(),
         )
         .await
         .unwrap();
-        assert!(stream.inner().peer_addr().is_ok());
-        assert!(stream.inner().peer_addr().unwrap().is_ipv6());
+        assert!(stream.stream.inner().peer_addr().is_ok());
+        assert!(stream.stream.inner().peer_addr().unwrap().is_ipv6());
     }
 }

@@ -33,6 +33,7 @@ where
             stream,
             force_h2c,
             self.begin_connection_observation(),
+            Default::default(),
         )
     }
 
@@ -41,14 +42,19 @@ where
         stream: S,
         force_h2c: bool,
         observation: Option<LocalConnectionObservationOwner>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Pin<Box<dyn Future<Output = Result<PooledConnection<RequestBodyLocal>, Error>> + '_>>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
         if force_h2c {
-            Box::pin(self.connect_h2_prior_knowledge_local_with_observation(stream, observation))
+            Box::pin(self.connect_h2_prior_knowledge_local_with_observation(
+                stream,
+                observation,
+                group,
+            ))
         } else {
-            Box::pin(self.connect_h1_local_with_observation(stream, observation))
+            Box::pin(self.connect_h1_local_with_observation(stream, observation, group))
         }
     }
 
@@ -61,14 +67,19 @@ where
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
-        self.connect_h1_local_with_observation(stream, self.begin_connection_observation())
-            .await
+        self.connect_h1_local_with_observation(
+            stream,
+            self.begin_connection_observation(),
+            Default::default(),
+        )
+        .await
     }
 
     pub(crate) async fn connect_h1_local_with_observation<S>(
         &self,
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -78,10 +89,11 @@ where
             .and_then(crate::observer::transport::LocalTransportObservation::new);
         if let Some(transport) = transport {
             let stream = crate::observer::transport::ObservedIo::new(stream, transport.clone());
-            self.handshake_h1_local(stream, observation, Some(transport))
+            self.handshake_h1_local(stream, observation, Some(transport), group)
                 .await
         } else {
-            self.handshake_h1_local(stream, observation, None).await
+            self.handshake_h1_local(stream, observation, None, group)
+                .await
         }
     }
 
@@ -90,13 +102,17 @@ where
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
         transport: Option<crate::observer::transport::LocalTransportObservation>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
+        let close_guard = group.close_on_drop();
         let (sender, conn) = match hyper::client::conn::http1::handshake(stream).await {
             Ok(value) => value,
             Err(error) => {
+                group.close();
+                group.drained().await;
                 let error = crate::error::Error::from(error);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
@@ -105,9 +121,9 @@ where
             }
         };
 
-        let handle = crate::upgrade::UpgradeHandleLocal::new();
-        let handle_clone = handle.clone();
+        let handoff = crate::upgrade::LocalH1Handoff::default();
         let mut pooled = PooledConnection::new_h1(sender);
+        pooled.local_h1_handoff = Some(handoff.clone());
         if let Some(observation) = observation {
             let connection = crate::observer::ConnectionAssociation::allocate();
             pooled
@@ -119,25 +135,27 @@ where
             transport.established();
         }
 
-        R::spawn_local(async move {
+        let driver = group.track(async move {
             match conn.without_shutdown().await {
                 Ok(parts) => {
                     if let Some(transport) = &transport {
                         transport.driver_ended(None);
                     }
-                    let upgraded = crate::upgrade::UpgradedLocal::new(parts.io, parts.read_buf);
-                    handle_clone.fulfill(upgraded);
+                    handoff.deliver(parts).await;
                 }
                 Err(error) => {
                     if let Some(transport) = transport {
                         transport.driver_ended(Some(crate::error::Error::from(error)));
                     }
-                    handle_clone.fail();
                 }
             }
         });
+        if let Some(driver) = driver {
+            R::spawn_local(driver);
+        }
+        pooled.task_group = Some(group);
+        close_guard.disarm();
 
-        pooled.upgrade_handle_local = Some(handle);
         Ok(pooled)
     }
 
@@ -153,6 +171,7 @@ where
         self.connect_h2_prior_knowledge_local_with_observation(
             stream,
             self.begin_connection_observation(),
+            Default::default(),
         )
         .await
     }
@@ -161,11 +180,13 @@ where
         &self,
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
-        self.handshake_h2_local(stream, observation, None).await
+        self.handshake_h2_local(stream, observation, None, group)
+            .await
     }
 
     async fn handshake_h2_local<S>(
@@ -173,12 +194,14 @@ where
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
         confirmation: Option<super::h2_peer_settings::H2PeerSettingsConfirmation>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
+        let close_guard = group.close_on_drop();
         let mut builder = hyper::client::conn::http2::Builder::new(
-            crate::runtime::executor::completion_executor::<R>(),
+            group.executor(crate::runtime::executor::completion_executor::<R>()),
         );
         if let Some(ref h2) = self.core.http2 {
             h2.apply(&mut builder);
@@ -186,6 +209,8 @@ where
         let (sender, mut conn) = match builder.handshake(stream).await {
             Ok(value) => value,
             Err(error) => {
+                group.close();
+                group.drained().await;
                 let error = crate::error::Error::from(error);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
@@ -198,6 +223,9 @@ where
             // arrives. No association or lifecycle is published before acceptance.
             let result = confirmation.accept_with_driver::<R, _>(&mut conn).await;
             if let Err(error) = result {
+                drop(conn);
+                group.close();
+                group.drained().await;
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
                 }
@@ -214,10 +242,16 @@ where
             pooled.observe_established();
         }
         let metrics = std::sync::Arc::clone(&pooled.metrics);
-        R::spawn_local(async move {
-            let result = conn.await.map_err(crate::error::Error::from);
-            metrics.observe_closed(result.err());
+        let exit = group.register_h2_driver();
+        let driver = group.track(async move {
+            let error = (&mut conn).await.err().map(crate::error::Error::from);
+            super::connection_lifecycle::observe_h2_closed(exit, &metrics, error);
         });
+        if let Some(driver) = driver {
+            R::spawn_local(driver);
+        }
+        pooled.task_group = Some(group);
+        close_guard.disarm();
         Ok(pooled)
     }
 
@@ -225,6 +259,7 @@ where
         &self,
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
+        group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -239,7 +274,7 @@ where
             });
         let (stream, confirmation) =
             super::h2_peer_settings::observe_h2_peer_settings(stream, receive_max_frame_size);
-        self.handshake_h2_local(stream, observation, Some(confirmation))
+        self.handshake_h2_local(stream, observation, Some(confirmation), group)
             .await
     }
 
@@ -289,6 +324,7 @@ where
             host,
             protocol_hint,
             self.begin_connection_observation(),
+            Default::default(),
             on_tls_complete,
         )
         .await
@@ -301,6 +337,7 @@ where
         host: &str,
         protocol_hint: ProtocolHint,
         observation: Option<LocalConnectionObservationOwner>,
+        group: crate::runtime::task_group::TaskGroup,
         on_tls_complete: F,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
@@ -402,39 +439,16 @@ where
 
         match alpn {
             Some(crate::tls::AlpnProtocol::H2) => {
-                let mut builder = hyper::client::conn::http2::Builder::new(
-                    crate::runtime::executor::completion_executor::<R>(),
-                );
-                if let Some(ref h2) = self.core.http2 {
-                    h2.apply(&mut builder);
-                }
-                let (sender, conn) = builder.handshake(tls_stream).await.map_err(|error| {
-                    let error = Error::from(error);
-                    if let Some(observation) = observation.as_ref() {
-                        observation.establishment_failed(&error);
-                    }
-                    error
-                })?;
-                let mut pooled = PooledConnection::new_h2(sender);
-                if let Some(observation) = observation {
-                    let connection = crate::observer::ConnectionAssociation::allocate();
-                    pooled
-                        .metrics
-                        .set_local_observation(connection, observation);
-                    pooled.observe_established();
-                }
-                let metrics = std::sync::Arc::clone(&pooled.metrics);
-                R::spawn_local(async move {
-                    let result = conn.await.map_err(crate::error::Error::from);
-                    metrics.observe_closed(result.err());
-                });
+                let mut pooled = self
+                    .handshake_h2_local(tls_stream, observation, None, group)
+                    .await?;
                 pooled.tls_info = Some(tls_info);
                 pooled.tls_handshake_duration = Some(tls_duration);
                 Ok(pooled)
             }
             _ => {
                 let mut pooled = self
-                    .connect_h1_local_with_observation(tls_stream, observation)
+                    .connect_h1_local_with_observation(tls_stream, observation, group)
                     .await?;
                 pooled.tls_info = Some(tls_info);
                 pooled.tls_handshake_duration = Some(tls_duration);
@@ -459,6 +473,7 @@ where
             _host,
             _protocol_hint,
             self.begin_connection_observation(),
+            Default::default(),
             |_, _| {},
         )
         .await
@@ -471,6 +486,7 @@ where
         _host: &str,
         _protocol_hint: ProtocolHint,
         observation: Option<LocalConnectionObservationOwner>,
+        _group: crate::runtime::task_group::TaskGroup,
         _on_tls_complete: F,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where
@@ -500,6 +516,7 @@ where
             _host,
             _protocol_hint,
             self.begin_connection_observation(),
+            Default::default(),
             |_, _| {},
         )
         .await
@@ -512,6 +529,7 @@ where
         _host: &str,
         _protocol_hint: ProtocolHint,
         observation: Option<LocalConnectionObservationOwner>,
+        _group: crate::runtime::task_group::TaskGroup,
         _on_tls_complete: F,
     ) -> Result<PooledConnection<RequestBodyLocal>, Error>
     where

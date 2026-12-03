@@ -91,6 +91,7 @@ async fn capacity_checkout_expiry_and_reaper_release_user_objects_outside_lock()
         let facts = Arc::new(Mutex::new(Vec::new()));
         let k = key("example.com:80");
         let connection = observed(&pool, facts.clone()).await;
+        let group = connection.task_group.clone().unwrap();
         pool.checkin(k.clone(), connection);
         match path {
             0 => {
@@ -106,14 +107,13 @@ async fn capacity_checkout_expiry_and_reaper_release_user_objects_outside_lock()
                 let mut inner = pool.inner.lock().unwrap();
                 ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
                 drop(inner);
-                for (_entry, change) in retired {
-                    if let Some(change) = change {
-                        change.dispatch();
-                    }
+                for entry in retired {
+                    entry.dispose();
                 }
             }
         }
         assert_eq!(*facts.lock().unwrap(), [(true, 1), (false, 2)]);
+        assert!(group.is_closing());
     }
 }
 
@@ -124,16 +124,21 @@ async fn connection_which_was_never_reusable_has_no_eligibility_change() {
         .with_max_idle_per_host(0);
     let facts = Arc::new(Mutex::new(Vec::new()));
     let connection = observed(&pool, facts.clone()).await;
+    let group = connection.task_group.clone().unwrap();
     pool.checkin(key("example.com:80"), connection);
     assert!(facts.lock().unwrap().is_empty());
+    assert!(group.is_closing());
 }
 
 #[tokio::test]
-async fn key_wide_retirement_records_each_distinct_removed_transport() {
+async fn retiring_one_sender_preserves_other_transports_and_their_observers() {
     let pool = ConnectionPool::new().without_reaper();
     let k = key("example.com:80");
     let a = Arc::new(Mutex::new(Vec::new()));
     let b = Arc::new(Mutex::new(Vec::new()));
+    let h1 = make_h1_conn().await;
+    let h1_group = h1.task_group.clone().unwrap();
+    pool.checkin(k.clone(), h1);
     for facts in [a.clone(), b.clone()] {
         let mut connection = super::make_h2_conn().await;
         let provider = Provider(Recorder {
@@ -143,12 +148,60 @@ async fn key_wide_retirement_records_each_distinct_removed_transport() {
         connection.metrics = Arc::new(super::super::connection::ConnectionMetrics::new(
             crate::observer::ConnectionObservationOwner::send(&provider),
         ));
+        connection.sans = vec!["shared.example".into()].into();
         connection.observe_established();
         pool.checkin(k.clone(), connection);
     }
-    let mut acquired = pool.checkout(&k).unwrap();
+    let acquired = pool.checkout(&k).unwrap();
+    let sibling = pool.checkout(&k).unwrap();
+    assert_eq!(
+        pool.inner
+            .lock()
+            .unwrap()
+            .active
+            .get(&k)
+            .copied()
+            .unwrap_or(0),
+        2
+    );
     acquired.retire_multiplex_transport();
-    assert_eq!(*a.lock().unwrap(), [(true, 1), (false, 2)]);
+    acquired.retire_multiplex_transport();
+    drop(acquired);
+    assert_eq!(
+        pool.inner
+            .lock()
+            .unwrap()
+            .active
+            .get(&k)
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    assert_eq!(*a.lock().unwrap(), [(true, 1)]);
     assert_eq!(*b.lock().unwrap(), [(true, 1), (false, 2)]);
-    assert!(pool.checkout(&k).is_none());
+    assert!(!h1_group.is_closing());
+    assert_eq!(
+        pool.inner.lock().unwrap().san_index["shared.example"][&k],
+        1
+    );
+    assert!(pool.checkout(&k).is_some_and(|conn| conn.is_h2_or_h3()));
+    let mut replacement = make_h1_conn().await;
+    assert!(std::future::poll_fn(|cx| replacement.poll_ready(cx)).await);
+    pool.checkin(k.clone(), replacement);
+    sibling.retire_multiplex_transport();
+    drop(sibling);
+    assert_eq!(
+        pool.inner
+            .lock()
+            .unwrap()
+            .active
+            .get(&k)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert!(
+        pool.checkout(&k).is_some(),
+        "a late retirement evicted the replacement"
+    );
 }

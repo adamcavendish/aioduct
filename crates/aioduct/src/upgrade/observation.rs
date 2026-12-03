@@ -366,5 +366,4 @@ pub(super) fn io_error<T, R: Receiver>(
 }
 
 #[cfg(test)]
-#[path = "observation_tests.rs"]
 mod tests;

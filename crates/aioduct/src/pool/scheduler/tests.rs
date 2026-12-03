@@ -1,0 +1,698 @@
+use super::*;
+use std::future::pending;
+use std::task::Wake;
+
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+mod h3_candidates;
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+mod h3_waiters;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod hyper;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod tcp;
+
+fn key(host: &str) -> PoolKey {
+    PoolKey::new(http::uri::Scheme::HTTP, host.parse().unwrap())
+}
+
+fn pool<T>(connections: usize, idle: usize, waiters: usize) -> Scheduler<T> {
+    Scheduler::new(Limits {
+        connections,
+        idle,
+        waiters,
+        idle_timeout: Duration::from_secs(60),
+        lifetime: None,
+    })
+}
+
+fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn take<T>(future: &mut Acquire<T>) -> Acquired<T> {
+    match poll(future) {
+        Poll::Ready(Ok(value)) => value,
+        _ => panic!("expected assignment"),
+    }
+}
+
+fn reserve<T>(pool: &Scheduler<T>, key: &PoolKey) -> Reservation<T> {
+    let Acquired::Dial(reservation) = take(&mut pool.acquire(key.clone(), None)) else {
+        panic!("expected fresh reservation")
+    };
+    reservation
+}
+
+fn dial<T>(pool: &Scheduler<T>, key: &PoolKey) -> Candidate<T> {
+    reserve(pool, key).start().unwrap()
+}
+
+fn finish<T>(completion: &Completion<T>) {
+    completion.io_disposed();
+    assert!(
+        Box::pin(completion.tasks_disposed())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+}
+
+fn charged<T>(pool: &Scheduler<T>) -> usize {
+    let state = pool.0.lock().unwrap();
+    let charged = state.counts.values().sum();
+    assert_eq!(state.physical.len(), charged);
+    charged
+}
+
+fn wait<T>(pool: &Scheduler<T>, key: &PoolKey) -> Acquire<T> {
+    pool.acquire(key.clone(), Some(Instant::now() + Duration::from_secs(30)))
+}
+
+#[test]
+fn idle_reuse_keeps_the_physical_slot_and_identity() {
+    let pool = pool(1, 1, 4);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let lease = candidate.establish(7).unwrap();
+    let id = lease.id;
+    lease.checkin(key.clone());
+    assert_eq!(charged(&pool), 1);
+    for _ in 0..32 {
+        let Acquired::Reuse(mut lease) = take(&mut pool.acquire(key.clone(), None)) else {
+            panic!("idle transport must be reused at the physical cap")
+        };
+        assert_eq!(lease.id, id);
+        assert_eq!(*lease.value_mut(), 7);
+        lease.checkin(key.clone());
+        assert_eq!(charged(&pool), 1);
+    }
+    pool.retire(id);
+    assert_eq!(charged(&pool), 1);
+    finish(&completion);
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn unused_reservation_returns_immediately_but_cancelled_candidate_needs_both_receipts() {
+    let pool = pool::<()>(1, 1, 4);
+    let key = key("example.test");
+    drop(take(&mut pool.acquire(key.clone(), None)));
+    assert_eq!(charged(&pool), 0);
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    drop(candidate);
+    assert_eq!(charged(&pool), 1);
+    assert!(
+        Box::pin(completion.tasks_disposed())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    assert_eq!(charged(&pool), 1, "task disposal is not I/O disposal");
+    completion.io_disposed();
+    assert_eq!(charged(&pool), 0);
+    let replacement = dial(&pool, &key);
+    finish(&completion);
+    assert_eq!(
+        charged(&pool),
+        1,
+        "late duplicate receipt must not release the replacement"
+    );
+    finish(&replacement.completion());
+}
+
+#[test]
+fn fifo_handoff_precedes_idle_zero_and_new_arrivals() {
+    let pool = pool(1, 0, 4);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let lease = candidate.establish(1).unwrap();
+    let id = lease.id;
+    let mut first = wait(&pool, &key);
+    let mut second = wait(&pool, &key);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+    lease.checkin(key.clone());
+    assert!(!completion.group.is_closing());
+    assert!(matches!(
+        poll(&mut pool.acquire(key.clone(), None)),
+        Poll::Ready(Err(AcquireError::Capacity))
+    ));
+    let Acquired::Reuse(lease) = take(&mut first) else {
+        panic!("direct handoff")
+    };
+    assert_eq!(lease.id, id);
+    lease.checkin(key.clone());
+    let Acquired::Reuse(lease) = take(&mut second) else {
+        panic!("direct handoff")
+    };
+    assert_eq!(lease.id, id);
+    lease.checkin(key);
+    assert!(
+        completion.group.is_closing(),
+        "idle=0 closes after waiters are served"
+    );
+    assert_eq!(charged(&pool), 1);
+    finish(&completion);
+}
+
+#[test]
+fn cancelling_an_assigned_waiter_transfers_the_resource_once() {
+    let pool = pool(1, 0, 2);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let lease = candidate.establish(1).unwrap();
+    let mut first = wait(&pool, &key);
+    let mut second = wait(&pool, &key);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+    lease.checkin(key.clone());
+    assert_eq!(
+        pool.0.lock().unwrap().waiters.len(),
+        2,
+        "assignment keeps its waiter budget"
+    );
+    drop(first);
+    let Acquired::Reuse(lease) = take(&mut second) else {
+        panic!("handoff lost")
+    };
+    assert_eq!(pool.0.lock().unwrap().waiters.len(), 0);
+    assert_eq!(charged(&pool), 1);
+    drop(lease);
+    finish(&completion);
+}
+
+#[test]
+fn invalidated_assignment_keeps_fifo_ticket_and_deadline() {
+    let pool = pool(1, 1, 2);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let lease = candidate.establish(1).unwrap();
+    let mut first = wait(&pool, &key);
+    let mut second = wait(&pool, &key);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+    let ticket = first.ticket.unwrap();
+    let deadline = first.deadline.unwrap();
+    lease.checkin(key.clone());
+    pool.retire(completion.id);
+    {
+        let state = pool.0.lock().unwrap();
+        let waiter = &state.waiters[&ticket];
+        assert!(waiter.assignment.is_none());
+        assert_eq!(waiter.deadline, Some(deadline));
+        assert_eq!(state.waiters.len(), 2);
+    }
+    finish(&completion);
+    assert!(poll(&mut second).is_pending());
+    let Acquired::Dial(reservation) = take(&mut first) else {
+        panic!("oldest gets replacement")
+    };
+    drop(reservation);
+    assert!(matches!(take(&mut second), Acquired::Dial(_)));
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn expired_assignment_returns_capacity_and_waiter_budget_without_caller_polling() {
+    let pool = pool::<()>(1, 0, 1);
+    let key = key("example.test");
+    let initial = take(&mut pool.acquire(key.clone(), None));
+    let mut waiter = wait(&pool, &key);
+    assert!(poll(&mut waiter).is_pending());
+    drop(initial);
+    assert_eq!(charged(&pool), 1, "assigned dial is already charged");
+    let deadline = waiter.deadline.unwrap();
+    pool.expire(deadline);
+    assert_eq!(charged(&pool), 0);
+    assert!(pool.0.lock().unwrap().waiters.is_empty());
+    assert!(matches!(
+        waiter.poll_at(&mut Context::from_waker(Waker::noop()), deadline),
+        Poll::Ready(Err(AcquireError::Timeout))
+    ));
+}
+
+#[test]
+fn full_waiter_budget_reclaims_an_expired_ticket_from_another_key() {
+    let pool = pool::<()>(1, 0, 1);
+    let a = key("a.test");
+    let b = key("b.test");
+    let _a = reserve(&pool, &a);
+    let _b = reserve(&pool, &b);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(10);
+    let mut expired = pool.acquire(a, Some(end));
+    let mut next = pool.acquire(b, Some(end + Duration::from_secs(5)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(expired.poll_at(&mut cx, start).is_pending());
+    assert!(next.poll_at(&mut cx, end).is_pending());
+    assert!(matches!(
+        expired.poll_at(&mut cx, end),
+        Poll::Ready(Err(AcquireError::Timeout))
+    ));
+    assert_eq!(pool.0.lock().unwrap().waiters.len(), 1);
+}
+
+#[test]
+fn deadline_listener_rearms_only_for_an_earlier_ticket() {
+    let pool = pool::<()>(1, 0, 3);
+    let key = key("clock.test");
+    let _held = reserve(&pool, &key);
+    let later = Instant::now() + Duration::from_secs(60);
+    let earlier = later - Duration::from_secs(30);
+    let (end, mut changed) = pool.listen_for_deadline();
+    assert!(end.is_none() && poll(&mut changed).is_pending());
+    let mut first = pool.acquire(key.clone(), Some(later));
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut changed).is_ready());
+    let (end, mut changed) = pool.listen_for_deadline();
+    assert_eq!(end, Some(later));
+    let mut second = pool.acquire(key.clone(), Some(later));
+    assert!(poll(&mut second).is_pending());
+    assert!(poll(&mut changed).is_pending());
+    let mut third = pool.acquire(key, Some(earlier));
+    assert!(poll(&mut third).is_pending());
+    assert!(poll(&mut changed).is_ready());
+    assert_eq!(pool.listen_for_deadline().0, Some(earlier));
+    drop(third);
+    assert_eq!(pool.listen_for_deadline().0, Some(later));
+    pool.expire_waiters(later);
+    let state = pool.0.lock().unwrap();
+    assert!(state.waiters.is_empty() && state.waiter_deadlines.is_empty());
+}
+
+#[test]
+fn waiters_are_globally_bounded_across_keys_including_assignments() {
+    let pool = pool::<()>(1, 0, 1);
+    let a = key("a.test");
+    let b = key("b.test");
+    let a_lease = take(&mut pool.acquire(a.clone(), None));
+    let b_lease = take(&mut pool.acquire(b.clone(), None));
+    let mut a_waiter = wait(&pool, &a);
+    assert!(poll(&mut a_waiter).is_pending());
+    drop(a_lease);
+    assert!(matches!(
+        poll(&mut wait(&pool, &b)),
+        Poll::Ready(Err(AcquireError::QueueFull))
+    ));
+    drop(a_waiter);
+    assert!(poll(&mut wait(&pool, &b)).is_pending());
+    drop(b_lease);
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn protocol_fallback_does_not_move_or_duplicate_capacity() {
+    let pool = pool(1, 1, 1);
+    let h1 = key("example.test");
+    let mut h2 = h1.clone();
+    h2.protocol = super::super::ProtocolHint::H2c;
+    let candidate = dial(&pool, &h2);
+    let completion = candidate.completion();
+    candidate.establish(1).unwrap().checkin(h1.clone());
+    assert!(matches!(
+        poll(&mut pool.acquire(h2, None)),
+        Poll::Ready(Err(AcquireError::Capacity))
+    ));
+    let Acquired::Reuse(lease) = take(&mut pool.acquire(h1, None)) else {
+        panic!("fallback lookup")
+    };
+    assert_eq!(lease.id, completion.id);
+    assert_eq!(charged(&pool), 1);
+    drop(lease);
+    finish(&completion);
+}
+
+#[test]
+fn blocked_key_does_not_hold_up_another_eligible_key() {
+    let pool = pool::<()>(1, 1, 2);
+    let a = key("a.test");
+    let b = key("b.test");
+    let a_reservation = take(&mut pool.acquire(a.clone(), None));
+    let b_reservation = take(&mut pool.acquire(b.clone(), None));
+    let mut first = wait(&pool, &a);
+    let mut second = wait(&pool, &b);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+    drop(b_reservation);
+    assert!(matches!(take(&mut second), Acquired::Dial(_)));
+    assert!(poll(&mut first).is_pending());
+    drop(a_reservation);
+}
+
+#[test]
+fn delayed_future_disposal_keeps_slot_after_io_disposal() {
+    let pool = pool::<()>(1, 1, 1);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let task = completion.group.track(pending()).unwrap();
+    drop(candidate);
+    completion.io_disposed();
+    let mut tasks = Box::pin(completion.tasks_disposed());
+    assert!(
+        tasks
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(charged(&pool), 1);
+    drop(task);
+    assert!(
+        tasks
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn waiter_and_receipts_do_not_keep_a_pool_alive() {
+    let pool = pool::<()>(1, 1, 1);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let mut waiter = wait(&pool, &key);
+    assert!(poll(&mut waiter).is_pending());
+    let weak = Arc::downgrade(&pool.0);
+    drop(pool);
+    assert!(weak.upgrade().is_none());
+    assert!(completion.group.is_closing());
+    assert!(matches!(
+        poll(&mut waiter),
+        Poll::Ready(Err(AcquireError::Closed))
+    ));
+    drop(candidate);
+    finish(&completion);
+}
+
+#[test]
+fn wake_and_value_drop_can_reenter_pool() {
+    struct Reenter {
+        pool: Weak<Mutex<State<Reenter>>>,
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            if let Some(pool) = self.pool.upgrade() {
+                assert!(pool.try_lock().is_ok());
+            }
+        }
+    }
+    struct ReenterWake(Weak<Mutex<State<Reenter>>>);
+    impl Wake for ReenterWake {
+        fn wake(self: Arc<Self>) {
+            if let Some(pool) = self.0.upgrade() {
+                assert!(pool.try_lock().is_ok());
+            }
+        }
+    }
+    let pool = pool(1, 0, 1);
+    let key = key("example.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let lease = candidate
+        .establish(Reenter {
+            pool: Arc::downgrade(&pool.0),
+        })
+        .unwrap();
+    let mut waiter = wait(&pool, &key);
+    let waker = Waker::from(Arc::new(ReenterWake(Arc::downgrade(&pool.0))));
+    assert!(
+        Pin::new(&mut waiter)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    lease.checkin(key);
+    drop(waiter); // Returns the assigned value, then evicts it outside the lock.
+    finish(&completion);
+}
+
+#[test]
+fn competing_claim_cancel_and_close_never_overbook() {
+    for _ in 0..64 {
+        let pool = pool::<()>(1, 1, 2);
+        let key = key("example.test");
+        let candidate = dial(&pool, &key);
+        let completion = candidate.completion();
+        let lease = candidate.establish(()).unwrap();
+        let mut first = wait(&pool, &key);
+        let mut second = wait(&pool, &key);
+        assert!(poll(&mut first).is_pending());
+        assert!(poll(&mut second).is_pending());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        std::thread::scope(|scope| {
+            let start = barrier.clone();
+            scope.spawn(move || {
+                start.wait();
+                lease.checkin(key);
+            });
+            let start = barrier.clone();
+            scope.spawn(move || {
+                start.wait();
+                drop(first);
+            });
+            barrier.wait();
+            pool.retire(completion.id);
+        });
+        assert!(charged(&pool) <= 1);
+        finish(&completion);
+        assert!(matches!(take(&mut second), Acquired::Dial(_)));
+        assert_eq!(charged(&pool), 0);
+        assert!(pool.0.lock().unwrap().waiters.is_empty());
+    }
+}
+
+#[test]
+fn io_destructor_must_return_before_the_slot_can_be_reused() {
+    struct DelayedDrop {
+        entered: std::sync::mpsc::Sender<()>,
+        proceed: Arc<std::sync::Barrier>,
+    }
+    impl Drop for DelayedDrop {
+        fn drop(&mut self) {
+            self.entered.send(()).unwrap();
+            self.proceed.wait();
+        }
+    }
+    let pool = pool::<()>(1, 1, 1);
+    let key = key("example.test");
+    let (candidate, ticket, observe) = reserve(&pool, &key).start_with_ticket().unwrap();
+    let completion = candidate.completion();
+    let (entered, dropping) = std::sync::mpsc::channel();
+    let proceed = Arc::new(std::sync::Barrier::new(2));
+    let (lifetime, returned) = ticket.start().unwrap();
+    returned.send(()).unwrap();
+    let io = crate::runtime::tcp_transport::TcpTransport::connected(
+        Ok(DelayedDrop {
+            entered,
+            proceed: proceed.clone(),
+        }),
+        lifetime,
+    )
+    .unwrap();
+    drop(candidate);
+    assert!(
+        Box::pin(completion.tasks_disposed())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    let worker = std::thread::spawn(move || drop(io));
+    dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+    let still_charged = charged(&pool);
+    let acquisition = poll(&mut pool.acquire(key, None));
+    proceed.wait();
+    worker.join().unwrap();
+    assert!(poll(&mut Box::pin(observe)).is_ready());
+    assert_eq!(still_charged, 1);
+    assert!(matches!(
+        acquisition,
+        Poll::Ready(Err(AcquireError::Capacity))
+    ));
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn destructor_panic_does_not_certify_io_disposal() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("injected I/O destructor panic")
+        }
+    }
+    let pool = pool::<()>(1, 1, 1);
+    let (candidate, ticket, observe) = reserve(&pool, &key("example.test"))
+        .start_with_ticket()
+        .unwrap();
+    let completion = candidate.completion();
+    let (lifetime, returned) = ticket.start().unwrap();
+    returned.send(()).unwrap();
+    let io =
+        crate::runtime::tcp_transport::TcpTransport::connected(Ok(PanicOnDrop), lifetime).unwrap();
+    drop(candidate);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(io))).is_err());
+    assert!(
+        Box::pin(completion.tasks_disposed())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    assert!(poll(&mut Box::pin(observe)).is_ready());
+    assert_eq!(charged(&pool), 1, "unknown disposal must not free capacity");
+}
+
+#[test]
+fn local_resources_do_not_require_send_or_sync() {
+    let pool = pool(1, 1, 1);
+    let key = key("local.test");
+    let candidate = dial(&pool, &key);
+    let completion = candidate.completion();
+    let value = std::rc::Rc::new(std::cell::Cell::new(7));
+    candidate
+        .establish(value.clone())
+        .unwrap()
+        .checkin(key.clone());
+    let Acquired::Reuse(mut lease) = take(&mut pool.acquire(key, None)) else {
+        panic!("local reuse")
+    };
+    lease.value_mut().set(9);
+    assert_eq!(value.get(), 9);
+    drop(lease);
+    finish(&completion);
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn idle_reuse_is_lifo_and_eviction_closes_the_oldest() {
+    let pool = pool(3, 2, 1);
+    let key = key("example.test");
+    let candidates: Vec<_> = (0..3).map(|_| dial(&pool, &key)).collect();
+    let completions: Vec<_> = candidates.iter().map(Candidate::completion).collect();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        candidate.establish(index).unwrap().checkin(key.clone());
+    }
+    assert!(completions[0].group.is_closing());
+    assert_eq!(
+        charged(&pool),
+        3,
+        "eviction initiates close without releasing its slot"
+    );
+    for index in [2, 1] {
+        let Acquired::Reuse(mut lease) = take(&mut pool.acquire(key.clone(), None)) else {
+            panic!("idle")
+        };
+        assert_eq!(*lease.value_mut(), index);
+        drop(lease);
+    }
+    for completion in completions {
+        finish(&completion);
+    }
+    assert_eq!(charged(&pool), 0);
+}
+
+#[test]
+fn expired_first_assignment_is_replaced_before_assigning_to_younger_waiter() {
+    let pool = pool(2, 2, 2);
+    let key = key("example.test");
+    let a = dial(&pool, &key);
+    let b = dial(&pool, &key);
+    let a_done = a.completion();
+    let b_done = b.completion();
+    let first_lease = a.establish(1).unwrap();
+    let second_lease = b.establish(2).unwrap();
+    let mut first = wait(&pool, &key);
+    let mut second = wait(&pool, &key);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+    first_lease.checkin(key.clone());
+    // Age the assigned transport without advancing the waiter's deadline.
+    pool.0
+        .lock()
+        .unwrap()
+        .physical
+        .get_mut(&a_done.id)
+        .unwrap()
+        .idle_since = Instant::now() - Duration::from_secs(120);
+    second_lease.checkin(key);
+    let Acquired::Reuse(mut lease) = take(&mut first) else {
+        panic!("oldest must receive the remaining eligible connection")
+    };
+    assert_eq!(*lease.value_mut(), 2);
+    assert!(poll(&mut second).is_pending());
+    drop(lease);
+    finish(&a_done);
+    finish(&b_done);
+}
+
+#[test]
+fn h2_socket_disposal_waits_for_the_driver_and_explicit_retirement_can_interrupt_it() {
+    for retire in [false, true] {
+        let pool = pool::<()>(1, 1, 1);
+        let (candidate, ticket, observe) =
+            reserve(&pool, &key("h2.test")).start_with_ticket().unwrap();
+        let completion = candidate.completion();
+        let group = &completion.group;
+        let (lifetime, returned) = ticket.start().unwrap();
+        let exit = group.register_h2_driver();
+        let outcome = group.h2_driver().unwrap();
+        let (end, result) = futures_channel::oneshot::channel::<()>();
+        let mut driver = Box::pin(
+            group
+                .track(async move {
+                    result.await.unwrap();
+                    exit.finish(true);
+                })
+                .unwrap(),
+        );
+        let lease = candidate.establish(()).unwrap();
+        returned.send(()).unwrap();
+        lifetime.finish(Ok(()));
+        let mut observe = Box::pin(observe);
+        assert!(poll(&mut observe).is_pending());
+        assert!(!group.is_closing());
+        if retire {
+            pool.retire(lease.id);
+        } else {
+            end.send(()).unwrap();
+        }
+        assert!(poll(&mut driver).is_ready());
+        assert_eq!(outcome.remote_goaway(), !retire);
+        assert!(poll(&mut observe).is_ready());
+        assert_eq!(charged(&pool), 1);
+        assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
+        assert_eq!(charged(&pool), 0);
+    }
+}
+
+#[test]
+fn failed_or_missing_connector_receipt_keeps_the_physical_slot() {
+    for lose_token in [false, true] {
+        let pool = pool::<()>(1, 1, 1);
+        let key = key("example.test");
+        let (candidate, ticket, observe) = reserve(&pool, &key).start_with_ticket().unwrap();
+        let completion = candidate.completion();
+        let (lifetime, returned) = ticket.start().unwrap();
+        returned.send(()).unwrap();
+        if lose_token {
+            drop(lifetime);
+        } else {
+            lifetime.finish(Err(std::io::Error::other("close failed")));
+        }
+        assert!(poll(&mut Box::pin(observe)).is_ready());
+        drop(candidate);
+        assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
+        assert_eq!(charged(&pool), 1);
+        assert!(matches!(
+            poll(&mut pool.acquire(key, None)),
+            Poll::Ready(Err(AcquireError::Capacity))
+        ));
+    }
+}
+
+#[cfg(all(feature = "tokio", feature = "tower"))]
+mod tower;

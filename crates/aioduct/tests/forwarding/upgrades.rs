@@ -1,4 +1,3 @@
-#[path = "upgrades/incoming/mod.rs"]
 mod incoming;
 
 use std::convert::Infallible;
@@ -7,7 +6,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(all(feature = "rustls", feature = "http3"))]
 use std::time::Duration;
 
 use aioduct::HttpEngineSend;
@@ -29,18 +27,29 @@ struct ForbiddenIoConnector {
 impl ConnectorSend for ForbiddenIoConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let _ = self.attempts.send(addr);
-        async { Err(io::Error::other("pre-I/O validation reached the connector")) }
+        async move {
+            lifetime.finish(Ok(()));
+            Err(io::Error::other("pre-I/O validation reached the connector"))
+        }
     }
 
     fn connect_bound(
         &self,
         addr: SocketAddr,
         _local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let _ = self.attempts.send(addr);
-        async { Err(io::Error::other("pre-I/O validation reached the connector")) }
+        async move {
+            lifetime.finish(Ok(()));
+            Err(io::Error::other("pre-I/O validation reached the connector"))
+        }
     }
 }
 
@@ -967,7 +976,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(1)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
         .build()
         .unwrap();
 
@@ -1003,6 +1012,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
     let n = AsyncReadExt::read(&mut upgraded, &mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"h2 tunnel test");
 
+    let raw = upgraded.into_inner();
     let ordinary = client
         .get(&format!("http://{upstream_addr}/ordinary"))
         .unwrap()
@@ -1014,8 +1024,9 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
     assert_eq!(
         connections.load(Ordering::SeqCst),
         2,
-        "an upgraded H2 CONNECT stream must retain its capacity permit"
+        "into_inner must retain the H2 CONNECT stream permit"
     );
+    drop(raw);
 }
 
 #[tokio::test]
@@ -1072,7 +1083,7 @@ async fn forward_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(2)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
         .build()
         .unwrap();
     let request = Request::builder()
@@ -1120,7 +1131,7 @@ async fn forward_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
 }
 
 #[tokio::test]
-async fn raw_h2_connect_response_retires_transport_before_permit_release() {
+async fn converting_the_last_h2_connect_response_retires_its_transport() {
     let (upstream_addr, connections) = aioduct_test_server::h2::h2_server_with(
         |mut request: Request<hyper::body::Incoming>| async move {
             if request.method() == http::Method::CONNECT {
@@ -1135,7 +1146,7 @@ async fn raw_h2_connect_response_retires_transport_before_permit_release() {
     )
     .await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(1)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
         .build()
         .unwrap();
     let request = Request::builder()
@@ -1156,16 +1167,10 @@ async fn raw_h2_connect_response_retires_transport_before_permit_release() {
         .await
         .unwrap();
 
+    let extensions = response.extensions().clone();
     let mut raw = response.into_http_response();
-    let upgraded = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        hyper::upgrade::on(&mut raw),
-    )
-    .await
-    .expect("raw H2 CONNECT upgrade timed out")
-    .unwrap();
-    drop(raw);
-    let _upgraded = aioduct::UpgradedSend::from(upgraded);
+    assert!(extensions.get::<hyper::upgrade::OnUpgrade>().is_none());
+    assert!(hyper::upgrade::on(&mut raw).await.is_err());
 
     let ordinary = client
         .get(&format!("http://{upstream_addr}/ordinary"))
@@ -1178,8 +1183,9 @@ async fn raw_h2_connect_response_retires_transport_before_permit_release() {
     assert_eq!(
         connections.connections(),
         2,
-        "raw upgrade extraction must retire the H2 transport before releasing capacity"
+        "the follow-up must use a fresh transport after the last tunnel was abandoned"
     );
+    drop((raw, extensions));
 }
 
 #[tokio::test]
@@ -1243,7 +1249,7 @@ async fn no_connection_reuse_keeps_h2_connect_tunnel_alive() {
     hyper_read_exact(&mut upgraded, &mut echoed).await.unwrap();
 
     assert_eq!(&echoed, b"delayed tunnel");
-    assert_eq!(client.pool_stats().idle_pool_entries, 0);
+    assert_eq!(client.pool_stats().reusable_connections, 0);
 }
 
 #[tokio::test]
@@ -1277,6 +1283,17 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    // Rejecting the malformed CONNECT abandons a submitted exchange. Its
+    // local charge may remain visible until the retiring transport is disposed.
+    let disposed = async || {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.pool_stats().in_flight_requests != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("discarded CONNECT kept its exchange after disposal");
+    };
     let ordinary = Request::builder()
         .method(http::Method::CONNECT)
         .uri("target.example:443")
@@ -1298,6 +1315,7 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
         "{error}"
     );
+    disposed().await;
 
     let mut extended = Request::builder()
         .method(http::Method::CONNECT)
@@ -1323,4 +1341,5 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
         "{error}"
     );
+    disposed().await;
 }

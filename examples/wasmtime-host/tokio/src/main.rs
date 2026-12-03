@@ -1,15 +1,14 @@
-#[path = "../../../common/wasmtime-host/mod.rs"]
-mod common;
+use aioduct_example_support::wasmtime_host;
 
 use aioduct::wasmtime::WasiHttpHost;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let observer = common::host_observer("wasmtime-host-tokio");
-    common::run_with_host("tokio", &observer, |origin| {
+    let observer = wasmtime_host::host_observer("wasmtime-host-tokio");
+    wasmtime_host::run_with_host("tokio", &observer, |origin| {
         Ok(WasiHttpHost::builder()
             .transport(aioduct::TokioClient::builder().observer(observer).build()?)
-            .policy(common::policy_for_origin(origin)?)
+            .policy(wasmtime_host::policy_for_origin(origin)?)
             .build()?)
     })
     .await?;

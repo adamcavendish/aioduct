@@ -56,10 +56,9 @@ By default, aioduct retries on:
 - **429 Too Many Requests** — rate limiting responses (when `retry_on_status` is true)
 - **408 Request Timeout** and **425 Too Early** — retried for idempotent requests (when `retry_on_status` is true)
 
-Status-based retries are only attempted for idempotent methods: GET, HEAD, PUT,
-DELETE, OPTIONS, and TRACE. POST and PATCH are not retried on status by the
-default classifier. Other client errors are never retried. To disable all
-status-based retry, set `retry_on_status(false)`.
+These status rules apply to idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS and TRACE). A configured policy with status retries enabled also allows one recovery from a **421 Misdirected Request** received on a coalesced HTTP/2 or HTTP/3 connection. An empty or buffered body can be sent on a different eligible connection, including for POST or PATCH. A one-shot upload receives the original 421 and its response body. A second 421 is returned to the caller. [RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)
+
+The classifier can decline recovery. `max_retries` and the shared retry budget apply. With no configured retry policy, the client returns the original 421. In every case the pool remembers which connection rejected that origin. [Connection coalescing](connection_pool.md#connection-coalescing)
 
 ## Custom Classifier
 
@@ -116,8 +115,19 @@ final response after redirects causes the whole request operation to be tried
 again, including any redirect hops needed to reach the final target. Redirect
 limits and timeout limits still apply normally on every attempt.
 
-The request `timeout()` is per attempt when retries are enabled. Backoff sleeps
-and later retry attempts can make total wall-clock time exceed that duration.
+Ordinary configured retries get a fresh `timeout()` per attempt, so backoff and
+later attempts can extend total time. A coalesced 421 recovery shares the deadline
+of the attempt that received the 421. Backoff, including `Retry-After`, pool
+waiting, re-signing and the replacement dispatch all consume its remaining
+time. A shared retry budget reserves a token during recovery. An error or
+cancellation before transport submission returns the token to the budget.
+An intact request already returned by Hyper counts as unsent even if the
+caller cancels before polling that result. On HTTP/3 the first positive
+HEADERS write spends the token, including a partial write.
+
+A Digest challenge during 421 recovery uses the same deadline for draining
+the response and signing the authenticated retry. Each configured replay of
+that authenticated request gets a fresh nonce count for its challenge.
 
 Streaming request bodies are not replayed after they have been consumed. Use a
 buffered body when a request must be safely replayable, or use a custom

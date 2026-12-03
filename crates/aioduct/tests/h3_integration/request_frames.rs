@@ -94,7 +94,7 @@ async fn h3_request_trailers_fail_closed_when_an_early_response_races_them() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn h3_request_trailer_after_response_handoff_resets_upload_and_reuses_connection() {
+async fn h3_request_trailer_after_response_handoff_resets_upload_and_retires_connection() {
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
     let cancelled_tx = Arc::new(Mutex::new(Some(cancelled_tx)));
     let server_cancelled = cancelled_tx.clone();
@@ -169,7 +169,8 @@ async fn h3_request_trailer_after_response_handoff_resets_upload_and_reuses_conn
         .unwrap();
     assert_eq!(follow_up.status(), http::StatusCode::NO_CONTENT);
     assert!(follow_up.bytes().await.unwrap().is_empty());
-    assert_eq!(counter.connections(), 1);
+    // The unsupported trailer abandoned the only live exchange.
+    assert_eq!(counter.connections(), 2);
     assert_eq!(counter.requests(), 2);
 }
 
@@ -220,6 +221,7 @@ async fn h3_response_trailers_fail_closed() {
         .unwrap();
     assert_eq!(follow_up.status(), http::StatusCode::NO_CONTENT);
     assert!(follow_up.bytes().await.unwrap().is_empty());
-    assert_eq!(counter.connections(), 1);
+    // The unsupported trailer abandoned the only live exchange.
+    assert_eq!(counter.connections(), 2);
     assert_eq!(counter.requests(), 2);
 }

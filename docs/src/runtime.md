@@ -73,6 +73,7 @@ pub trait ConnectorSend: Clone + Send + Sync + 'static {
     fn connect(
         &self,
         addr: SocketAddr,
+        lifetime: TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
@@ -83,7 +84,7 @@ pub trait ConnectorLocal: 'static {
         + Unpin
         + 'static;
 
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream>;
+    async fn connect(&self, addr: SocketAddr, lifetime: TransportLifetime) -> io::Result<Self::Stream>;
 }
 ```
 
@@ -95,8 +96,25 @@ For use with `HttpEngineSend<R, C>`. Must be `Clone + Send + Sync` so it can be 
 
 For use with `HttpEngineLocal<R, C>`. No `Send` bounds — the connector and its streams live on a single thread.
 
-Both connector traits also support `connect_bound` for a requested local
-address and `from_std_tcp` for adopting a socket created by Happy Eyeballs.
+Both traits receive a non-cloneable `aioduct::runtime::TransportLifetime` for
+each physical dial, including `connect_bound` and each Happy Eyeballs candidate.
+Forwarding connectors pass it through to their inner connector. A connector
+that owns a socket keeps the token through setup, transfers it with the stream
+on success, and calls `finish(Ok(()))` after the socket and its pending
+operations have been released. This also applies to errors before a stream
+can be returned. A rejected attempt that allocated nothing can finish
+immediately. A cleanup failure uses `finish(Err(error))`. Losing an unfinished
+token leaves disposal unconfirmed.
+
+Dropping a request or timing out a Tower layer requests best-effort cancellation.
+An active connector can await `lifetime.close_requested()`. Aioduct continues
+driving an invoked connector on its runtime, so cleanup can outlive the
+request. A nonterminating connector can hold resources indefinitely.
+
+Tower middleware receives a single-use `ConnectInfo`. Inspect the target with
+`uri()` and `addr()`, then forward the request once. Middleware that needs
+custom socket ownership implements a connector. For built-in TCP connectors,
+name the returned stream using the connector's associated `Stream` type.
 
 ### SocketConfig
 

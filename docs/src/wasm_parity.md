@@ -272,7 +272,7 @@ configuration is available through `WasiClient`.
 | Feature | tokio | smol | compio | wasm | wasi-p2 |
 |---------|-------|------|--------|------|---------|
 | Keep-alive | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ⚠ browser-managed [10] | ⚠ WASI-managed [11] |
-| max_idle_per_host | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ⚠ browser-managed [10] | ⚠ WASI-managed [11] |
+| pool_max_idle_connections_per_key | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ⚠ browser-managed [10] | ⚠ WASI-managed [11] |
 | idle_timeout | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ⚠ browser-managed [10] | ⚠ WASI-managed [11] |
 | max_lifetime | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ⚠ browser-managed [10] | ⚠ WASI-managed [11] |
 

@@ -17,10 +17,6 @@ use http::HeaderValue;
 use http::header::AUTHORIZATION;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-mod support {
-    pub mod observation;
-}
-
 struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
@@ -306,7 +302,7 @@ fn response_for_request(request: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn guest_wasi_client_reports_host_observer_events() -> Result<(), Box<dyn std::error::Error>>
 {
-    use support::observation::TestObserver;
+    use aioduct_test_support::observation::TestObserver;
 
     let component = build_wasi_demo_component()?;
     let (addr, server) = demo_server().await?;

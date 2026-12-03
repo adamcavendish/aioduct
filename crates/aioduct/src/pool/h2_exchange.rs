@@ -1,0 +1,444 @@
+//! Local exchange admission for native H2 and capped H3 connections.
+//! H2 tracks the upload body and buffered DATA held by Hyper and h2.
+//! H3 also distinguishes cancellation before and after QUIC stream allocation.
+
+use super::connection::ActiveStreamPermit;
+use crate::response::ResponseBodySend;
+use crate::runtime::task_group::TaskGroup;
+use bytes::{Buf, Bytes};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use parking_lot::Mutex;
+use std::future::poll_fn;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+pub(crate) struct ExchangeBudget {
+    protocol: http::Version,
+    group: TaskGroup,
+    limit: NonZeroUsize,
+    expires: Option<Instant>,
+    idle_timeout: Duration,
+    waiters_enabled: bool,
+    // With idle retention disabled, only tickets registered before the last
+    // live owner finished may receive a handoff from an otherwise idle sender.
+    handoff_only: Option<Arc<AtomicU64>>,
+    state: Mutex<Counts>,
+    changed: AtomicBool,
+    waker: atomic_waker::AtomicWaker,
+}
+
+struct Counts {
+    // Idle eviction follows local owners. Admission also counts streams whose
+    // local owners ended but whose transport state is still charged.
+    live: usize,
+    charged: usize,
+    accepting: bool,
+    abandoned: bool,
+    idle_since: Instant,
+    last_handoff: u64,
+}
+
+enum Release {
+    Reusable,
+    Abandoned,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    AwaitingRetirement,
+}
+
+impl ExchangeBudget {
+    pub(super) fn new(
+        protocol: http::Version,
+        group: TaskGroup,
+        limit: NonZeroUsize,
+        expires: Option<Instant>,
+        idle_timeout: Duration,
+        waiters_enabled: bool,
+        handoff_only: Option<Arc<AtomicU64>>,
+    ) -> (Arc<Self>, ActiveStreamPermit) {
+        let budget = Arc::new(Self {
+            protocol,
+            group,
+            limit,
+            expires,
+            idle_timeout,
+            waiters_enabled,
+            handoff_only,
+            state: Mutex::new(Counts {
+                live: 1,
+                charged: 1,
+                accepting: true,
+                abandoned: false,
+                idle_since: Instant::now(),
+                last_handoff: 0,
+            }),
+            changed: AtomicBool::new(false),
+            waker: Default::default(),
+        });
+        let permit = budget.lease();
+        (budget, permit)
+    }
+
+    pub(super) fn reserve(self: &Arc<Self>, ticket: Option<u64>) -> Option<ActiveStreamPermit> {
+        let mut state = self.state.lock();
+        if !self.eligible(&state)
+            || state.charged >= self.limit.get()
+            || (state.live == 0
+                && self.handoff_only.is_some()
+                && ticket.is_none_or(|id| id > state.last_handoff))
+        {
+            return None;
+        }
+        state.charged += 1;
+        state.live += 1;
+        Some(self.lease())
+    }
+
+    fn lease(self: &Arc<Self>) -> ActiveStreamPermit {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if self.protocol == http::Version::HTTP_3 {
+            return ActiveStreamPermit::H3(Arc::new(H3Lease {
+                budget: self.clone(),
+                state: Default::default(),
+            }));
+        }
+        debug_assert_eq!(self.protocol, http::Version::HTTP_2);
+        ActiveStreamPermit::H2(H2Lease {
+            exchange: Arc::new(Exchange {
+                budget: self.clone(),
+                abandoned: AtomicBool::new(false),
+            }),
+            submitted: false,
+        })
+    }
+
+    pub(super) fn idle_since(&self) -> Option<Instant> {
+        let state = self.state.lock();
+        (state.live == 0 && state.accepting).then_some(state.idle_since)
+    }
+
+    // Sample the charge, admission state and spare capacity under one lock.
+    pub(super) fn inventory(&self) -> (usize, bool, bool) {
+        let state = self.state.lock();
+        let accepting = self.eligible(&state);
+        let spare = accepting
+            && state.charged < self.limit.get()
+            && (state.live != 0 || self.handoff_only.is_none());
+        (state.charged, accepting, spare)
+    }
+
+    pub(super) fn accepting(&self) -> bool {
+        self.eligible(&self.state.lock())
+    }
+
+    fn eligible(&self, state: &Counts) -> bool {
+        let now = Instant::now();
+        state.accepting
+            && self.expires.is_none_or(|end| now < end)
+            && (state.live != 0
+                || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
+    }
+
+    // Called under the native pool lock when lookup eligibility is removed.
+    pub(super) fn withdraw(&self) {
+        self.state.lock().accepting = false;
+    }
+
+    pub(super) fn close_if_unused(&self) {
+        let state = self.state.lock();
+        let close = !state.accepting && state.live == 0;
+        drop(state);
+        if close {
+            self.group.retire();
+        }
+    }
+
+    fn finish(&self, release: Release) {
+        let mut state = self.state.lock();
+        state.live -= 1;
+        match release {
+            Release::Reusable => state.charged -= 1,
+            Release::Abandoned => state.abandoned = true,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Release::AwaitingRetirement => {}
+        }
+        if state.live == 0 {
+            state.idle_since = Instant::now();
+            if let Some(sequence) = &self.handoff_only {
+                state.last_handoff = sequence.load(Ordering::Acquire);
+            }
+        }
+        // An opened H3 stream keeps its charge for this connection's lifetime.
+        // After the last live owner leaves, waiting cannot recover a full budget.
+        let exhausted = self.protocol == http::Version::HTTP_3 && state.charged == self.limit.get();
+        let close = state.live == 0 && (!state.accepting || state.abandoned || exhausted);
+        // Without a FIFO, a busy connection needs attention only when it
+        // becomes idle or retires. Checkout observes free slots directly.
+        let notify = self.waiters_enabled || state.live == 0 || close;
+        if close {
+            state.accepting = false;
+        }
+        drop(state);
+        if close {
+            self.group.retire();
+        }
+        if notify && !self.changed.swap(true, Ordering::Release) {
+            self.waker.wake();
+        }
+    }
+
+    pub(super) async fn change(&self) {
+        poll_fn(|cx| {
+            self.waker.register(cx.waker());
+            if self.changed.swap(false, Ordering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// The reservation is reversible until Quinn allocates a request stream.
+/// The header wait, upload and receive owners hold the charge through handoff.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) struct H3Lease {
+    budget: Arc<ExchangeBudget>,
+    state: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl H3Lease {
+    const OPENED: u8 = 1;
+    const UPLOAD_FINISHED: u8 = 2;
+    const RESPONSE_FINISHED: u8 = 4;
+
+    pub(crate) fn opened(&self) {
+        self.state.fetch_or(Self::OPENED, Ordering::Release);
+    }
+
+    pub(crate) fn upload_finished(&self) {
+        self.state
+            .fetch_or(Self::UPLOAD_FINISHED, Ordering::Release);
+    }
+
+    pub(crate) fn response_finished(&self) {
+        self.state
+            .fetch_or(Self::RESPONSE_FINISHED, Ordering::Release);
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl Drop for H3Lease {
+    fn drop(&mut self) {
+        // The pinned transport supplies no per-stream protocol retirement
+        // receipt. Preserve the scalar charge on this connection generation.
+        let state = self.state.load(Ordering::Acquire);
+        let release = if state & Self::OPENED == 0 {
+            Release::Reusable
+        } else if state == (Self::OPENED | Self::UPLOAD_FINISHED | Self::RESPONSE_FINISHED) {
+            Release::AwaitingRetirement
+        } else {
+            Release::Abandoned
+        };
+        self.budget.finish(release);
+    }
+}
+
+struct Exchange {
+    budget: Arc<ExchangeBudget>,
+    abandoned: AtomicBool,
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.budget.finish(Release::Reusable);
+        }
+    }
+}
+
+/// An unsubmitted reservation returns directly. Once submitted, losing the
+/// caller cannot certify reset or destruction of Hyper's response helper.
+pub(crate) struct H2Lease {
+    exchange: Arc<Exchange>,
+    submitted: bool,
+}
+
+impl H2Lease {
+    pub(crate) fn submit<B>(&mut self, inner: B) -> H2Body<B> {
+        self.submitted = true;
+        H2Body {
+            inner,
+            owner: Some(self.exchange.clone()),
+        }
+    }
+
+    pub(crate) fn complete(&mut self) {
+        self.submitted = false;
+    }
+}
+
+impl Drop for H2Lease {
+    fn drop(&mut self) {
+        if self.submitted {
+            self.exchange.abandoned.store(true, Ordering::Release);
+            self.exchange.budget.finish(Release::Abandoned);
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Hyper receives this envelope and returns the original B on exact recovery.
+    pub(crate) struct H2Body<B> {
+        #[pin]
+        inner: B,
+        owner: Option<Arc<Exchange>>,
+    }
+}
+
+impl<B> H2Body<B> {
+    pub(crate) fn untracked(inner: B) -> Self {
+        Self { inner, owner: None }
+    }
+
+    pub(crate) fn into_inner(self) -> B {
+        self.inner
+    }
+}
+
+// A final DATA chunk can be larger than the available stream window.
+// h2 can still own its tail after Hyper has destroyed its upload task.
+pub(crate) struct UploadData {
+    bytes: Bytes,
+    _exchange: Option<Arc<Exchange>>,
+}
+
+impl Buf for UploadData {
+    fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+    fn chunk(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn advance(&mut self, count: usize) {
+        self.bytes.advance(count);
+    }
+}
+
+impl<B: Body<Data = Bytes>> Body for H2Body<B> {
+    type Data = UploadData;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<UploadData>, B::Error>>> {
+        let this = self.project();
+        this.inner.poll_frame(cx).map(|frame| {
+            frame.map(|result| {
+                result.map(|frame| {
+                    frame.map_data(|bytes| UploadData {
+                        bytes,
+                        _exchange: this.owner.clone(),
+                    })
+                })
+            })
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct H2Response {
+    inner: Option<(ResponseBodySend, H2Lease)>,
+}
+
+impl H2Response {
+    fn finish(&mut self, complete: bool) {
+        if let Some((body, mut lease)) = self.inner.take() {
+            drop(body);
+            if complete {
+                lease.complete();
+            }
+        }
+    }
+}
+
+impl Drop for H2Response {
+    fn drop(&mut self) {
+        // END_STREAM with no remaining DATA or trailers may have arrived
+        // since the last body poll.
+        if let Some((body, _)) = &self.inner {
+            self.finish(body.is_end_stream());
+        }
+    }
+}
+
+impl http_body::Body for H2Response {
+    type Data = Bytes;
+    type Error = crate::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+        let this = self.get_mut();
+        let Some((body, _)) = &mut this.inner else {
+            return Poll::Ready(None);
+        };
+        let frame = std::task::ready!(Pin::new(&mut *body).poll_frame(cx));
+        let complete = match &frame {
+            None => true,
+            Some(Ok(frame)) => frame.is_trailers() || body.is_end_stream(),
+            Some(Err(_)) => false,
+        };
+        if complete || matches!(frame, Some(Err(_))) {
+            this.finish(complete);
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(|(body, _)| http_body::Body::is_end_stream(body))
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.as_ref().map_or_else(
+            || http_body::SizeHint::with_exact(0),
+            |(body, _)| http_body::Body::size_hint(body),
+        )
+    }
+}
+
+impl H2Lease {
+    pub(crate) fn receive(mut self, body: ResponseBodySend) -> ResponseBodySend {
+        if body.is_end_stream() {
+            drop(body);
+            self.complete();
+            ResponseBodySend::from_boxed(
+                http_body_util::Empty::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+        } else {
+            ResponseBodySend::from_boxed(
+                H2Response {
+                    inner: Some((body, self)),
+                }
+                .boxed_unsync(),
+            )
+        }
+    }
+}

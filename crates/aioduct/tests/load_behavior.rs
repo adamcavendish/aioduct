@@ -113,7 +113,7 @@ async fn h2_concurrent_100_requests() {
 async fn h1_pool_saturation_and_recovery() {
     let (addr, _counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_connections_per_key(2)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()

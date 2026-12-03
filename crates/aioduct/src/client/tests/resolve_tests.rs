@@ -153,10 +153,13 @@ mod tests {
             http::header::ALT_SVC,
             http::HeaderValue::from_static("h3=\":443\"; ma=3600"),
         );
-        engine.core.cache_alt_svc(&uri, &headers);
+        engine
+            .core
+            .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
         // Verify the entry was cached via lookup
-        let authority: http::uri::Authority = "example.com".parse().unwrap();
-        let cached = engine.core.alt_svc_cache.lookup_h3(&authority);
+        let origin =
+            crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
+        let cached = engine.core.alt_svc_cache.lookup_h3(&origin);
         assert!(cached.is_some(), "alt-svc entry should be cached");
         let (host, port) = cached.unwrap();
         assert!(host.is_none(), "h3=\":443\" has no explicit host");
@@ -165,13 +168,95 @@ mod tests {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[test]
+    fn alt_svc_clear_and_readvertisement_follow_the_https_origin() {
+        use http::uri::Scheme;
+        let engine = engine_with_resolver();
+        let expanded: http::Uri = "https://[0:0:0:0:0:0:0:1]:443/".parse().unwrap();
+        let short: http::Uri = "https://[::1]/".parse().unwrap();
+        let cleartext: http::Uri = "http://[::1]:443/".parse().unwrap();
+        let https = crate::pool::PoolOrigin::new(Scheme::HTTPS, expanded.authority().unwrap());
+        let equivalent = crate::pool::PoolOrigin::new(Scheme::HTTPS, short.authority().unwrap());
+        let http = crate::pool::PoolOrigin::new(Scheme::HTTP, cleartext.authority().unwrap());
+        let other_port =
+            crate::pool::PoolOrigin::new(Scheme::HTTPS, &"[::1]:8443".parse().unwrap());
+        let cache = &engine.core.alt_svc_cache;
+
+        let mut advertisement = http::HeaderMap::new();
+        advertisement.insert(
+            http::header::ALT_SVC,
+            http::HeaderValue::from_static("h3=\":8443\""),
+        );
+        let mut clear = http::HeaderMap::new();
+        clear.insert(
+            http::header::ALT_SVC,
+            http::HeaderValue::from_static("clear"),
+        );
+        engine
+            .core
+            .cache_alt_svc(&expanded, &advertisement, std::time::Duration::ZERO);
+        engine
+            .core
+            .cache_alt_svc(&cleartext, &advertisement, std::time::Duration::ZERO);
+        assert!(cache.lookup_h3(&http).is_none());
+        engine
+            .core
+            .cache_alt_svc(&cleartext, &clear, std::time::Duration::ZERO);
+        assert!(cache.lookup_h3(&other_port).is_none());
+        assert_eq!(cache.lookup_h3(&equivalent), Some((None, 8443)));
+        engine
+            .core
+            .cache_alt_svc(&short, &clear, std::time::Duration::ZERO);
+        assert!(cache.lookup_h3(&https).is_none());
+        engine
+            .core
+            .cache_alt_svc(&short, &advertisement, std::time::Duration::ZERO);
+        assert_eq!(cache.lookup_h3(&https), Some((None, 8443)));
+        engine
+            .core
+            .cache_alt_svc(&expanded, &clear, std::time::Duration::ZERO);
+        assert!(cache.lookup_h3(&equivalent).is_none());
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[test]
+    fn alt_svc_invalid_last_line_preserves_the_preceding_update() {
+        use http::header::{ALT_SVC, HeaderValue};
+        let engine = engine_with_resolver();
+        let uri: http::Uri = "https://example.com/".parse().unwrap();
+        let origin =
+            crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
+        let ad = r#"h3=":8443""#;
+        let invalid = r#"h3=":bad-port""#;
+        let expired = r#"h3=":443"; Ma="0""#;
+        for (lines, expected) in [
+            (["clear", ad, invalid], Some((None, 8443))),
+            ([ad, "clear", invalid], None),
+            ([ad, expired, invalid], None),
+            ([expired, ad, invalid], Some((None, 8443))),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            for line in lines {
+                headers.append(ALT_SVC, HeaderValue::from_static(line));
+            }
+            engine
+                .core
+                .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
+            assert_eq!(engine.core.alt_svc_cache.lookup_h3(&origin), expected);
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[test]
     fn cache_alt_svc_no_header_does_nothing() {
         let engine = engine_with_resolver();
         let uri: http::Uri = "https://example.com/path".parse().unwrap();
         let headers = http::HeaderMap::new(); // no ALT_SVC header
-        engine.core.cache_alt_svc(&uri, &headers);
-        let authority: http::uri::Authority = "example.com".parse().unwrap();
-        let cached = engine.core.alt_svc_cache.lookup_h3(&authority);
+        engine
+            .core
+            .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
+        let origin =
+            crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
+        let cached = engine.core.alt_svc_cache.lookup_h3(&origin);
         assert!(cached.is_none(), "no entry should be cached without header");
     }
 
@@ -186,7 +271,9 @@ mod tests {
             http::header::ALT_SVC,
             http::HeaderValue::from_static("h3=\":443\""),
         );
-        engine.core.cache_alt_svc(&uri, &headers);
+        engine
+            .core
+            .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
         // Nothing to assert on the cache since there's no authority key,
         // but we verify it doesn't panic
     }

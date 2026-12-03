@@ -384,6 +384,7 @@ fn assert_local_tls_h2_connect(expected_protocol: Option<&'static str>, payload:
                 .await
                 .expect("Local TLS H2 CONNECT upgrade timed out")
                 .unwrap();
+        drop(client);
         assert_local_upgrade_echo(&mut upgraded, payload).await;
     });
 
@@ -417,13 +418,13 @@ fn local_h1_upgrade_survives_response_hook_extension_clear() {
             .unwrap();
         assert_eq!(warm.text().await.unwrap(), "warm");
         for _ in 0..100 {
-            if client.pool_stats().idle_pool_entries == 1 {
+            if client.pool_stats().reusable_connections == 1 {
                 break;
             }
             <CompioRuntime as aioduct::runtime::RuntimeCompletion>::sleep(Duration::from_millis(1))
                 .await;
         }
-        assert_eq!(client.pool_stats().idle_pool_entries, 1);
+        assert_eq!(client.pool_stats().reusable_connections, 1);
 
         let upgrade = Request::builder()
             .method(http::Method::GET)
@@ -525,7 +526,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_max_active_streams_per_connection(1)
+            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
             .build_local()
             .unwrap();
         let mut request = Request::builder()
@@ -577,7 +578,7 @@ fn local_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_max_active_streams_per_connection(2)
+            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
             .build_local()
             .unwrap();
         let request = Request::builder()
@@ -653,7 +654,7 @@ fn no_connection_reuse_keeps_local_h2_ordinary_connect_tunnel_alive() {
                 .expect("Local H2 CONNECT upgrade timed out")
                 .unwrap();
         assert_local_upgrade_echo(&mut upgraded, b"unpooled local h2 tunnel").await;
-        assert_eq!(client.pool_stats().idle_pool_entries, 0);
+        assert_eq!(client.pool_stats().reusable_connections, 0);
     });
 
     assert_eq!(

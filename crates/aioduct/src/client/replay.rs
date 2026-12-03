@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, HeaderValue};
 use http::{HeaderMap, Method, Uri};
@@ -183,13 +186,17 @@ impl FinalizedRequestSnapshot {
         snapshot
     }
 
-    pub(crate) fn with_request_head_from<B>(&self, request: &http::Request<B>) -> Self
-    where
-        B: http_body::Body,
-    {
-        let mut snapshot = self.clone();
-        snapshot.head = ReplayableRequestHead::capture(request);
-        snapshot
+    pub(crate) fn update_replay_head<B: Body>(&mut self, request: &http::Request<B>) {
+        self.head = ReplayableRequestHead::capture(request);
+        self.applied_cookie_header = request
+            .extensions()
+            .get::<AppliedCookieHeader>()
+            .map(|applied| applied.0.clone());
+    }
+
+    pub(crate) fn with_request_head_from<B: Body>(mut self, request: &http::Request<B>) -> Self {
+        self.head = ReplayableRequestHead::capture(request);
+        self
     }
 
     /// Refresh credentials only for a configured replay. Transport recovery
@@ -214,7 +221,48 @@ impl FinalizedRequestSnapshot {
     }
 }
 
+/// Clones follow transparent transport recovery. Only the logical request owns
+/// the refund, so a transport retaining the request cannot delay it.
+#[derive(Clone, Default)]
+pub(crate) struct RetryDispatch(Arc<AtomicBool>);
+
+impl RetryDispatch {
+    pub(super) fn is_submitted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn submitted(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Hyper may return an intact request. Only undo this handoff if it was
+    /// the first one for the logical retry.
+    pub(super) fn hand_to_hyper(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn returned_intact(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(super) struct CoalescedRetryToken {
+    pub(super) dispatch: RetryDispatch,
+    budget: crate::retry::RetryBudget,
+}
+
+impl Drop for CoalescedRetryToken {
+    fn drop(&mut self) {
+        if !self.dispatch.is_submitted() {
+            self.budget.refund();
+        }
+    }
+}
+
 pub(crate) struct FinalizedRequestState {
+    /// The attempt reserved for the coalesced 421 and the alias to avoid thereafter.
+    pub(crate) rejected_alias: Option<(u32, Arc<crate::pool::RejectedAlias>)>,
     method: Method,
     body: BodyReplayability,
     snapshot: Option<FinalizedRequestSnapshot>,
@@ -239,6 +287,7 @@ impl FinalizedRequestState {
             body,
             snapshot: None,
             pending_replay: None,
+            rejected_alias: None,
             retry_attempt: 0,
             pending_retry_eligibility: false,
             pending_retry_reservation: None,
@@ -276,6 +325,30 @@ impl FinalizedRequestState {
 
     pub(crate) fn clear_replay_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    /// Transfer responsibility for a reserved 421 retry token to the sending
+    /// future while it signs, acquires a connection and waits for stream credit.
+    pub(super) fn take_send_replay(
+        &mut self,
+    ) -> (
+        Option<FinalizedRequestSnapshot>,
+        Option<CoalescedRetryToken>,
+    ) {
+        let coalesced = self
+            .rejected_alias
+            .as_ref()
+            .is_some_and(|(attempt, _)| Some(*attempt) == self.pending_retry_reservation);
+        let replay = self.take_pending_replay();
+        let token = if coalesced && replay.is_some() {
+            self.retry_budget.clone().map(|budget| CoalescedRetryToken {
+                dispatch: RetryDispatch::default(),
+                budget,
+            })
+        } else {
+            None
+        };
+        (replay, token)
     }
 
     pub(crate) fn take_pending_replay(&mut self) -> Option<FinalizedRequestSnapshot> {
@@ -355,10 +428,10 @@ impl FinalizedRequestState {
     }
 }
 
-/// Holds retry-budget eligibility while a response is drained for replay.
+/// Holds retry-budget eligibility while draining and signing a Digest replay.
 ///
 /// The logical attempt and observer-visible retry state are committed only
-/// after draining succeeds. Dropping an uncommitted permit restores the budget.
+/// when the prepared request is dispatched. Dropping the permit earlier restores the budget.
 pub(crate) struct RetryEligibilityPermit<'a> {
     state: &'a std::sync::Mutex<FinalizedRequestState>,
     committed: bool,
@@ -387,17 +460,13 @@ impl<'a> RetryEligibilityPermit<'a> {
         })
     }
 
-    pub(crate) fn commit(mut self) -> (u32, u32) {
+    pub(crate) fn commit(mut self) {
         let mut finalized = self.state.lock().unwrap_or_else(|error| error.into_inner());
         debug_assert!(finalized.pending_retry_eligibility);
         debug_assert!(finalized.pending_retry_reservation.is_none());
         finalized.pending_retry_eligibility = false;
         finalized.retry_attempt += 1;
-        let attempt = finalized.retry_attempt;
-        let max_retries = finalized.max_retries;
-        finalized.pending_retry_reservation = Some(attempt);
         self.committed = true;
-        (attempt, max_retries)
     }
 }
 
@@ -446,13 +515,6 @@ impl BodyReplayability {
         }
     }
 
-    pub(crate) fn can_start_on_pooled_connection(
-        self,
-        supports_unsent_request_recovery: bool,
-    ) -> bool {
-        self != Self::OneShot || supports_unsent_request_recovery
-    }
-
     /// Once a fresh connection has already been acquired, replacing it with a
     /// pooled connection is safe only when a later dispatch failure can rebuild
     /// the request. The post-connect race path does not own Hyper's exact
@@ -481,7 +543,7 @@ pub(crate) enum ReplayReason {
     /// method and body replay safety still applies.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     VersionFallback,
-    /// The transport returned the exact request before serialization began.
+    /// The transport returned the intact request with proof of zero submission or peer rejection.
     ExactRequestRecovered,
 }
 
@@ -507,15 +569,42 @@ pub(crate) struct RequestReplayPolicy {
 /// shared budget keeps all of them subject to the same one-replay invariant.
 #[derive(Debug, Default)]
 pub(crate) struct StaleReplayBudget {
-    claimed: bool,
+    reason: Option<ReplayReason>,
+    h2_request_returned: bool,
 }
 
 impl StaleReplayBudget {
-    pub(crate) fn claim(&mut self, policy: RequestReplayPolicy, reason: ReplayReason) -> bool {
-        if self.claimed || !policy.permits(reason) {
+    pub(super) fn reason(&self) -> Option<ReplayReason> {
+        self.reason
+    }
+
+    pub(super) fn claim_returned(
+        &mut self,
+        policy: RequestReplayPolicy,
+        version: http::Version,
+    ) -> bool {
+        if self.h2_request_returned {
             return false;
         }
-        self.claimed = true;
+        match version {
+            http::Version::HTTP_2 => {
+                // A replay can itself encounter GOAWAY before Hyper submits it.
+                // Readmit that same request once, preserving any prior replay decision.
+                self.h2_request_returned = true;
+                self.reason
+                    .get_or_insert(ReplayReason::ExactRequestRecovered);
+                true
+            }
+            http::Version::HTTP_11 => true,
+            _ => self.claim(policy, ReplayReason::ExactRequestRecovered),
+        }
+    }
+
+    pub(crate) fn claim(&mut self, policy: RequestReplayPolicy, reason: ReplayReason) -> bool {
+        if self.reason.is_some() || !policy.permits(reason) {
+            return false;
+        }
+        self.reason = Some(reason);
         true
     }
 }
@@ -552,6 +641,78 @@ mod tests {
     use super::*;
     use crate::pool::ProtocolHint;
     use http::Version;
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn cancelling_an_already_returned_hyper_request_preserves_the_421_budget() {
+        use crate::body::RequestBodySend;
+        use crate::client::HttpEngineCore;
+        use crate::client::connection_lifecycle::PooledSendError;
+        use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
+        use http_body_util::BodyExt;
+
+        for (poll_result, prior_submission) in [(true, false), (false, false), (false, true)] {
+            let (io, peer) = tokio::io::duplex(65536);
+            let server = tokio::spawn(async move {
+                let mut peer = h2::server::handshake(peer).await.unwrap();
+                assert!(
+                    !matches!(peer.accept().await, Some(Ok(_))),
+                    "peer received a stream"
+                );
+            });
+            let (sender, driver) = hyper::client::conn::http2::handshake(
+                crate::runtime::executor::poll_executor::<TokioRuntime>(),
+                TokioIo::new(io),
+            )
+            .await
+            .unwrap();
+            let mut pooled = crate::pool::PooledConnection::new_h2(sender);
+            let budget = crate::RetryBudget::new(1, 0);
+            assert!(budget.try_withdraw());
+            let token = CoalescedRetryToken {
+                dispatch: RetryDispatch::default(),
+                budget: budget.clone(),
+            };
+            if prior_submission {
+                assert!(token.dispatch.hand_to_hyper());
+            }
+            let uri: Uri = "https://example.test/upload".parse().unwrap();
+            let request = http::Request::post(uri.clone())
+                .extension(token.dispatch.clone())
+                .body(
+                    http_body_util::Full::new(Bytes::from_static(b"intact"))
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap();
+            let mut send = Box::pin(
+                HttpEngineCore::<RequestBodySend>::try_send_on_pooled_connection(
+                    &mut pooled,
+                    request,
+                    uri,
+                    crate::observer::NoopAttemptStartObserver,
+                ),
+            );
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert!(token.dispatch.is_submitted());
+            drop(driver); // Hyper returns the enqueued request without opening a stream.
+            if poll_result {
+                let Err(PooledSendError::Recovered { request, .. }) = send.await else {
+                    panic!("expected the original upload back")
+                };
+                assert_eq!(
+                    request.into_body().collect().await.unwrap().to_bytes(),
+                    "intact"
+                );
+            } else {
+                drop(send);
+            }
+            drop(token);
+            assert_eq!(budget.available(), u32::from(!prior_submission));
+            drop(pooled);
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn configured_retry_requires_body_and_method_authorization() {
@@ -740,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn committing_retry_eligibility_creates_the_retry_reservation() {
+    fn dispatching_a_prepared_digest_replay_spends_one_attempt_and_token() {
         let budget = crate::retry::RetryBudget::new(1, 0);
         let state = std::sync::Mutex::new(FinalizedRequestState::new(
             Method::GET,
@@ -750,12 +911,12 @@ mod tests {
         ));
 
         let permit = RetryEligibilityPermit::try_new(&state).unwrap();
-        assert_eq!(permit.commit(), (1, 2));
+        permit.commit();
 
-        let mut state = state.lock().unwrap();
+        let state = state.lock().unwrap();
         assert_eq!(state.retry_attempt(), 1);
         assert_eq!(budget.available(), 0);
-        state.commit_retry_reservation();
+        assert_eq!(state.pending_retry_reservation, None);
     }
 
     #[test]
@@ -849,13 +1010,5 @@ mod tests {
         assert!(BodyReplayability::Empty.can_replace_fresh_connection());
         assert!(BodyReplayability::Replayable.can_replace_fresh_connection());
         assert!(!BodyReplayability::OneShot.can_replace_fresh_connection());
-    }
-
-    #[test]
-    fn one_shot_pool_reuse_requires_exact_recovery_support() {
-        assert!(BodyReplayability::Empty.can_start_on_pooled_connection(false));
-        assert!(BodyReplayability::Replayable.can_start_on_pooled_connection(false));
-        assert!(BodyReplayability::OneShot.can_start_on_pooled_connection(true));
-        assert!(!BodyReplayability::OneShot.can_start_on_pooled_connection(false));
     }
 }
