@@ -37,7 +37,7 @@ impl aioduct::RequestObservation for LocalDigestRetryRecorder {
 }
 
 #[test]
-fn local_fresh_h2_publication_starts_reaper_before_first_response() {
+fn local_reset_before_first_h2_response_removes_the_published_sender() {
     let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -64,11 +64,8 @@ fn local_fresh_h2_publication_starts_reaper_before_first_response() {
         let _ = done_tx.send(());
     });
     let addr = addr_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    let idle_timeout = Duration::from_millis(50);
-
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_idle_timeout(idle_timeout)
             .timeout(Duration::from_secs(2))
             .build_local()
             .unwrap();
@@ -80,14 +77,14 @@ fn local_fresh_h2_publication_starts_reaper_before_first_response() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("http2 error"), "{error}");
-        assert_eq!(
-            client.pool_stats().idle_pool_entries,
-            1,
-            "the original fresh Local H2 handle should be published before the clone fails"
-        );
-        compio_runtime::time::sleep(idle_timeout + Duration::from_millis(150)).await;
-        assert_eq!(client.pool_stats().idle_pool_entries, 0);
-        assert!(client.pool_stats().idle_timeout_evictions >= 1);
+        assert_eq!(client.pool_stats().reusable_connections, 0);
+        compio_runtime::time::timeout(Duration::from_secs(2), async {
+            while !client.pool_stats().hosts.is_empty() {
+                compio_runtime::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the closed Local H2 sender stayed indexed without a subsequent checkout");
     });
 
     let _ = shutdown_tx.send(());
@@ -641,7 +638,7 @@ fn local_digest_and_configured_retries_share_attempts_and_callbacks() {
                     )
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
-                1 => {
+                1 | 2 => {
                     assert!(request.headers().contains_key(http::header::AUTHORIZATION));
                     Response::builder()
                         .status(503)
@@ -665,7 +662,7 @@ fn local_digest_and_configured_retries_share_attempts_and_callbacks() {
             .observer(recorder.clone())
             .retry(
                 aioduct::RetryConfig::default()
-                    .max_retries(2)
+                    .max_retries(3)
                     .initial_backoff(Duration::ZERO),
             )
             .build_local()
@@ -680,13 +677,14 @@ fn local_digest_and_configured_retries_share_attempts_and_callbacks() {
         assert_eq!(response.status(), http::StatusCode::OK);
     });
 
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-    assert_eq!(*recorder.observer_attempts.lock().unwrap(), vec![1, 2]);
+    assert_eq!(*recorder.observer_attempts.lock().unwrap(), vec![1, 2, 3]);
     let authorizations = authorizations.lock().unwrap();
-    assert_eq!(authorizations.len(), 2);
+    assert_eq!(authorizations.len(), 3);
     assert!(authorizations[0].contains("nc=00000001"));
     assert!(authorizations[1].contains("nc=00000002"));
+    assert!(authorizations[2].contains("nc=00000003"));
     assert_ne!(authorizations[0], authorizations[1]);
 }
 

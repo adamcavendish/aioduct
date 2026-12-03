@@ -1,0 +1,104 @@
+use bytes::Bytes;
+use std::net::UdpSocket;
+use std::sync::Arc;
+
+pub(crate) fn endpoint(
+    runtime: Arc<dyn quinn::Runtime>,
+    uni_credit: u32,
+    bidi_credit: u32,
+) -> super::endpoint::ClientEndpoint {
+    endpoint_with_timeout(runtime, uni_credit, bidi_credit, None)
+}
+
+pub(crate) fn endpoint_with_timeout(
+    runtime: Arc<dyn quinn::Runtime>,
+    uni_credit: u32,
+    bidi_credit: u32,
+    idle_timeout: Option<std::time::Duration>,
+) -> super::endpoint::ClientEndpoint {
+    let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert_der.clone()).unwrap();
+    let provider = crate::tls::crypto_provider();
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    if let Some(timeout) = idle_timeout {
+        transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
+    }
+    transport.max_concurrent_uni_streams(uni_credit.into());
+    transport.max_concurrent_bidi_streams(bidi_credit.into());
+    // Keep a request's HEADERS write parkable by a peer that does not read it.
+    transport.stream_receive_window(4096u32.into());
+    server.transport_config(Arc::new(transport));
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut endpoint = super::endpoint::ClientEndpoint::new(
+        Some(server),
+        runtime
+            .wrap_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap())
+            .unwrap(),
+        None,
+        runtime,
+    )
+    .unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+    )));
+    endpoint
+}
+
+pub(crate) async fn accept_request(
+    server: &quinn::Endpoint,
+) -> (
+    quinn::Connection,
+    h3::server::Connection<h3_quinn::Connection, Bytes>,
+    h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+) {
+    let conn = server.accept().await.unwrap().await.unwrap();
+    let mut h3: h3::server::Connection<_, Bytes> =
+        h3::server::Connection::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+    let request = h3.accept().await.unwrap().unwrap();
+    (conn, h3, request)
+}
+
+pub(crate) async fn accept_sse(
+    server: &quinn::Endpoint,
+) -> (
+    quinn::Connection,
+    h3::server::Connection<h3_quinn::Connection, Bytes>,
+    aioduct_test_server::h3::H3RequestStream,
+) {
+    let (conn, h3, request) = accept_request(server).await;
+    let (head, mut stream) = request.resolve_request().await.unwrap();
+    assert_eq!(head.uri().path(), "/events");
+    assert!(stream.recv_data().await.unwrap().is_none());
+    stream
+        .send_response(
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    stream
+        .send_data(Bytes::from_static(b"data: first\n\n"))
+        .await
+        .unwrap();
+    (conn, h3, stream)
+}

@@ -1,6 +1,5 @@
 [workspace]
 members = ["crates/*", "examples/*/*"]
-exclude = ["examples/common"]
 resolver = "3"
 
 [workspace.package]
@@ -11,8 +10,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/adamcavendish/aioduct"
 
 [workspace.dependencies]
+atomic-waker = "1"
 aioduct = { path = "crates/aioduct" }
+aioduct-example-support = { path = "examples/common/support" }
 aioduct-test-server = { path = "crates/aioduct-test-server" }
+aioduct-test-support = { path = "crates/aioduct-test-support" }
 
 async-io = "2"
 async-trait = "0.1"
@@ -27,6 +29,7 @@ compio-net = "0.13.0-beta.1"
 compio-runtime = "0.13.0-beta.1"
 crossterm = "0.29"
 encoding_rs = "0.8"
+event-listener = "5"
 flate2 = "1"
 futures-channel = "0.3"
 futures-core = "0.3"
@@ -41,10 +44,13 @@ hex = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+httpdate = "1"
 httparse = "1"
 hyper = "1.12"
 indicatif = "0.18"
 js-sys = "0.3"
+libc = "0.2"
+lru = { version = "0.18", default-features = false }
 memchr = "2"
 mime = "0.3"
 nu-ansi-term = "0.50"
@@ -57,18 +63,21 @@ parking_lot = "0.13"
 percent-encoding = "2"
 pin-project-lite = "0.2"
 quick-xml = "0.42"
-quinn = { version = "0.11", default-features = false }
+quinn = { version = "0.11.12", git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false }
 ratatui = "0.30"
 rcgen = "0.14"
+rustix = "1"
 rustls = { version = "0.23", default-features = false }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
+scoped-tls = "1"
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"
 serde_urlencoded = "0.7"
 smol = "2"
 socket2 = { version = "0.6", features = ["all"] }
+windows-sys = "0.61"
 tempfile = "3"
 thiserror = "2"
 time = "0.3"
@@ -93,6 +102,10 @@ zstd = { version = "0.14", default-features = false }
 
 [profile.dev]
 debug = false
+
+# h3-quinn in the test peer must use the same Quinn types as the client.
+[patch.crates-io]
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a" }
 
 [profile.release]
 lto = "thin"

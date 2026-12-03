@@ -87,9 +87,19 @@ async fn fresh_h3_request_rejected_retries_replayable_post_once() {
         .unwrap();
 
     assert_eq!(response.status(), http::StatusCode::OK);
+    // The rejected stream was the only live exchange on the first connection.
     assert_eq!(counter.connections(), 2);
     assert_eq!(counter.requests(), 2);
     assert_eq!(received.lock().unwrap().as_slice(), [body]);
+}
+
+async fn send_sibling(stream: &mut H3RequestStream) {
+    stream.send_response(http::Response::new(())).await.unwrap();
+    stream
+        .send_data(Bytes::from_static(b"sibling"))
+        .await
+        .unwrap();
+    stream.finish().await.unwrap();
 }
 
 #[tokio::test]
@@ -103,6 +113,9 @@ async fn pooled_h3_request_rejected_retries_replayable_post_once() {
             let rejected = server_rejected.clone();
             let received = server_received.clone();
             async move {
+                if request.uri().path() == "/warm" {
+                    return send_sibling(&mut stream).await;
+                }
                 if request.uri().path() == "/upload" && !rejected.swap(true, Ordering::SeqCst) {
                     stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
                     stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
@@ -118,7 +131,13 @@ async fn pooled_h3_request_rejected_retries_replayable_post_once() {
         .await;
     let client = client();
     let base = format!("https://127.0.0.1:{}", addr.port());
-    warm(&client, &base).await;
+    // Keep the earlier response live while the rejected stream is retried.
+    let sibling = client
+        .get(&format!("{base}/warm"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
 
     let response = client
         .post(&format!("{base}/upload"))
@@ -129,8 +148,9 @@ async fn pooled_h3_request_rejected_retries_replayable_post_once() {
         .unwrap();
 
     assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(counter.connections(), 2);
+    assert_eq!(counter.connections(), 1);
     assert_eq!(counter.requests(), 3);
+    assert_eq!(sibling.bytes().await.unwrap(), "sibling");
     assert_eq!(
         received.lock().unwrap().as_slice(),
         [b"replayable H3 upload"]
@@ -138,21 +158,26 @@ async fn pooled_h3_request_rejected_retries_replayable_post_once() {
 }
 
 #[tokio::test]
-async fn pooled_and_fresh_h3_rejections_share_one_replay_budget() {
+async fn repeated_pooled_h3_rejections_share_one_replay_budget() {
     let (addr, _, counter) =
         aioduct_test_server::h3::h3_server_streaming(|request, mut stream| async move {
             if request.uri().path() == "/upload" {
                 stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
                 stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             } else {
-                let _ = read_request_body(&mut stream).await;
-                respond_ok(&mut stream).await;
+                send_sibling(&mut stream).await;
             }
         })
         .await;
     let client = client();
     let base = format!("https://127.0.0.1:{}", addr.port());
-    warm(&client, &base).await;
+    // Keep the earlier response live while the rejected stream is retried.
+    let sibling = client
+        .get(&format!("{base}/warm"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
 
     let result = client
         .post(&format!("{base}/upload"))
@@ -162,8 +187,9 @@ async fn pooled_and_fresh_h3_rejections_share_one_replay_budget() {
         .await;
 
     assert!(result.is_err());
-    assert_eq!(counter.connections(), 2);
+    assert_eq!(counter.connections(), 1);
     assert_eq!(counter.requests(), 3);
+    assert_eq!(sibling.bytes().await.unwrap(), "sibling");
 }
 
 #[tokio::test]

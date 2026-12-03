@@ -44,22 +44,23 @@ impl CountingConnector {
 impl ConnectorSend for CountingConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         self.count.fetch_add(1, Ordering::Relaxed);
-        self.inner.connect(addr)
+        self.inner.connect(addr, lifetime)
     }
 
     fn connect_bound(
         &self,
         addr: SocketAddr,
         local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         self.count.fetch_add(1, Ordering::Relaxed);
-        self.inner.connect_bound(addr, local)
-    }
-
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        self.inner.from_std_tcp(stream)
+        self.inner.connect_bound(addr, local, lifetime)
     }
 }
 

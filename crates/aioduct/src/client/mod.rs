@@ -27,6 +27,7 @@ mod request_replay;
 mod resolve;
 
 pub use builder::HttpEngineBuilder;
+pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.
@@ -78,14 +79,8 @@ impl PendingResponse {
         self.response.headers()
     }
 
-    pub(crate) fn with_remaining_timeout(
-        mut self,
-        timeout: Option<std::time::Duration>,
-        started: Option<crate::clock::Instant>,
-    ) -> Self {
-        self.processing_timeout = timeout
-            .zip(started)
-            .map(|(timeout, started)| timeout.saturating_sub(started.elapsed()));
+    pub(crate) fn with_remaining_timeout(mut self, timeouts: AttemptTimeouts) -> Self {
+        self.processing_timeout = timeouts.request_remaining();
         self
     }
 }
@@ -108,7 +103,7 @@ use std::collections::HashSet;
 
 pub(crate) use replay::{
     BodyReplayability, FinalizedRequestState, FreshConnectionRequired, ReplayReason,
-    RequestReplayPolicy,
+    RequestReplayPolicy, RetryDispatch,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -180,7 +175,7 @@ pub struct HttpEngineCore<B> {
     #[cfg(feature = "rustls")]
     pub(crate) tls: Option<Arc<crate::tls::RustlsConnector>>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) h3_endpoint: Option<quinn::Endpoint>,
+    pub(crate) h3_endpoint: Option<crate::h3_transport::Endpoints>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -279,6 +274,7 @@ impl<R, C, O> std::fmt::Debug for HttpEngineSend<R, C, O> {
 /// Wraps [`HttpEngineCore`] with a `!Send`-capable connector.
 pub struct HttpEngineLocal<R, C, O = crate::observer::NoopObserver> {
     pub(crate) core: HttpEngineCore<RequestBodyLocal>,
+    h1_returns: connection_lifecycle::LocalH1Returns,
     pub(crate) connector: C,
     pub(crate) observer: std::rc::Rc<O>,
     #[cfg(feature = "tower")]
@@ -290,6 +286,7 @@ impl<R, C: Clone, O> Clone for HttpEngineLocal<R, C, O> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
+            h1_returns: self.h1_returns.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),
             #[cfg(feature = "tower")]

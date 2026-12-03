@@ -1,4 +1,11 @@
+use std::pin::Pin;
 use std::task::Poll;
+
+use super::PendingUpgrade;
+use super::managed::{ManagedIo, closed};
+use crate::runtime::RuntimePoll;
+use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
+use futures_channel::oneshot;
 
 use super::observation::{Handoff, HandoffMetadata, SendChannel, io_error};
 use crate::error::Error;
@@ -7,55 +14,96 @@ use crate::observer::{ChannelDetachReason, ChannelIoOperation};
 /// A bidirectional IO stream from an HTTP upgrade on a `Send` runtime.
 ///
 /// Obtained by calling [`Response::upgrade()`](crate::Response::upgrade) after
-/// receiving a `101 Switching Protocols` response. Implements hyper's `Read` and
-/// `Write` traits for use with WebSocket libraries.
+/// receiving an HTTP/1 upgrade or a successful CONNECT tunnel. Implements
+/// Hyper's `Read` and `Write` traits for use with WebSocket libraries.
 pub struct UpgradedSend {
-    inner: hyper::upgrade::Upgraded,
-    _active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
+    inner: RawUpgraded,
     continuation: Option<Box<SendChannel>>,
 }
 
-/// The fixed raw upgraded transport returned by [`UpgradedSend::into_inner`].
-///
-/// It keeps aioduct's private transport wrapper out of the caller's type
-/// selection while preserving hyper's original `downcast::<T>()` contract.
+/// Bidirectional I/O returned by [`UpgradedSend::into_inner`]. Buffered bytes
+/// are read first. The handle retains the tunnel's transport or stream lease.
 pub struct RawUpgraded {
-    inner: hyper::upgrade::Upgraded,
-}
-
-/// Parts returned when a [`RawUpgraded`] is downcast successfully.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct RawUpgradedParts<T> {
-    /// The original transport.
-    pub io: T,
-    /// Bytes read by hyper before the protocol handoff.
-    pub read_buf: bytes::Bytes,
+    io: SendIo,
+    _close: Option<CloseOnDrop>,
+    _active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
 }
 
 impl RawUpgraded {
-    /// Downcast to the original transport type, preserving hyper's exact
-    /// type-based extraction behavior across aioduct's private wrapper.
-    pub fn downcast<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
-        self,
-    ) -> Result<RawUpgradedParts<T>, Self> {
-        let RawUpgraded { inner } = self;
-        match inner.downcast::<T>() {
-            Ok(parts) => Ok(RawUpgradedParts {
-                io: parts.io,
-                read_buf: parts.read_buf,
-            }),
-            Err(inner) => match inner.downcast::<crate::observer::transport::SendObservedIo<T>>() {
-                Ok(parts) => {
-                    let io = parts.io.into_inner();
-                    Ok(RawUpgradedParts {
-                        io,
-                        read_buf: parts.read_buf,
-                    })
-                }
-                Err(inner) => Err(Self { inner }),
-            },
+    fn from_hyper(
+        io: hyper::upgrade::Upgraded,
+        permit: Option<crate::pool::ActiveStreamPermit>,
+    ) -> Self {
+        Self {
+            io: SendIo::Hyper(io),
+            _close: None,
+            _active_stream_permit: permit,
         }
+    }
+}
+
+enum SendIo {
+    Managed(ManagedIo<hyper::upgrade::Upgraded>),
+    Hyper(hyper::upgrade::Upgraded),
+}
+
+impl SendIo {
+    fn pinned(&mut self) -> Pin<&mut dyn super::UpgradeIo> {
+        match self {
+            Self::Managed(io) => Pin::new(io),
+            Self::Hyper(io) => Pin::new(io),
+        }
+    }
+}
+
+type H1Result = Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>;
+
+pub(crate) struct PendingUpgradeSend {
+    ready: oneshot::Receiver<H1Result>,
+    close: CloseOnDrop,
+}
+
+impl PendingUpgradeSend {
+    pub(crate) fn attach<R: RuntimePoll>(response: &mut crate::Response, group: &TaskGroup) {
+        let Some(upgrade) = response
+            .extensions_mut()
+            .remove::<hyper::upgrade::OnUpgrade>()
+        else {
+            return;
+        };
+        let (send, recv) = oneshot::channel();
+        response.pending_upgrade = Some(Box::new(PendingUpgrade::H1Send(Self {
+            ready: recv,
+            close: group.close_on_drop(),
+        })));
+        let task = group.track(async move {
+            match upgrade.await {
+                Ok(upgraded) => {
+                    let (io, owner) = ManagedIo::new(upgraded);
+                    if send.send(Ok(io)).is_ok() {
+                        owner.await;
+                    }
+                }
+                Err(error) => {
+                    let _ = send.send(Err(error));
+                }
+            }
+        });
+        if let Some(task) = task {
+            R::spawn_send(task);
+        }
+    }
+
+    pub(super) async fn claim(self) -> Result<RawUpgraded, Error> {
+        let io = self.ready.await.map_err(|_| closed())??;
+        if self.close.is_closing() {
+            return Err(closed().into());
+        }
+        Ok(RawUpgraded {
+            io: SendIo::Managed(io),
+            _close: Some(self.close),
+            _active_stream_permit: None,
+        })
     }
 }
 
@@ -65,7 +113,7 @@ impl hyper::rt::Read for RawUpgraded {
         cx: &mut std::task::Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        self.io.pinned().poll_read(cx, buf)
     }
 }
 
@@ -75,40 +123,84 @@ impl hyper::rt::Write for RawUpgraded {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        self.io.pinned().poll_write(cx, buf)
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        self.io.pinned().poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.io.pinned().poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncRead for RawUpgraded {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let n = unsafe {
+            let mut hbuf = hyper::rt::ReadBuf::uninit(buf.unfilled_mut());
+            match hyper::rt::Read::poll_read(std::pin::Pin::new(&mut *self), cx, hbuf.unfilled()) {
+                Poll::Ready(Ok(())) => hbuf.filled().len(),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+        unsafe { buf.assume_init(n) };
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncWrite for RawUpgraded {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        hyper::rt::Write::poll_write(std::pin::Pin::new(&mut *self), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        hyper::rt::Write::poll_flush(std::pin::Pin::new(&mut *self), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        hyper::rt::Write::poll_shutdown(std::pin::Pin::new(&mut *self), cx)
     }
 }
 
 impl UpgradedSend {
     pub(crate) fn new(inner: hyper::upgrade::Upgraded) -> Self {
         Self {
-            inner,
-            _active_stream_permit: None,
+            inner: RawUpgraded::from_hyper(inner, None),
             continuation: None,
         }
     }
 
-    /// Consume the upgraded connection, returning the underlying
-    /// `hyper::upgrade::Upgraded`.
+    /// Detach channel observation and continue using the managed I/O handle.
     pub fn into_inner(mut self) -> RawUpgraded {
         if let Some(channel) = &mut self.continuation {
             channel.detach(ChannelDetachReason::IntoInner);
         }
-        RawUpgraded { inner: self.inner }
+        self.inner
     }
 }
 
@@ -272,7 +364,7 @@ impl tokio::io::AsyncWrite for UpgradedSend {
 
 pub(crate) async fn on_upgrade(
     response: &mut http::Response<crate::response::ResponseBodySend>,
-    active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
+    pending: Option<PendingUpgrade>,
 ) -> Result<UpgradedSend, Error> {
     let mut handoff = response
         .extensions_mut()
@@ -283,11 +375,23 @@ pub(crate) async fn on_upgrade(
                 .channel_receiver()
                 .map(|receiver| Handoff::start(receiver, metadata))
         });
-    let on_upgrade = hyper::upgrade::on(&mut *response);
-    let upgraded = match on_upgrade.await {
+    let result = match pending {
+        Some(PendingUpgrade::H1Send(pending)) => pending.claim().await,
+        Some(PendingUpgrade::H1Local(..)) => Err(Error::Unsupported(
+            "HTTP/1 tunnel requires the Local runtime".into(),
+        )),
+        Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
+            .await
+            .map(|io| RawUpgraded::from_hyper(io, permit))
+            .map_err(|source| Error::Other(Box::new(source))),
+        None => hyper::upgrade::on(&mut *response)
+            .await
+            .map(|io| RawUpgraded::from_hyper(io, None))
+            .map_err(|source| Error::Other(Box::new(source))),
+    };
+    let upgraded = match result {
         Ok(upgraded) => upgraded,
-        Err(source) => {
-            let error = Error::Other(Box::new(source));
+        Err(error) => {
             if let Some(handoff) = &mut handoff {
                 handoff.resolved();
             }
@@ -307,7 +411,6 @@ pub(crate) async fn on_upgrade(
     let continuation = handoff.and_then(Handoff::succeeded);
     Ok(UpgradedSend {
         inner: upgraded,
-        _active_stream_permit: active_stream_permit,
         continuation,
     })
 }

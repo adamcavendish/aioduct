@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["smol", "tokio"] }
+aioduct-example-support.workspace = true
 tokio = { workspace = true, features = ["full"] }
 hyper = { workspace = true, features = ["server", "http2"] }
 http-body-util.workspace = true

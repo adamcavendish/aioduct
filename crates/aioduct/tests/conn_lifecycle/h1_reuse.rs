@@ -5,7 +5,7 @@ async fn h1_repeated_body_drop_does_not_leak_connections() {
     let (addr, counter) = aioduct_test_server::h1::h1_large_body_server(64 * 1024).await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(5)
+        .pool_max_idle_connections_per_key(5)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -34,7 +34,7 @@ async fn h1_connection_ready_after_body_consumed() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -54,13 +54,13 @@ async fn h1_connection_ready_after_body_consumed() {
         "H1 connection should be reused after body is fully consumed"
     );
 }
-// pool_max_idle_per_host=1 with body consumption should still allow reuse.
+// pool_max_idle_connections_per_key=1 with body consumption should still allow reuse.
 #[tokio::test]
 async fn h1_pool_max_idle_1_with_body_consumed_reuses() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -86,7 +86,7 @@ async fn h1_concurrent_then_sequential_reuses_pool() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(5)
+        .pool_max_idle_connections_per_key(5)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -351,7 +351,7 @@ async fn h1_sustained_concurrent_load_pool_stability() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(10)
+        .pool_max_idle_connections_per_key(10)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -382,7 +382,7 @@ async fn h1_sustained_concurrent_load_pool_stability() {
     );
 }
 #[tokio::test]
-async fn pool_max_active_per_host_caps_concurrent_fresh_dials() {
+async fn pool_max_connections_per_key_caps_concurrent_fresh_dials() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let connector = SlowFirstConnector::new(Duration::from_millis(150), 16);
     let connector_ref = connector.clone();
@@ -390,7 +390,7 @@ async fn pool_max_active_per_host_caps_concurrent_fresh_dials() {
     let client =
         HttpEngineSend::<TokioRuntime, SlowFirstConnector>::builder_with_connector(connector)
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_active_per_host(1)
+            .pool_max_connections_per_key(1)
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(2))
             .build()
@@ -422,7 +422,7 @@ async fn pool_max_active_per_host_caps_concurrent_fresh_dials() {
                 let limit = err.pool_limit().expect("pool limit details");
                 assert_eq!(
                     limit.kind(),
-                    aioduct::PoolLimitKind::MaxActivePerHost,
+                    aioduct::PoolLimitKind::MaxConnectionsPerKey,
                     "unexpected pool limit kind"
                 );
                 assert_eq!(limit.limit(), Some(1));

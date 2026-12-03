@@ -366,7 +366,6 @@ fn invalid_authority_port(endpoint: &str) -> Error {
 }
 
 #[cfg(test)]
-#[path = "request_target/port_tests.rs"]
 mod port_tests;
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 use super::*;
 
-#[path = "forward_local/connect_validation.rs"]
 mod connect_validation;
 
 fn start_stale_multipart_server_with_tokio()
@@ -1114,23 +1113,32 @@ fn test_compio_forward_response_content_digest_skips_not_modified_response() {
 
 #[test]
 fn test_compio_forward_response_async_signing_is_included_in_timeout() {
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let server_attempts = attempts.clone();
-    let upstream_addr = start_server_with_tokio(move |_req| {
-        let server_attempts = server_attempts.clone();
-        async move {
-            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        }
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut socket, _) = listener.accept().unwrap();
+        read_raw_request_headers(&mut socket);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let config = MessageSignatureConfig::new("sig1")
             .unwrap()
             .component(MessageSignatureComponent::status());
-        let signer = |_base: MessageSignatureBase| async move {
-            std::future::pending::<()>().await;
-            Ok::<_, aioduct::MessageSignatureError>(b"late".to_vec())
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signer_calls = calls.clone();
+        let signer = move |_base: MessageSignatureBase| {
+            let calls = signer_calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<Vec<u8>, aioduct::MessageSignatureError>>().await
+            }
         };
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
         let incoming = http::Request::builder()
@@ -1139,7 +1147,7 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let result = client
+        let send = client
             .forward_local(super::valid_forward_request(incoming))
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
@@ -1147,13 +1155,20 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
                     .unwrap(),
             )
             .response_message_signature_async_local(config, signer)
-            .timeout(Duration::from_millis(20))
-            .send()
-            .await;
+            .timeout(Duration::from_secs(1))
+            .send();
 
-        assert!(result.unwrap_err().is_timeout());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let result = compio_runtime::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the forwarding deadline did not interrupt the pending signer");
+        assert!(matches!(result, Err(aioduct::Error::Timeout)), "{result:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "timeout preceded response signing"
+        );
     });
+    peer.join().unwrap();
 }
 
 // ── Forward: remove_header ────────────────────────────────────────────

@@ -43,6 +43,10 @@ fn crypto_provider_value() -> rustls::crypto::CryptoProvider {
     }
 
     #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
+    #[allow(
+        deprecated,
+        reason = "rustls-ring explicitly selects the ring provider"
+    )]
     {
         rustls::crypto::ring::default_provider()
     }
@@ -170,7 +174,16 @@ pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
         .general_names
         .iter()
         .filter_map(|name| match name {
-            GeneralName::DNSName(dns) => Some(dns.to_string()),
+            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
+            GeneralName::IPAddress(bytes) => match bytes.len() {
+                4 => <[u8; 4]>::try_from(*bytes)
+                    .ok()
+                    .map(|ip| std::net::Ipv4Addr::from(ip).to_string()),
+                16 => <[u8; 16]>::try_from(*bytes)
+                    .ok()
+                    .map(|ip| std::net::Ipv6Addr::from(ip).to_string()),
+                _ => None,
+            },
             _ => None,
         })
         .collect();

@@ -16,10 +16,9 @@ fn bench_checkout_checkin_roundtrip(c: &mut Criterion) {
         });
         let key = aioduct::__bench::pool_key("origin.example.com:443");
         b.iter(|| {
-            if let Some(conn) = aioduct::__bench::checkout(&pool, &key) {
-                let key = aioduct::__bench::pool_key("origin.example.com:443");
-                aioduct::__bench::checkin(&pool, key, conn);
-            }
+            // Each H2 checkout borrows an exchange from the same registered sender.
+            let stream = aioduct::__bench::checkout(&pool, &key).expect("reusable H2 connection");
+            drop(std::hint::black_box(stream));
         });
     });
     group.finish();
@@ -60,9 +59,7 @@ fn bench_coalescing_checkout(c: &mut Criterion) {
                 let target = format!("e{}.example.com", size - 1);
                 let addr = std::net::SocketAddr::from(([10, 0, 0, 1], 443));
                 b.iter(|| {
-                    std::hint::black_box(aioduct::__bench::checkout_coalesced(
-                        &pool, &target, addr,
-                    ));
+                    assert!(aioduct::__bench::checkout_coalesced(&pool, &target, addr));
                 });
             },
         );

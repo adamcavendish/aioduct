@@ -13,8 +13,7 @@ use hyper::{Request, Response};
 
 use super::*;
 
-#[path = "../../support/proxy_incoming_multipart.rs"]
-mod support;
+use aioduct_test_support::proxy_incoming_multipart as support;
 
 const FOLLOW_UP_PATH: &str = "/__aioduct_proxy_pool_follow_up";
 

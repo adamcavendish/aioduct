@@ -184,6 +184,9 @@ pub enum PoolError {
     /// A configured pool limit prevented a request from proceeding.
     #[error(transparent)]
     Limit(#[from] PoolLimitError),
+    /// The configured pool wait deadline elapsed before a resource was claimed.
+    #[error("connection pool wait timed out")]
+    WaitTimeout,
 }
 
 /// A configured pool limit prevented a request from proceeding.
@@ -217,7 +220,8 @@ impl PoolLimitError {
 impl std::fmt::Display for PoolLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let description = match self.kind {
-            PoolLimitKind::MaxActivePerHost => "max active connections per host reached",
+            PoolLimitKind::MaxWaiters => "max pool waiters reached",
+            PoolLimitKind::MaxConnectionsPerKey => "max physical connections per key reached",
         };
         match self.limit {
             Some(limit) => write!(f, "pool limit reached: {description} (limit: {limit})"),
@@ -236,8 +240,10 @@ impl std::error::Error for PoolLimitError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PoolLimitKind {
-    /// The `pool_max_active_per_host` cap was reached for the target pool key.
-    MaxActivePerHost,
+    /// The `pool_max_connections_per_key` cap was reached for the target pool key.
+    MaxConnectionsPerKey,
+    /// The global `pool_max_waiters` bound was reached.
+    MaxWaiters,
 }
 
 impl From<PoolLimitError> for Error {
@@ -422,9 +428,11 @@ impl Error {
     /// Returns `true` if the error is a timeout.
     pub fn is_timeout(&self) -> bool {
         match self {
-            Error::Timeout | Error::ConnectTimeout | Error::ReadTimeout | Error::WriteTimeout => {
-                true
-            }
+            Error::Timeout
+            | Error::ConnectTimeout
+            | Error::ReadTimeout
+            | Error::WriteTimeout
+            | Error::Pool(PoolError::WaitTimeout) => true,
             Error::RemoteAddr { source, .. } => {
                 source
                     .downcast_ref::<Error>()
@@ -559,7 +567,7 @@ impl Error {
     }
 
     /// Returns `true` if the error is a connection pool limit (client-side
-    /// backpressure), such as `pool_max_active_per_host` being reached.
+    /// backpressure), such as `pool_max_connections_per_key` being reached.
     ///
     /// This is not a network failure: it does not satisfy [`is_connect`] or
     /// [`is_timeout`]. Use it to queue, retry later, or reduce concurrency.
@@ -754,7 +762,7 @@ mod tests {
 
     #[test]
     fn pool_limit_error_classification_and_details() {
-        let limit = PoolLimitError::new(PoolLimitKind::MaxActivePerHost, Some(1));
+        let limit = PoolLimitError::new(PoolLimitKind::MaxConnectionsPerKey, Some(1));
         let err = Error::from(PoolError::from(limit.clone()));
 
         assert!(err.is_pool());
@@ -767,12 +775,12 @@ mod tests {
         );
         assert_eq!(
             err.pool_limit().map(PoolLimitError::kind),
-            Some(PoolLimitKind::MaxActivePerHost)
+            Some(PoolLimitKind::MaxConnectionsPerKey)
         );
         assert_eq!(err.pool_limit().and_then(PoolLimitError::limit), Some(1));
         assert!(
             err.to_string()
-                .contains("max active connections per host reached")
+                .contains("max physical connections per key reached")
         );
     }
 
@@ -781,7 +789,7 @@ mod tests {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let err = SendError::new(
             Error::from(PoolError::from(PoolLimitError::new(
-                PoolLimitKind::MaxActivePerHost,
+                PoolLimitKind::MaxConnectionsPerKey,
                 Some(2),
             ))),
             uri,
@@ -791,7 +799,7 @@ mod tests {
         assert!(err.is_pool_limit());
         assert_eq!(
             err.pool_limit().map(PoolLimitError::kind),
-            Some(PoolLimitKind::MaxActivePerHost)
+            Some(PoolLimitKind::MaxConnectionsPerKey)
         );
         assert_eq!(err.pool_limit().and_then(PoolLimitError::limit), Some(2));
     }

@@ -1,18 +1,11 @@
 use super::*;
 
-#[path = "write_backpressure/handshake.rs"]
 mod handshake;
-#[path = "write_backpressure/hyper_h1.rs"]
 mod hyper_h1;
-#[path = "write_backpressure/hyper_h2.rs"]
 mod hyper_h2;
-#[path = "write_backpressure/lifecycle.rs"]
 mod lifecycle;
-#[path = "write_backpressure/multipart.rs"]
 mod multipart;
-#[path = "write_backpressure/read.rs"]
 mod read;
-#[path = "write_backpressure/support.rs"]
 mod support;
 
 use std::sync::Arc;

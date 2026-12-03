@@ -7,7 +7,8 @@ use http::{Method, Uri, Version};
 
 use crate::body::{RequestBody, RequestBodySend};
 use crate::client::{
-    BodyReplayability, FinalizedRequestState, HttpEngineLocal, ReplayReason, RequestReplayPolicy,
+    AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineLocal, ReplayReason,
+    RequestReplayPolicy,
 };
 use crate::error::{BuilderError, Error};
 use crate::pool::ProtocolHint;
@@ -651,14 +652,14 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             .automatic_content_digest
             .unwrap_or(self.client.core.automatic_content_digest);
 
-        let attempt_start = effective_timeout.map(|_| crate::clock::Instant::now());
+        let timeouts = AttemptTimeouts::new(effective_connect_timeout, effective_timeout);
         let execute_fut = self.client.execute_local(
             self.method,
             self.uri,
             self.headers,
             self.body,
             self.version,
-            effective_connect_timeout,
+            timeouts,
             effective_write_timeout,
             effective_read_timeout,
             self.no_decompression,
@@ -689,7 +690,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                 error,
             );
         }
-        result.map(|pending| pending.with_remaining_timeout(effective_timeout, attempt_start))
+        result.map(|pending| pending.with_remaining_timeout(timeouts))
     }
 
     async fn send_with_retry(
@@ -743,14 +744,14 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                 Some(RequestBody::Streaming(_)) => body.take(),
                 None => None,
             };
-            let attempt_start = effective_timeout.map(|_| crate::clock::Instant::now());
+            let timeouts = AttemptTimeouts::new(effective_connect_timeout, effective_timeout);
             let execute_fut = self.client.execute_local(
                 self.method.clone(),
                 self.uri.clone(),
                 self.headers.clone(),
                 body_for_attempt,
                 self.version,
-                effective_connect_timeout,
+                timeouts,
                 effective_write_timeout,
                 effective_read_timeout,
                 self.no_decompression,
@@ -785,8 +786,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             };
             attempt = current_attempt;
 
-            let result = result
-                .map(|pending| pending.with_remaining_timeout(effective_timeout, attempt_start));
+            let result = result.map(|pending| pending.with_remaining_timeout(timeouts));
             match result {
                 Ok(resp) => {
                     let default_should_retry = config.retry_on_status

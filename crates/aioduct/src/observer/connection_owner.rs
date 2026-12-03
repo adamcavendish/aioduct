@@ -3,8 +3,8 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use super::{
-    ConnectAttempt, ConnectAttemptObserver, ConnectionAssociation, ConnectionObservation,
-    ConnectionObservationEvent, Instant, Interest, Observer,
+    ConnectAttempt, ConnectionAssociation, ConnectionObservation, ConnectionObservationEvent,
+    Instant, Interest, Observer,
 };
 use crate::Error;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -79,9 +79,40 @@ macro_rules! establishment_receiver {
 establishment_receiver!(ConnectionObservationOwner);
 establishment_receiver!(LocalConnectionObservationOwner);
 
+/// Candidate events shared by the TCP and QUIC transport races.
+pub(crate) trait ConnectAttemptObserver {
+    fn connect_attempts_enabled(&self) -> bool {
+        true
+    }
+    fn connect_attempt_started(&self, attempt: ConnectAttempt);
+    fn connect_attempt_succeeded(&self, attempt: ConnectAttempt);
+    fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &Error);
+    fn connect_attempt_cancelled(&self, attempt: ConnectAttempt);
+
+    fn connect_attempt_scope(
+        &self,
+        attempt: ConnectAttempt,
+    ) -> Option<ConnectAttemptScope<'_, Self>>
+    where
+        Self: Sized,
+    {
+        self.connect_attempts_enabled().then(|| {
+            self.connect_attempt_started(attempt);
+            ConnectAttemptScope {
+                observer: self,
+                attempt,
+                completed: false,
+            }
+        })
+    }
+}
+
 macro_rules! connect_attempt_observer {
     ($ty:ty) => {
         impl ConnectAttemptObserver for $ty {
+            fn connect_attempts_enabled(&self) -> bool {
+                self.interest().contains(Interest::CONNECTION_ESTABLISHMENT)
+            }
             fn connect_attempt_started(&self, attempt: ConnectAttempt) {
                 if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
                     self.emit(&ConnectionObservationEvent::ConnectAttemptStarted {
@@ -127,13 +158,13 @@ connect_attempt_observer!(LocalConnectionObservationOwner);
 
 /// A connection-local candidate scope whose drop means that the candidate was
 /// cancelled before its underlying connect completed.
-pub(crate) struct ConnectAttemptScope<T: ConnectAttemptObserver + Clone> {
-    observer: T,
+pub(crate) struct ConnectAttemptScope<'a, T: ConnectAttemptObserver> {
+    observer: &'a T,
     attempt: ConnectAttempt,
     completed: bool,
 }
 
-impl<T: ConnectAttemptObserver + Clone> ConnectAttemptScope<T> {
+impl<T: ConnectAttemptObserver> ConnectAttemptScope<'_, T> {
     pub(crate) fn succeeded(&mut self) {
         if !self.completed {
             self.completed = true;
@@ -149,7 +180,7 @@ impl<T: ConnectAttemptObserver + Clone> ConnectAttemptScope<T> {
     }
 }
 
-impl<T: ConnectAttemptObserver + Clone> Drop for ConnectAttemptScope<T> {
+impl<T: ConnectAttemptObserver> Drop for ConnectAttemptScope<'_, T> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;
@@ -157,30 +188,6 @@ impl<T: ConnectAttemptObserver + Clone> Drop for ConnectAttemptScope<T> {
         }
     }
 }
-
-macro_rules! connect_attempt_scope {
-    ($ty:ty) => {
-        impl $ty {
-            pub(crate) fn connect_attempt_scope(
-                &self,
-                attempt: ConnectAttempt,
-            ) -> Option<ConnectAttemptScope<Self>> {
-                if !self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
-                    return None;
-                }
-                self.connect_attempt_started(attempt);
-                Some(ConnectAttemptScope {
-                    observer: self.clone(),
-                    attempt,
-                    completed: false,
-                })
-            }
-        }
-    };
-}
-
-connect_attempt_scope!(ConnectionObservationOwner);
-connect_attempt_scope!(LocalConnectionObservationOwner);
 
 enum Terminal {
     Closed { error: Option<Error>, at: Instant },

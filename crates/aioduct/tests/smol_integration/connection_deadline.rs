@@ -48,11 +48,17 @@ impl PendingConnector {
 impl ConnectorSend for PendingConnector {
     type Stream = SmolIo<smol::net::TcpStream>;
 
-    fn connect(&self, _addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        _addr: SocketAddr,
+        mut lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let attempts = Arc::clone(&self.attempts);
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            pending().await
+            lifetime.close_requested().await;
+            lifetime.finish(Ok(()));
+            Err(std::io::ErrorKind::Interrupted.into())
         }
     }
 }

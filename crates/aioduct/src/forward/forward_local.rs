@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::body::RequestBodyLocal;
-use crate::client::{BodyReplayability, FreshConnectionRequired, HttpEngineLocal};
+use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngineLocal};
 use crate::error::{BuilderError, Error};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureLocalAsyncSigner,
@@ -148,6 +148,9 @@ where
     }
 
     /// Set a timeout for receiving response headers from the upstream.
+    ///
+    /// The timer starts when the transport consumes the end of the upload
+    /// source. An empty body starts the timer at the first send.
     pub fn first_byte_timeout(mut self, duration: Duration) -> Self {
         self.first_byte_timeout = Some(duration);
         self
@@ -413,8 +416,7 @@ where
         )?;
         let client = self.client;
         let protocol_hint = plan.protocol_hint();
-        let connect_timeout = self.connect_timeout;
-        let first_byte_timeout = self.first_byte_timeout;
+        let first_byte = self.first_byte_timeout.map(crate::timeout::FirstByte::new);
         let read_timeout = self.read_timeout;
         let sign_final_request = self.sign_final_request;
         let response_message_signature = self.response_message_signature;
@@ -450,6 +452,7 @@ where
             .as_ref()
             .map(|observation| observation.response_observer());
         let response_request_method_for_observation = response_request_method.clone();
+        let timeouts = AttemptTimeouts::new(self.connect_timeout, timeout);
         let send_fut = Box::pin(async move {
             super::project_deferred_headers_for_signature(&mut request);
             if sign_final_request
@@ -460,21 +463,27 @@ where
                 let signature_headers = signature.sign_local().await?;
                 signature_headers.insert_into(request.headers_mut())?;
             }
-            let execution = client
-                .execute_single_local(
-                    request,
-                    &full_uri,
-                    None,
-                    connect_timeout,
-                    write_timeout,
-                    first_byte_timeout,
-                    None,
-                    protocol_hint,
-                    sign_final_request,
-                    body_replayability,
-                    attempt_observer.clone(),
-                )
-                .await;
+            let mut dispatch = std::pin::pin!(client.execute_single_local(
+                request,
+                &full_uri,
+                None,
+                timeouts,
+                write_timeout,
+                first_byte.as_ref(),
+                None,
+                protocol_hint,
+                sign_final_request,
+                body_replayability,
+                attempt_observer.clone(),
+            ));
+            let execution = match &first_byte {
+                Some(clock) => {
+                    crate::timeout::race_deadline(dispatch.as_mut(), clock.expired::<R>())
+                        .await
+                        .unwrap_or(Err(Error::ReadTimeout))
+                }
+                None => dispatch.await,
+            };
             if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
                 observer.failed(observer.current_attempt(), error);
             }
@@ -519,7 +528,7 @@ where
                 let response_status = resp.status();
                 let upgrade_selection =
                     response_header_policy.upgrade_selection(response_status, resp.headers())?;
-                resp.run_hook_preserving_dispatch_extensions(hook);
+                resp.run_hook_preserving_upgrade(hook);
                 resp.set_version(response_header_policy.downstream_version());
                 response_header_policy
                     .validate_response_hook_status(response_status, resp.status())?;

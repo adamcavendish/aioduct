@@ -42,18 +42,29 @@ impl RejectingConnector {
 impl ConnectorSend for RejectingConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, _addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        _addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        async { Err(io::Error::other("pre-I/O validation reached the connector")) }
+        async move {
+            lifetime.finish(Ok(()));
+            Err(io::Error::other("pre-I/O validation reached the connector"))
+        }
     }
 
     fn connect_bound(
         &self,
         _addr: SocketAddr,
         _local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        async { Err(io::Error::other("pre-I/O validation reached the connector")) }
+        async move {
+            lifetime.finish(Ok(()));
+            Err(io::Error::other("pre-I/O validation reached the connector"))
+        }
     }
 }
 

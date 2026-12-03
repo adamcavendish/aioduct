@@ -8,7 +8,8 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimePoll};
+use super::tcp_transport::TcpTransport;
+use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimePoll, TransportLifetime};
 
 /// Smol async runtime implementation.
 pub struct SmolRuntime;
@@ -158,76 +159,15 @@ impl super::SocketConfig for SmolIo<smol::net::TcpStream> {
 #[derive(Clone, Copy, Default)]
 pub struct TcpConnector;
 
-impl ConnectorLocal for TcpConnector {
-    type Stream = SmolIo<smol::net::TcpStream>;
-
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
-        let stream = smol::net::TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-        Ok(SmolIo::new(stream))
-    }
-
-    async fn connect_bound(
-        &self,
-        addr: SocketAddr,
-        local: std::net::IpAddr,
-    ) -> io::Result<Self::Stream> {
-        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-
-        let std_stream = smol::unblock(move || {
-            let domain = if addr.is_ipv4() {
-                Domain::IPV4
-            } else {
-                Domain::IPV6
-            };
-            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-            socket.bind(&SockAddr::from(std::net::SocketAddr::new(local, 0)))?;
-            socket.connect(&SockAddr::from(addr))?;
-            socket.set_tcp_nodelay(true)?;
-            Ok::<std::net::TcpStream, io::Error>(socket.into())
-        })
-        .await?;
-        std_stream.set_nonblocking(true)?;
-        let smol_stream = smol::net::TcpStream::try_from(std_stream)?;
-        Ok(SmolIo::new(smol_stream))
-    }
-
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
-        let async_stream = smol::net::TcpStream::try_from(stream)?;
-        Ok(SmolIo::new(async_stream))
-    }
-
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        use socket2::SockRef;
-        let smol_stream = stream.into_inner();
-        let sock = SockRef::from(&smol_stream).try_clone()?;
-        drop(smol_stream);
-        let std_stream: std::net::TcpStream = sock.into();
-        std_stream.set_nonblocking(false)?;
-        Ok(std_stream)
-    }
-}
-
-#[allow(clippy::manual_async_fn)]
-impl super::ConnectorSend for TcpConnector {
-    type Stream = SmolIo<smol::net::TcpStream>;
-
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        async move {
-            let stream = smol::net::TcpStream::connect(addr).await?;
-            stream.set_nodelay(true)?;
-            Ok(SmolIo::new(stream))
-        }
-    }
-
-    fn connect_bound(
-        &self,
-        addr: SocketAddr,
-        local: std::net::IpAddr,
-    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        async move {
+async fn connect_tcp(
+    addr: SocketAddr,
+    local: Option<std::net::IpAddr>,
+    mut lifetime: TransportLifetime,
+) -> io::Result<TcpTransport<SmolIo<smol::net::TcpStream>>> {
+    // A bound dial may outlive cancellation in smol's blocking pool. Keep
+    // driving it until its closure returns and the result is owned here.
+    let result = if let Some(local) = local {
+        async {
             use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
             let std_stream = smol::unblock(move || {
@@ -247,23 +187,59 @@ impl super::ConnectorSend for TcpConnector {
             let smol_stream = smol::net::TcpStream::try_from(std_stream)?;
             Ok(SmolIo::new(smol_stream))
         }
+        .await
+    } else {
+        let dial = async {
+            let stream = smol::net::TcpStream::connect(addr).await?;
+            stream.set_nodelay(true)?;
+            Ok(SmolIo::new(stream))
+        };
+        crate::timeout::race_deadline(dial, lifetime.close_requested())
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()))
+    };
+    TcpTransport::connected(result, lifetime)
+}
+
+impl ConnectorLocal for TcpConnector {
+    type Stream = TcpTransport<SmolIo<smol::net::TcpStream>>;
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, None, lifetime).await
     }
 
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
-        let async_stream = smol::net::TcpStream::try_from(stream)?;
-        Ok(SmolIo::new(async_stream))
+    async fn connect_bound(
+        &self,
+        addr: SocketAddr,
+        local: std::net::IpAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, Some(local), lifetime).await
+    }
+}
+
+impl super::ConnectorSend for TcpConnector {
+    type Stream = TcpTransport<SmolIo<smol::net::TcpStream>>;
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, None, lifetime).await
     }
 
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        use socket2::SockRef;
-        let smol_stream = stream.into_inner();
-        let sock = SockRef::from(&smol_stream).try_clone()?;
-        drop(smol_stream);
-        let std_stream: std::net::TcpStream = sock.into();
-        std_stream.set_nonblocking(false)?;
-        Ok(std_stream)
+    async fn connect_bound(
+        &self,
+        addr: SocketAddr,
+        local: std::net::IpAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        connect_tcp(addr, Some(local), lifetime).await
     }
 }
 
@@ -453,7 +429,10 @@ mod tests {
             let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let connector = super::TcpConnector;
-            let stream = connector.connect(addr).await.unwrap();
+            let stream = connector
+                .connect(addr, crate::runtime::transport::test_lifetime())
+                .await
+                .unwrap();
             assert!(Write::is_write_vectored(&stream));
         });
     }
@@ -465,21 +444,14 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let connector = super::TcpConnector;
             let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorSend::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorSend::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
-        });
-    }
-
-    #[test]
-    fn connector_send_from_std_tcp_works() {
-        smol::block_on(async {
-            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let std_stream = std::net::TcpStream::connect(addr).unwrap();
-            let connector = super::TcpConnector;
-            let result = crate::runtime::ConnectorSend::from_std_tcp(&connector, std_stream);
-            assert!(result.is_ok());
         });
     }
 
@@ -544,21 +516,14 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let connector = super::TcpConnector;
             let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorLocal::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorLocal::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
-        });
-    }
-
-    #[test]
-    fn connector_local_from_std_tcp_works() {
-        smol::block_on(async {
-            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let std_stream = std::net::TcpStream::connect(addr).unwrap();
-            let connector = super::TcpConnector;
-            let result = crate::runtime::ConnectorLocal::from_std_tcp(&connector, std_stream);
-            assert!(result.is_ok());
         });
     }
 
@@ -574,8 +539,13 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let connector = super::TcpConnector;
             let local: std::net::IpAddr = "::1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorLocal::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorLocal::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
         });
     }
@@ -590,8 +560,13 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let connector = super::TcpConnector;
             let local: std::net::IpAddr = "::1".parse().unwrap();
-            let stream =
-                crate::runtime::ConnectorSend::connect_bound(&connector, addr, local).await;
+            let stream = crate::runtime::ConnectorSend::connect_bound(
+                &connector,
+                addr,
+                local,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await;
             assert!(stream.is_ok());
         });
     }

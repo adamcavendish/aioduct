@@ -75,6 +75,8 @@ Enable `rustls-native-roots` to build the connector from the operating system ce
 
 The `rustls` feature enables the rustls TLS backend, while `rustls-ring` and `rustls-aws-lc-rs` select the crypto provider. Enable exactly one provider whenever `rustls` is enabled; enabling neither or both is a compile error.
 
+The `rustls-ring` feature explicitly selects ring. Rustls 0.23.48 deprecates its ring provider because it lacks post-quantum key exchange. Select `rustls-aws-lc-rs` when the application requires hybrid post-quantum key exchange.
+
 The backend/provider split keeps room for future TLS backends. A `native-tls` backend name is reserved for possible OpenSSL/native TLS support, but it is not implemented today.
 
 ## Runtime Scope

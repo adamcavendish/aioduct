@@ -20,10 +20,10 @@ impl Response {
         crate::sse::SseStreamSend::from_response_body(self.inner.into_body())
     }
 
-    /// Perform an HTTP upgrade (e.g., WebSocket) on this response.
+    /// Claim the bidirectional stream for a native HTTP upgrade or CONNECT tunnel.
     pub async fn upgrade(mut self) -> Result<crate::upgrade::UpgradedSend, crate::error::Error> {
-        let permit = self.take_upgrade_stream_permit();
-        crate::upgrade::on_upgrade(&mut self.inner, permit).await
+        let handoff = self.pending_upgrade.take().map(|handoff| *handoff);
+        crate::upgrade::on_upgrade(&mut self.inner, handoff).await
     }
 }
 

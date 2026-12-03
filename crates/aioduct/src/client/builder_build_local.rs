@@ -1,6 +1,5 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::pool::ConnectionPool;
 use crate::runtime::{ConnectorLocal, Resolve, RuntimeLocal};
@@ -43,7 +42,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     /// like metrics, tracing, or connection-level rate limiting.
     pub fn connector_layer_local<L>(mut self, layer: L) -> Self
     where
-        L: tower_layer::Layer<crate::connector::ConnectorServiceLocal<C>>,
+        L: tower_layer::Layer<crate::connector::ConnectorServiceLocal<C, R>>,
         L::Service: tower_service::Service<
                 crate::connector::ConnectInfo,
                 Response = C::Stream,
@@ -52,7 +51,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             + 'static,
     {
         self.tower_connector_local = Some(crate::connector::TowerConnectorLocalSlot::new(
-            crate::connector::apply_layer_local(self.connector.clone(), layer),
+            crate::connector::apply_layer_local::<R, _, _>(self.connector.clone(), layer),
         ));
         self
     }
@@ -72,24 +71,32 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             return Err(error.into_error());
         }
 
+        #[cfg(unix)]
+        if self.unix_socket.is_some() {
+            return Err(crate::Error::Unsupported(
+                "Unix domain sockets require a Tokio or smol Send client".into(),
+            ));
+        }
+
         let pool = if self.no_connection_reuse {
-            ConnectionPool::new()
-                .with_max_idle_per_host(0)
-                .with_idle_timeout(Duration::ZERO)
+            ConnectionPool::new().without_connection_reuse()
         } else {
-            let mut pool = ConnectionPool::new()
-                .with_max_idle_per_host(self.pool_max_idle_per_host)
-                .with_max_active_per_host(self.pool_max_active_per_host)
+            let pool = ConnectionPool::new()
+                .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self.pool_idle_timeout);
-            if let Some(max_active) = self.pool_max_active_streams_per_connection {
-                pool = pool.with_max_active_streams_per_connection(max_active);
-            }
             if let Some(max_lifetime) = self.pool_max_lifetime {
                 pool.with_max_lifetime(max_lifetime)
             } else {
                 pool
             }
-        };
+        }
+        .with_max_active_streams_per_connection(self.pool_max_in_flight_requests_per_connection)
+        .with_max_active_per_host(self.pool_max_connections_per_key)
+        .with_tcp_wait(
+            self.pool_wait_timeout,
+            self.pool_max_waiters,
+            ConnectionPool::ensure_reaper_local::<R>,
+        );
 
         #[cfg(feature = "rustls")]
         let tls = {
@@ -177,6 +184,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         };
 
         Ok(HttpEngineLocal {
+            h1_returns: Default::default(),
             core: HttpEngineCore {
                 pool,
                 base_url: self.base_url,

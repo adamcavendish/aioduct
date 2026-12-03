@@ -131,3 +131,81 @@ fn local_reaper_stops_if_pool_dropped_before_start() {
         true,
     );
 }
+
+#[test]
+fn zero_idle_timeout_has_no_periodic_idle_timer() {
+    let pool = ConnectionPool::<RequestBodyLocal>::new().with_idle_timeout(Duration::ZERO);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        std::pin::pin!(pool.reaper::<TestRuntime>())
+            .as_mut()
+            .poll(&mut cx)
+            .is_ready()
+    );
+}
+
+#[test]
+fn fresh_only_wait_reaper_wakes_on_last_pool_drop() {
+    check_wait_reaper_wakes_on_drop(ConnectionPool::new().without_connection_reuse());
+}
+
+#[test]
+fn zero_idle_timeout_wait_reaper_wakes_on_last_pool_drop() {
+    check_wait_reaper_wakes_on_drop(ConnectionPool::new().with_idle_timeout(Duration::ZERO));
+}
+
+fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<RequestBodySend>) {
+    let start = ConnectionPool::ensure_reaper::<TestRuntime>;
+    let pool = pool
+        .with_max_active_per_host(Some(NonZeroUsize::MIN))
+        .with_tcp_wait(Duration::from_secs(60), 1, start);
+    // An outstanding dial can keep the physical registry alive after the client.
+    let _dials = pool
+        .inner
+        .lock()
+        .unwrap()
+        .physical
+        .begin_tcp(&PoolKey::new(
+            http::uri::Scheme::HTTP,
+            "pending.example".parse().unwrap(),
+        ))
+        .unwrap();
+    assert_parked_until_drop(pool);
+}
+
+fn assert_parked_until_drop(pool: ConnectionPool<RequestBodySend>) {
+    use std::sync::atomic::AtomicBool;
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct Notified(AtomicBool);
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    pool.ensure_reaper::<TestRuntime>();
+    let mut task = REAPER.with(|slot| slot.borrow_mut().take().unwrap());
+    let notified = Arc::<Notified>::default();
+    let waker = Waker::from(notified.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        !notified.0.load(Ordering::Relaxed),
+        "an empty waiter queue should sleep without an idle timer"
+    );
+    drop(pool);
+    assert!(notified.0.load(Ordering::Relaxed));
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn empty_pool_with_short_lifetime_parks_until_the_last_owner_drops() {
+    let empty = || {
+        ConnectionPool::new()
+            .with_idle_timeout(Duration::ZERO)
+            .with_max_lifetime(Duration::from_nanos(1))
+    };
+    assert_parked_until_drop(empty());
+    check_wait_reaper_wakes_on_drop(empty());
+}

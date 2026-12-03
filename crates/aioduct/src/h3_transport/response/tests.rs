@@ -1,0 +1,337 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Barrier, mpsc};
+use std::task::Wake;
+
+use super::*;
+
+mod benchmark;
+
+struct TestBody {
+    poll: Box<dyn FnMut() -> FrameResult + Send>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Body for TestBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> FrameResult {
+        (self.poll)()
+    }
+}
+
+impl Drop for TestBody {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+fn body(poll: impl FnMut() -> FrameResult + Send + 'static) -> (TestBody, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    (
+        TestBody {
+            poll: Box::new(poll),
+            on_drop: Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+        },
+        dropped,
+    )
+}
+
+fn poll<B: Body<Data = Bytes, Error = Error> + Unpin>(body: &mut B) -> FrameResult {
+    Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop()))
+}
+
+fn active(owners: &ResponseOwners) -> usize {
+    owners.0.lock().unwrap().owners.len()
+}
+
+fn cause() -> Cause {
+    super::super::lifecycle::driver_lost()
+}
+
+fn assert_closed(body: &mut ResponseBody<TestBody>) {
+    let Poll::Ready(Some(Err(error))) = poll(body) else {
+        panic!("missing close error")
+    };
+    assert!(error.to_string().contains("driver stopped"), "{error}");
+    assert!(matches!(poll(body), Poll::Ready(None)));
+}
+
+#[test]
+fn close_disposes_never_polled_body_while_wrapper_survives() {
+    let owners = ResponseOwners::default();
+    let (body, dropped) = body(|| Poll::Pending);
+    let mut body = owners.register(body);
+    owners.close(cause());
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+    assert_closed(&mut body);
+}
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn close_wakes_pending_reader_and_late_registration_observes_outcome() {
+    let owners = ResponseOwners::default();
+    let (test, dropped) = body(|| Poll::Pending);
+    let mut body = owners.register(test);
+    let wake = Arc::new(WakeCount::default());
+    let waker = Waker::from(wake.clone());
+    assert!(
+        Pin::new(&mut body)
+            .poll_frame(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    owners.close(cause());
+    assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_closed(&mut body);
+    let (test, dropped) = self::body(|| Poll::Pending);
+    let mut late = owners.register(test);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+    assert_closed(&mut late);
+}
+
+#[test]
+fn close_preserves_all_buffered_frames_and_complete_eof() {
+    let owners = ResponseOwners::default();
+    let mut frames = VecDeque::from([Bytes::from_static(b"one"), Bytes::from_static(b"two")]);
+    let (test, dropped) =
+        body(move || Poll::Ready(frames.pop_front().map(|data| Ok(Frame::data(data)))));
+    let mut body = owners.register(test);
+    owners.close(cause());
+    assert!(dropped.load(Ordering::SeqCst));
+    for expected in ["one", "two"] {
+        let Poll::Ready(Some(Ok(frame))) = poll(&mut body) else {
+            panic!("lost frame")
+        };
+        assert_eq!(frame.into_data().unwrap(), expected);
+    }
+    assert!(matches!(poll(&mut body), Poll::Ready(None)));
+    assert_eq!(active(&owners), 0);
+}
+
+#[test]
+fn eof_and_error_destroy_owner_before_retained_wrapper_is_dropped() {
+    for error in [false, true] {
+        let owners = ResponseOwners::default();
+        let (test, dropped) =
+            body(move || Poll::Ready(error.then(|| Err(Error::Unsupported("test".into())))));
+        let mut body = owners.register(test);
+        assert!(poll(&mut body).is_ready());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(active(&owners), 0);
+        owners.close(cause());
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+    }
+}
+
+#[test]
+fn disposal_stays_registered_until_destructor_returns_and_runs_outside_locks() {
+    let owners = ResponseOwners::default();
+    let in_drop = Arc::new(Barrier::new(2));
+    let (release, wait) = mpsc::channel();
+    let (mut test, dropped) = body(|| Poll::Ready(None));
+    let barrier = in_drop.clone();
+    let registry = owners.clone();
+    let flag = dropped.clone();
+    test.on_drop = Some(Box::new(move || {
+        assert_eq!(active(&registry), 1);
+        barrier.wait();
+        wait.recv().unwrap();
+        flag.store(true, Ordering::SeqCst);
+    }));
+    let mut body = owners.register(test);
+    let record = body.0.clone();
+    let reader = std::thread::spawn(move || {
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+        body
+    });
+    in_drop.wait();
+    assert!(record.0.try_lock().is_ok());
+    owners.close(cause());
+    owners.close(cause());
+    assert_eq!(active(&owners), 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+    release.send(()).unwrap();
+    let _retained = reader.join().unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+}
+
+#[test]
+fn close_during_poll_preserves_frame_then_snapshots_and_drops_once() {
+    let owners = ResponseOwners::default();
+    let polling = Arc::new(Barrier::new(2));
+    let (release, wait) = mpsc::channel();
+    let barrier = polling.clone();
+    let mut first = true;
+    let (test, dropped) = body(move || {
+        if first {
+            first = false;
+            barrier.wait();
+            wait.recv().unwrap();
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"kept")))))
+        } else {
+            Poll::Pending
+        }
+    });
+    let mut body = owners.register(test);
+    let reader = std::thread::spawn(move || {
+        let result = poll(&mut body);
+        (result, body)
+    });
+    polling.wait();
+    owners.close(cause());
+    assert_eq!(active(&owners), 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+    release.send(()).unwrap();
+    let (Poll::Ready(Some(Ok(frame))), mut body) = reader.join().unwrap() else {
+        panic!("lost active frame")
+    };
+    assert_eq!(frame.into_data().unwrap(), "kept");
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+    assert_closed(&mut body);
+}
+
+#[test]
+fn concurrent_terminal_error_keeps_original_cause() {
+    let owners = ResponseOwners::default();
+    let registry = owners.clone();
+    let (test, _) = body(move || {
+        registry.close(cause());
+        Poll::Ready(Some(Err(closed_error(Cause::Remote(
+            h3::quic::ConnectionErrorIncoming::Undefined(Arc::new(
+                quinn::ConnectionError::LocallyClosed,
+            )),
+        )))))
+    });
+    let mut body = owners.register(test);
+    assert_closed(&mut body);
+    assert_eq!(active(&owners), 0);
+}
+
+#[test]
+fn dropping_wrapper_during_snapshot_does_not_acknowledge_early() {
+    let owners = ResponseOwners::default();
+    let polling = Arc::new(Barrier::new(2));
+    let (release, wait) = mpsc::channel();
+    let barrier = polling.clone();
+    let (test, dropped) = body(move || {
+        barrier.wait();
+        wait.recv().unwrap();
+        Poll::Pending
+    });
+    let body = owners.register(test);
+    let closing = owners.clone();
+    let closer = std::thread::spawn(move || closing.close(cause()));
+    polling.wait();
+    drop(body);
+    assert_eq!(active(&owners), 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+    release.send(()).unwrap();
+    closer.join().unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+}
+
+#[test]
+fn unwinding_poll_or_snapshot_disposes_owner_and_leaves_a_terminal_receipt() {
+    for snapshot in [false, true] {
+        let owners = ResponseOwners::default();
+        let (test, dropped) = body(|| panic!("injected body poll panic"));
+        let mut body = owners.register(test);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if snapshot {
+                owners.close(cause());
+            } else {
+                let _ = poll(&mut body);
+            }
+        }));
+        assert!(outcome.is_err());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(active(&owners), 0);
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Err(_)))));
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+    }
+}
+
+#[test]
+fn close_wakes_and_destroys_reentrant_wakers_outside_both_locks() {
+    struct ReentrantWake {
+        owners: ResponseOwners,
+        record: Weak<Record<TestBody>>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            assert!(self.owners.0.try_lock().is_ok());
+            assert!(self.record.upgrade().unwrap().0.try_lock().is_ok());
+            self.owners.close(cause());
+        }
+    }
+    impl Drop for ReentrantWake {
+        fn drop(&mut self) {
+            assert!(self.owners.0.try_lock().is_ok());
+            assert!(self.record.upgrade().unwrap().0.try_lock().is_ok());
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+    let owners = ResponseOwners::default();
+    let (test, _) = body(|| Poll::Pending);
+    let mut body = owners.register(test);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(ReentrantWake {
+        owners: owners.clone(),
+        record: Arc::downgrade(&body.0),
+        dropped: dropped.clone(),
+    }));
+    assert!(
+        Pin::new(&mut body)
+            .poll_frame(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    owners.close(cause());
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(active(&owners), 0);
+}
+
+#[test]
+fn late_handoff_stays_registered_through_destruction() {
+    let owners = ResponseOwners::default();
+    owners.close(cause());
+    let (entered, in_drop) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (mut test, _) = body(|| Poll::Pending);
+    test.on_drop = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        wait.recv().unwrap();
+    }));
+    let registry = owners.clone();
+    let register = std::thread::spawn(move || registry.register(test));
+    in_drop
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(active(&owners), 1);
+    owners.close(cause());
+    assert_eq!(active(&owners), 1);
+    release.send(()).unwrap();
+    let mut retained = register.join().unwrap();
+    assert_eq!(active(&owners), 0);
+    assert_closed(&mut retained);
+}

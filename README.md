@@ -175,6 +175,12 @@ below exercise complete request paths rather than configuration alone.
 | Complete native observability reference | [`observability`](examples/tokio/observability) | [`observability`](examples/smol/observability) | [`observability`](examples/compio/observability) |
 | Stream an HTTP/3 upload and fail closed | [`http3-streaming-upload`](examples/tokio/http3-streaming-upload) | Not supported | Not supported |
 
+To pre-size a Linux worker's file descriptor table before starting its runtime,
+see the [Tokio startup example](examples/tokio/linux-fdtable-warmup/src/main.rs).
+Choose the slot count from the worker's highest observed FD during a cold start
+or reconnect burst, with room for expected growth. The startup code also applies
+to applications using smol or Compio.
+
 ### JSON
 
 ```rust
@@ -233,8 +239,8 @@ let client = TokioClient::builder()
     .max_redirects(5)
     .pool_idle_timeout(Duration::from_secs(90))
     .pool_max_lifetime(Duration::from_secs(600))
-    .pool_max_idle_per_host(10)
-    .pool_max_active_streams_per_connection(100)
+    .pool_max_idle_connections_per_key(10)
+    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(100).unwrap())
     .tcp_keepalive(Duration::from_secs(60))
     .local_address("192.168.1.100".parse().unwrap())
     .build()?;
@@ -447,9 +453,11 @@ Type aliases:
   CompioClient = HttpEngineLocal<CompioRuntime, compio_rt::TcpConnector>
 ```
 
-The runtime and connector responsibilities are split into separate traits.
-Their core signatures are shown below; connector socket-adoption helpers and
-the resolver's `resolve_all` default method are omitted for brevity.
+The runtime handles scheduling. Each native TCP connector receives one
+`TransportLifetime` per dial candidate, including bound dials. Forwarding
+connectors pass the token to the underlying connector. Socket owners finish
+it after releasing the socket and its pending operations, including when a
+dial fails before it returns a stream. [Connector contract](docs/src/runtime.md#connectorsend)
 
 ```rust
 /// Base runtime: timing and synchronous entry.
@@ -477,8 +485,9 @@ pub trait ConnectorSend: Clone + Send + Sync + 'static {
         + Send
         + Unpin
         + 'static;
-    fn connect(&self, addr: SocketAddr)
-        -> impl Future<Output = io::Result<Self::Stream>> + Send;
+    fn connect(
+        &self, addr: SocketAddr, lifetime: TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
 /// Local connector for completion-based runtimes.
@@ -488,7 +497,9 @@ pub trait ConnectorLocal: 'static {
         + SocketConfig
         + Unpin
         + 'static;
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream>;
+    async fn connect(
+        &self, addr: SocketAddr, lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream>;
 }
 
 /// Pluggable DNS resolution.

@@ -28,6 +28,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_via_proxy_plan_adaptive_h2c_send(
         &self,
+        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
         h2_plan: &ProxyEstablishmentPlan,
         h1_plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
@@ -66,6 +67,7 @@ where
         candidates
             .try_each_target(|first_proxy_addrs, targets| {
                 self.connect_via_proxy_attempt_adaptive_h2c_send(
+                    dials,
                     h2_plan,
                     h1_plan,
                     first_proxy_addrs,
@@ -80,6 +82,7 @@ where
 
     pub(crate) async fn connect_via_proxy_plan_send(
         &self,
+        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         h2_peer_settings: H2PeerSettingsRequirement,
@@ -116,6 +119,7 @@ where
         candidates
             .try_each_target(|first_proxy_addrs, targets| {
                 self.connect_via_proxy_attempt_send(
+                    dials,
                     plan,
                     first_proxy_addrs,
                     targets,
@@ -130,6 +134,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn connect_via_proxy_attempt_send(
         &self,
+        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
         plan: &ProxyEstablishmentPlan,
         first_proxy_addrs: Vec<SocketAddr>,
         targets: ProxyTargetAttempt,
@@ -145,9 +150,11 @@ where
             observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
         });
         let transport = deadline
-            .run::<R, _, _>(
-                self.connect_first_proxy_send(&first_proxy_addrs, connection_observation.clone()),
-            )
+            .run::<R, _, _>(self.connect_first_proxy_send(
+                dials,
+                &first_proxy_addrs,
+                connection_observation.clone(),
+            ))
             .await;
         if let Some(acquisition) = &mut tcp_acquisition {
             acquisition.result(&transport);
@@ -155,10 +162,11 @@ where
         if let Some(establishment) = &establishment {
             establishment.result(&transport);
         }
-        let (stream, remote_addr) = transport?;
+        let ((stream, candidate), remote_addr) = transport?;
         let mut acquisition = crate::observer::AcquisitionPhases::new(attempt_observer);
         let result = deadline
             .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
+                candidate,
                 stream,
                 remote_addr,
                 plan,
@@ -178,6 +186,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn connect_via_proxy_attempt_adaptive_h2c_send(
         &self,
+        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
         h2_plan: &ProxyEstablishmentPlan,
         h1_plan: &ProxyEstablishmentPlan,
         first_proxy_addrs: Vec<SocketAddr>,
@@ -194,9 +203,11 @@ where
             observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
         });
         let transport = deadline
-            .run::<R, _, _>(
-                self.connect_first_proxy_send(&first_proxy_addrs, connection_observation.clone()),
-            )
+            .run::<R, _, _>(self.connect_first_proxy_send(
+                dials,
+                &first_proxy_addrs,
+                connection_observation.clone(),
+            ))
             .await;
         if let Some(acquisition) = &mut tcp_acquisition {
             acquisition.result(&transport);
@@ -204,7 +215,7 @@ where
         if let Some(establishment) = &establishment {
             establishment.result(&transport);
         }
-        let (stream, remote_addr) = transport?;
+        let ((stream, candidate), remote_addr) = transport?;
         let mut acquisition = crate::observer::AcquisitionPhases::new(attempt_observer);
         let endpoint_key = probe_key.proxy_endpoint(
             remote_addr,
@@ -215,6 +226,7 @@ where
             H2cProbeAction::UseH1 => {
                 let result = deadline
                     .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
+                        candidate,
                         stream,
                         remote_addr,
                         h1_plan,
@@ -234,6 +246,7 @@ where
         };
         let result = deadline
             .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
+                candidate,
                 stream,
                 remote_addr,
                 h2_plan,
@@ -263,9 +276,11 @@ where
                         .acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
                 });
                 let transport = deadline
-                    .run::<R, _, _>(
-                        self.connect_first_proxy_send(&[remote_addr], fallback_observation.clone()),
-                    )
+                    .run::<R, _, _>(self.connect_first_proxy_send(
+                        dials,
+                        &[remote_addr],
+                        fallback_observation.clone(),
+                    ))
                     .await;
                 if let Some(acquisition) = &mut tcp_acquisition {
                     acquisition.result(&transport);
@@ -273,11 +288,12 @@ where
                 if let Some(establishment) = &fallback_establishment {
                     establishment.result(&transport);
                 }
-                let (stream, fallback_addr) = transport
+                let ((stream, candidate), fallback_addr) = transport
                     .map_err(|error| classify_first_proxy_endpoint_error(remote_addr, error))?;
                 debug_assert_eq!(fallback_addr, remote_addr);
                 let result = deadline
                     .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
+                        candidate,
                         stream,
                         fallback_addr,
                         h1_plan,
@@ -300,6 +316,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn connect_via_proxy_stream_send(
         &self,
+        candidate: crate::pool::Candidate<PooledConnection<RequestBodySend>>,
         stream: C::Stream,
         remote_addr: SocketAddr,
         plan: &ProxyEstablishmentPlan,
@@ -311,6 +328,7 @@ where
             crate::observer::SendAttemptObserver,
         >,
     ) -> Result<PooledConnection<RequestBodySend>, ProxyAttemptError> {
+        let group = candidate.group();
         let mut connection = match ProxyHopTransport::for_hop(plan.first()) {
             ProxyHopTransport::Tls {
                 server_name: _server_name,
@@ -362,6 +380,7 @@ where
                         );
                     }
                     self.connect_after_first_proxy_send(
+                        group,
                         ProxyStreamSend::new(stream),
                         remote_addr,
                         plan,
@@ -377,6 +396,7 @@ where
             }
             ProxyHopTransport::Plain => {
                 self.connect_after_first_proxy_send(
+                    group,
                     ProxyStreamSend::new(stream),
                     remote_addr,
                     plan,
@@ -388,15 +408,26 @@ where
                 .await?
             }
         };
+        candidate.attach(&mut connection);
         connection.remote_addr = Some(remote_addr);
         Ok(connection)
     }
 
     async fn connect_first_proxy_send(
         &self,
+        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
         addrs: &[SocketAddr],
         observation: Option<ConnectionObservationOwner>,
-    ) -> Result<(C::Stream, SocketAddr), Error> {
+    ) -> Result<
+        (
+            (
+                C::Stream,
+                crate::pool::Candidate<PooledConnection<RequestBodySend>>,
+            ),
+            SocketAddr,
+        ),
+        Error,
+    > {
         if let Some(observation) = observation.as_ref()
             && observation
                 .interest()
@@ -407,28 +438,10 @@ where
                 at: crate::observer::Instant::now(),
             });
         }
-        let connect = if let Some(observation) = observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            crate::happy_eyeballs::connect_happy_eyeballs_observed::<R, C, _>(
-                &self.connector,
-                addrs,
-                self.core.local_address,
-                observation,
-            )
-            .await
-        } else {
-            crate::happy_eyeballs::connect_happy_eyeballs::<R, C>(
-                &self.connector,
-                addrs,
-                self.core.local_address,
-            )
-            .await
-            .map_err(Error::Io)
-        };
-        let (stream, remote_addr) = connect.inspect_err(|error| {
+        let connect = self
+            .dial_candidates(dials, addrs, None, observation.as_ref())
+            .await;
+        let ((stream, candidate), remote_addr) = connect.inspect_err(|error| {
             if let Some(observation) = observation.as_ref() {
                 observation.establishment_failed(error);
             }
@@ -454,12 +467,13 @@ where
             return Err(error);
         }
 
-        Ok((stream, remote_addr))
+        Ok(((stream, candidate), remote_addr))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn connect_after_first_proxy_send(
         &self,
+        group: crate::runtime::task_group::TaskGroup,
         stream: ProxyStreamSend,
         first_proxy_addr: SocketAddr,
         plan: &ProxyEstablishmentPlan,
@@ -489,6 +503,7 @@ where
         let Some(second) = transitions.second() else {
             return self
                 .connect_proxy_origin_send(
+                    group,
                     stream,
                     plan,
                     h2_peer_settings,
@@ -552,6 +567,7 @@ where
                         );
                     }
                     self.connect_final_proxy_send(
+                        group,
                         ProxyStreamSend::new(stream),
                         second,
                         first
@@ -569,6 +585,7 @@ where
             }
             ProxyHopTransport::Plain => {
                 self.connect_final_proxy_send(
+                    group,
                     stream,
                     second,
                     first
@@ -587,6 +604,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn connect_final_proxy_send(
         &self,
+        group: crate::runtime::task_group::TaskGroup,
         stream: ProxyStreamSend,
         transition: ProxyHopTransition<'_>,
         endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
@@ -608,6 +626,7 @@ where
             )
             .await?;
         self.connect_proxy_origin_send(
+            group,
             stream,
             plan,
             h2_peer_settings,
@@ -731,6 +750,7 @@ where
 
     async fn connect_proxy_origin_send(
         &self,
+        group: crate::runtime::task_group::TaskGroup,
         stream: ProxyStreamSend,
         plan: &ProxyEstablishmentPlan,
         h2_peer_settings: H2PeerSettingsRequirement,
@@ -753,6 +773,7 @@ where
                         _server_name,
                         _protocol_hint,
                         connection_observation,
+                        group,
                         |_, _| acquisition.complete(),
                     )
                     .await;
@@ -760,19 +781,24 @@ where
                 unreachable!();
             }
             ProxyOriginProtocol::Http1 => {
-                self.connect_h1_with_observation(stream, connection_observation)
+                self.connect_h1_with_observation(stream, connection_observation, group)
                     .await
             }
             ProxyOriginProtocol::Http2 if h2_peer_settings.is_required() => {
                 self.connect_h2_prior_knowledge_confirmed_with_observation(
                     stream,
                     connection_observation,
+                    group,
                 )
                 .await
             }
             ProxyOriginProtocol::Http2 => {
-                self.connect_h2_prior_knowledge_with_observation(stream, connection_observation)
-                    .await
+                self.connect_h2_prior_knowledge_with_observation(
+                    stream,
+                    connection_observation,
+                    group,
+                )
+                .await
             }
         }
     }

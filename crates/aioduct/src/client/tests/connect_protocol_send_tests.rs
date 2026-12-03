@@ -224,9 +224,13 @@ mod tokio_tests {
 
         let engine = make_engine();
         let connector = TcpConnector;
-        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(&connector, addr)
-            .await
-            .unwrap();
+        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+            &connector,
+            addr,
+            crate::runtime::transport::test_lifetime(),
+        )
+        .await
+        .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             engine.connect_tls(stream, "example.com"),

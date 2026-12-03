@@ -69,11 +69,17 @@ impl PendingConnector {
 impl ConnectorSend for PendingConnector {
     type Stream = TokioIo<TcpStream>;
 
-    fn connect(&self, _addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        _addr: SocketAddr,
+        mut lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let attempts = Arc::clone(&self.attempts);
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            pending().await
+            lifetime.close_requested().await;
+            lifetime.finish(Ok(()));
+            Err(std::io::ErrorKind::Interrupted.into())
         }
     }
 }
@@ -94,7 +100,11 @@ struct DelayAfterFirstConnector {
 impl ConnectorSend for DelayAfterFirstConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         let delay = self.delay;
@@ -102,7 +112,7 @@ impl ConnectorSend for DelayAfterFirstConnector {
             if attempt > 0 {
                 tokio::time::sleep(delay).await;
             }
-            inner.connect(addr).await
+            inner.connect(addr, lifetime).await
         }
     }
 }
@@ -110,12 +120,16 @@ impl ConnectorSend for DelayAfterFirstConnector {
 impl ConnectorSend for DelayedConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let delay = self.delay;
         async move {
             tokio::time::sleep(delay).await;
-            inner.connect(addr).await
+            inner.connect(addr, lifetime).await
         }
     }
 
@@ -123,12 +137,13 @@ impl ConnectorSend for DelayedConnector {
         &self,
         addr: SocketAddr,
         local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let delay = self.delay;
         async move {
             tokio::time::sleep(delay).await;
-            inner.connect_bound(addr, local).await
+            inner.connect_bound(addr, local, lifetime).await
         }
     }
 }
@@ -307,9 +322,6 @@ async fn start_delayed_stale_h1_server(
     (addr, task)
 }
 
-#[path = "connection_acquisition/coordination.rs"]
 mod coordination;
-#[path = "connection_acquisition/direct.rs"]
 mod direct;
-#[path = "connection_acquisition/proxy.rs"]
 mod proxy;

@@ -93,6 +93,13 @@ async fn start_h2_connect_cleanup_server() -> (
         let mut connection = h2::server::handshake(stream).await.unwrap();
         let (request, mut respond) = tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
             .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.uri().path(), "/sibling");
+        let mut sibling = respond.send_response(Response::new(()), false).unwrap();
+        let (request, mut respond) = tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
+            .await
             .expect("H2 CONNECT request timed out")
             .unwrap()
             .unwrap();
@@ -122,54 +129,31 @@ async fn start_h2_connect_cleanup_server() -> (
         drop(tunnel);
         reset_tx.send(()).unwrap();
 
-        enum FollowUp {
-            Existing(Box<(Request<h2::RecvStream>, h2::server::SendResponse<Bytes>)>),
-            Fresh(tokio::net::TcpStream),
-        }
-        let follow_up = tokio::select! {
-            accepted = connection.accept() => match accepted {
-                Some(Ok(request)) => FollowUp::Existing(Box::new(request)),
-                Some(Err(_)) | None => {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    FollowUp::Fresh(stream)
-                }
-            },
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.unwrap();
-                FollowUp::Fresh(stream)
-            },
-            _ = tokio::time::sleep(CLEANUP_TIMEOUT) => {
-                panic!("H2 follow-up request timed out")
-            }
-        };
-        match follow_up {
-            FollowUp::Existing(existing) => {
-                let (request, mut respond) = *existing;
-                assert_eq!(request.uri().path(), "/after");
-                respond
-                    .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                    .unwrap();
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    connection.accept(),
-                )
-                .await;
-            }
-            FollowUp::Fresh(stream) => {
-                let mut fresh = h2::server::handshake(stream).await.unwrap();
-                let (request, mut respond) = tokio::time::timeout(CLEANUP_TIMEOUT, fresh.accept())
-                    .await
-                    .expect("fresh H2 follow-up request timed out")
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(request.uri().path(), "/after");
-                respond
-                    .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                    .unwrap();
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(100), fresh.accept())
-                    .await;
-            }
-        }
+        sibling
+            .send_data(Bytes::from_static(b"sibling"), true)
+            .unwrap();
+        // Drive the last DATA to the peer. After the live sibling finishes,
+        // the abandoned CONNECT retires this transport before the next request.
+        let closed = tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
+            .await
+            .expect("H2 connection with an abandoned CONNECT stayed open");
+        assert!(
+            !matches!(closed, Some(Ok(_))),
+            "follow-up used the retired transport"
+        );
+        let (stream, _) = tokio::time::timeout(CLEANUP_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut fresh = h2::server::handshake(stream).await.unwrap();
+        let (request, mut respond) = tokio::time::timeout(CLEANUP_TIMEOUT, fresh.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.uri().path(), "/after");
+        respond.send_response(Response::new(()), true).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), fresh.accept()).await;
     });
 
     (addr, reset_rx, server)
@@ -281,7 +265,7 @@ async fn forward_send_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
 }
 
 #[tokio::test]
-async fn forward_send_on_response_cannot_demote_h2_connect_and_releases_stream_permit() {
+async fn forward_send_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
     let (addr, reset, server) = start_h2_connect_cleanup_server().await;
     let (replacement_addr, _) = aioduct_test_server::h1::h1_server_with(|_request| async move {
         Ok::<_, std::convert::Infallible>(
@@ -293,12 +277,21 @@ async fn forward_send_on_response_cannot_demote_h2_connect_and_releases_stream_p
     })
     .await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_active_streams_per_connection(1)
+        .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(CLEANUP_TIMEOUT)
+        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
         .build()
         .unwrap();
     let replacement = client
         .get(&format!("http://{replacement_addr}/replacement"))
         .unwrap()
+        .send()
+        .await
+        .unwrap();
+    let sibling = client
+        .get(&format!("http://{addr}/sibling"))
+        .unwrap()
+        .h2c_prior_knowledge()
         .send()
         .await
         .unwrap();
@@ -330,6 +323,7 @@ async fn forward_send_on_response_cannot_demote_h2_connect_and_releases_stream_p
         .expect("rejected H2 CONNECT stream was not reset")
         .unwrap();
 
+    assert_eq!(sibling.text().await.unwrap(), "sibling");
     let follow_up = tokio::time::timeout(
         CLEANUP_TIMEOUT,
         client
@@ -503,12 +497,12 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
     assert_eq!(warm.status(), http::StatusCode::OK);
     drop(warm);
     for _ in 0..100 {
-        if client.pool_stats().idle_pool_entries == 1 {
+        if client.pool_stats().reusable_connections == 1 {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(client.pool_stats().idle_pool_entries, 1);
+    assert_eq!(client.pool_stats().reusable_connections, 1);
 
     let unrelated = async {
         let request = Request::builder()

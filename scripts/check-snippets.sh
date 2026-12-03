@@ -38,6 +38,20 @@ fail=0
 skip=0
 failed_names=()
 
+# A path consumer resolves HTTP/3 without the workspace patch used by the test peer.
+quinn_sources() {
+    awk '/^\[\[package\]\]/ { name = "" }
+         /^name = "(quinn|quinn-proto|quinn-udp)"$/ { name = $3 }
+         name && /^source = / { print name, $3 }' "$1" | sort
+}
+
+check_http3_lock() {
+    diff -u <(quinn_sources "$WORKSPACE_ROOT/Cargo.lock") <(quinn_sources "$1") || {
+        echo "error: the standalone HTTP/3 snippet resolved different Quinn sources"
+        return 1
+    }
+}
+
 check_snippet() {
     local snippet="$1"
     local name
@@ -127,16 +141,20 @@ check_snippet() {
 
     # Run cargo check
     local output
-    if output=$(cargo check --manifest-path "$cargo_toml" \
-                   --target-dir "$TARGET_DIR/target" 2>&1); then
+    if output=$(cargo check --color never --manifest-path "$cargo_toml" \
+                   --target-dir "$TARGET_DIR/target" 2>&1) &&
+       { [[ ",$features," != *,http3,* ]] || output=$(check_http3_lock "$proj_dir/Cargo.lock" 2>&1); }; then
         if $VERBOSE; then
             echo "  OK   $name  (features: $features)"
         fi
         ((pass++)) || true
     else
         echo "  FAIL $name  (features: $features)"
-        # Print just the error lines
-        echo "$output" | grep -E 'error(\[|:)' | sed 's/^/    /' || true
+        if $VERBOSE; then
+            printf '%s\n' "$output"
+        else
+            printf '%s\n' "$output" | grep -E 'error(\[|:)' | sed 's/^/    /' || true
+        fi
         ((fail++)) || true
         failed_names+=("$name")
     fi

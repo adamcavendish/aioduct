@@ -1,11 +1,9 @@
 use super::*;
 
 #[cfg(feature = "rustls")]
-#[path = "proxy_local/incoming_multipart.rs"]
 mod incoming_multipart;
 #[cfg(feature = "rustls")]
-#[path = "../proxy/mixed_chain.rs"]
-mod mixed_chain;
+use aioduct_test_support::mixed_chain;
 
 // ── Proxy tests via local engine (connect_local.rs coverage) ─────────
 
@@ -19,9 +17,14 @@ struct EchPreflightLocalConnector {
 impl aioduct::runtime::ConnectorLocal for EchPreflightLocalConnector {
     type Stream = <TcpConnector as aioduct::runtime::ConnectorLocal>::Stream;
 
-    async fn connect(&self, _addr: std::net::SocketAddr) -> std::io::Result<Self::Stream> {
+    async fn connect(
+        &self,
+        _addr: std::net::SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> std::io::Result<Self::Stream> {
         self.attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        lifetime.finish(Ok(()));
         Err(std::io::Error::other("ECH preflight reached the connector"))
     }
 }
@@ -55,7 +58,7 @@ enum LocalProxyDetail {
 #[derive(Clone, Default)]
 struct LocalProxyDetailObserver(std::sync::Arc<std::sync::Mutex<Vec<LocalProxyDetail>>>);
 
-crate::impl_connection_observer!(LocalProxyDetailObserver);
+aioduct_test_support::impl_connection_observer!(LocalProxyDetailObserver);
 impl aioduct::ConnectionObservation for LocalProxyDetailObserver {
     fn on_connection(&self, event: &aioduct::ConnectionObservationEvent<'_>) {
         let detail = match event {
@@ -1480,6 +1483,7 @@ fn compio_adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            .pool_max_connections_per_key(1)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .build_local()
             .unwrap();
@@ -2571,7 +2575,7 @@ fn test_compio_observer_tcp_connected_on_plain_http() {
         let phases = Arc::new(Mutex::new(Vec::<String>::new()));
         let phases_clone = phases.clone();
 
-        let observer = crate::observation_support::TestObserver {
+        let observer = aioduct_test_support::observation::TestObserver {
             events: phases_clone, ..Default::default()
         };
 
@@ -2641,7 +2645,7 @@ fn test_compio_observer_pool_hit_vs_miss() {
         let phases = Arc::new(Mutex::new(Vec::<String>::new()));
         let phases_clone = phases.clone();
 
-        let observer = crate::observation_support::TestObserver {
+        let observer = aioduct_test_support::observation::TestObserver {
             events: phases_clone, ..Default::default()
         };
 
@@ -2754,7 +2758,7 @@ fn test_compio_http_proxy_connection_reuse_local() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{http_proxy_addr}")).unwrap())
             .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .pool_max_idle_per_host(5)
+            .pool_max_idle_connections_per_key(5)
             .build_local()
             .unwrap();
 

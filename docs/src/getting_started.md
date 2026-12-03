@@ -140,6 +140,6 @@ let client = TokioClient::builder()
     .max_redirects(5)
     .pool_idle_timeout(Duration::from_secs(90))
     .pool_max_lifetime(Duration::from_secs(600))
-    .pool_max_idle_per_host(10)
+    .pool_max_idle_connections_per_key(10)
     .build()?;
 ```

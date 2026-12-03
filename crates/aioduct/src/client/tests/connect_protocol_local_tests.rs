@@ -291,9 +291,13 @@ mod compio_tests {
                 .build_local()
                 .unwrap();
             let connector = TcpConnector;
-            let stream = crate::runtime::ConnectorLocal::connect(&connector, addr)
-                .await
-                .unwrap();
+            let stream = crate::runtime::ConnectorLocal::connect(
+                &connector,
+                addr,
+                crate::runtime::transport::test_lifetime(),
+            )
+            .await
+            .unwrap();
             let result = engine.connect_tls_local(stream, "example.com").await;
             // TLS handshake should fail on a non-TLS stream
             assert!(result.is_err());

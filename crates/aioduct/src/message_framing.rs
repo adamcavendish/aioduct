@@ -13,6 +13,26 @@ use http_body::Frame;
 
 use crate::error::Error;
 
+/// HTTP/1.0 persistence is opt-in. A close option always wins (RFC 9112 §9.3).
+pub(crate) fn connection_close(version: http::Version, headers: &HeaderMap) -> bool {
+    if version == http::Version::HTTP_09 {
+        return true;
+    }
+    let mut keep_alive = version != http::Version::HTTP_10;
+    for token in headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .flat_map(|field| field.as_bytes().split(|&byte| byte == b','))
+    {
+        let token = token.trim_ascii();
+        if token.eq_ignore_ascii_case(b"close") {
+            return true;
+        }
+        keep_alive |= token.eq_ignore_ascii_case(b"keep-alive");
+    }
+    !keep_alive
+}
+
 pub(crate) fn normalize_content_length(
     headers: &mut HeaderMap,
     context: &str,
@@ -276,6 +296,21 @@ mod tests {
             headers.append(CONTENT_LENGTH, HeaderValue::try_from(*value).unwrap());
         }
         headers
+    }
+
+    #[test]
+    fn persistence_uses_the_http_version_and_all_connection_options() {
+        use http::{Version, header::CONNECTION};
+        let mut headers = HeaderMap::new();
+        assert!(connection_close(Version::HTTP_10, &headers));
+        assert!(!connection_close(Version::HTTP_11, &headers));
+        headers.append(CONNECTION, HeaderValue::from_static("x, Keep-Alive"));
+        assert!(!connection_close(Version::HTTP_10, &headers));
+        assert!(connection_close(Version::HTTP_09, &headers));
+        headers.append(CONNECTION, HeaderValue::from_static("Close, y"));
+        for version in [Version::HTTP_10, Version::HTTP_11] {
+            assert!(connection_close(version, &headers));
+        }
     }
 
     #[test]

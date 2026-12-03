@@ -528,6 +528,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         }
     }
 
@@ -589,6 +590,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         };
         assert_eq!(resp.content_length(), Some(42));
     }
@@ -626,6 +628,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         };
         let bytes = resp.bytes().await.unwrap();
         assert_eq!(&bytes[..], b"hello");
@@ -642,6 +645,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         };
         let text = resp.text().await.unwrap();
         assert_eq!(text, "world");
@@ -659,6 +663,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         };
         let result: Result<serde_json::Value, _> = resp.json().await;
         assert!(result.is_ok());
@@ -677,6 +682,7 @@ mod local_tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         };
         let result: Result<serde_json::Value, _> = resp.json().await;
         assert!(result.is_err());

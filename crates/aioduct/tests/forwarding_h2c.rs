@@ -121,13 +121,17 @@ async fn forward_adaptive_h2c_to_h2_server() {
 #[tokio::test]
 async fn forward_adaptive_h2c_falls_back_to_h1() {
     // Start an h1-only server
-    let (addr, _counter) = h1_server_with(|req| async move {
+    let (addr, counter) = h1_server_with(|req| async move {
         let version = format!("{:?}", req.version());
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(version))))
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
 
     // First request: probes h2c, fails, falls back to h1
     let req1 = http::Request::builder()
@@ -151,7 +155,7 @@ async fn forward_adaptive_h2c_falls_back_to_h1() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "HTTP/1.1");
 
-    // Second request: cache says h1-only, goes straight to h1
+    // The H1 sender rekeyed to Auto is eligible for the next adaptive request.
     let req2 = http::Request::builder()
         .method("GET")
         .uri("/test2")
@@ -172,6 +176,11 @@ async fn forward_adaptive_h2c_falls_back_to_h1() {
 
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "HTTP/1.1");
+    assert_eq!(
+        (counter.connections(), counter.requests()),
+        (2, 2),
+        "one rejected H2 probe and one reused H1 fallback"
+    );
 }
 
 #[tokio::test]

@@ -31,16 +31,22 @@ impl PendingConnector {
 impl ConnectorLocal for PendingConnector {
     type Stream = CompioTcpStream;
 
-    async fn connect(&self, _addr: SocketAddr) -> io::Result<Self::Stream> {
+    async fn connect(
+        &self,
+        _addr: SocketAddr,
+        mut lifetime: aioduct::runtime::TransportLifetime,
+    ) -> io::Result<Self::Stream> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        pending().await
+        lifetime.close_requested().await;
+        lifetime.finish(Ok(()));
+        Err(std::io::ErrorKind::Interrupted.into())
     }
 }
 
 #[derive(Clone, Default)]
 struct DeadlineProxyObserver(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
 
-crate::impl_connection_observer!(DeadlineProxyObserver);
+aioduct_test_support::impl_connection_observer!(DeadlineProxyObserver);
 impl aioduct::ConnectionObservation for DeadlineProxyObserver {
     fn on_connection(&self, event: &aioduct::ConnectionObservationEvent<'_>) {
         if matches!(

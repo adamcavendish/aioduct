@@ -5,9 +5,7 @@ use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server;
 
-#[path = "support/observation.rs"]
-mod observation_support;
-use observation_support::TestObserver;
+use aioduct_test_support::observation::TestObserver;
 
 #[tokio::test]
 async fn typed_observer_reports_selected_headers_and_one_body_finish() {
@@ -80,8 +78,10 @@ async fn pool_stats_report_hit_miss_and_inventory() {
     let initial = client.pool_stats();
     assert_eq!(initial.checkout_hits, 0);
     assert_eq!(initial.checkout_misses, 0);
-    assert_eq!(initial.idle_pool_entries, 0);
-    assert_eq!(initial.checked_out_pool_handles, 0);
+    assert_eq!(initial.connections, 0);
+    assert_eq!(initial.waiters, 0);
+    assert_eq!(initial.reusable_connections, 0);
+    assert_eq!(initial.in_flight_requests, 0);
 
     let resp = client.get(&url).unwrap().send().await.unwrap();
     assert_eq!(resp.text().await.unwrap(), "hello aioduct");
@@ -89,14 +89,16 @@ async fn pool_stats_report_hit_miss_and_inventory() {
     let after_first = client.pool_stats();
     assert_eq!(after_first.checkout_misses, 1);
     assert_eq!(after_first.checkout_hits, 0);
-    assert_eq!(after_first.idle_pool_entries, 1);
-    assert_eq!(after_first.checked_out_pool_handles, 0);
+    assert_eq!(after_first.connections, 1);
+    assert_eq!(after_first.draining_connections, 0);
+    assert_eq!(after_first.reusable_connections, 1);
+    assert_eq!(after_first.in_flight_requests, 0);
     assert_eq!(after_first.hosts.len(), 1);
     assert_eq!(after_first.hosts[0].scheme, "http");
     assert_eq!(after_first.hosts[0].authority, addr.to_string());
     assert_eq!(after_first.hosts[0].route, "direct");
-    assert_eq!(after_first.hosts[0].idle, 1);
-    assert_eq!(after_first.hosts[0].active, 0);
+    assert_eq!(after_first.hosts[0].reusable_connections, 1);
+    assert_eq!(after_first.hosts[0].in_flight_requests, 0);
 
     let resp = client.get(&url).unwrap().send().await.unwrap();
     assert_eq!(resp.text().await.unwrap(), "hello aioduct");
@@ -104,8 +106,8 @@ async fn pool_stats_report_hit_miss_and_inventory() {
     let after_second = client.pool_stats();
     assert_eq!(after_second.checkout_misses, 1);
     assert_eq!(after_second.checkout_hits, 1);
-    assert_eq!(after_second.idle_pool_entries, 1);
-    assert_eq!(after_second.checked_out_pool_handles, 0);
+    assert_eq!(after_second.reusable_connections, 1);
+    assert_eq!(after_second.in_flight_requests, 0);
 }
 
 #[tokio::test]

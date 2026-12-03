@@ -250,12 +250,9 @@ async fn handshake_eof_returns_error() {
 }
 
 // ---- Data transfer tests ----
-#[path = "tests/data_transfer.rs"]
 mod data_transfer;
-#[path = "tests/write_backpressure.rs"]
 mod write_backpressure;
 
-#[path = "tests/alpn_negotiation.rs"]
 mod alpn_negotiation;
 
 // ---- Large payload (exercises the while-wants_write drain loops) ----
@@ -358,7 +355,6 @@ async fn skip_hostname_verification_allows_mismatched_cert() {
     );
 }
 
-#[path = "tests/constructor_config.rs"]
 mod constructor_config;
 
 // ---- negotiated_protocol via handshake ----
@@ -534,12 +530,9 @@ fn alpn_protocol_json_roundtrip() {
 // ---- TlsConnect trait (boxed future) tests ----
 // These exercise the actual trait impl, not the manual client_connect helper.
 
-#[path = "tests/tls_connect_trait.rs"]
 mod tls_connect_trait;
 
-#[path = "tests/identity_config.rs"]
 mod identity_config;
-#[path = "tests/verifier_handshake.rs"]
 mod verifier_handshake;
 // ---- TlsStream accessors ----
 

@@ -303,7 +303,7 @@ async fn connector_layer_uri_visibility() {
         }
 
         fn call(&mut self, req: ConnectInfo) -> Self::Future {
-            let uri_str = req.uri.to_string();
+            let uri_str = req.uri().to_string();
             assert!(!uri_str.is_empty(), "ConnectInfo URI should not be empty");
             assert!(
                 uri_str.starts_with("http://") || uri_str.starts_with("https://"),

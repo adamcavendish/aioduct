@@ -1,0 +1,1329 @@
+//! Physical capacity and FIFO assignment of native dials, H1 senders and H2/H3 exchanges.
+//!
+//! Each physical record owns its capacity through setup, use and disposal.
+//! A started candidate releases its slot when both its tasks and I/O have
+//! been disposed. Multiplexed exchanges can share one physical record.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use super::{PoolKey, PoolOrigin, ProxyRoute};
+use crate::runtime::task_group::TaskGroup;
+
+#[cfg(feature = "rustls")]
+mod aliases;
+mod inventory;
+#[cfg(test)]
+mod supervisor;
+mod tcp;
+
+pub(crate) use tcp::DialCandidates;
+pub(super) use tcp::H1Offer;
+
+/// Protocol lookup/fallback never changes a physical transport's owner.
+/// TLS configuration and SNI policy are fixed by the owning engine/pool.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CapacityKey {
+    origin: PoolOrigin,
+    route: ProxyRoute,
+    forced_addr: Option<std::net::SocketAddr>,
+    endpoint: Option<(String, u16)>,
+}
+
+impl From<&PoolKey> for CapacityKey {
+    fn from(key: &PoolKey) -> Self {
+        Self {
+            origin: key.origin.clone(),
+            route: key.proxy_route.clone(),
+            forced_addr: key.forced_addr,
+            endpoint: key.h3_endpoint.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicalId(u64);
+
+type WaiterId = u64;
+
+pub(super) struct Limits {
+    /// Zero means unlimited physical capacity, not unlimited waiters.
+    pub(super) connections: usize,
+    pub(super) idle: usize,
+    pub(super) waiters: usize,
+    pub(super) idle_timeout: Duration,
+    pub(super) lifetime: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AcquireError {
+    Capacity,
+    QueueFull,
+    Timeout,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Reserved,
+    Dialing,
+    Leased,
+    // The dispatch pool or a returned response owns the protocol transport.
+    Attached,
+    Idle,
+    Assigned,
+    Closing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoDisposal {
+    Pending,
+    Disposed,
+    Unconfirmed,
+}
+
+enum HttpUse {
+    Establishing,
+    H1,
+    Upgraded,
+    Multiplex(Arc<super::ExchangeBudget>),
+}
+
+struct PhysicalRecord<T> {
+    http: HttpUse,
+    capacity: CapacityKey,
+    lookup: PoolKey,
+    phase: Phase,
+    created: Instant,
+    idle_since: Instant,
+    value: Option<T>,
+    group: TaskGroup,
+    setup_owned: bool,
+    io: IoDisposal,
+    tasks_disposed: bool,
+    assignee: Option<WaiterId>,
+}
+
+enum Assignment<T> {
+    Dial(PhysicalId),
+    Reuse(PhysicalId),
+    Stream(PhysicalId, T),
+}
+
+impl<T> Assignment<T> {
+    fn id(&self) -> PhysicalId {
+        match self {
+            Self::Dial(id) | Self::Reuse(id) | Self::Stream(id, _) => *id,
+        }
+    }
+}
+
+struct Waiter<T> {
+    key: PoolKey,
+    reuse: bool,
+    #[cfg(feature = "rustls")]
+    discover_alternate: Option<bool>,
+    // None is beyond the range of the platform monotonic clock.
+    deadline: Option<Instant>,
+    assignment: Option<Assignment<T>>,
+    waker: Option<Waker>,
+}
+
+/// Ordered waiters retain their original ticket through pre-claim invalidation.
+/// There is no request/body owner in this table.
+struct State<T> {
+    #[cfg(feature = "rustls")]
+    this: Weak<Mutex<Self>>,
+    #[cfg(feature = "rustls")]
+    aliases: aliases::AliasWaiters,
+    limits: Limits,
+    cache: Option<NativeCache<T>>,
+    multiplex: HashMap<PoolKey, Vec<PhysicalId>>,
+    negotiating: HashMap<PoolKey, PhysicalId>,
+    closed: bool,
+    next_id: u64,
+    latest_ticket: Arc<std::sync::atomic::AtomicU64>,
+    physical: HashMap<PhysicalId, PhysicalRecord<T>>,
+    counts: HashMap<CapacityKey, usize>,
+    dial_capacity: HashMap<CapacityKey, Arc<event_listener::Event>>,
+    idle: HashMap<PoolKey, VecDeque<PhysicalId>>,
+    waiters: BTreeMap<WaiterId, Waiter<T>>,
+    waiter_deadlines: BTreeSet<(Instant, WaiterId)>,
+    deadline_changed: Option<Arc<event_listener::Event>>,
+    waiting: HashMap<CapacityKey, VecDeque<WaiterId>>,
+}
+
+/// Unclaimed native senders return to the ordinary cache with their original
+/// idle timestamp. Only an assigned sender lives in the physical registry.
+struct NativeCache<T> {
+    put: fn(T, PoolKey, Instant),
+    ready: fn(&T) -> bool,
+    stream: fn(&T, Option<WaiterId>) -> Option<T>,
+}
+
+struct CacheReturn<T> {
+    put: fn(T, PoolKey, Instant),
+    value: T,
+    key: PoolKey,
+    since: Instant,
+}
+
+/// Arbitrary destructors and wakers must run after the state mutex is released.
+pub(super) struct Effects<T> {
+    #[cfg(feature = "rustls")]
+    alias_checks: Vec<aliases::Check<T>>,
+    cache: Vec<CacheReturn<T>>,
+    close: Vec<TaskGroup>,
+    dispose: Vec<T>,
+    wake: Vec<Waker>,
+    discard_wakers: Vec<Waker>,
+    changed: HashSet<CapacityKey>,
+    trim: HashSet<PoolKey>,
+    notify: Vec<Arc<event_listener::Event>>,
+}
+
+impl<T> Default for Effects<T> {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "rustls")]
+            alias_checks: Vec::new(),
+            cache: Vec::new(),
+            close: Vec::new(),
+            dispose: Vec::new(),
+            wake: Vec::new(),
+            discard_wakers: Vec::new(),
+            changed: HashSet::new(),
+            trim: HashSet::new(),
+            notify: Vec::new(),
+        }
+    }
+}
+
+impl<T> Effects<T> {
+    pub(super) fn run(self) {
+        #[cfg(feature = "rustls")]
+        let mut this = self;
+        #[cfg(feature = "rustls")]
+        while let Some(check) = this.alias_checks.pop() {
+            check.run(&mut this);
+        }
+        #[cfg(not(feature = "rustls"))]
+        let this = self;
+        for entry in this.cache {
+            (entry.put)(entry.value, entry.key, entry.since);
+        }
+        for group in this.close {
+            group.close();
+        }
+        drop(this.dispose);
+        drop(this.discard_wakers);
+        for event in this.notify {
+            event.notify(usize::MAX);
+        }
+        for waker in this.wake {
+            waker.wake();
+        }
+    }
+}
+
+pub(super) struct Scheduler<T>(Arc<Mutex<State<T>>>);
+
+impl<T> Clone for Scheduler<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Scheduler<T> {
+    pub(super) fn new(limits: Limits) -> Self {
+        Self(Arc::new_cyclic(|_this| {
+            Mutex::new(State {
+                #[cfg(feature = "rustls")]
+                this: _this.clone(),
+                #[cfg(feature = "rustls")]
+                aliases: Default::default(),
+                limits,
+                cache: None,
+                multiplex: HashMap::new(),
+                negotiating: HashMap::new(),
+                closed: false,
+                next_id: 0,
+                latest_ticket: Default::default(),
+                physical: HashMap::new(),
+                counts: HashMap::new(),
+                dial_capacity: HashMap::new(),
+                idle: HashMap::new(),
+                waiters: BTreeMap::new(),
+                waiter_deadlines: BTreeSet::new(),
+                deadline_changed: None,
+                waiting: HashMap::new(),
+            })
+        }))
+    }
+
+    /// `None` preserves fail-fast acquisition. The caller races a finite
+    /// deadline with its runtime's timer; `expire` also removes abandoned nodes
+    /// even if the caller has stopped polling. Neither path extends a deadline.
+    pub(super) fn acquire(&self, key: PoolKey, deadline: Option<Instant>) -> Acquire<T> {
+        Acquire {
+            pool: Arc::downgrade(&self.0),
+            key,
+            reuse: true,
+            queue: deadline.is_some(),
+            deadline,
+            ticket: None,
+            completed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire(&self, now: Instant) {
+        let mut effects = Effects::default();
+        self.expire_handoffs(now, &mut effects);
+        effects.run();
+    }
+
+    pub(super) fn expire_handoffs(
+        &self,
+        now: Instant,
+        effects: &mut Effects<T>,
+    ) -> Option<Instant> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = state.expire(now, effects);
+        state.schedule(now, effects);
+        next
+    }
+
+    pub(super) fn wake_reaper(&self, effects: &mut Effects<T>) {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        effects
+            .notify
+            .extend(state.deadline_changed.iter().cloned());
+    }
+
+    /// Take a consistent snapshot for the pool's single reaper. The listener owns
+    /// only the notification, so sleeping never keeps a physical record alive.
+    pub(super) fn listen_for_deadline(&self) -> (Option<Instant>, event_listener::EventListener) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = state
+            .deadline_changed
+            .get_or_insert_with(Default::default)
+            .listen();
+        (
+            state.waiter_deadlines.first().map(|&(end, _)| end),
+            listener,
+        )
+    }
+
+    pub(super) fn stop_deadline_watch(&self) {
+        let changed = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deadline_changed
+            .take();
+        if let Some(changed) = changed {
+            changed.notify(1);
+        }
+    }
+
+    /// A FIFO timeout only needs to visit due tickets and their capacity keys.
+    pub(super) fn expire_waiters(&self, now: Instant) {
+        let mut effects = Effects::default();
+        {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.expire_waiters(now, &mut effects);
+            state.schedule(now, &mut effects);
+        }
+        effects.run();
+    }
+
+    /// Remove eligibility immediately; capacity survives until actual cleanup.
+    pub(super) fn retire(&self, id: PhysicalId) {
+        let mut effects = Effects::default();
+        {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.retire(id, &mut effects);
+            state.schedule(Instant::now(), &mut effects);
+        }
+        effects.run();
+    }
+
+    #[cfg(test)]
+    pub(super) fn close(&self) {
+        let mut effects = Effects::default();
+        {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            effects
+                .notify
+                .extend(state.dial_capacity.drain().map(|(_, event)| event));
+            state.waiter_deadlines.clear();
+            effects
+                .notify
+                .extend(state.deadline_changed.iter().cloned());
+            for waiter in std::mem::take(&mut state.waiters).into_values() {
+                if let Some(Assignment::Stream(_, value)) = waiter.assignment {
+                    effects.dispose.push(value);
+                }
+                if let Some(waker) = waiter.waker {
+                    effects.wake.push(waker);
+                }
+            }
+            state.waiting.clear();
+            #[cfg(feature = "rustls")]
+            {
+                state.aliases = Default::default();
+            }
+            let ids: Vec<_> = state.physical.keys().copied().collect();
+            for id in ids {
+                state.retire(id, &mut effects);
+            }
+        }
+        effects.run();
+    }
+}
+
+impl<T> State<T> {
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        // Never reuse an ID: delayed disposal notifications must not address a
+        // replacement transport. Exhaustion needs 2^64 acquisitions per pool.
+        self.next_id = id
+            .checked_add(1)
+            .unwrap_or_else(|| unreachable!("pool identity space exhausted"));
+        id
+    }
+
+    fn reserve(&mut self, key: &PoolKey, now: Instant) -> Option<PhysicalId> {
+        let capacity = CapacityKey::from(key);
+        let count = self.counts.get(&capacity).copied().unwrap_or(0);
+        if self.limits.connections != 0 && count >= self.limits.connections {
+            return None;
+        }
+        let id = PhysicalId(self.next_id());
+        *self.counts.entry(capacity.clone()).or_default() += 1;
+        self.physical.insert(
+            id,
+            PhysicalRecord {
+                http: HttpUse::Establishing,
+                capacity,
+                lookup: key.clone(),
+                phase: Phase::Reserved,
+                created: now,
+                idle_since: now,
+                value: None,
+                group: TaskGroup::default(),
+                setup_owned: false,
+                io: IoDisposal::Pending,
+                tasks_disposed: false,
+                assignee: None,
+            },
+        );
+        Some(id)
+    }
+
+    fn awaits_reuse(&self, key: &PoolKey) -> bool {
+        self.waiting
+            .get(&CapacityKey::from(key))
+            .is_some_and(|tickets| {
+                tickets.iter().any(|id| {
+                    let waiter = &self.waiters[id];
+                    waiter.reuse && &waiter.key == key && waiter.assignment.is_none()
+                })
+            })
+    }
+
+    fn assign(
+        &mut self,
+        key: &PoolKey,
+        now: Instant,
+        effects: &mut Effects<T>,
+        reuse: bool,
+        ticket: Option<WaiterId>,
+    ) -> Option<Assignment<T>> {
+        while reuse && let Some(id) = self.idle.get_mut(key).and_then(VecDeque::pop_back) {
+            if self.idle.get(key).is_some_and(VecDeque::is_empty) {
+                self.idle.remove(key);
+            }
+            let record = &self.physical[&id];
+            if self.expired(record, now) {
+                self.retire(id, effects);
+                continue;
+            }
+            self.physical
+                .get_mut(&id)
+                .unwrap_or_else(|| unreachable!("idle index must reference a physical record"))
+                .phase = Phase::Assigned;
+            return Some(Assignment::Reuse(id));
+        }
+        if reuse
+            && key.allows_multiplex()
+            && let Some((ready, stream)) =
+                self.cache.as_ref().map(|cache| (cache.ready, cache.stream))
+        {
+            if let Some(len) = self.multiplex.get(key).map(Vec::len) {
+                let mut eligible = false;
+                for i in (0..len).rev() {
+                    let id = self.multiplex[key][i];
+                    #[cfg(feature = "rustls")]
+                    self.offer_alias_streams(id, ticket, now, effects);
+                    let record = &self.physical[&id];
+                    if let Some(source) = &record.value
+                        && ready(source)
+                    {
+                        eligible = true;
+                        if let Some(stream) = stream(source, ticket) {
+                            return Some(Assignment::Stream(id, stream));
+                        }
+                    }
+                }
+                if eligible && key.allows_tcp_h2() {
+                    return None;
+                }
+            }
+            // H3 publishes established senders. Each in-progress QUIC dial
+            // still owns its candidates independently.
+            if key.h3_endpoint.is_some() {
+                return self.reserve(key, now).map(Assignment::Dial);
+            }
+            if self.negotiating.contains_key(key) {
+                return None;
+            }
+            let id = self.reserve(key, now)?;
+            self.negotiating.insert(key.clone(), id);
+            return Some(Assignment::Dial(id));
+        }
+        self.reserve(key, now).map(Assignment::Dial)
+    }
+
+    fn expired(&self, record: &PhysicalRecord<T>, now: Instant) -> bool {
+        record.group.is_closing()
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| record.value.as_ref().is_some_and(|v| !(cache.ready)(v)))
+            || now.saturating_duration_since(record.idle_since) >= self.limits.idle_timeout
+            || self
+                .limits
+                .lifetime
+                .is_some_and(|limit| now.saturating_duration_since(record.created) >= limit)
+    }
+
+    fn remove_idle(&mut self, id: PhysicalId, key: &PoolKey) {
+        if let Some(queue) = self.idle.get_mut(key) {
+            queue.retain(|item| *item != id);
+            if queue.is_empty() {
+                self.idle.remove(key);
+            }
+        }
+    }
+
+    /// A withdrawn multiplexed sender may still have live exchanges. Only pending
+    /// assignments revert to their original ticket. Transport disposal is separate.
+    fn withdraw_streams(&mut self, key: &PoolKey, id: PhysicalId, effects: &mut Effects<T>) {
+        let Some(ids) = self.multiplex.get_mut(key) else {
+            return;
+        };
+        if !ids.contains(&id) {
+            return;
+        }
+        ids.retain(|other| *other != id);
+        if ids.is_empty() {
+            self.multiplex.remove(key);
+        }
+        #[cfg(feature = "rustls")]
+        self.withdraw_aliases(id, effects);
+        if let Some(source) = self.physical.get_mut(&id).and_then(|r| r.value.take()) {
+            effects.dispose.push(source);
+        }
+        let capacity = CapacityKey::from(key);
+        if let Some(ids) = self.waiting.get(&capacity) {
+            for ticket in ids {
+                let waiter = self
+                    .waiters
+                    .get_mut(ticket)
+                    .unwrap_or_else(|| unreachable!("registered waiter"));
+                if matches!(&waiter.assignment, Some(Assignment::Stream(physical, _)) if *physical == id)
+                    && let Some(Assignment::Stream(_, value)) = waiter.assignment.take()
+                {
+                    effects.dispose.push(value);
+                    #[cfg(feature = "rustls")]
+                    self.aliases.retry(*ticket);
+                }
+            }
+        }
+        effects.changed.insert(capacity);
+    }
+
+    fn remove_record(&mut self, id: PhysicalId, effects: &mut Effects<T>) {
+        if let Some(record) = self.physical.get(&id)
+            && self.multiplex.contains_key(&record.lookup)
+        {
+            self.withdraw_streams(&record.lookup.clone(), id, effects);
+        }
+        let Some(mut record) = self.physical.remove(&id) else {
+            return;
+        };
+        effects.changed.insert(record.capacity.clone());
+        self.remove_idle(id, &record.lookup);
+        let count = self
+            .counts
+            .get_mut(&record.capacity)
+            .unwrap_or_else(|| unreachable!("every physical record has a capacity charge"));
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&record.capacity);
+        }
+        if let Some(event) = self.dial_capacity.remove(&record.capacity) {
+            effects.notify.push(event);
+        }
+        if let Some(value) = record.value.take() {
+            effects.dispose.push(value);
+        }
+        effects.close.push(record.group);
+    }
+
+    fn retire(&mut self, id: PhysicalId, effects: &mut Effects<T>) {
+        let Some(record) = self.physical.get_mut(&id) else {
+            return;
+        };
+        if record.phase == Phase::Closing {
+            return;
+        }
+        let unused_reservation = record.phase == Phase::Reserved;
+        record.phase = Phase::Closing;
+        let key = record.lookup.clone();
+        let assignee = record.assignee.take();
+        effects.changed.insert(record.capacity.clone());
+        effects.close.push(record.group.clone());
+        if let Some(value) = record.value.take() {
+            effects.dispose.push(value);
+        }
+        self.withdraw_streams(&key, id, effects);
+        if unused_reservation && self.negotiating.get(&key) == Some(&id) {
+            self.negotiating.remove(&key);
+        }
+        self.remove_idle(id, &key);
+        #[cfg(feature = "rustls")]
+        if let Some(ticket) = assignee {
+            self.aliases.retry(ticket);
+        }
+        if let Some(waiter) = assignee.and_then(|id| self.waiters.get_mut(&id)) {
+            waiter.assignment = None;
+            // Preserve its ticket/deadline/budget; the next schedule pass
+            // selects this waiter before younger eligible waiters.
+        }
+        if unused_reservation {
+            self.remove_record(id, effects);
+        }
+    }
+
+    fn release_if_disposed(&mut self, id: PhysicalId, effects: &mut Effects<T>) {
+        let Some(record) = self.physical.get(&id) else {
+            return;
+        };
+        if !record.setup_owned && record.io == IoDisposal::Disposed && record.tasks_disposed {
+            self.remove_record(id, effects);
+        }
+    }
+
+    fn return_assignment(&mut self, assignment: Assignment<T>, effects: &mut Effects<T>) {
+        match assignment {
+            Assignment::Dial(id) => self.retire(id, effects),
+            Assignment::Stream(_, stream) => effects.dispose.push(stream),
+            Assignment::Reuse(id) => {
+                if let Some(record) = self.physical.get_mut(&id)
+                    && record.phase == Phase::Assigned
+                {
+                    record.phase = Phase::Idle;
+                    record.assignee = None;
+                    effects.changed.insert(record.capacity.clone());
+                    effects.trim.insert(record.lookup.clone());
+                    // A cancelled handoff is not activity: keep idle_since.
+                    let key = record.lookup.clone();
+                    let idle_since = record.idle_since;
+                    let queue = self.idle.entry(key).or_default();
+                    let index = queue
+                        .iter()
+                        .position(|id| self.physical[id].idle_since > idle_since)
+                        .unwrap_or(queue.len());
+                    queue.insert(index, id);
+                }
+            }
+        }
+    }
+
+    fn cancel_waiter(&mut self, id: WaiterId, wake: bool, effects: &mut Effects<T>) {
+        if let Some(waiter) = self.remove_waiter(id) {
+            effects.changed.insert(CapacityKey::from(&waiter.key));
+            if let Some(waker) = waiter.waker {
+                if wake {
+                    effects.wake.push(waker);
+                } else {
+                    effects.discard_wakers.push(waker);
+                }
+            }
+            if let Some(assignment) = waiter.assignment {
+                self.return_assignment(assignment, effects);
+            }
+        }
+    }
+
+    fn remove_waiter(&mut self, id: WaiterId) -> Option<Waiter<T>> {
+        let waiter = self.waiters.remove(&id)?;
+        #[cfg(feature = "rustls")]
+        self.aliases
+            .remove(id, &waiter.key, waiter.discover_alternate.is_some());
+        if let Some(end) = waiter.deadline {
+            self.waiter_deadlines.remove(&(end, id));
+        }
+        let capacity = CapacityKey::from(&waiter.key);
+        if let Some(queue) = self.waiting.get_mut(&capacity) {
+            queue.retain(|item| *item != id);
+            if queue.is_empty() {
+                self.waiting.remove(&capacity);
+            }
+        }
+        Some(waiter)
+    }
+
+    fn expire_waiters(&mut self, now: Instant, effects: &mut Effects<T>) {
+        while let Some(&(end, id)) = self.waiter_deadlines.first()
+            && end <= now
+        {
+            self.cancel_waiter(id, true, effects);
+        }
+    }
+
+    fn handoff_deadline(&self, record: &PhysicalRecord<T>) -> Option<Instant> {
+        record
+            .idle_since
+            .checked_add(self.limits.idle_timeout)
+            .into_iter()
+            .chain(
+                self.limits
+                    .lifetime
+                    .and_then(|limit| record.created.checked_add(limit)),
+            )
+            .min()
+    }
+
+    fn expire(&mut self, now: Instant, effects: &mut Effects<T>) -> Option<Instant> {
+        self.expire_waiters(now, effects);
+        let mut next = None;
+        let mut expired = Vec::new();
+        for (id, record) in &self.physical {
+            if matches!(record.phase, Phase::Idle | Phase::Assigned) {
+                if self.expired(record, now) {
+                    expired.push(*id);
+                } else if let Some(end) = self.handoff_deadline(record) {
+                    next = Some(next.map_or(end, |at: Instant| at.min(end)));
+                }
+            }
+        }
+        for id in expired {
+            self.retire(id, effects);
+        }
+        next
+    }
+
+    fn schedule(&mut self, now: Instant, effects: &mut Effects<T>) {
+        if self.closed {
+            return;
+        }
+        // Only touched capacity domains participate in ordinary acquisition.
+        // A maintenance pass may scan all records, but the hot path does not.
+        while !effects.changed.is_empty() {
+            for capacity in std::mem::take(&mut effects.changed) {
+                let pending = self.waiting.get(&capacity).cloned().unwrap_or_default();
+                let mut blocked_reuse = HashSet::new();
+                for id in pending {
+                    let waiter = &self.waiters[&id];
+                    if waiter.deadline.is_some_and(|end| now >= end) {
+                        self.cancel_waiter(id, true, effects);
+                        continue;
+                    }
+                    if let Some(assignment) = &waiter.assignment {
+                        let record = &self.physical[&assignment.id()];
+                        // A reserved dial has not started I/O. A returned H1 can
+                        // satisfy the same ticket even if disposal freed a slot first.
+                        let replace_dial = matches!(assignment, Assignment::Dial(_))
+                            && waiter.reuse
+                            && self.idle.contains_key(&waiter.key);
+                        if replace_dial
+                            || (record.phase == Phase::Assigned && self.expired(record, now))
+                        {
+                            self.retire(assignment.id(), effects);
+                        } else if matches!(assignment, Assignment::Stream(_, _))
+                            && !record.value.as_ref().is_some_and(|source| {
+                                self.cache
+                                    .as_ref()
+                                    .is_some_and(|cache| (cache.ready)(source))
+                            })
+                        {
+                            let key = record.lookup.clone();
+                            self.withdraw_streams(&key, assignment.id(), effects);
+                        } else {
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "rustls")]
+                    if self.retry_alias_assignment(id, now, effects) {
+                        continue;
+                    }
+                    let waiter = &self.waiters[&id];
+                    let key = waiter.key.clone();
+                    let reuse = waiter.reuse;
+                    if reuse && blocked_reuse.contains(&key) {
+                        continue;
+                    }
+                    if let Some(assignment) = self.assign(&key, now, effects, reuse, Some(id)) {
+                        if !matches!(assignment, Assignment::Stream(_, _)) {
+                            self.physical
+                                .get_mut(&assignment.id())
+                                .unwrap_or_else(|| {
+                                    unreachable!("assignment must reference a physical record")
+                                })
+                                .assignee = Some(id);
+                        }
+                        let waiter = self.waiters.get_mut(&id).unwrap_or_else(|| {
+                            unreachable!("waiter remains registered under the pool lock")
+                        });
+                        waiter.assignment = Some(assignment);
+                        if let Some(waker) = waiter.waker.take() {
+                            effects.wake.push(waker);
+                        }
+                    } else if reuse && key.allows_multiplex() {
+                        blocked_reuse.insert(key);
+                    }
+                }
+            }
+        }
+        // Direct handoff precedes the per-key idle cap, including idle=0.
+        for key in std::mem::take(&mut effects.trim) {
+            if let Some(cache) = &self.cache {
+                for id in self.idle.remove(&key).into_iter().flatten() {
+                    let record = self.physical.get_mut(&id).unwrap_or_else(|| {
+                        unreachable!("the idle index references a physical record")
+                    });
+                    record.phase = Phase::Attached;
+                    effects.cache.push(CacheReturn {
+                        put: cache.put,
+                        value: record
+                            .value
+                            .take()
+                            .unwrap_or_else(|| unreachable!("an idle H1 record owns its sender")),
+                        key: key.clone(),
+                        since: record.idle_since,
+                    });
+                }
+                continue;
+            }
+            let evicted: Vec<_> = self
+                .idle
+                .get_mut(&key)
+                .map(|queue| {
+                    let overflow = queue.len().saturating_sub(self.limits.idle);
+                    queue.drain(..overflow).collect()
+                })
+                .unwrap_or_default();
+            if self.idle.get(&key).is_some_and(VecDeque::is_empty) {
+                self.idle.remove(&key);
+            }
+            for id in evicted {
+                self.retire(id, effects);
+            }
+        }
+    }
+}
+
+impl<T> Drop for State<T> {
+    fn drop(&mut self) {
+        // Last pool owner vanished; no mutex is held here. All external
+        // acquisitions/completions hold Weak references and become tombstones.
+        for record in self.physical.values() {
+            // A returned response or upgraded stream can outlive its client.
+            if record.phase != Phase::Attached {
+                record.group.close();
+            }
+        }
+        for waiter in std::mem::take(&mut self.waiters).into_values() {
+            if let Some(waker) = waiter.waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+pub(super) enum Acquired<T> {
+    Dial(Reservation<T>),
+    Reuse(Lease<T>),
+    Stream(T, PoolKey),
+}
+
+pub(super) struct Acquire<T> {
+    pool: Weak<Mutex<State<T>>>,
+    key: PoolKey,
+    deadline: Option<Instant>,
+    reuse: bool,
+    queue: bool,
+    ticket: Option<WaiterId>,
+    completed: bool,
+}
+
+impl<T> Future for Acquire<T> {
+    type Output = Result<Acquired<T>, AcquireError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().poll_at(cx, Instant::now())
+    }
+}
+
+impl<T> Acquire<T> {
+    fn poll_at(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> Poll<Result<Acquired<T>, AcquireError>> {
+        let mut waker = Some(cx.waker().clone());
+        let mut effects = Effects::default();
+        let result = self.poll_deferred(now, &mut waker, &mut effects);
+        effects.run();
+        result
+    }
+
+    /// The initial cache lookup and registration can also hold the native idle
+    /// mutex. Defer user wakers, disposal and cache returns until both unlock.
+    pub(super) fn poll_deferred(
+        &mut self,
+        now: Instant,
+        waker: &mut Option<Waker>,
+        effects: &mut Effects<T>,
+    ) -> Poll<Result<Acquired<T>, AcquireError>> {
+        assert!(!self.completed, "acquisition polled after completion");
+        let Some(pool) = self.pool.upgrade() else {
+            self.completed = true;
+            return Poll::Ready(Err(AcquireError::Closed));
+        };
+        let result = {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let capacity = CapacityKey::from(&self.key);
+            if state.waiting.contains_key(&capacity) {
+                effects.changed.insert(capacity);
+                state.schedule(now, effects);
+            }
+            if state.closed {
+                Poll::Ready(Err(AcquireError::Closed))
+            } else if self.deadline.is_some_and(|deadline| now >= deadline) {
+                Poll::Ready(Err(AcquireError::Timeout))
+            } else if let Some(id) = self.ticket {
+                #[cfg(feature = "rustls")]
+                let checking = state.aliases.checking(id);
+                #[cfg(not(feature = "rustls"))]
+                let checking = false;
+                if let Some(waiter) = state.waiters.get_mut(&id) {
+                    if !checking && let Some(assignment) = waiter.assignment.take() {
+                        let waiter = state.remove_waiter(id).unwrap_or_else(|| {
+                            unreachable!("waiter remains registered under the pool lock")
+                        });
+                        if let Some(waker) = waiter.waker {
+                            effects.discard_wakers.push(waker);
+                        }
+                        Poll::Ready(Ok(self.claim(&mut state, assignment)))
+                    } else {
+                        if let Some(previous) = std::mem::replace(&mut waiter.waker, waker.take()) {
+                            effects.discard_wakers.push(previous);
+                        }
+                        Poll::Pending
+                    }
+                } else {
+                    Poll::Ready(Err(AcquireError::Timeout))
+                }
+            } else if !(self.reuse && self.key.allows_multiplex() && state.awaits_reuse(&self.key))
+                && let Some(assignment) = state.assign(&self.key, now, effects, self.reuse, None)
+            {
+                Poll::Ready(Ok(self.claim(&mut state, assignment)))
+            } else if self.queue {
+                if state.waiters.len() >= state.limits.waiters && !state.waiters.is_empty() {
+                    state.expire_waiters(now, effects);
+                    state.schedule(now, effects);
+                }
+                if state.waiters.len() >= state.limits.waiters {
+                    Poll::Ready(Err(AcquireError::QueueFull))
+                } else {
+                    let id = state.next_id();
+                    if let Some(end) = self.deadline {
+                        if state
+                            .waiter_deadlines
+                            .first()
+                            .is_none_or(|&(first, _)| end < first)
+                            && let Some(changed) = &state.deadline_changed
+                        {
+                            effects.notify.push(changed.clone());
+                        }
+                        state.waiter_deadlines.insert((end, id));
+                    }
+                    state.waiters.insert(
+                        id,
+                        Waiter {
+                            key: self.key.clone(),
+                            reuse: self.reuse,
+                            #[cfg(feature = "rustls")]
+                            discover_alternate: None,
+                            deadline: self.deadline,
+                            assignment: None,
+                            waker: waker.take(),
+                        },
+                    );
+                    state
+                        .waiting
+                        .entry(CapacityKey::from(&self.key))
+                        .or_default()
+                        .push_back(id);
+                    state
+                        .latest_ticket
+                        .store(id, std::sync::atomic::Ordering::Release);
+                    self.ticket = Some(id);
+                    Poll::Pending
+                }
+            } else {
+                Poll::Ready(Err(AcquireError::Capacity))
+            }
+        };
+        if result.is_ready() {
+            self.completed = true;
+            self.ticket = None;
+        }
+        result
+    }
+
+    fn claim(&self, state: &mut State<T>, assignment: Assignment<T>) -> Acquired<T> {
+        if let Assignment::Stream(id, stream) = assignment {
+            return Acquired::Stream(stream, state.physical[&id].lookup.clone());
+        }
+        let id = assignment.id();
+        state
+            .physical
+            .get_mut(&id)
+            .unwrap_or_else(|| unreachable!("assignment must reference a physical record"))
+            .assignee = None;
+        match assignment {
+            Assignment::Stream(..) => unreachable!("handled above"),
+            Assignment::Dial(_) => Acquired::Dial(Reservation {
+                pool: self.pool.clone(),
+                id,
+                armed: true,
+            }),
+            Assignment::Reuse(_) => {
+                let record = state
+                    .physical
+                    .get_mut(&id)
+                    .unwrap_or_else(|| unreachable!("assignment must reference a physical record"));
+                record.phase = if state.cache.is_some() {
+                    Phase::Attached
+                } else {
+                    Phase::Leased
+                };
+                Acquired::Reuse(Lease {
+                    pool: self.pool.clone(),
+                    id,
+                    value: record.value.take(),
+                })
+            }
+        }
+    }
+}
+
+impl<T> Drop for Acquire<T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.ticket.take()
+            && let Some(pool) = self.pool.upgrade()
+        {
+            let mut effects = Effects::default();
+            {
+                let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+                state.cancel_waiter(id, false, &mut effects);
+                state.schedule(Instant::now(), &mut effects);
+            }
+            effects.run();
+        }
+    }
+}
+
+pub(super) struct Reservation<T> {
+    pool: Weak<Mutex<State<T>>>,
+    pub(in crate::pool) id: PhysicalId,
+    armed: bool,
+}
+
+impl<T> Reservation<T> {
+    /// Start accounting before the ticket can escape to a connector layer.
+    pub(super) fn start_with_ticket(
+        self,
+    ) -> Result<
+        (
+            Candidate<T>,
+            crate::runtime::transport::DialTicket,
+            impl Future<Output = ()> + use<T>,
+        ),
+        AcquireError,
+    > {
+        let candidate = self.start()?;
+        let completion = candidate.completion();
+        let (ticket, receipt) = crate::runtime::transport::DialTicket::new();
+        completion.group.bind_transport(ticket.control().clone());
+        let observe = async move {
+            if receipt.disposed().await.is_ok() {
+                if let Some(driver) = completion.group.h2_driver() {
+                    driver.wait().await;
+                    completion.group.h2_socket_ended();
+                }
+                completion.io_disposed();
+            } else {
+                // Stop admission even when cleanup failed. The record keeps its charge.
+                completion.report(Disposed::Unconfirmed);
+            }
+        };
+        Ok((candidate, ticket, observe))
+    }
+
+    /// Call BEFORE creating/polling one socket candidate, never around a whole
+    /// multi-address race. An unstarted reservation is safe to return on Drop.
+    pub(super) fn start(mut self) -> Result<Candidate<T>, AcquireError> {
+        let pool = self.pool.upgrade().ok_or(AcquireError::Closed)?;
+        let group = {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let record = state
+                .physical
+                .get_mut(&self.id)
+                .ok_or(AcquireError::Closed)?;
+            if record.phase != Phase::Reserved {
+                return Err(AcquireError::Closed);
+            }
+            record.setup_owned = true;
+            record.phase = Phase::Dialing;
+            record.group.clone()
+        };
+        self.armed = false;
+        Ok(Candidate {
+            completion: Completion {
+                pool: self.pool.clone(),
+                id: self.id,
+                group,
+            },
+            armed: true,
+        })
+    }
+}
+
+impl<T> Drop for Reservation<T> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(pool) = self.pool.upgrade()
+        {
+            Scheduler(pool).retire(self.id);
+        }
+    }
+}
+
+pub(crate) struct Candidate<T> {
+    completion: Completion<T>,
+    armed: bool,
+}
+
+impl<T> Candidate<T> {
+    pub(super) fn completion(&self) -> Completion<T> {
+        self.completion.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn establish(self, value: T) -> Result<Lease<T>, AcquireError> {
+        self.establish_with(value, |_, _| {})
+    }
+
+    /// Establish a lease, giving the caller a chance to dispose of `value` if
+    /// the candidate was closed while the result was in flight. The callback
+    /// runs after the scheduler lock is released, so it may request cleanup or
+    /// wake another owner without re-entering the state machine.
+    #[cfg(test)]
+    pub(super) fn establish_with<D>(
+        mut self,
+        value: T,
+        dispose: D,
+    ) -> Result<Lease<T>, AcquireError>
+    where
+        D: FnOnce(T, Completion<T>),
+    {
+        let completion = self.completion.clone();
+        let Some(pool) = self.completion.pool.upgrade() else {
+            dispose(value, completion);
+            return Err(AcquireError::Closed);
+        };
+        let established = {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            match state.physical.get_mut(&self.completion.id) {
+                Some(record) if record.phase == Phase::Dialing && !record.group.is_closing() => {
+                    record.phase = Phase::Leased;
+                    record.setup_owned = false;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !established {
+            dispose(value, completion);
+            return Err(AcquireError::Closed);
+        }
+        self.armed = false;
+        Ok(Lease {
+            pool: self.completion.pool.clone(),
+            id: self.completion.id,
+            value: Some(value),
+        })
+    }
+}
+
+impl<T> Drop for Candidate<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.completion.report(Disposed::Setup);
+        }
+    }
+}
+
+enum Disposed {
+    Unconfirmed,
+    Setup,
+    Io,
+    Tasks,
+}
+
+/// Weak, idempotent completion address. Adapters, not application handles,
+/// supply disposal facts. There is deliberately no completion in this Drop.
+pub(super) struct Completion<T> {
+    pool: Weak<Mutex<State<T>>>,
+    pub(super) id: PhysicalId,
+    pub(super) group: TaskGroup,
+}
+
+impl<T> Clone for Completion<T> {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            id: self.id,
+            group: self.group.clone(),
+        }
+    }
+}
+
+impl<T> Completion<T> {
+    /// The adapter must call this only after actual resource disposal, including
+    /// pending native operations. A wrapper Drop, read error or driver result
+    /// is insufficient when underlying resources can outlive that event.
+    pub(super) fn io_disposed(&self) {
+        self.report(Disposed::Io);
+    }
+
+    pub(super) async fn tasks_disposed(&self) {
+        self.group.drained().await;
+        self.report(Disposed::Tasks);
+    }
+
+    fn report(&self, disposed: Disposed) {
+        let Some(pool) = self.pool.upgrade() else {
+            self.group.close();
+            return;
+        };
+        let mut effects = Effects::default();
+        {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            state.retire(self.id, &mut effects);
+            if let Some(record) = state.physical.get_mut(&self.id) {
+                match disposed {
+                    Disposed::Unconfirmed => record.io = IoDisposal::Unconfirmed,
+                    Disposed::Setup => record.setup_owned = false,
+                    Disposed::Io => {
+                        if record.io == IoDisposal::Pending {
+                            record.io = IoDisposal::Disposed;
+                        }
+                    }
+                    Disposed::Tasks => record.tasks_disposed = true,
+                }
+                state.release_if_disposed(self.id, &mut effects);
+            }
+            state.schedule(Instant::now(), &mut effects);
+        }
+        effects.run();
+    }
+}
+
+pub(super) struct Lease<T> {
+    pool: Weak<Mutex<State<T>>>,
+    pub(super) id: PhysicalId,
+    value: Option<T>,
+}
+
+impl<T> Lease<T> {
+    #[cfg(test)]
+    pub(super) fn value_mut(&mut self) -> &mut T {
+        self.value
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("lease value is only taken by consuming checkin"))
+    }
+
+    /// Adapter-confirmed H1 readiness is required before returning a lease.
+    /// Rekeying updates lookup only; the original CapacityKey stays charged.
+    #[cfg(test)]
+    pub(super) fn checkin(mut self, key: PoolKey) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut effects = Effects::default();
+        {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let lifetime = state.limits.lifetime;
+            if let Some(record) = state.physical.get_mut(&self.id)
+                && record.phase == Phase::Leased
+            {
+                if record.capacity != CapacityKey::from(&key)
+                    || record.group.is_closing()
+                    || lifetime
+                        .is_some_and(|limit| now.saturating_duration_since(record.created) >= limit)
+                {
+                    // Exclusive H1 reuse cannot create cross-origin aliases.
+                    state.retire(self.id, &mut effects);
+                } else {
+                    record.lookup = key.clone();
+                    record.idle_since = now;
+                    record.phase = Phase::Idle;
+                    record.value = self.value.take();
+                    effects.changed.insert(record.capacity.clone());
+                    effects.trim.insert(key.clone());
+                    state.idle.entry(key).or_default().push_back(self.id);
+                }
+                state.schedule(now, &mut effects);
+            }
+        }
+        effects.run();
+    }
+}
+
+impl<T> Drop for Lease<T> {
+    fn drop(&mut self) {
+        // Unreturned or abandoned leases initiate close, not slot release.
+        if self.value.is_some()
+            && let Some(pool) = self.pool.upgrade()
+        {
+            Scheduler(pool).retire(self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

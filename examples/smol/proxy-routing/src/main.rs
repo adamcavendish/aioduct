@@ -1,5 +1,4 @@
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::smol_threads;
 
 use std::env;
 
@@ -11,7 +10,8 @@ fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::Error> {
 }
 
 fn main() -> Result<(), aioduct::Error> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     smol::block_on(async {
         let args = env::args().skip(1).collect::<Vec<_>>();
         if !(3..=4).contains(&args.len()) {

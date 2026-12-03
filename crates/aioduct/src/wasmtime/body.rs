@@ -71,7 +71,9 @@ pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
 pub(crate) fn timeout_code_from_aioduct_error(error: &crate::Error) -> Option<ErrorCode> {
     match error {
         crate::Error::Timeout => Some(ErrorCode::HttpResponseTimeout),
-        crate::Error::ConnectTimeout => Some(ErrorCode::ConnectionTimeout),
+        crate::Error::ConnectTimeout | crate::Error::Pool(crate::error::PoolError::WaitTimeout) => {
+            Some(ErrorCode::ConnectionTimeout)
+        }
         crate::Error::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
         crate::Error::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
         crate::Error::Hyper(error) => timeout_code_from_error(error),

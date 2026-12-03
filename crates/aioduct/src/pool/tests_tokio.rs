@@ -26,12 +26,18 @@ async fn make_h1_conn() -> PooledConnection<RequestBodySend> {
         .await
         .expect("h1 handshake should succeed on duplex");
 
-    // Drive the connection in the background.
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let group = crate::runtime::task_group::TaskGroup::default();
+    tokio::spawn(
+        group
+            .track(async move {
+                let _ = conn.await;
+            })
+            .unwrap(),
+    );
 
-    PooledConnection::new_h1(sender)
+    let mut connection = PooledConnection::new_h1(sender);
+    connection.task_group = Some(group);
+    connection
 }
 
 fn key(host: &str) -> PoolKey {
@@ -41,10 +47,8 @@ fn key(host: &str) -> PoolKey {
     )
 }
 
-#[path = "tests_tokio/reaper.rs"]
 mod reaper;
 
-#[path = "tests_tokio/observation.rs"]
 mod observation;
 
 #[tokio::test]
@@ -83,6 +87,59 @@ async fn checkout_with_different_key_returns_none() {
         pool.checkout(&key("b.example.com:80")).is_none(),
         "checkout with a different key should return None"
     );
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[tokio::test]
+async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
+    use crate::observer::SendAttemptObserver;
+    use crate::runtime::tokio_rt::TcpConnector;
+
+    let (addr, _, tcp) = aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
+    let url = format!("https://{addr}/");
+    let auto = PoolKey::new(Scheme::HTTPS, addr.to_string().parse().unwrap());
+    let h1 = PoolKey {
+        protocol: ProtocolHint::Http1,
+        ..auto.clone()
+    };
+    let reuse = TcpReuse::Http1Fallback(&auto);
+    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+        let client = crate::HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+            .pool_max_connections_per_key(1)
+            .pool_connection_wait_timeout(wait)
+            .build()
+            .unwrap();
+        let pool = &client.core.pool;
+        let response = client.get(&url).unwrap().send().await.unwrap();
+        assert!(pool.checkout_tcp(&h1, reuse).is_none());
+        response.bytes().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.snapshot().reusable_connections != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let admitted = pool
+            .acquire_tcp::<TokioRuntime, SendAttemptObserver>(
+                &h1,
+                reuse,
+                &mut crate::client::AttemptTimeouts::default().start_connection(),
+                None,
+            )
+            .await
+            .unwrap();
+        let TcpAdmission::Reuse(connection) = admitted else {
+            panic!("admission replaced the just-returned H1");
+        };
+        assert_eq!(connection.key.as_ref(), Some(&auto));
+        assert!(connection.is_h1());
+        pool.checkin(auto.clone(), connection);
+        let next = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(next.text().await.unwrap(), "hello tls");
+    }
+    assert_eq!((tcp.connections(), tcp.requests()), (2, 4));
 }
 
 #[tokio::test]
@@ -188,6 +245,7 @@ async fn checkin_connection_past_max_lifetime_drops_it() {
     let k = key("example.com:80");
 
     let conn = make_h1_conn().await;
+    let group = conn.task_group.clone().unwrap();
     pool.checkin(k.clone(), conn);
 
     tokio::task::yield_now().await;
@@ -196,6 +254,24 @@ async fn checkin_connection_past_max_lifetime_drops_it() {
         pool.checkout(&k).is_none(),
         "expired connection should not be inserted into the pool"
     );
+    assert!(group.is_closing());
+}
+
+#[tokio::test]
+async fn dropping_pool_closes_idle_h1_and_preserves_checked_out_h1() {
+    let pool = ConnectionPool::new().without_reaper();
+    let k = key("example.com:80");
+    let mut conn = make_h1_conn().await;
+    assert!(std::future::poll_fn(|cx| conn.poll_ready(cx)).await);
+    pool.checkin(k.clone(), conn);
+    let active = pool.checkout(&k).unwrap();
+
+    let idle = make_h1_conn().await;
+    let idle_group = idle.task_group.clone().unwrap();
+    pool.checkin(k, idle);
+    drop(pool);
+    assert!(idle_group.is_closing());
+    assert!(!active.task_group.as_ref().unwrap().is_closing());
 }
 
 // --- Connection coalescing tests ---
@@ -203,7 +279,7 @@ async fn checkin_connection_past_max_lifetime_drops_it() {
 use std::net::IpAddr;
 
 /// Helper: perform an HTTP/2 handshake over a duplex stream.
-async fn make_h2_conn() -> PooledConnection<RequestBodySend> {
+pub(super) async fn make_h2_conn() -> PooledConnection<RequestBodySend> {
     let (client_io, server_io) = tokio::io::duplex(65536);
 
     // Spawn server-side h2 connection handler
@@ -231,11 +307,17 @@ async fn make_h2_conn() -> PooledConnection<RequestBodySend> {
     .await
     .expect("h2 handshake should succeed on duplex");
 
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    PooledConnection::new_h2(sender)
+    let group = crate::runtime::task_group::TaskGroup::default();
+    tokio::spawn(
+        group
+            .track(async move {
+                let _ = conn.await;
+            })
+            .unwrap(),
+    );
+    let mut connection = PooledConnection::new_h2(sender);
+    connection.task_group = Some(group);
+    connection
 }
 
 fn key_https(host: &str) -> PoolKey {
@@ -245,7 +327,6 @@ fn key_https(host: &str) -> PoolKey {
     )
 }
 
-#[path = "tests_tokio/connection_coalescing.rs"]
 mod connection_coalescing;
 
 #[test]
@@ -380,7 +461,7 @@ async fn checkout_h2_respects_max_active_streams_per_connection() {
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
-        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1).unwrap());
+        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1));
     let k = key_https("example.com:443");
 
     let conn = make_h2_conn().await;
@@ -405,7 +486,7 @@ async fn checkout_h2_active_stream_limit_is_per_connection() {
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
-        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1).unwrap());
+        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1));
     let k = key_https("example.com:443");
 
     pool.checkin(k.clone(), make_h2_conn().await);
@@ -421,7 +502,7 @@ async fn max_active_streams_per_connection_does_not_change_h1_checkout() {
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
-        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1).unwrap());
+        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1));
     let k = key("example.com:80");
 
     pool.checkin(k.clone(), make_h1_conn().await);
@@ -439,7 +520,7 @@ async fn checkout_coalesced_respects_max_active_streams_per_connection() {
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
-        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1).unwrap());
+        .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(1));
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
@@ -529,7 +610,6 @@ async fn checkout_coalesced_san_not_found() {
 
 // --- Reaper task body tests ---
 
-#[path = "tests_tokio/pooled_connection.rs"]
 mod pooled_connection;
 
 // --- PoolKey Debug tests ---
@@ -719,49 +799,34 @@ fn mark_connecting_h2_independent_keys() {
     assert!(pool.mark_connecting_h2(&k2));
 }
 
-// --- checkout_coalesced cleans stale san_index ---
-
 #[tokio::test]
-async fn checkout_coalesced_cleans_stale_san_index() {
+async fn expired_h2_sender_cannot_serve_an_alias_and_leaves_the_index_on_checkout() {
+    let timeout = Duration::from_secs(30);
     let pool = ConnectionPool::<RequestBodySend>::new()
         .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_millis(50));
-    let k = key_https("origin.example.com:443");
-
+        .with_idle_timeout(timeout);
+    let key = key_https("origin.example.com:443");
+    let addr = "10.0.0.1:443".parse().unwrap();
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
-        "origin.example.com".into(),
-        "stale.example.com".into(),
-    ]);
-    conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
-    pool.checkin(k, conn);
-
-    // Wait for expiration
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let ip: IpAddr = [10, 0, 0, 1].into();
-    // This triggers cleanup of stale index entries
-    let result = pool.checkout_coalesced(
-        "stale.example.com",
-        std::net::SocketAddr::new(ip, 443),
-        &ProxyRoute::DIRECT,
+    conn.sans = Arc::from(["stale.example.com".to_owned()]);
+    conn.remote_addr = Some(addr);
+    ConnectionPool::checkin_at(
+        &pool.inner,
+        key.clone(),
+        conn,
+        Some(Instant::now() - timeout),
+    );
+    assert_eq!(
+        pool.inner.lock().unwrap().san_index["stale.example.com"][&key],
+        1
     );
     assert!(
-        result.is_none(),
-        "expired connection should not be returned"
+        pool.checkout_coalesced("stale.example.com", addr, &ProxyRoute::DIRECT)
+            .is_none()
     );
-
-    // After the cleanup, a subsequent lookup should also return None quickly
-    let result2 = pool.checkout_coalesced(
-        "stale.example.com",
-        std::net::SocketAddr::new(ip, 443),
-        &ProxyRoute::DIRECT,
-    );
-    assert!(result2.is_none());
+    assert!(pool.checkout(&key).is_none());
+    assert!(pool.inner.lock().unwrap().san_index.is_empty());
 }
-
-// --- checkout_coalesced with not-ready connection (covers lines 260-270, 278, 284-289) ---
 
 /// Creates an H2 connection and a channel to shut down the server side.
 async fn make_h2_conn_with_shutdown() -> (
@@ -839,7 +904,7 @@ async fn checkout_coalesced_removes_not_ready_connection() {
 }
 
 #[tokio::test]
-async fn checkout_coalesced_cleans_san_index_when_no_connections_remain() {
+async fn exact_checkout_retires_a_closed_alias_sender() {
     let pool = ConnectionPool::<RequestBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
@@ -856,7 +921,6 @@ async fn checkout_coalesced_cleans_san_index_when_no_connections_remain() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let ip: IpAddr = [10, 0, 0, 1].into();
-    // First checkout_coalesced: removes not-ready connection, cleans up
     let result = pool.checkout_coalesced(
         "cdn.example.com",
         std::net::SocketAddr::new(ip, 443),
@@ -864,7 +928,6 @@ async fn checkout_coalesced_cleans_san_index_when_no_connections_remain() {
     );
     assert!(result.is_none());
 
-    // Second lookup should also be None (SAN index was cleaned)
     let result2 = pool.checkout_coalesced(
         "cdn.example.com",
         std::net::SocketAddr::new(ip, 443),
@@ -872,18 +935,15 @@ async fn checkout_coalesced_cleans_san_index_when_no_connections_remain() {
     );
     assert!(result2.is_none());
 
-    // The pool key queue should be empty now
     assert!(
         pool.checkout(&k).is_none(),
         "pool should have no connections left"
     );
+    assert!(pool.inner.lock().unwrap().san_index.is_empty());
 }
 
 #[tokio::test]
-async fn checkout_coalesced_san_index_stale_entry_continue_on_missing_queue() {
-    // Test the path where san_index has a key but idle map doesn't (line 231: continue).
-    // This happens when two different keys map to the same SAN: the first key's
-    // idle queue might be empty/removed, so checkout_coalesced continues to the next key.
+async fn checkout_coalesced_selects_a_healthy_sender_on_another_key() {
     let pool = ConnectionPool::<RequestBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
@@ -1184,95 +1244,22 @@ async fn checkout_skips_not_ready_h1_connection() {
     let _ = shutdown_tx.send(());
 }
 
-// --- checkout_coalesced: san_index key exists but idle map has no entry (line 230-231) ---
-
 #[tokio::test]
-async fn checkout_coalesced_san_index_key_but_idle_empty() {
-    // Create a scenario where san_index maps a SAN to a key, but the idle map
-    // no longer has that key (because we checked out the H1 connection via regular checkout).
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k = key_https("origin.example.com:443");
-
-    // Use H1 connection - regular checkout removes it completely from idle
+async fn h1_certificate_names_never_enter_the_coalescing_index() {
+    let pool = ConnectionPool::<RequestBodySend>::new().without_reaper();
+    let key = key_https("origin.example.com:443");
+    let addr = "10.0.0.1:443".parse().unwrap();
     let mut conn = make_h1_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
-        "origin.example.com".into(),
-        "coalesce-target.example.com".into(),
-    ]);
-    conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
-    pool.checkin(k.clone(), conn);
-
-    tokio::task::yield_now().await;
-
-    // Regular checkout removes the H1 connection from the idle map entirely
-    let out = pool.checkout(&k);
-    assert!(out.is_some(), "regular checkout should succeed");
-
-    // Now san_index still has "coalesce-target.example.com" -> k,
-    // but idle map no longer has k. This hits the `None => continue` path (lines 230-231).
-    let ip: IpAddr = [10, 0, 0, 1].into();
-    let result = pool.checkout_coalesced(
-        "coalesce-target.example.com",
-        std::net::SocketAddr::new(ip, 443),
-        &ProxyRoute::DIRECT,
-    );
+    assert!(std::future::poll_fn(|cx| conn.poll_ready(cx)).await);
+    conn.sans = Arc::from(["alias.example.com".to_owned()]);
+    conn.remote_addr = Some(addr);
+    pool.checkin(key.clone(), conn);
+    assert!(pool.inner.lock().unwrap().san_index.is_empty());
     assert!(
-        result.is_none(),
-        "should return None when idle map has no entry for the san_index key"
+        pool.checkout_coalesced("alias.example.com", addr, &ProxyRoute::DIRECT)
+            .is_none()
     );
-}
-
-// --- checkout_coalesced: san_index cleanup when idle map doesn't have key (lines 284-288) ---
-
-#[tokio::test]
-async fn checkout_coalesced_san_index_cleanup_removes_empty_set() {
-    // Test that after checkout_coalesced finds no idle queue for a key,
-    // it cleans up the san_index entry (lines 283-288).
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k = key_https("only-origin.example.com:443");
-
-    // Use H1 connection so regular checkout fully removes from idle
-    let mut conn = make_h1_conn().await;
-    conn.sans = std::sync::Arc::from(vec![
-        "only-origin.example.com".into(),
-        "cleanup-target.example.com".into(),
-    ]);
-    conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
-    pool.checkin(k.clone(), conn);
-
-    tokio::task::yield_now().await;
-
-    // Regular checkout removes from idle (H1, not multiplexed)
-    let _ = pool.checkout(&k);
-
-    // Now checkout_coalesced should find san_index entry but no idle entry,
-    // triggering the cleanup that removes the key from san_index and then
-    // removes the empty set.
-    let ip: IpAddr = [10, 0, 0, 1].into();
-    let result = pool.checkout_coalesced(
-        "cleanup-target.example.com",
-        std::net::SocketAddr::new(ip, 443),
-        &ProxyRoute::DIRECT,
-    );
-    assert!(result.is_none());
-
-    // Verify the SAN index was cleaned: a second call should also be None
-    // (the san_index entry should have been removed entirely)
-    let result2 = pool.checkout_coalesced(
-        "cleanup-target.example.com",
-        std::net::SocketAddr::new(ip, 443),
-        &ProxyRoute::DIRECT,
-    );
-    assert!(
-        result2.is_none(),
-        "SAN index should have been fully cleaned"
-    );
+    assert!(pool.checkout(&key).is_some());
 }
 
 // --- spawn_reaper exercises the reaper loop body (lines 312-336) ---
@@ -1429,5 +1416,4 @@ async fn evict_does_not_affect_other_keys() {
     );
 }
 
-#[path = "tests_tokio/max_active_per_host.rs"]
 mod max_active_per_host;

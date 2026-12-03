@@ -317,7 +317,7 @@ fn compio_handoff_counts_prefetched_bytes_once_when_delivered() {
 
 #[cfg(feature = "tokio")]
 #[tokio::test]
-async fn raw_extraction_detaches_channel_without_changing_http_result() {
+async fn into_inner_detaches_channel_observation_while_io_continues() {
     let recorder = recorder(
         Interest::RESPONSE_CHANNEL_HANDOFF | Interest::CHANNEL_BYTES | Interest::REQUEST_FINISH,
     );

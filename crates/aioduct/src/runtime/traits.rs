@@ -1,3 +1,4 @@
+use super::TransportLifetime;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -100,38 +101,25 @@ pub trait ConnectorLocal: 'static {
     /// The byte stream type passed to hyper for HTTP framing.
     type Stream: hyper::rt::Read + hyper::rt::Write + Unpin + SocketConfig + 'static;
 
-    /// Establish a connection to a pre-resolved socket address.
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream>;
+    /// Establish a connection to a pre-resolved socket address. Transfer the supplied
+    /// [`TransportLifetime`] to the owner responsible for disposal.
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream>;
 
     /// Connect while binding to a specific local IP address.
     async fn connect_bound(
         &self,
         _addr: SocketAddr,
         _local: std::net::IpAddr,
+        lifetime: TransportLifetime,
     ) -> io::Result<Self::Stream> {
+        lifetime.finish(Ok(()));
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "connect_bound not supported by this connector",
-        ))
-    }
-
-    /// Convert a `std::net::TcpStream` into the connector's stream type.
-    #[allow(clippy::wrong_self_convention)]
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        let _ = stream;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "from_std_tcp not supported by this connector",
-        ))
-    }
-
-    /// Convert the connector's stream type into a blocking `std::net::TcpStream`.
-    #[allow(clippy::wrong_self_convention)]
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        let _ = stream;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "into_std_tcp not supported by this connector",
         ))
     }
 }
@@ -145,40 +133,27 @@ pub trait ConnectorSend: Clone + Send + Sync + 'static {
     /// The byte stream type passed to hyper for HTTP framing.
     type Stream: hyper::rt::Read + hyper::rt::Write + Send + Unpin + SocketConfig + 'static;
 
-    /// Establish a connection to a pre-resolved socket address.
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+    /// Establish a connection to a pre-resolved socket address. Transfer the supplied
+    /// [`TransportLifetime`] to the owner responsible for disposal.
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 
     /// Connect while binding to a specific local IP address.
     fn connect_bound(
         &self,
         _addr: SocketAddr,
         _local: std::net::IpAddr,
+        lifetime: TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        async {
+        async move {
+            lifetime.finish(Ok(()));
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "connect_bound not supported by this connector",
             ))
         }
-    }
-
-    /// Convert a `std::net::TcpStream` into the connector's stream type.
-    #[allow(clippy::wrong_self_convention)]
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        let _ = stream;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "from_std_tcp not supported by this connector",
-        ))
-    }
-
-    /// Convert the connector's stream type into a blocking `std::net::TcpStream`.
-    #[allow(clippy::wrong_self_convention)]
-    fn into_std_tcp(&self, stream: Self::Stream) -> io::Result<std::net::TcpStream> {
-        let _ = stream;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "into_std_tcp not supported by this connector",
-        ))
     }
 }

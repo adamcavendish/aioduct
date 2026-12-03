@@ -5,6 +5,74 @@ use crate::pool::{HttpConnection, PoolKey, PooledConnection};
 use crate::response::Response;
 
 use super::replay::ReplayReason;
+use super::request_replay::ReplayableRequestHead;
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Return successful responses without a heap allocation"
+)]
+pub(super) enum DispatchOutcome<B> {
+    Response(Response),
+    Retry(http::Request<B>),
+    RecoverH2(H2Recovery),
+}
+
+/// Re-enter admission after releasing the original H2 connection and exchange handles.
+pub(super) struct H2Recovery {
+    reason: ReplayReason,
+    error: Error,
+    head: Box<ReplayableRequestHead>,
+}
+
+impl H2Recovery {
+    pub(super) fn dispatch<B>(
+        error: Error,
+        head: Option<ReplayableRequestHead>,
+        reason: ReplayReason,
+    ) -> Result<DispatchOutcome<B>, Error> {
+        let Some(head) = head else { return Err(error) };
+        Ok(DispatchOutcome::RecoverH2(Self {
+            reason,
+            error,
+            head: Box::new(head),
+        }))
+    }
+
+    pub(super) fn claim<B: 'static>(
+        self,
+        budget: &mut super::replay::StaleReplayBudget,
+        pool: &crate::pool::ConnectionPool<B>,
+        body: super::BodyReplayability,
+        timeouts: super::AttemptTimeouts,
+        first_byte: Option<&crate::timeout::FirstByte>,
+        on_retry: impl FnOnce(&Error, crate::observer::RetryReason<'_>),
+    ) -> Result<(ReplayableRequestHead, super::DispatchDeadline), Error> {
+        let policy = super::replay::RequestReplayPolicy::new(self.head.method(), body);
+        if !budget.claim(policy, self.reason) {
+            return Err(self.error);
+        }
+        let deadline = if self.reason == ReplayReason::ProvenUnprocessed {
+            if let Some(clock) = first_byte {
+                clock.clear();
+            }
+            timeouts.request_deadline()
+        } else {
+            timeouts.recovery_deadline(first_byte)
+        };
+        deadline.check()?;
+        let reason = if self.reason == ReplayReason::AmbiguousTransportFailure {
+            pool.record_stale_reuse_retry();
+            crate::observer::RetryReason::StaleConnection
+        } else {
+            crate::observer::RetryReason::Error { error: &self.error }
+        };
+        on_retry(&self.error, reason);
+        Ok((*self.head, deadline))
+    }
+}
+
+mod h1;
+pub(super) use h1::LocalH1Returns;
 
 // A request recovered before serialization can be retried on another protocol.
 // Track only the transport-generated Host; explicit and signed fields stay intact.
@@ -47,6 +115,54 @@ impl<B> From<Error> for PooledSendError<B> {
     }
 }
 
+/// Hyper enqueues synchronously, then returns a future for the dispatch result.
+/// On cancellation, consult an already delivered intact request before the
+/// enclosing logical retry decides whether to refund its token.
+#[allow(
+    clippy::result_large_err,
+    reason = "Hyper returns the original request inline for replay"
+)]
+async fn hyper_handoff<B, T>(
+    sent: impl Future<Output = Result<T, hyper::client::conn::TrySendError<http::Request<B>>>>,
+    first_handoff: bool,
+) -> Result<T, hyper::client::conn::TrySendError<http::Request<B>>> {
+    if !first_handoff {
+        return sent.await;
+    }
+    struct PendingReturn<'a, F: Future> {
+        result: std::pin::Pin<&'a mut F>,
+        pending: bool,
+    }
+    impl<F: Future> Drop for PendingReturn<'_, F> {
+        fn drop(&mut self) {
+            if self.pending {
+                let _ = self
+                    .result
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            }
+        }
+    }
+    let result = std::pin::pin!(async {
+        let result = sent.await;
+        if let Err(error) = &result
+            && let Some(retry) = error
+                .message()
+                .and_then(|req| req.extensions().get::<super::RetryDispatch>())
+        {
+            retry.returned_intact();
+        }
+        result
+    });
+    let mut guard = PendingReturn {
+        result,
+        pending: true,
+    };
+    let result = guard.result.as_mut().await;
+    guard.pending = false;
+    result
+}
+
 use super::HttpEngineCore;
 
 // ── Shared helpers (no runtime/connector bounds) ─────────────────────────────
@@ -55,6 +171,55 @@ use super::HttpEngineCore;
 struct ObservationAttemptStarted;
 
 impl<B: 'static> HttpEngineCore<B> {
+    /// Compatibility path for routes still using the original provisional H2
+    /// connection mark. Bounded H2-capable TCP routes use physical admission.
+    pub(super) async fn wait_for_connecting_h2<
+        R: crate::runtime::RuntimeCompletion,
+        O: crate::observer::AttemptDiagnostics,
+    >(
+        &self,
+        key: &PoolKey,
+        deadline: super::connection_deadline::ConnectionDeadline,
+        observer: Option<&O>,
+    ) -> Result<Option<PooledConnection<B>>, Error> {
+        let mut phase = observer.and_then(|o| {
+            o.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::PoolWait)
+        });
+        let polls = if deadline.remaining()?.is_some() {
+            usize::MAX
+        } else {
+            200
+        };
+        for _ in 0..polls {
+            if let Err(error) = deadline
+                .sleep::<R>(std::time::Duration::from_millis(5))
+                .await
+            {
+                if let Some(phase) = &mut phase {
+                    phase.failed(&error);
+                }
+                return Err(error);
+            }
+            // Read the mark before checkout so a finished setup is visible.
+            // A published sender may already be full. At that point another
+            // uncapped dial can proceed without waiting for a body to finish.
+            let connecting = self.pool.is_connecting_h2(key);
+            if let Some(connection) = self.pool.checkout(key) {
+                if let Some(phase) = &mut phase {
+                    phase.complete();
+                }
+                return Ok(Some(connection));
+            }
+            if !connecting {
+                break;
+            }
+        }
+        if let Some(phase) = &mut phase {
+            phase.complete();
+        }
+        Ok(None)
+    }
+
     pub(crate) fn start_observed_attempt(
         request: &mut http::Request<B>,
         uri: &http::Uri,
@@ -174,7 +339,7 @@ impl<B: 'static> HttpEngineCore<B> {
     fn populate_sans(conn: &mut PooledConnection<B>) {
         if conn.is_h2_or_h3()
             && conn.sans.is_empty()
-            && let Some(der) = conn.tls_info.as_ref().and_then(|t| t.peer_certificate())
+            && let Some(der) = conn.peer_chain.as_deref().and_then(|chain| chain.first())
         {
             conn.sans = crate::tls::extract_sans_from_der(der);
         }
@@ -183,35 +348,74 @@ impl<B: 'static> HttpEngineCore<B> {
     #[cfg(not(feature = "rustls"))]
     fn populate_sans(_conn: &mut PooledConnection<B>) {}
 
-    /// Returns true if the response indicates the connection should not be reused.
-    pub(super) fn should_skip_checkin(resp: &Response, method: &http::Method) -> bool {
-        if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-            return true;
-        }
-        if *method == http::Method::CONNECT
-            && resp.status().is_success()
-            && resp.version() != http::Version::HTTP_2
-        {
-            return true;
-        }
-        resp.headers()
-            .get(http::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("close"))
+    fn is_handoff(resp: &Response, method: &http::Method) -> bool {
+        resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
+            || (*method == http::Method::CONNECT
+                && resp.status().is_success()
+                && resp.version() != http::Version::HTTP_2)
     }
 
-    pub(super) fn retain_connect_stream_permit(
-        response: &mut Response,
+    fn should_skip_checkin(resp: &Response, method: &http::Method) -> bool {
+        Self::is_handoff(resp, method)
+            || crate::message_framing::connection_close(resp.version(), resp.headers())
+    }
+
+    fn retain_stream_permit(
+        mut response: Response,
         method: &http::Method,
         connection: &mut PooledConnection<B>,
-    ) {
+    ) -> Response {
         if *method == http::Method::CONNECT
             && response.status().is_success()
             && response.version() == http::Version::HTTP_2
-            && let Some(permit) = connection.take_active_stream_permit()
         {
-            response.hold_active_stream_permit(permit);
+            response.attach_h2_upgrade(connection.take_active_stream_permit());
+        } else if matches!(
+            connection.active_stream_permit,
+            Some(crate::pool::ActiveStreamPermit::H2(_))
+        ) && let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
+            connection.take_active_stream_permit()
+        {
+            return response.map_body(|body| lease.receive(body));
         }
+        response
+    }
+
+    /// Reserve the initiating exchange before publishing a multiplexed sender.
+    /// An uncapped establishment race can still reuse a sender published first.
+    pub(super) fn share_multiplex(
+        &self,
+        key: &PoolKey,
+        mut conn: PooledConnection<B>,
+        reuse: bool,
+        prefer_existing: bool,
+    ) -> (
+        PooledConnection<B>,
+        Option<impl Future<Output = ()> + use<B>>,
+    ) {
+        if reuse
+            && prefer_existing
+            && let Some(existing) = self.pool.checkout(key)
+        {
+            if let Some(group) = &conn.task_group {
+                group.close();
+            }
+            return (existing, None);
+        }
+        let notify = self
+            .pool
+            .track_exchanges(key, &mut conn, !self.no_connection_reuse);
+        if reuse {
+            let permit = conn.take_active_stream_permit();
+            let first = conn
+                .clone_multiplex_sender(permit)
+                .unwrap_or_else(|| unreachable!("only H2/H3 senders are shared"));
+            conn.pool = std::sync::Weak::new();
+            conn.key = None;
+            self.checkin_connection(key.clone(), conn);
+            return (first, Some(notify));
+        }
+        (conn, Some(notify))
     }
 
     pub(super) fn checkin_connection(
@@ -219,102 +423,14 @@ impl<B: 'static> HttpEngineCore<B> {
         key: crate::pool::PoolKey,
         mut conn: PooledConnection<B>,
     ) {
-        Self::populate_sans(&mut conn);
         if conn.is_multiplex_clone {
             return;
         }
+        Self::populate_sans(&mut conn);
         self.pool.checkin(key, conn);
     }
 
-    /// Check in a connection, deferring for H1 until the response body is
-    /// fully consumed so the connection is genuinely ready for reuse.
-    ///
-    /// For H2/H3 (multiplexed) connections, check-in is immediate since they
-    /// can handle concurrent streams. For H1, a background task polls
-    /// `poll_ready` and only returns the connection to the pool once it is
-    /// ready. This prevents concurrent checkouts from finding (and destroying)
-    /// not-ready connections in the pool.
-    ///
-    /// The background task times out after the pool's idle timeout — if the
-    /// body isn't consumed by then, the connection is dropped.
-    pub(super) fn checkin_when_ready<R, F, S>(
-        &self,
-        key: crate::pool::PoolKey,
-        mut conn: PooledConnection<B>,
-        spawn: F,
-        sleep: S,
-    ) where
-        R: crate::runtime::RuntimePoll,
-        F: FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
-        S: std::future::Future<Output = ()> + Send + 'static,
-        B: Send + 'static,
-    {
-        self.pool.ensure_reaper::<R>();
-
-        Self::populate_sans(&mut conn);
-        if conn.is_multiplex_clone {
-            return;
-        }
-
-        if !conn.is_h1() || conn.is_ready() {
-            self.pool.checkin(key, conn);
-            return;
-        }
-
-        let pool = self.pool.clone();
-        spawn(Box::pin(async move {
-            let ready_fut = std::future::poll_fn(|cx| conn.poll_ready(cx));
-            let result = crate::timeout::race_deadline(ready_fut, sleep).await;
-            if let Some(true) = result {
-                pool.checkin(key, conn);
-            }
-        }));
-    }
-
-    /// Like [`checkin_when_ready`](Self::checkin_when_ready) but for the Local
-    /// (`!Send`) path. The spawn closure accepts a non-Send future.
-    pub(super) fn checkin_when_ready_local<R, F, S>(
-        &self,
-        key: crate::pool::PoolKey,
-        mut conn: PooledConnection<B>,
-        spawn: F,
-        sleep: S,
-    ) where
-        R: crate::runtime::RuntimeLocal,
-        F: FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>),
-        S: std::future::Future<Output = ()> + 'static,
-        B: 'static,
-    {
-        self.pool.ensure_reaper_local::<R>();
-
-        Self::populate_sans(&mut conn);
-        if conn.is_multiplex_clone {
-            return;
-        }
-
-        if !conn.is_h1() || conn.is_ready() {
-            self.pool.checkin(key, conn);
-            return;
-        }
-
-        let pool = self.pool.clone();
-        spawn(Box::pin(async move {
-            let ready_fut = std::future::poll_fn(|cx| conn.poll_ready(cx));
-            let result = crate::timeout::race_deadline(ready_fut, sleep).await;
-            if let Some(true) = result {
-                pool.checkin(key, conn);
-            }
-        }));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_exact_pooled_recovery(
-        &self,
-        conn: &PooledConnection<B>,
-        evict_key: &PoolKey,
-        _uri: &Uri,
-        _error: &Error,
-    ) {
+    pub(super) fn withdraw_rejected_sender(conn: &PooledConnection<B>, _uri: &Uri, _error: &Error) {
         #[cfg(feature = "tracing")]
         tracing::debug!(
             host = _uri.host().unwrap_or(""),
@@ -322,10 +438,7 @@ impl<B: 'static> HttpEngineCore<B> {
             recovery = "exact_request",
             "connection.pool.rejected_before_serialization"
         );
-        if conn.is_h2_or_h3() {
-            self.pool.evict(evict_key);
-        }
-        self.pool.record_stale_reuse_retry();
+        conn.retire_multiplex_transport();
     }
 
     pub(super) fn is_stale_connection_error(err: &Error) -> bool {
@@ -360,8 +473,10 @@ impl<B: 'static> HttpEngineCore<B> {
         conn: &PooledConnection<B>,
         err: &Error,
     ) -> Option<ReplayReason> {
-        if matches!(conn.conn, HttpConnection::H2(_)) && h2_proves_request_was_unprocessed(err) {
-            return Some(ReplayReason::ProvenUnprocessed);
+        // Hyper can also return a connection-wide GOAWAY after submitting the
+        // request. Its public error does not carry the stream cutoff (RFC 9113 §6.8).
+        if Self::is_h2_goaway(conn, err) {
+            return Some(ReplayReason::AmbiguousTransportFailure);
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(conn.conn, HttpConnection::H3(_)) {
@@ -380,23 +495,34 @@ impl<B: 'static> HttpEngineCore<B> {
         Self::is_stale_connection_error(err).then_some(ReplayReason::AmbiguousTransportFailure)
     }
 
+    pub(super) fn is_h2_goaway(conn: &PooledConnection<B>, error: &Error) -> bool {
+        let (HttpConnection::H2(sender), Error::Hyper(hyper)) = (&conn.conn, error) else {
+            return false;
+        };
+        remote_h2_error(error).is_some_and(h2::Error::is_go_away)
+            || (h2_disconnect(hyper, sender.is_closed())
+                && conn
+                    .task_group
+                    .as_ref()
+                    .and_then(|group| group.h2_driver())
+                    .is_some_and(|exit| exit.remote_goaway()))
+    }
+
+    pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &Error) -> bool {
+        matches!(conn.conn, HttpConnection::H2(_))
+            && remote_h2_error(error)
+                .is_some_and(|e| e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM))
+    }
+
     pub(super) fn should_evict_after_send_failure(conn: &PooledConnection<B>, err: &Error) -> bool {
         if !conn.is_h2_or_h3() {
             return false;
-        }
-        if Self::stale_replay_reason(conn, err).is_some() {
-            return true;
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(conn.conn, HttpConnection::H3(_)) {
             return crate::h3_transport::connection_is_unusable(err);
         }
-        false
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) fn h3_failure_invalidates_alt_svc(conn: &PooledConnection<B>, err: &Error) -> bool {
-        matches!(conn.conn, HttpConnection::H3(_)) && crate::h3_transport::is_endpoint_failure(err)
+        Self::stale_replay_reason(conn, err).is_some()
     }
 
     #[cfg(test)]
@@ -413,6 +539,18 @@ impl<B: 'static> HttpEngineCore<B> {
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::Error>,
     {
+        // Hyper can return even a fresh sender's request intact. Keep that
+        // evidence for reserved 421 retries; box only this uncommon path.
+        if request.extensions().get::<super::RetryDispatch>().is_some() {
+            return Box::pin(Self::try_send_on_pooled_connection(
+                conn,
+                request,
+                url,
+                attempt_observer,
+            ))
+            .await
+            .map_err(PooledSendError::into_error);
+        }
         Self::finalize_deferred_request_headers(&mut request, conn)?;
         Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
 
@@ -441,6 +579,10 @@ impl<B: 'static> HttpEngineCore<B> {
 
         Self::start_observed_attempt(&mut request, &url, &attempt_observer);
 
+        if conn.is_h1() {
+            conn.h1_request_close =
+                crate::message_framing::connection_close(request.version(), request.headers());
+        }
         let observed_handoff_request = crate::upgrade::HandoffRequest::capture(&request);
         let mut result = match &mut conn.conn {
             HttpConnection::H1(sender) => {
@@ -450,7 +592,23 @@ impl<B: 'static> HttpEngineCore<B> {
             }
             HttpConnection::H2(sender) => {
                 let request_method = request.method().clone();
-                let resp = sender.send_request(request).await?;
+                let request = request.map(|body| match conn.active_stream_permit.as_mut() {
+                    Some(crate::pool::ActiveStreamPermit::H2(lease)) => lease.submit(body),
+                    _ => crate::pool::H2Body::untracked(body),
+                });
+                let resp = match sender.send_request(request).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if let Some(exit) = h2_disconnect_driver(
+                            &error,
+                            sender.is_closed(),
+                            conn.task_group.as_ref(),
+                        ) {
+                            exit.wait().await;
+                        }
+                        return Err(Error::Hyper(error));
+                    }
+                };
                 if let Err(error) = validate_h2_connect_tunnel_response(&request_method, &resp) {
                     conn.retire_multiplex_transport();
                     Err(error)
@@ -507,9 +665,9 @@ impl<B: 'static> HttpEngineCore<B> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(&conn.conn, HttpConnection::H3(_)) {
-            return Self::send_on_connection(conn, request, url, attempt_observer)
-                .await
-                .map_err(PooledSendError::Failed);
+            return Err(PooledSendError::Failed(Error::Unsupported(
+                "HTTP/3 dispatch requires a Send runtime".to_owned(),
+            )));
         }
 
         let body_size = request
@@ -521,35 +679,19 @@ impl<B: 'static> HttpEngineCore<B> {
             .unwrap_or(0);
 
         Self::start_observed_attempt(&mut request, &url, &attempt_observer);
+        if conn.is_h1() {
+            conn.h1_request_close =
+                crate::message_framing::connection_close(request.version(), request.headers());
+        }
         let observed_handoff_request = crate::upgrade::HandoffRequest::capture(&request);
+        let first_handoff = request
+            .extensions()
+            .get::<super::RetryDispatch>()
+            .is_some_and(super::RetryDispatch::hand_to_hyper);
         let result = match &mut conn.conn {
-            HttpConnection::H1(sender) => match sender.try_send_request(request).await {
-                Ok(response) => Ok(response),
-                Err(mut error) => {
-                    let request = error.take_message();
-                    let error = Error::Hyper(error.into_error());
-                    match request {
-                        Some(request) => Err(PooledSendError::Recovered {
-                            error,
-                            request: Box::new(request),
-                        }),
-                        None => Err(PooledSendError::Failed(error)),
-                    }
-                }
-            },
-            HttpConnection::H2(sender) => {
-                let request_method = request.method().clone();
-                match sender.try_send_request(request).await {
-                    Ok(response) => {
-                        if let Err(error) =
-                            validate_h2_connect_tunnel_response(&request_method, &response)
-                        {
-                            conn.retire_multiplex_transport();
-                            Err(PooledSendError::Failed(error))
-                        } else {
-                            Ok(response)
-                        }
-                    }
+            HttpConnection::H1(sender) => {
+                match hyper_handoff(sender.try_send_request(request), first_handoff).await {
+                    Ok(response) => Ok(response),
                     Err(mut error) => {
                         let request = error.take_message();
                         let error = Error::Hyper(error.into_error());
@@ -563,11 +705,58 @@ impl<B: 'static> HttpEngineCore<B> {
                     }
                 }
             }
+            HttpConnection::H2(sender) => {
+                let request_method = request.method().clone();
+                let request = request.map(|body| match conn.active_stream_permit.as_mut() {
+                    Some(crate::pool::ActiveStreamPermit::H2(lease)) => lease.submit(body),
+                    _ => crate::pool::H2Body::untracked(body),
+                });
+                match hyper_handoff(sender.try_send_request(request), first_handoff).await {
+                    Ok(response) => {
+                        if let Err(error) =
+                            validate_h2_connect_tunnel_response(&request_method, &response)
+                        {
+                            conn.retire_multiplex_transport();
+                            Err(PooledSendError::Failed(error))
+                        } else {
+                            Ok(response)
+                        }
+                    }
+                    Err(mut error) => {
+                        let request = error.take_message();
+                        let error = error.into_error();
+                        if request.is_none()
+                            && let Some(exit) = h2_disconnect_driver(
+                                &error,
+                                sender.is_closed(),
+                                conn.task_group.as_ref(),
+                            )
+                        {
+                            exit.wait().await;
+                        }
+                        let error = Error::Hyper(error);
+                        match request {
+                            Some(request) => {
+                                if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
+                                    &mut conn.active_stream_permit
+                                {
+                                    lease.complete();
+                                }
+                                Err(PooledSendError::Recovered {
+                                    error,
+                                    request: Box::new(request.map(crate::pool::H2Body::into_inner)),
+                                })
+                            }
+                            None => Err(PooledSendError::Failed(error)),
+                        }
+                    }
+                }
+            }
             #[cfg(all(feature = "http3", feature = "rustls"))]
             HttpConnection::H3(_) => unreachable!("HTTP/3 is dispatched above"),
         };
 
-        if !matches!(result, Err(PooledSendError::Recovered { .. })) {
+        if !matches!(&result, Err(PooledSendError::Recovered { .. })) {
             conn.record_request(body_size);
         }
         let response = result.map(|mut response| {
@@ -598,7 +787,7 @@ impl<B: 'static> HttpEngineCore<B> {
 impl HttpEngineCore<crate::body::RequestBodySend> {
     pub(super) async fn send_on_connection_send<R>(
         conn: &mut PooledConnection<crate::body::RequestBodySend>,
-        mut request: http::Request<crate::body::RequestBodySend>,
+        request: http::Request<crate::body::RequestBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
     ) -> Result<Response, Error>
@@ -614,8 +803,40 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
             )
             .await;
         }
+        Self::send_h3::<R>(conn, request, url, write_timeout, None).await
+    }
+
+    async fn send_h3<R: crate::runtime::RuntimePoll>(
+        conn: &mut PooledConnection<crate::body::RequestBodySend>,
+        mut request: http::Request<crate::body::RequestBodySend>,
+        url: Uri,
+        write_timeout: Option<std::time::Duration>,
+        return_to: Option<crate::h3_transport::ReturnRequest>,
+    ) -> Result<Response, Error> {
         Self::finalize_deferred_request_headers(&mut request, conn)?;
         Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
+
+        // Validate the final wire authority before h3 builds HEADERS. h3 0.0.8
+        // turns a local authority/Host conflict into a connection-wide error.
+        let mut hosts = request.headers().get_all(http::header::HOST).iter();
+        match (request.uri().authority(), hosts.next()) {
+            (None, None) => {
+                return Err(Error::InvalidHeader(
+                    "HTTP/3 request requires an authority or Host field".to_owned(),
+                ));
+            }
+            (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
+                return Err(Error::InvalidHeader(
+                    "HTTP/3 Host must be a single nonempty field".to_owned(),
+                ));
+            }
+            (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
+                return Err(Error::InvalidHeader(
+                    "HTTP/3 authority and Host field disagree".to_owned(),
+                ));
+            }
+            _ => {}
+        }
 
         #[cfg(feature = "tracing")]
         tracing::trace!(
@@ -631,7 +852,7 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
             .and_then(|value| value.parse::<u64>().ok())
             .or_else(|| http_body::Body::size_hint(request.body()).exact())
             .unwrap_or(0);
-        conn.record_request(body_size);
+        let metrics = conn.metrics.clone();
 
         Self::start_observed_attempt(
             &mut request,
@@ -639,11 +860,26 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
             &crate::observer::NoopAttemptStartObserver,
         );
 
+        let lease = match conn.take_active_stream_permit() {
+            Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
+            permit => {
+                conn.active_stream_permit = permit;
+                None
+            }
+        };
         let HttpConnection::H3(sender) = &mut conn.conn else {
             unreachable!("HTTP/3 connection changed during dispatch")
         };
-        let result =
-            crate::h3_transport::send_on_h3::<R>(sender, request, url, write_timeout).await;
+        let result = crate::h3_transport::send_request::<R, _>(
+            sender,
+            request,
+            url,
+            write_timeout,
+            lease,
+            return_to,
+            move || metrics.record_request(body_size),
+        )
+        .await;
 
         if let Ok(ref response) = result
             && let Some(length) = response.content_length()
@@ -669,9 +905,18 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
         R: crate::runtime::RuntimePoll,
     {
         if matches!(conn.conn, HttpConnection::H3(_)) {
-            return Self::send_on_connection_send::<R>(conn, request, url, write_timeout)
+            let (return_to, recovered) = futures_channel::oneshot::channel();
+            return match Self::send_h3::<R>(conn, request, url, write_timeout, Some(return_to))
                 .await
-                .map_err(PooledSendError::Failed);
+            {
+                Ok(response) => Ok(response),
+                Err(error) => match recovered.await {
+                    Ok(request) if crate::h3_transport::allows_returned_request(&error) => {
+                        Err(PooledSendError::Recovered { error, request })
+                    }
+                    _ => Err(PooledSendError::Failed(error)),
+                },
+            };
         }
         Self::try_send_on_pooled_connection(
             conn,
@@ -803,26 +1048,69 @@ fn prepare_h2_or_h3_request_target<B>(
     Ok(())
 }
 
-fn h2_proves_request_was_unprocessed(err: &Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(error) = source {
-        if let Some(h2_error) = error.downcast_ref::<h2::Error>() {
-            // h2 only assigns a received GOAWAY to request streams whose IDs
-            // are above the peer's last processed stream boundary.
-            return h2_error.is_remote()
-                && ((h2_error.is_reset()
-                    && h2_error.reason() == Some(h2::Reason::REFUSED_STREAM))
-                    || h2_error.is_go_away());
-        }
-        source = error.source();
+fn h2_disconnect(error: &hyper::Error, closed: bool) -> bool {
+    use std::error::Error as _;
+    if error.is_user() {
+        // Hyper's dropped dispatch callback is a user error with an opaque
+        // cause. An upload error carries our typed Body::Error instead.
+        return closed && error.source().is_some_and(|cause| !cause.is::<Error>());
     }
-    false
+    (closed && (error.is_closed() || error.is_canceled() || error.is_incomplete_message()))
+        || error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|cause| {
+                matches!(
+                    cause.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                )
+            })
+}
+
+fn h2_disconnect_driver(
+    error: &hyper::Error,
+    closed: bool,
+    group: Option<&crate::runtime::task_group::TaskGroup>,
+) -> Option<std::sync::Arc<crate::runtime::task_group::H2DriverExit>> {
+    if h2_disconnect(error, closed) {
+        group?.h2_driver()
+    } else {
+        None
+    }
+}
+
+pub(super) fn observe_h2_closed(
+    exit: crate::runtime::task_group::H2DriverGuard,
+    metrics: &crate::pool::connection::ConnectionMetrics,
+    error: Option<Error>,
+) {
+    exit.finish(
+        error
+            .as_ref()
+            .and_then(remote_h2_error)
+            .is_some_and(h2::Error::is_go_away),
+    );
+    metrics.observe_closed(error);
+}
+
+fn remote_h2_error(err: &Error) -> Option<&h2::Error> {
+    let Error::Hyper(error) = err else {
+        return None;
+    };
+    if error.is_user() {
+        return None;
+    }
+    // Hyper exposes the h2 transport cause directly. An upload may carry an
+    // unrelated h2 error of its own, which cannot authorize request replay.
+    std::error::Error::source(error)?
+        .downcast_ref::<h2::Error>()
+        .filter(|cause| cause.is_remote())
 }
 
 #[cfg(test)]
-#[path = "dispatch/tests.rs"]
 mod tests;
 
 #[cfg(all(test, feature = "tokio"))]
-#[path = "dispatch/recovery_tests.rs"]
 mod recovery_tests;

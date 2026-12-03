@@ -2,7 +2,7 @@
 
 ## h3-quinn
 
-`crates/aioduct/src/h3/quinn_adapter.rs` contains code derived from
+`crates/aioduct/src/h3_transport/quinn_adapter.rs` contains code derived from
 `h3-quinn` 0.0.10.
 
 Copyright (c) 2020 h3 authors

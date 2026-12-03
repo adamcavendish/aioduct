@@ -1,5 +1,4 @@
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::smol_threads;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,7 +20,8 @@ fn observed_retries(attempts: Arc<AtomicU32>) -> RetryConfig {
 }
 
 fn main() -> Result<(), aioduct::Error> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     smol::block_on(async {
         let client = SmolClient::builder()
             // Connection timeout: max time to establish TCP + TLS

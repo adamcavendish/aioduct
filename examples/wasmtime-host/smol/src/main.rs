@@ -1,17 +1,14 @@
-#[path = "../../../smol/smol_threads.rs"]
-mod smol_threads;
-
-#[path = "../../../common/wasmtime-host/mod.rs"]
-mod common;
+use aioduct_example_support::{smol_threads, wasmtime_host};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    smol_threads::configure();
-    let observer = common::host_observer("wasmtime-host-smol");
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
+    let observer = wasmtime_host::host_observer("wasmtime-host-smol");
     smol::block_on(async {
-        common::run_with_host("smol", &observer, |origin| {
+        wasmtime_host::run_with_host("smol", &observer, |origin| {
             Ok(aioduct::wasmtime::WasiHttpHost::builder()
                 .transport(aioduct::SmolClient::builder().observer(observer).build()?)
-                .policy(common::policy_for_origin(origin)?)
+                .policy(wasmtime_host::policy_for_origin(origin)?)
                 .build()?)
         })
         .await?;

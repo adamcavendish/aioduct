@@ -7,19 +7,13 @@ use super::Response;
 impl Response {
     /// Convert to a `Response<ResponseBodyLocal>` for the Local runtime path.
     pub(crate) fn into_local(self) -> Response<crate::body::ResponseBodyLocal> {
-        let (parts, body) = self.inner.into_parts();
-        let (body, owner) = body.into_parts();
-        let local_body = crate::body::ResponseBodyLocal::with_owner(
-            Box::pin(body),
-            owner.map(crate::body::LocalObservationHandle::from_send),
-        );
-        Response {
-            inner: http::Response::from_parts(parts, local_body),
-            url: self.url,
-            remote_addr: self.remote_addr,
-            tls_info: self.tls_info,
-            fragment: self.fragment,
-        }
+        self.map_body(|body| {
+            let (body, owner) = body.into_parts();
+            crate::body::ResponseBodyLocal::with_owner(
+                Box::pin(body),
+                owner.map(crate::body::LocalObservationHandle::from_send),
+            )
+        })
     }
 
     /// Convert to `Response<ResponseBodyLocal>`, wrapping the body with a read timeout.
@@ -27,20 +21,14 @@ impl Response {
         self,
         duration: std::time::Duration,
     ) -> Response<crate::body::ResponseBodyLocal> {
-        let (parts, body) = self.inner.into_parts();
-        let (body, owner) = body.into_parts();
-        let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration);
-        let local_body = crate::body::ResponseBodyLocal::with_owner(
-            Box::pin(timeout_body),
-            owner.map(crate::body::LocalObservationHandle::from_send),
-        );
-        Response {
-            inner: http::Response::from_parts(parts, local_body),
-            url: self.url,
-            remote_addr: self.remote_addr,
-            tls_info: self.tls_info,
-            fragment: self.fragment,
-        }
+        self.map_body(|body| {
+            let (body, owner) = body.into_parts();
+            let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration);
+            crate::body::ResponseBodyLocal::with_owner(
+                Box::pin(timeout_body),
+                owner.map(crate::body::LocalObservationHandle::from_send),
+            )
+        })
     }
 }
 
@@ -58,10 +46,7 @@ impl Response<crate::body::ResponseBodyLocal> {
         let local_body = crate::body::ResponseBodyLocal::with_owner(Box::pin(wrapped), owner);
         Self {
             inner: http::Response::from_parts(parts, local_body),
-            url: self.url,
-            remote_addr: self.remote_addr,
-            tls_info: self.tls_info,
-            fragment: self.fragment,
+            ..self
         }
     }
 
@@ -75,10 +60,10 @@ impl Response<crate::body::ResponseBodyLocal> {
         crate::sse::SseStreamLocal::new(self.inner.into_body())
     }
 
-    /// Perform an HTTP upgrade (e.g., WebSocket) on this response.
+    /// Claim the bidirectional stream for a native HTTP upgrade or CONNECT tunnel.
     pub async fn upgrade(mut self) -> Result<crate::upgrade::UpgradedLocal, Error> {
-        let permit = self.take_upgrade_stream_permit();
-        crate::upgrade::on_upgrade_local(&mut self.inner, permit).await
+        let handoff = self.pending_upgrade.take().map(|handoff| *handoff);
+        crate::upgrade::on_upgrade_local(&mut self.inner, handoff).await
     }
 }
 
@@ -103,6 +88,7 @@ mod tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         }
     }
 
@@ -190,6 +176,7 @@ mod tests {
             remote_addr: None,
             tls_info: None,
             fragment: None,
+            pending_upgrade: None,
         }
         .apply_bandwidth_limit_local::<CompioRuntime>(
             crate::bandwidth::BandwidthLimiter::new(1024),

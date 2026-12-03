@@ -384,6 +384,7 @@ async fn rejected_adaptive_candidate_and_h1_fallback_have_separate_physical_owne
     let (address, server) = h2_rejecting_then_h1_origin().await;
     let records = Arc::new(Records::default());
     let client = aioduct::TokioClient::builder()
+        .pool_max_connections_per_key(1)
         .observer(TestObserver(records.clone()))
         .build()
         .unwrap();
@@ -410,6 +411,7 @@ async fn local_rejected_adaptive_candidate_has_no_established_or_closed_event() 
     tokio::task::spawn_blocking(move || {
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let client = aioduct::CompioClient::builder()
+                .pool_max_connections_per_key(1)
                 .observer(TestObserver(local_records))
                 .build_local()
                 .unwrap();
@@ -709,18 +711,30 @@ struct PausedConnector(Arc<tokio::sync::Notify>);
 
 impl aioduct::runtime::ConnectorSend for PausedConnector {
     type Stream = aioduct::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
-    async fn connect(&self, _: std::net::SocketAddr) -> std::io::Result<Self::Stream> {
+    async fn connect(
+        &self,
+        _: std::net::SocketAddr,
+        mut lifetime: aioduct::runtime::TransportLifetime,
+    ) -> std::io::Result<Self::Stream> {
         self.0.notify_one();
-        std::future::pending().await
+        lifetime.close_requested().await;
+        lifetime.finish(Ok(()));
+        Err(std::io::ErrorKind::Interrupted.into())
     }
 }
 
 #[cfg(feature = "compio")]
 impl aioduct::runtime::ConnectorLocal for PausedConnector {
     type Stream = aioduct::runtime::compio_rt::CompioTcpStream;
-    async fn connect(&self, _: std::net::SocketAddr) -> std::io::Result<Self::Stream> {
+    async fn connect(
+        &self,
+        _: std::net::SocketAddr,
+        mut lifetime: aioduct::runtime::TransportLifetime,
+    ) -> std::io::Result<Self::Stream> {
         self.0.notify_one();
-        std::future::pending().await
+        lifetime.close_requested().await;
+        lifetime.finish(Ok(()));
+        Err(std::io::ErrorKind::Interrupted.into())
     }
 }
 

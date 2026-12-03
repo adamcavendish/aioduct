@@ -163,7 +163,6 @@ pub mod wasmtime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod alt_svc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[path = "h3/mod.rs"]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;
 
@@ -266,11 +265,11 @@ pub use traits::OwnedWasmRequestBuilder;
 pub use traits::{OwnedRequestBuilderLocal, OwnedRequestBuilderSend};
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use upgrade::RawUpgraded;
+#[cfg(not(target_arch = "wasm32"))]
 pub use upgrade::UpgradedLocal;
 #[cfg(not(target_arch = "wasm32"))]
 pub use upgrade::UpgradedSend;
-#[cfg(not(target_arch = "wasm32"))]
-pub use upgrade::{RawUpgraded, RawUpgradedParts};
 
 /// Convenience alias for [`HttpEngineSend`] using the Tokio runtime.
 #[cfg(feature = "tokio")]
@@ -346,7 +345,7 @@ pub mod __bench {
     use http::uri::{Authority, Scheme};
 
     pub struct BenchPool(ConnectionPool<RequestBodySend>);
-    pub struct BenchConn(Option<PooledConnection<RequestBodySend>>);
+    pub struct BenchConn(PooledConnection<RequestBodySend>);
     pub struct BenchKey(PoolKey);
 
     pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
@@ -378,19 +377,15 @@ pub mod __bench {
                 .await;
         });
 
-        let io = TokioIo::new(client_io);
-        let (sender, conn) = hyper::client::conn::http2::handshake(
-            crate::runtime::executor::poll_executor::<TokioRuntime>(),
-            io,
-        )
-        .await
-        .expect("h2 handshake");
-
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        BenchConn(Some(PooledConnection::new_h2(sender)))
+        let conn = crate::TokioClient::new()
+            .connect_h2_prior_knowledge_with_observation(
+                TokioIo::new(client_io),
+                None,
+                Default::default(),
+            )
+            .await
+            .expect("h2 handshake");
+        BenchConn(conn)
     }
 
     pub fn pool_key(host: &str) -> BenchKey {
@@ -401,21 +396,21 @@ pub mod __bench {
     }
 
     pub fn set_sans(conn: &mut BenchConn, sans: Vec<String>) {
-        if let Some(c) = conn.0.as_mut() {
-            c.sans = std::sync::Arc::from(sans);
-        }
+        conn.0.sans = std::sync::Arc::from(sans);
     }
 
     pub fn set_remote_addr(conn: &mut BenchConn, addr: SocketAddr) {
-        if let Some(c) = conn.0.as_mut() {
-            c.remote_addr = Some(addr);
-        }
+        conn.0.remote_addr = Some(addr);
     }
 
-    pub fn checkin(pool: &BenchPool, key: BenchKey, conn: BenchConn) {
-        if let Some(c) = conn.0 {
-            pool.0.checkin(key.0, c);
-        }
+    pub fn checkin(pool: &BenchPool, key: BenchKey, mut conn: BenchConn) {
+        tokio::spawn(pool.0.track_exchanges(&key.0, &mut conn.0, true));
+        let first = conn
+            .0
+            .take_active_stream_permit()
+            .expect("registered H2 exchange");
+        pool.0.checkin(key.0, conn.0);
+        drop(first);
     }
 
     pub fn checkout_coalesced(
@@ -429,7 +424,7 @@ pub mod __bench {
     }
 
     pub fn checkout(pool: &BenchPool, key: &BenchKey) -> Option<BenchConn> {
-        pool.0.checkout(&key.0).map(|c| BenchConn(Some(c)))
+        pool.0.checkout(&key.0).map(BenchConn)
     }
 
     pub fn wrap_read_timeout_body(

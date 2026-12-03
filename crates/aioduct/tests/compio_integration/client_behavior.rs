@@ -1,5 +1,14 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn fixed_unix_socket_is_rejected_by_the_local_builder() {
+    let client = aioduct::CompioClient::builder()
+        .unix_socket("http.sock")
+        .build_local();
+    assert!(matches!(client, Err(aioduct::Error::Unsupported(_))));
+}
+
 #[test]
 fn test_compio_timeout_triggers() {
     let addr = start_server_with_tokio(|_req| async {

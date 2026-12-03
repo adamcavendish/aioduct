@@ -1,5 +1,6 @@
-use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
+use std::task::Poll;
+
+use super::PendingUpgrade;
 
 use super::observation::{Handoff, HandoffMetadata, LocalChannel, io_error};
 use crate::error::Error;
@@ -7,15 +8,13 @@ use crate::observer::ChannelIoOperation;
 
 // ── UpgradedLocal — !Send upgrade path for compio ──────────────────────────────
 
-trait LocalIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static {}
-impl<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static> LocalIo for T {}
-
 /// A bidirectional IO stream from an HTTP upgrade on the Local (!Send) path.
 ///
 /// Equivalent to [`super::UpgradedSend`] but for the Local/compio runtime. Obtained by
 /// calling `upgrade()` on a `Response<ResponseBodyLocal>`.
 pub struct UpgradedLocal {
-    io: Box<dyn LocalIo>,
+    io: Box<dyn super::UpgradeIo>,
+    pub(super) close: Option<crate::runtime::task_group::CloseOnDrop>,
     read_buf: bytes::Bytes,
     read_buf_pos: usize,
     _active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
@@ -29,6 +28,7 @@ impl UpgradedLocal {
     ) -> Self {
         Self {
             io: Box::new(io),
+            close: None,
             read_buf,
             read_buf_pos: 0,
             _active_stream_permit: None,
@@ -149,81 +149,9 @@ impl std::fmt::Debug for UpgradedLocal {
     }
 }
 
-// ── Upgrade handle for Local path ──────────────────────────────────────────────
-
-pub(crate) enum UpgradeState {
-    Pending,
-    Ready(UpgradedLocal),
-    Failed,
-}
-
-/// Shared handle between the connection driver task and the upgrade consumer.
-/// Uses Arc<Mutex<...>> to be Send+Sync so it can live in http Extensions.
-///
-/// SAFETY: The Local path is single-threaded (compio is thread-per-core).
-/// The Arc<Mutex<...>> is only accessed from one thread — the Mutex provides
-/// interior mutability, not cross-thread synchronization.
-#[derive(Clone)]
-pub(crate) struct UpgradeHandleLocal {
-    pub(crate) state: Arc<Mutex<UpgradeState>>,
-    pub(crate) waker: Arc<Mutex<Option<Waker>>>,
-}
-
-// SAFETY: Local path is single-threaded. UpgradeState contains !Send types
-// (Box<dyn LocalIo>) but is only ever accessed from one thread.
-unsafe impl Send for UpgradeHandleLocal {}
-unsafe impl Sync for UpgradeHandleLocal {}
-
-impl UpgradeHandleLocal {
-    #[allow(clippy::arc_with_non_send_sync)]
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(UpgradeState::Pending)),
-            waker: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub(crate) fn fulfill(&self, upgraded: UpgradedLocal) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = UpgradeState::Ready(upgraded);
-        if let Some(w) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            w.wake();
-        }
-    }
-
-    pub(crate) fn fail(&self) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = UpgradeState::Failed;
-        if let Some(w) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            w.wake();
-        }
-    }
-}
-
-pub(crate) async fn on_upgrade_local_manual(
-    response: &mut http::Response<crate::body::ResponseBodyLocal>,
-) -> Result<UpgradedLocal, Error> {
-    let handle = response
-        .extensions_mut()
-        .remove::<UpgradeHandleLocal>()
-        .ok_or_else(|| Error::Other("no upgrade handle available".into()))?;
-
-    std::future::poll_fn(|cx| {
-        let mut state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *state, UpgradeState::Pending) {
-            UpgradeState::Ready(upgraded) => Poll::Ready(Ok(upgraded)),
-            UpgradeState::Failed => Poll::Ready(Err(Error::Other("upgrade failed".into()))),
-            UpgradeState::Pending => {
-                *state = UpgradeState::Pending;
-                *handle.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    })
-    .await
-}
-
 pub(crate) async fn on_upgrade_local(
     response: &mut http::Response<crate::body::ResponseBodyLocal>,
-    active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
+    pending: Option<PendingUpgrade>,
 ) -> Result<UpgradedLocal, Error> {
     let mut handoff = response
         .extensions_mut()
@@ -234,24 +162,32 @@ pub(crate) async fn on_upgrade_local(
                 .channel_receiver()
                 .map(|receiver| Handoff::start(receiver, metadata))
         });
-    let result = async {
-        let upgraded = if response.extensions().get::<UpgradeHandleLocal>().is_some() {
-            on_upgrade_local_manual(response).await?
-        } else if response
+    let result = match pending {
+        Some(PendingUpgrade::H1Local(pending, close)) => pending.claim(close).await,
+        Some(PendingUpgrade::H1Send(pending)) => pending
+            .claim()
+            .await
+            .map(|io| UpgradedLocal::new(io, bytes::Bytes::new())),
+        Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
+            .await
+            .map(|io| {
+                let mut tunnel = UpgradedLocal::new(io, bytes::Bytes::new());
+                tunnel._active_stream_permit = permit;
+                tunnel
+            })
+            .map_err(|error| Error::Other(Box::new(error))),
+        None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()
-            .is_some()
+            .is_some() =>
         {
-            let upgraded = hyper::upgrade::on(&mut *response)
+            hyper::upgrade::on(&mut *response)
                 .await
-                .map_err(|error| Error::Other(Box::new(error)))?;
-            UpgradedLocal::new(upgraded, bytes::Bytes::new())
-        } else {
-            on_upgrade_local_manual(response).await?
-        };
-        Ok::<_, Error>(upgraded)
-    }
-    .await;
+                .map(|io| UpgradedLocal::new(io, bytes::Bytes::new()))
+                .map_err(|error| Error::Other(Box::new(error)))
+        }
+        None => Err(Error::Other("no upgrade handle available".into())),
+    };
     let mut upgraded = match result {
         Ok(upgraded) => upgraded,
         Err(error) => {
@@ -273,7 +209,6 @@ pub(crate) async fn on_upgrade_local(
     }
     response.body_mut().finish_handoff();
     upgraded.continuation = handoff.and_then(Handoff::succeeded);
-    upgraded._active_stream_permit = active_stream_permit;
     Ok(upgraded)
 }
 
@@ -385,67 +320,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 5);
-    }
-
-    #[tokio::test]
-    async fn upgrade_handle_fulfill_wakes() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let handle = UpgradeHandleLocal::new();
-                let handle_clone = handle.clone();
-                let join = tokio::task::spawn_local(async move {
-                    poll_fn(|cx| {
-                        let mut state = handle_clone.state.lock().unwrap();
-                        match std::mem::replace(&mut *state, UpgradeState::Pending) {
-                            UpgradeState::Ready(_) => Poll::Ready(true),
-                            UpgradeState::Failed => Poll::Ready(false),
-                            UpgradeState::Pending => {
-                                *handle_clone.waker.lock().unwrap() = Some(cx.waker().clone());
-                                Poll::Pending
-                            }
-                        }
-                    })
-                    .await
-                });
-
-                tokio::task::yield_now().await;
-                let io = MockIo::new(b"");
-                handle.fulfill(UpgradedLocal::new(io, bytes::Bytes::new()));
-                assert!(join.await.unwrap());
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn upgrade_handle_fail_returns_error() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let handle = UpgradeHandleLocal::new();
-                let handle_clone = handle.clone();
-                let join = tokio::task::spawn_local(async move {
-                    poll_fn(|cx| {
-                        let mut state = handle_clone.state.lock().unwrap();
-                        match std::mem::replace(&mut *state, UpgradeState::Pending) {
-                            UpgradeState::Ready(_) => Poll::Ready(Ok(())),
-                            UpgradeState::Failed => {
-                                Poll::Ready(Err(Error::Other("upgrade failed".into())))
-                            }
-                            UpgradeState::Pending => {
-                                *handle_clone.waker.lock().unwrap() = Some(cx.waker().clone());
-                                Poll::Pending
-                            }
-                        }
-                    })
-                    .await
-                });
-
-                tokio::task::yield_now().await;
-                handle.fail();
-                assert!(join.await.unwrap().is_err());
-            })
-            .await;
     }
 
     #[test]

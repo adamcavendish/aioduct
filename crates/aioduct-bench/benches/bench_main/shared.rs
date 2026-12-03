@@ -47,7 +47,7 @@ pub static AIODUCT_H2: LazyLock<AioductClient> = LazyLock::new(|| {
 
 pub static AIODUCT_H1_LARGE_POOL: LazyLock<AioductClient> = LazyLock::new(|| {
     aioduct::HttpEngineSend::builder()
-        .pool_max_idle_per_host(100)
+        .pool_max_idle_connections_per_key(100)
         .build()
         .unwrap()
 });

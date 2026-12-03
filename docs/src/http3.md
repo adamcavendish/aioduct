@@ -30,6 +30,96 @@ aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-a
 
 The `http3` feature only selects the QUIC/HTTP/3 transport dependencies. Today HTTP/3 still requires the rustls backend because quinn uses rustls for QUIC TLS; choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`.
 
+The supported built-in HTTP/3 setup currently uses Tokio. Enabling `smol` or
+`compio` alone does not configure a Quinn runtime for HTTP/3. Their native
+HTTP/1.1 and HTTP/2 support is validated separately.
+
+## Quinn revision for the 0.3 source tree
+
+The HTTP/3 client depends directly on official Quinn 0.11.x at
+`6cbe088396c45e7e443295966b463814d467f90a`. Cargo uses this revision when
+another workspace builds aioduct from source. Quinn loads quinn-proto and
+quinn-udp from that same commit. A workspace patch selects the same Quinn
+for the test peers that use h3-quinn.
+[Official Quinn commit](https://github.com/quinn-rs/quinn/commit/6cbe088396c45e7e443295966b463814d467f90a)
+
+At this revision, creating a client endpoint or starting a successful outbound
+dial synchronously submits one driver to Quinn's runtime. Aioduct captures
+that future during the call, associates it with the endpoint or candidate
+and then submits it to the configured executor. Two concurrent dials to the
+same peer receive distinct driver receipts. On a fatal UDP error, the
+receipt retains the original I/O error before Quinn wakes stream waiters.
+Quinn upgrades must pass the constructor, concurrent-dial, driver-loss and
+socket-disposal regression tests. The public runtime trait leaves the
+timing of driver submission unspecified.
+[Endpoint constructor](https://github.com/quinn-rs/quinn/blob/6cbe088396c45e7e443295966b463814d467f90a/quinn/src/endpoint.rs#L152) ·
+[Connection constructor](https://github.com/quinn-rs/quinn/blob/6cbe088396c45e7e443295966b463814d467f90a/quinn/src/connection.rs#L65)
+
+This revision includes cleanup for cancelled `SendStream::stopped()` waiters.
+The pool keeps each opened HTTP/3 request stream charged until connection
+disposal. Once the connection exhausts its stream budget and the last active
+exchange ends, it retires the connection. This also covers stream scheduling
+entries that Quinn may retain while the peer has granted no write credit.
+[Waiter fix](https://github.com/quinn-rs/quinn/pull/2959) ·
+[Stream queue cleanup proposal](https://github.com/quinn-rs/quinn/pull/2960)
+
+Cargo replaces the Git dependency with a registry version when packaging for
+crates.io. The packaged HTTP/3 code compiles with Quinn 0.11.12. On that
+release, after a fatal UDP write error, an active SSE read can remain pending
+if the HTTP/3 driver has yet to run cleanup. The pinned revision closes QUIC
+on the write failure, allowing the reader to observe the original I/O error.
+Before publishing, run the transport regressions against the registry version
+selected by the packaged manifest.
+[Upstream transmit fix](https://github.com/quinn-rs/quinn/commit/12d7f077b18d7f63a76769443a931944243aed5e)
+
+## Local task and request cleanup
+
+An abandoned H3 handshake explicitly closes its QUIC connection, including when
+another owner retains a connection handle. The H3 driver and upload supervisors
+register with a runtime-neutral task group before spawning. A task-group drain
+acknowledges destruction of those futures, after their destructors return.
+
+Receive ownership covers both the response-header wait and the returned body.
+When the H3 driver ends, cleanup first makes the connection terminal, preserves
+already buffered response data and EOF, then destroys the receive owner. A
+retained response or SSE wrapper can still yield the saved data and terminal
+result without keeping the receive stream alive or requiring another user poll
+to initiate cleanup. Normal header waits do not read response DATA ahead of the
+caller. A complete early response still allows the upload to continue when the
+peer has not stopped reading it.
+
+Pool sender clones and request-opening futures are also revocable. The request
+body, raw sender and stream/header-write state are registered before the dispatch
+future is returned. Terminal cleanup can destroy them even if the caller never
+polls that future, or parks it while waiting for stream credit or writing request
+headers. A poll already in progress keeps its registration through the
+synchronous handoff to the upload task and response owner. Registration ends
+after the actual destructor, not merely after taking the value out of a slot.
+Cancelling one opening does not cancel healthy sibling requests.
+
+With a finite connection cap, each candidate owns its endpoint. Normal
+cancellation follows Quinn's closing and draining timers. If a driver stops
+unexpectedly, the affected request retains its driver error. In both cases
+aioduct waits for the connection driver (if started), the endpoint driver,
+the last local QUIC connection and stream handles, and the socket and
+write-poller owners. It drops the exclusively owned UDP socket before
+acknowledging I/O disposal. The pool returns the slot
+after setup, local tasks and I/O have all been released. A missing or failed
+disposal receipt keeps the slot charged.
+
+After an abnormal exit the OS can immediately reuse the port. An endpoint
+newly bound there may respond to a late packet from the old connection with
+a Stateless Reset. [RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)
+
+Aioduct watches its driver receipt during QUIC/H3 handshakes,
+request opening and established H3 operation. Driver loss initiates local H3
+cleanup even when ordinary stream/close waiters would not wake. Incomplete
+responses preserve the original typed driver or Endpoint cause through
+`Error::source()`. Buffered complete responses remain successful. A later Quinn
+failure during closing remains in its separate receipt and does not rewrite
+an already committed H3 outcome. No healthy shared Endpoint is closed merely
+to clean up one failed connection.
+
 ## Usage
 
 There are two modes for HTTP/3:
@@ -84,25 +174,214 @@ let client = TokioClient::builder()
 
 ## Alt-Svc Protocol Upgrade
 
-When Alt-Svc auto-upgrade is enabled (`.alt_svc_h3(true)` or `with_alt_svc_h3()`):
+Requests using automatic protocol selection follow this sequence with
+`.alt_svc_h3(true)` or `with_alt_svc_h3()`.
 
 1. The first request to a new origin goes over TCP (HTTP/1.1 or HTTP/2 via ALPN).
 2. If the response includes an `Alt-Svc` header advertising `h3` (e.g., `Alt-Svc: h3=":443"; ma=86400`), the client caches this.
 3. Subsequent requests to the same origin use QUIC/HTTP/3 instead of TCP.
-4. The cache respects `ma` (max-age) — entries expire after the specified duration (default 24 hours).
+4. The `ma` parameter sets an alternative's lifetime in seconds (default 24 hours).
+   The name is case-insensitive. Quoted numbers also accept quoted-pairs,
+   so `ma=0`, `ma="0"` and `ma="\0"` expire the alternative immediately.
+   The client subtracts the response age using `Age`, `Date` and the time
+   between request dispatch and response receipt. For HTTP/3 the clock starts
+   at the first successful write of request HEADERS, after QUIC grants stream
+   credit. Other fresh alternatives on the same line remain eligible in the
+   advertised order.
 5. `Alt-Svc: clear` removes cached entries, reverting to TCP for that origin.
 
+An engine and its clones share a cache of up to **5,000 advertised
+alternatives** across all origins. Each recognized service counts once,
+including HTTP/1.1 and HTTP/2 alternatives. At capacity, a new advertisement
+evicts the earliest written services first. Looking up a service preserves
+its position. A replacement moves its origin's new list to the newest end
+in the order received. If an origin loses its last HTTP/3 alternative,
+its next automatic request in Alt-Svc mode uses TCP. The connection pool
+manages open connections and in-flight requests independently.
+
+If a request is waiting for capacity on service A, a change to its
+advertisement leaves the request in A's FIFO. A new request can reach B
+while the older one reaches its original wait timeout on A. When the pool
+grants a fresh dial, the client checks the current advertisement again.
+This includes an explicit HTTP/3 request that was queued for a direct origin
+dial when the origin first advertised another service. The same check runs
+before each additional QUIC address starts.
+If the selected service has changed, the unsent request uses normal
+admission on the new route. It joins the tail if that route is full and
+keeps its original deadlines. A streaming upload can follow this path
+before any of its body is sent.
+
+Tokio and smol Send clients configured with a Unix socket use that socket
+across same-origin redirects, including when HTTP/3 discovery or preference
+is enabled. A Local client with this option returns `Error::Unsupported`
+from `build_local()`.
+
+An established connection offered to the waiting request can still serve
+it after the advertisement expires. A QUIC handshake started while the
+service was fresh can also finish. RFC 7838 applies the freshness lifetime
+to establishing new connections and permits continued use of existing ones.
+[RFC 7838 §2.2](https://www.rfc-editor.org/rfc/rfc7838#section-2.2)
+
+The native Send client processes the response headers from each ordinary
+HTTPS attempt before following a redirect, retrying a status, or answering a
+Digest challenge. The next attempt can immediately use the advertised
+service. On a cross-origin redirect, the advertisement belongs to the origin
+that sent the redirect. If a network 304 or 5xx leads the client to serve a
+cached body, only the network response headers update discovery. The stored
+response can still carry an older advertisement.
+[RFC 7838 §3](https://www.rfc-editor.org/rfc/rfc7838#section-3)
+
 The Alt-Svc cache supports alternate hosts and ports. For example, `h3="alt.example.com:8443"` routes QUIC traffic to a different endpoint while keeping the original host for SNI.
+
+Calling `.version(http::Version::HTTP_3)` requires HTTP/3 for that request.
+On an HTTP/3-enabled native client, a direct HTTPS request uses the eligible
+advertised service if one exists. Otherwise it uses QUIC at the origin's
+URI port (443 by default). Certificate validation uses the origin hostname
+in both cases. If DNS or the QUIC handshake fails, the attempt returns its
+error. An automatic request with time remaining can continue over TCP after
+DNS or QUIC setup fails. If its request or first-byte deadline has already
+expired, it returns the corresponding timeout. Each new request can try the
+advertised service immediately, subject to the usual pool limits and
+deadlines. If a failed dial still holds the last physical slot during
+disposal, the next request follows its configured pool wait and connect
+deadline. A persistently unreachable service can add a handshake timeout to
+each automatic request before TCP fallback.
+[RFC 9114 §§3.1–3.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1)
+
+An explicit request and an automatic request can share an existing QUIC
+connection when both select the same endpoint and pool key and a stream
+slot is available. Each request keeps its own fallback policy.
+
+The cache identifies the HTTPS origin by scheme, host and effective port.
+For example, `https://example.com` and `https://EXAMPLE.COM:443` share
+advertisements and `clear`. IPv6 literals are compared by
+address value. Two distinct advertised hostnames that resolve to the same
+UDP socket address keep separate service identities.
+[RFC 9110 §4.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.3.1) · [RFC 7838 §2](https://www.rfc-editor.org/rfc/rfc7838#section-2)
+
+The native Send client follows libcurl's handling of **421 Misdirected
+Request** for Alt-Svc discovery. If the first advertised service returns 421
+without an `Alt-Svc` header, it stays first and the next request can use it
+again. A field with only an unparseable port, such as `h3=":bad-port"`,
+also preserves the current advertisement, on both 421 and 200 responses.
+A 421 with a valid advertisement updates the requested HTTPS origin before
+the retry classifier runs. Within a single field line, the client picks the
+first eligible HTTP/3 service in the list. If a response sends A and B on
+separate `Alt-Svc` lines with `h3` on each, the line advertising B replaces
+A, matching libcurl. If the second line advertises B only with an unknown
+protocol such as `h3-29`, A stays eligible. RFC 9110 §5.2 defines repeated
+field lines as a single ordered list, which would give A priority in both
+layouts.
+[RFC 9110 §5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2) · [RFC 7838 §3](https://www.rfc-editor.org/rfc/rfc7838#section-3)
+
+A late `Alt-Svc: clear` from an old service can clear a replacement that
+has already served a request. This origin-wide clearing follows libcurl's
+change after 8.23.0. RFC 7838 §6
+requires ignoring the header on a 421 and removing the alternative that
+returned the response. Aioduct deliberately diverges on both points.
+[libcurl change](https://github.com/curl/curl/commit/890ab61207daee1a4e861195f9feec0137c2bcbe) · [RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838#section-6)
+
+When a coalesced connection returns 421, the pool excludes that connection
+for the rejected origin. An eligible retry can use a newly advertised service
+within the existing retry budget and deadline. The forwarding API passes the
+upstream field downstream. Only ordinary client requests update the engine's
+advertisement cache.
+[Retry policy](retry.md#what-gets-retried)
+
+If a peer closes an established HTTP/3 connection, the next request uses the
+current advertisement. If it still names the same service, the client can
+open a fresh QUIC connection there. If it names a replacement, a late close
+from the old connection leaves the replacement eligible. A one-shot POST
+received by the peer before an ambiguous close returns the original error.
+An eligible automatic request receiving `H3_VERSION_FALLBACK` can retry
+once over HTTP/1.1. The next independent request can use HTTP/3 again.
+[RFC 9114 §4.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1) · [§8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1)
+
+With automatic protocol selection, if DNS for the selected service fails while the
+request is waiting for an HTTP/3 stream, the client leaves that queue and
+tries the TCP origin. The same fallback applies when a connection with
+a matching certificate first appears after the request has queued.
+[RFC 7838 §2.4](https://www.rfc-editor.org/rfc/rfc7838#section-2.4)
 
 ## How It Works
 
 When HTTP/3 is enabled (either mode):
 
-1. **HTTPS requests** are sent over QUIC using the quinn transport. The client opens a QUIC connection, performs the TLS 1.3 handshake, and sends the request via the h3 protocol.
-2. **HTTP requests** (plain) continue to use TCP-based HTTP/1.1 or HTTP/2 as usual.
-3. **Connection pooling** works for QUIC connections the same way it does for TCP. Reuse requires the full six-field pool key to match: scheme, authority, protocol hint, proxy route, any forced transport address, and the effective HTTP/3 endpoint. This keeps exact H3, ordinary TCP negotiation, proxied routes, and distinct Alt-Svc endpoints separate. Like HTTP/2, HTTP/3 multiplexes streams over a single connection.
+1. **HTTPS requests** selected for HTTP/3 use QUIC. The client opens a QUIC connection, performs the TLS 1.3 handshake, and sends the request via the h3 protocol.
+2. **Plain HTTP** uses TCP for automatic requests. Requiring HTTP/3 for a plain HTTP URI returns `Error::Unsupported`.
+3. **Connection pooling** first looks for an exact match on the origin, protocol and route, including any forced address and the selected HTTP/3 endpoint. For cross-origin reuse, the client verifies the peer certificate chain for the target origin and checks that the target resolves to the same IP and UDP port. Direct connections can serve other direct origins. An Alt-Svc connection can serve another origin that selected the same effective service hostname and port. Two different service names that resolve to the same socket address remain distinct. A coalesced 421 excludes only the rejected origin on that QUIC connection. [Connection coalescing](connection_pool.md#connection-coalescing) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
 
-When HTTP/3 is **not** enabled (default), the client uses TCP with HTTP/1.1 or HTTP/2 negotiated via ALPN, even for HTTPS.
+The default native client uses TCP and negotiates HTTP/1.1 or HTTP/2 via ALPN
+for HTTPS. An explicit HTTP/3 request requires a configured QUIC endpoint.
+An unsupported transport or route returns `Error::Unsupported` before dialing.
+
+At `build()`, an uncapped client binds one shared UDP socket for each
+available IP family, up to two sockets on a dual-stack host. IPv4 traffic
+uses a native IPv4 socket. The IPv6 socket has `IPV6_V6ONLY` set before
+binding. This prevents an overlapping dual-stack bind on macOS from
+delivering IPv4 handshake replies to another socket. Requests to different
+hosts and clones of the client share the endpoint for their destination family.
+
+An explicit `local_address` selects one family. IPv4-mapped IPv6 addresses
+use the IPv4 transport. For a hostname, the DNS family preference applies
+to those addresses as IPv4. IP literals bypass the DNS preference and still
+require a matching local socket. With multiple eligible destinations the
+client staggers QUIC attempts by 250 ms. Earlier attempts continue and the
+first successful handshake wins.
+
+With a finite `pool_max_connections_per_key`, each candidate reserves a physical
+slot before binding its own UDP socket. At a cap of one, a slow first address
+can use the entire connection deadline. With spare capacity, the next
+address can start while the first handshake is still pending. An idle winner
+retains its slot, socket, endpoint driver and receive buffer. A fresh dial
+can use a losing candidate's slot after transport disposal and local task
+cleanup. A positive `pool_connection_wait_timeout` permits waiting for the
+first slot. Concurrent requests that miss the pool can dial independently.
+At a cap of one, if the request that started the handshake cancels, a queued
+request can dial again after cleanup. Waiting and a new handshake consume
+time from that request's own connection deadline.
+
+Each retained exclusive endpoint has its own QUIC receive buffer. On Linux
+these buffers can account for several MiB per endpoint. After idle eviction,
+the allocator can keep freed pages resident for reuse. To check whether
+cleanup finished, inspect the physical connection count in `pool_stats()`
+alongside the process's open UDP sockets. An uncapped client keeps its
+shared sockets open for the client's lifetime.
+
+A configured `pool_max_in_flight_requests_per_connection` charges the initiating
+request before another caller can reuse its connection. The upload and the
+response each retain the reservation. An early response can finish while
+its upload continues. Cancelling a request before QUIC allocates a stream
+makes the slot available to a queued caller on the same connection.
+An opened stream stays charged for the connection's lifetime with the pinned
+Quinn transport. At a finite limit of `n`, the pool can reuse the connection
+for up to `n` opened requests. After exhaustion it closes the connection
+when the last exchange finishes. If a server responds early and keeps reading,
+the client continues uploading. After local FIN, a tracked upload keeps
+the connection live until QUIC acknowledges the outgoing data and FIN, the
+peer stops the upload, the caller abandons the response, or the transport
+ends. The response can be read throughout. This acknowledgement confirms
+transport delivery and the stream charge lasts through connection disposal.
+
+At a physical cap of one, a queued request can then dial a replacement within
+its original deadlines. At a stream limit of one, each successive request
+uses a fresh handshake. The default local budget is 1,024 opened requests per QUIC connection.
+[Connection pool limits](connection_pool.md#http3-quic-pooling)
+· [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1)
+
+Once the driver receives GOAWAY, the pool withdraws the connection from reuse.
+A request still waiting to claim an assigned slot keeps its FIFO position
+and deadline. Active responses, including SSE, can finish on the old
+connection. Once its last live exchange ends, the pool closes the connection
+and releases the physical slot after transport and driver disposal.
+[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114#section-5.2)
+
+Select TLS before enabling HTTP/3. The builder applies the final TLS, local
+address and pool settings at `build()`. When a wildcard family is unavailable,
+the uncapped client can use the other family. An explicit bind failure,
+failure of both families, or a resource or runtime setup error fails the
+build. A finite-cap client binds on admission and can report a bind error
+during the request.
 
 ## 0-RTT (Early Data)
 
@@ -137,10 +416,23 @@ HTTP/3 request uploads use data frames followed by the request-stream FIN:
 headers -> data* -> FIN
 ```
 
+The client reads any interim 1xx response heads before returning the final
+response and its body. Interim heads leave the original first-byte deadline in
+force. HTTP/3 forbids status 101. Receiving it fails that
+stream with `H3_MESSAGE_ERROR`. [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1) · [§4.5](https://www.rfc-editor.org/rfc/rfc9114#section-4.5)
+
 Request upload and response receipt run concurrently. A final response does not
 implicitly cancel the upload. Once response headers are handed to the caller,
 aioduct supervises the remaining upload in a detached task until it completes,
 the peer sends STOP_SENDING, the request is canceled, or the upload fails.
+
+When the server stops the upload with `H3_NO_ERROR` or an unknown code,
+aioduct releases the upload body and continues reading the response. For
+example, a server can stop a large POST and return HTTP 413 with an
+explanation in the response body. If the server resets its response
+direction, the caller receives that error while awaiting headers or
+reading the body. [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1)
+· [§8](https://www.rfc-editor.org/rfc/rfc9114#section-8)
 
 If `write_timeout` expires before response handoff, `send()` returns
 `Error::WriteTimeout`. After response handoff, the response remains available;
@@ -155,6 +447,67 @@ the detached upload is failed and its send direction is canceled, but the
 already-completed `send()` future cannot be changed retroactively. Response
 trailers similarly produce `Error::Unsupported` when response-body consumption
 reaches them.
+
+### Recovery during request opening
+
+When a pooled connection starts draining before Quinn accepts any request
+bytes, aioduct can recover the original request with its body still unread.
+If Quinn has accepted part of a one-shot POST's HEADERS, the POST can finish
+on the draining connection while the peer continues reading. If the connection
+closes without a response or an explicit stream rejection, the caller receives
+the transport error. GOAWAY alone cannot authorize replay of that POST
+because upstream `h3` does not expose the validated stream-ID cutoff. A
+concurrent POST still waiting for QUIC stream credit can recover its own
+unread upload and use a replacement within its pool limits and deadlines.
+Exact recovery preserves the prepared signature and reports one upload
+completion for the logical request. For a forwarded request, the first-byte
+timeout starts when the transport consumes the end of the upload source.
+An empty upload starts it at the first send. Time spent waiting for the caller
+to resume counts toward that deadline. If it expires first during exact recovery,
+the caller receives `Error::ReadTimeout` and recovery stops before it can
+open another stream or start another QUIC handshake. The pool removes the
+expired ticket and releases any unclaimed dial reservation even if the
+forwarder has stopped polling.
+
+The original total request deadline also applies while signing a replay,
+resolving a replacement, establishing its connection, or waiting for QUIC
+stream credit. During replacement DNS and dialing, aioduct checks the
+earliest of the total, running first-byte and connect deadlines before each
+poll. For example, if a required HTTP/3 dial exceeds its connect deadline
+first, a caller that resumes after all three deadlines receives
+`Error::ConnectTimeout`. A late poll stops before Happy Eyeballs can try
+another address. A final response already available on a submitted request
+can still be delivered.
+
+An explicit `H3_REQUEST_REJECTED` on the request stream permits one new
+attempt when the opening still owns the original request or the body can be
+reproduced. The new stream can use the same eligible connection. A consumed
+one-shot body makes the refusal terminal.
+[RFC 9114 §4.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1) · [RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114#section-5.2)
+
+`H3_VERSION_FALLBACK` asks the client to repeat the affected operation over
+HTTP/1.1. In opportunistic Alt-Svc mode, aioduct retries a reproducible
+idempotent request once, using the same transport-recovery budget and total
+deadline. The retry first looks for an HTTP/1.1 connection. It can reuse an
+already-idle HTTP/1.1 connection from automatic negotiation on the same TCP
+route. A fresh TLS dial offers only HTTP/1.1. If the TCP cap is full and the
+only connection is busy or negotiated HTTP/2, the configured wait policy applies.
+A queued retry waits under the HTTP/1.1 key within the original total deadline.
+An automatic connection returned while the retry waits may be retired to free
+a slot for a new TLS handshake. A forwarded request rebuilt for this retry
+starts a new first-byte wait when its HTTP/1.1 upload source ends. For an
+empty body that wait begins at the first HTTP/1.1 send. If the borrowed
+sender then returns the request intact, that same deadline covers the next
+queue position and replacement dial.
+A stream reset leaves sibling requests and the Alt-Svc advertisement usable.
+The pool can still retire an abandoned stream's connection after its last live
+exchange ends. If the peer closes the whole connection with this code,
+the pool retires that connection. A later request can open a new HTTP/3
+connection to the currently advertised service within its pool limits.
+
+The code gives no assurance about prior application processing. A buffered
+`POST`, a one-shot body, or a request requiring HTTP/3 returns the peer error.
+[RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1)
 
 ## Deferred Protocol Capabilities
 
@@ -182,21 +535,6 @@ be enabled safely:
 - **0-RTT** — `h3_zero_rtt(true)` is retained for API compatibility, but
   building that client returns `Error::Unsupported`. Validating remembered peer
   SETTINGS is required before this can be safe.
-- **GOAWAY-based replay** — upstream `h3` reports `RemoteClosing` without
-  exposing the validated GOAWAY stream-ID cutoff together with the affected
-  request stream. Public APIs can exercise GOAWAY on the wire, but cannot supply
-  the per-request boundary evidence needed to authorize replay. Connection-
-  closing evidence without a specific protocol code therefore remains ambiguous
-  and never authorizes transparent replay. Explicit `H3_REQUEST_REJECTED` stream
-  errors may still prove that a reproducible request was not processed.
-
-`H3_VERSION_FALLBACK` is distinct from ambiguous connection closure, but it
-does not prove that a non-idempotent operation had no application effect. In
-opportunistic Alt-Svc mode, aioduct permits that fallback once only for a
-reproducible idempotent request. Buffered `POST` requests and one-shot bodies
-remain terminal. The fallback consumes the same internal transport-recovery
-budget as other automatic recovery, and always-H3 mode remains terminal instead
-of silently changing protocol.
 
 These boundaries avoid promising behavior that would require maintaining a
 private fork of the HTTP/3 protocol implementation.
@@ -205,9 +543,10 @@ private fork of the HTTP/3 protocol implementation.
 
 - **Experimental** — the h3 ecosystem is pre-1.0.
 - **No fallback** — in always-h3 mode, if the server doesn't support QUIC, the request fails rather than falling back to TCP. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
-- **Tokio transport** — aioduct's current Quinn transport requires the `tokio`
-  feature and an active Tokio runtime when HTTP/3 is enabled. The generic
-  `RuntimePoll` builder methods remain available for source compatibility, but
-  enabling HTTP/3 on another runtime returns a setup error. Forwarded HTTP/3
-  requests without a configured QUIC endpoint are rejected before network I/O.
+- **QUIC runtime** — the built-in HTTP/3 configuration enables Quinn's Tokio
+  driver through the `tokio` feature. Build the client inside a Tokio runtime.
+  The Send builder asks Quinn for its configured runtime. With only aioduct's
+  `smol` feature and no Quinn runtime available, HTTP/3 client setup returns
+  an error. Compio's local client supports HTTP/1.1 and HTTP/2. Forwarded
+  HTTP/3 requests require a configured QUIC endpoint.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.

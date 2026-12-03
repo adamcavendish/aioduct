@@ -173,43 +173,27 @@ async fn test_upgrade_flush_and_shutdown() {
 }
 
 #[tokio::test]
-async fn upgrade_into_inner_downcasts_original_transport_with_lifecycle_observation() {
+async fn upgrade_into_inner_preserves_buffered_io_with_lifecycle_observation() {
+    use std::{future::poll_fn, pin::Pin};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
-        let _ = server_http1::Builder::new()
-            .serve_connection(
-                io,
-                service_fn(|mut req: Request<hyper::body::Incoming>| async move {
-                    tokio::spawn(async move {
-                        if let Ok(mut upgraded) = hyper::upgrade::on(&mut req).await {
-                            let mut buf = [0_u8; 4];
-                            let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
-                            let _ = std::future::poll_fn(|cx| {
-                                hyper::rt::Read::poll_read(
-                                    std::pin::Pin::new(&mut upgraded),
-                                    cx,
-                                    read_buf.unfilled(),
-                                )
-                            })
-                            .await;
-                        }
-                    });
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(101)
-                            .header("connection", "Upgrade")
-                            .header("upgrade", "raw")
-                            .body(Full::new(Bytes::new()))
-                            .unwrap(),
-                    )
-                }),
-            )
-            .with_upgrades()
-            .await;
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket.get_mut().write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\na"
+        ).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), b'b');
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector, _>::builder()
@@ -217,18 +201,33 @@ async fn upgrade_into_inner_downcasts_original_transport_with_lifecycle_observat
         .build()
         .unwrap();
     let response = client
-        .get(&format!("http://{addr}/raw"))
+        .get(&format!("http://{addr}/"))
         .unwrap()
         .upgrade()
         .send()
         .await
         .unwrap();
-    let upgraded = response.upgrade().await.unwrap();
-    let raw = upgraded.into_inner();
-    let parts = raw
-        .downcast::<aioduct::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>>()
-        .unwrap_or_else(|_| {
-            panic!("lifecycle observation must not change the public downcast target")
-        });
-    assert!(parts.read_buf.is_empty());
+    assert!(
+        response
+            .extensions()
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_none()
+    );
+    let mut raw = response.upgrade().await.unwrap().into_inner();
+    let mut byte = [0];
+    let mut buf = hyper::rt::ReadBuf::new(&mut byte);
+    poll_fn(|cx| hyper::rt::Read::poll_read(Pin::new(&mut raw), cx, buf.unfilled()))
+        .await
+        .unwrap();
+    assert_eq!(buf.filled(), b"a");
+    assert_eq!(
+        poll_fn(|cx| hyper::rt::Write::poll_write(Pin::new(&mut raw), cx, b"b"))
+            .await
+            .unwrap(),
+        1
+    );
+    poll_fn(|cx| hyper::rt::Write::poll_flush(Pin::new(&mut raw), cx))
+        .await
+        .unwrap();
+    peer.await.unwrap();
 }

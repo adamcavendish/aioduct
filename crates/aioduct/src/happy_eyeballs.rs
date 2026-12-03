@@ -11,118 +11,26 @@
 //! 2. The first connection attempt begins immediately.
 //! 3. Every 250 ms (the Connection Attempt Delay), the next address is tried
 //!    while all previous attempts **stay alive**.
-//! 4. The first attempt to connect wins; all others are dropped and canceled.
+//! 4. The first attempt to connect wins; the other candidates receive a close request.
 //! 5. If all in-flight attempts fail before the timer fires, the next address
-//!    is tried immediately without waiting.
+//!    can start after the RFC 8305 §5 minimum spacing of 10 ms.
 //!
-//! Attempts remain child futures of the caller instead of detached runtime
-//! tasks. Dropping the caller therefore cancels every in-flight attempt.
-//! `impl_race_connect!` generates Send (tokio/smol) and Local (compio)
-//! variants without changing that ownership model.
+//! Dropping the race withdraws interest in its candidates. Each native dial
+//! stays supervised until the connector returns and unclaimed I/O is disposed.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::pin;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::Error;
 use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
+use crate::runtime::RuntimeCompletion;
 
 pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Copy, Default)]
-struct NoopConnectAttemptObserver;
-
-impl ConnectAttemptObserver for NoopConnectAttemptObserver {
-    #[inline]
-    fn connect_attempt_started(&self, _attempt: ConnectAttempt) {}
-    #[inline]
-    fn connect_attempt_succeeded(&self, _attempt: ConnectAttempt) {}
-    #[inline]
-    fn connect_attempt_failed(&self, _attempt: ConnectAttempt, _error: &Error) {}
-    #[inline]
-    fn connect_attempt_cancelled(&self, _attempt: ConnectAttempt) {}
-}
-
-struct ConnectAttemptGuard<'a, O: ConnectAttemptObserver + ?Sized> {
-    observer: &'a O,
-    attempt: ConnectAttempt,
-    completed: bool,
-}
-
-impl<O: ConnectAttemptObserver + ?Sized> Drop for ConnectAttemptGuard<'_, O> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.completed = true;
-            self.observer.connect_attempt_cancelled(self.attempt);
-        }
-    }
-}
-
-fn into_io_error(error: Error) -> io::Error {
-    match error {
-        Error::Io(error) => error,
-        error => io::Error::other(error),
-    }
-}
-
-pub(crate) async fn connect_happy_eyeballs<R: RuntimePoll, C: ConnectorSend>(
-    connector: &C,
-    addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-) -> io::Result<(C::Stream, SocketAddr)> {
-    connect_happy_eyeballs_with_observer::<R, C, _>(
-        connector,
-        addrs,
-        local_address,
-        &NoopConnectAttemptObserver,
-    )
-    .await
-    .map_err(into_io_error)
-}
-
-pub(crate) async fn connect_happy_eyeballs_observed<
-    R: RuntimePoll,
-    C: ConnectorSend,
-    O: ConnectAttemptObserver + Sync,
->(
-    connector: &C,
-    addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-    observer: &O,
-) -> Result<(C::Stream, SocketAddr), Error> {
-    connect_happy_eyeballs_with_observer::<R, C, O>(connector, addrs, local_address, observer).await
-}
-
-async fn connect_happy_eyeballs_with_observer<
-    R: RuntimePoll,
-    C: ConnectorSend,
-    O: ConnectAttemptObserver + Sync,
->(
-    connector: &C,
-    addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-    observer: &O,
-) -> Result<(C::Stream, SocketAddr), Error> {
-    if addrs.is_empty() {
-        return Err(Error::Io(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no addresses to connect to",
-        )));
-    }
-
-    if addrs.len() == 1 {
-        let stream =
-            connect_candidate_send::<C, O>(connector, addrs[0], local_address, 0, observer).await?;
-        return Ok((stream, addrs[0]));
-    }
-
-    let interleaved = interleave_addrs(addrs);
-    race_connect::<R, C, O>(connector, &interleaved, local_address, observer).await
-}
+const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     // Interleave by family so neither starves the other. The family of the
@@ -154,357 +62,261 @@ pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     result
 }
 
-async fn tcp_connect_send<C: ConnectorSend>(
-    connector: &C,
-    addr: SocketAddr,
-    local_address: Option<std::net::IpAddr>,
-) -> io::Result<C::Stream> {
-    if let Some(local) = local_address {
-        connector.connect_bound(addr, local).await
-    } else {
-        connector.connect(addr).await
+/// The native dialing task reports the first poll that actually invoked its
+/// connector. A singleton or the last candidate has no successor to wake.
+#[derive(Default)]
+pub(crate) struct AttemptStart(Option<futures_channel::oneshot::Sender<Instant>>);
+
+impl AttemptStart {
+    fn channel() -> (Self, futures_channel::oneshot::Receiver<Instant>) {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        (Self(Some(tx)), rx)
     }
-}
 
-async fn connect_candidate_send<C: ConnectorSend, O: ConnectAttemptObserver + Sync>(
-    connector: &C,
-    addr: SocketAddr,
-    local_address: Option<std::net::IpAddr>,
-    sequence: u32,
-    observer: &O,
-) -> Result<C::Stream, Error> {
-    let attempt = ConnectAttempt {
-        sequence,
-        kind: TransportKind::Tcp,
-        remote_addr: addr,
-    };
-    observer.connect_attempt_started(attempt);
-    let mut guard = ConnectAttemptGuard {
-        observer,
-        attempt,
-        completed: false,
-    };
-    let result = tcp_connect_send::<C>(connector, addr, local_address)
-        .await
-        .map_err(Error::Io);
-    match &result {
-        Ok(_) => {
-            guard.completed = true;
-            observer.connect_attempt_succeeded(attempt);
-        }
-        Err(error) => {
-            guard.completed = true;
-            observer.connect_attempt_failed(attempt, error);
-        }
-    }
-    result
-}
-
-enum RaceEvent<S> {
-    Attempt {
-        index: usize,
-        result: Result<S, Error>,
-        addr: SocketAddr,
-    },
-    Delay,
-}
-
-// ── Macro: generate both Send and Local variants ─────────────────────────────
-
-macro_rules! impl_race_connect {
-    (
-        race_fn: $race_fn:ident,
-        connect_fn: $connect_fn:ident,
-        connector_trait: $C:ident $(: $extra_bound:ident)*,
-        runtime_trait: $R:ident,
-        future_bounds: [$($future_bound:ident),* $(,)?],
-        observer_bounds: [$($observer_bound:ident),* $(,)?],
-    ) => {
-        async fn $race_fn<R: $R, C: $C $(+ $extra_bound)*, O: ConnectAttemptObserver $(+ $observer_bound)*>(
-            connector: &C,
-            addrs: &[SocketAddr],
-            local_address: Option<std::net::IpAddr>,
-            observer: &O,
-        ) -> Result<(C::Stream, SocketAddr), Error> {
-            fn attempt<'a, C: $C $(+ $extra_bound)*, O: ConnectAttemptObserver $(+ $observer_bound)*>(
-                connector: &'a C,
-                addr: SocketAddr,
-                local_address: Option<std::net::IpAddr>,
-                sequence: u32,
-                observer: &'a O,
-            ) -> Pin<
-                Box<
-                    dyn Future<Output = (Result<C::Stream, Error>, SocketAddr, u32)>
-                        $(+ $future_bound)*
-                        + 'a,
-                >,
-            > {
-                Box::pin(async move {
-                    let attempt = ConnectAttempt {
-                        sequence,
-                        kind: TransportKind::Tcp,
-                        remote_addr: addr,
-                    };
-                    observer.connect_attempt_started(attempt);
-                    let mut guard = ConnectAttemptGuard {
-                        observer,
-                        attempt,
-                        completed: false,
-                    };
-                    let result = $connect_fn::<C>(connector, addr, local_address)
-                        .await
-                        .map_err(Error::Io);
-                    match &result {
-                        Ok(_) => {
-                            guard.completed = true;
-                            observer.connect_attempt_succeeded(attempt);
-                        }
-                        Err(error) => {
-                            guard.completed = true;
-                            observer.connect_attempt_failed(attempt, error);
-                        }
-                    }
-                    (result, addr, sequence)
-                })
+    pub(crate) async fn observe<F: Future>(self, future: F) -> F::Output {
+        let Some(tx) = self.0 else {
+            return future.await;
+        };
+        let mut tx = Some(tx);
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            let result = future.as_mut().poll(cx);
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(Instant::now());
             }
-
-            let mut attempts: Vec<
-                Pin<
-                    Box<
-                        dyn Future<Output = (Result<C::Stream, Error>, SocketAddr, u32)>
-                            $(+ $future_bound)*
-                            + '_,
-                    >,
-                >,
-            > = Vec::new();
-            let mut next_idx = 0;
-            attempts.push(attempt::<C, O>(
-                connector,
-                addrs[next_idx],
-                local_address,
-                u32::try_from(next_idx)
-                    .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
-                observer,
-            ));
-            next_idx += 1;
-
-            let mut delay: Pin<
-                Box<dyn Future<Output = ()> $(+ $future_bound)* + '_>,
-            > = if next_idx < addrs.len() {
-                Box::pin(R::sleep(HAPPY_EYEBALLS_DELAY))
-            } else {
-                Box::pin(std::future::pending())
-            };
-
-            loop {
-                let event = std::future::poll_fn(|cx| {
-                    for (index, attempt) in attempts.iter_mut().enumerate() {
-                        if let Poll::Ready((result, addr, _sequence)) = attempt.as_mut().poll(cx) {
-                            return Poll::Ready(RaceEvent::Attempt {
-                                index,
-                                result,
-                                addr,
-                            });
-                        }
-                    }
-
-                    if let Poll::Ready(()) = delay.as_mut().poll(cx) {
-                        return Poll::Ready(RaceEvent::Delay);
-                    }
-
-                    Poll::Pending
-                })
-                .await;
-
-                match event {
-                    RaceEvent::Attempt {
-                        index,
-                        result,
-                        addr,
-                    } => {
-                        drop(attempts.swap_remove(index));
-                        let error = match result {
-                            Ok(stream) => return Ok((stream, addr)),
-                            Err(error) => error,
-                        };
-
-                        if attempts.is_empty() {
-                            if next_idx >= addrs.len() {
-                                return Err(error);
-                            }
-                            attempts.push(attempt::<C, O>(
-                                connector,
-                                addrs[next_idx],
-                                local_address,
-                                u32::try_from(next_idx).unwrap_or_else(|_| {
-                                    unreachable!("connection attempt sequence overflow")
-                                }),
-                                observer,
-                            ));
-                            next_idx += 1;
-                            delay = if next_idx < addrs.len() {
-                                Box::pin(R::sleep(HAPPY_EYEBALLS_DELAY))
-                            } else {
-                                Box::pin(std::future::pending())
-                            };
-                        }
-                    }
-                    RaceEvent::Delay => {
-                        if next_idx < addrs.len() {
-                            attempts.push(attempt::<C, O>(
-                                connector,
-                                addrs[next_idx],
-                                local_address,
-                                u32::try_from(next_idx).unwrap_or_else(|_| {
-                                    unreachable!("connection attempt sequence overflow")
-                                }),
-                                observer,
-                            ));
-                            next_idx += 1;
-                            delay = if next_idx < addrs.len() {
-                                Box::pin(R::sleep(HAPPY_EYEBALLS_DELAY))
-                            } else {
-                                Box::pin(std::future::pending())
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    };
-}
-
-// ── Send variant (tokio / smol) ──────────────────────────────────────────────
-
-impl_race_connect! {
-    race_fn: race_connect,
-    connect_fn: tcp_connect_send,
-    connector_trait: ConnectorSend,
-    runtime_trait: RuntimePoll,
-    future_bounds: [Send],
-    observer_bounds: [Sync],
-}
-
-// ── Local variant (compio) ───────────────────────────────────────────────────
-
-async fn tcp_connect_local<C: ConnectorLocal>(
-    connector: &C,
-    addr: SocketAddr,
-    local_address: Option<std::net::IpAddr>,
-) -> io::Result<C::Stream> {
-    if let Some(local) = local_address {
-        connector.connect_bound(addr, local).await
-    } else {
-        connector.connect(addr).await
-    }
-}
-
-async fn connect_candidate_local<C: ConnectorLocal, O: ConnectAttemptObserver>(
-    connector: &C,
-    addr: SocketAddr,
-    local_address: Option<std::net::IpAddr>,
-    sequence: u32,
-    observer: &O,
-) -> Result<C::Stream, Error> {
-    let attempt = ConnectAttempt {
-        sequence,
-        kind: TransportKind::Tcp,
-        remote_addr: addr,
-    };
-    observer.connect_attempt_started(attempt);
-    let mut guard = ConnectAttemptGuard {
-        observer,
-        attempt,
-        completed: false,
-    };
-    let result = tcp_connect_local::<C>(connector, addr, local_address)
+            result
+        })
         .await
-        .map_err(Error::Io);
-    match &result {
-        Ok(_) => {
-            guard.completed = true;
-            observer.connect_attempt_succeeded(attempt);
-        }
-        Err(error) => {
-            guard.completed = true;
-            observer.connect_attempt_failed(attempt, error);
-        }
     }
-    result
 }
 
-pub(crate) async fn connect_happy_eyeballs_local<R: RuntimeLocal, C: ConnectorLocal + Clone>(
-    connector: &C,
+enum RaceEvent<T, A> {
+    Completed(usize, Result<T, Error>),
+    Admitted(io::Result<A>),
+}
+
+/// An address waiting for a physical slot must never stall a viable dial.
+/// Only one admission can be pending per race. Start the stagger for the
+/// following address when the preceding address actually gets a slot.
+pub(crate) async fn race<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-) -> io::Result<(C::Stream, SocketAddr)> {
-    connect_happy_eyeballs_local_with_observer::<R, C, _>(
-        connector,
-        addrs,
-        local_address,
-        &NoopConnectAttemptObserver,
+    kind: TransportKind,
+    observer: Option<&impl ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
+) -> Result<(T, SocketAddr), Error>
+where
+    R: RuntimeCompletion,
+    Reserve: Future<Output = io::Result<A>>,
+    Dial: Future<Output = Result<T, Error>>,
+{
+    Ok(
+        race_while::<R, _, _, _, _>(addrs, kind, observer, reserve, || true, connect)
+            .await?
+            .unwrap_or_else(|| unreachable!("unconditional dial admission")),
     )
-    .await
-    .map_err(into_io_error)
 }
 
-pub(crate) async fn connect_happy_eyeballs_local_observed<
-    R: RuntimeLocal,
-    C: ConnectorLocal + Clone,
-    O: ConnectAttemptObserver,
->(
-    connector: &C,
+/// Recheck an advertised route after capacity admission, immediately before
+/// starting each candidate. A withdrawn route returns the request to dispatch.
+pub(crate) async fn race_while<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-    observer: &O,
-) -> Result<(C::Stream, SocketAddr), Error> {
-    connect_happy_eyeballs_local_with_observer::<R, C, O>(connector, addrs, local_address, observer)
-        .await
-}
-
-async fn connect_happy_eyeballs_local_with_observer<
-    R: RuntimeLocal,
-    C: ConnectorLocal + Clone,
-    O: ConnectAttemptObserver,
->(
-    connector: &C,
-    addrs: &[SocketAddr],
-    local_address: Option<std::net::IpAddr>,
-    observer: &O,
-) -> Result<(C::Stream, SocketAddr), Error> {
-    if addrs.is_empty() {
-        return Err(Error::Io(io::Error::new(
+    kind: TransportKind,
+    observer: Option<&impl ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve,
+    route_is_current: impl Fn() -> bool,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
+) -> Result<Option<(T, SocketAddr)>, Error>
+where
+    R: RuntimeCompletion,
+    Reserve: Future<Output = io::Result<A>>,
+    Dial: Future<Output = Result<T, Error>>,
+{
+    let Some(&first) = addrs.first() else {
+        return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "no addresses to connect to",
-        )));
-    }
-
+        )
+        .into());
+    };
+    let dial = |slot, addr, index: usize, started| {
+        let connect = &connect;
+        let route_is_current = &route_is_current;
+        async move {
+            if !route_is_current() {
+                return Ok(None);
+            }
+            let mut scope = observer.and_then(|observer| {
+                observer.connect_attempt_scope(ConnectAttempt {
+                    sequence: u32::try_from(index)
+                        .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
+                    kind,
+                    remote_addr: addr,
+                })
+            });
+            let result = connect(slot, addr, started).await;
+            if let Some(scope) = &mut scope {
+                match &result {
+                    Ok(_) => scope.succeeded(),
+                    Err(error) => scope.failed(error),
+                }
+            }
+            result.map(Some)
+        }
+    };
+    let first_slot = reserve().await?;
     if addrs.len() == 1 {
-        let stream =
-            connect_candidate_local::<C, O>(connector, addrs[0], local_address, 0, observer)
-                .await?;
-        return Ok((stream, addrs[0]));
+        return Ok(dial(first_slot, first, 0, AttemptStart::default())
+            .await?
+            .map(|stream| (stream, first)));
     }
 
-    let interleaved = interleave_addrs(addrs);
-    race_connect_local::<R, C, O>(connector, &interleaved, local_address, observer).await
-}
-
-impl_race_connect! {
-    race_fn: race_connect_local,
-    connect_fn: tcp_connect_local,
-    connector_trait: ConnectorLocal: Clone,
-    runtime_trait: RuntimeLocal,
-    future_bounds: [],
-    observer_bounds: [],
+    let addrs = interleave_addrs(addrs);
+    let mut next = 1;
+    let (started, rx) = AttemptStart::channel();
+    let mut starting = Some(rx);
+    let mut attempts = vec![(first, Box::pin(dial(first_slot, first, 0, started)))];
+    let mut last_start = None;
+    let mut delay = pin!(None::<R::Sleep>);
+    let mut admission = pin!(None::<Reserve>);
+    loop {
+        let event = poll_fn(|cx| {
+            let completed = attempts
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, (_, attempt))| match attempt.as_mut().poll(cx) {
+                    Poll::Ready(result) => Some(RaceEvent::Completed(index, result)),
+                    Poll::Pending => None,
+                });
+            if let Some(rx) = starting.as_mut()
+                && let Poll::Ready(result) = std::pin::Pin::new(rx).poll(cx)
+            {
+                let at = result.unwrap_or_else(|_| Instant::now());
+                last_start = Some(at);
+                starting = None;
+                let remaining = HAPPY_EYEBALLS_DELAY.saturating_sub(at.elapsed());
+                delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+            }
+            if let Some(completed) = completed {
+                return Poll::Ready(completed);
+            }
+            if next < addrs.len() && starting.is_none() {
+                if admission.is_none()
+                    && delay
+                        .as_mut()
+                        .as_pin_mut()
+                        .is_none_or(|timer| timer.poll(cx).is_ready())
+                {
+                    admission.set(Some(reserve()));
+                }
+                if let Some(slot) = admission.as_mut().as_pin_mut()
+                    && let Poll::Ready(result) = slot.poll(cx)
+                {
+                    return Poll::Ready(RaceEvent::Admitted(result));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        match event {
+            RaceEvent::Completed(index, result) => {
+                let (addr, finished) = attempts.swap_remove(index);
+                drop(finished);
+                match result {
+                    Ok(stream) => return Ok(stream.map(|stream| (stream, addr))),
+                    Err(error) if attempts.is_empty() && next == addrs.len() => return Err(error),
+                    Err(_) if attempts.is_empty() && admission.is_none() => {
+                        let remaining = MIN_ATTEMPT_DELAY
+                            .saturating_sub(last_start.map_or(Duration::ZERO, |at| at.elapsed()));
+                        delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+                    }
+                    Err(_) => {}
+                }
+            }
+            RaceEvent::Admitted(slot) => {
+                admission.set(None);
+                let addr = addrs[next];
+                let (started, rx) = if next + 1 < addrs.len() {
+                    let (started, rx) = AttemptStart::channel();
+                    (started, Some(rx))
+                } else {
+                    (AttemptStart::default(), None)
+                };
+                starting = rx;
+                delay.set(None);
+                attempts.push((addr, Box::pin(dial(slot?, addr, next, started))));
+                next += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{ConnectorLocal, ConnectorSend, TransportLifetime};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn test_ticket() -> std::future::Ready<io::Result<crate::runtime::transport::DialTicket>> {
+        std::future::ready(Ok(crate::runtime::transport::DialTicket::new().0))
+    }
+
+    fn into_io_error(error: Error) -> io::Error {
+        match error {
+            Error::Io(error) => error,
+            error => io::Error::other(error),
+        }
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol"))]
+    async fn connect_happy_eyeballs<R: crate::runtime::RuntimePoll, C: ConnectorSend>(
+        connector: &C,
+        addrs: &[SocketAddr],
+        local: Option<std::net::IpAddr>,
+    ) -> io::Result<(C::Stream, SocketAddr)> {
+        race::<R, _, _, _, _>(
+            addrs,
+            TransportKind::Tcp,
+            None::<&CandidateRecords>,
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_send::<R, C>(connector, addr, local, ticket)
+                    .await
+                    .map_err(Error::Io)
+            },
+        )
+        .await
+        .map_err(into_io_error)
+    }
+
+    #[cfg(feature = "compio")]
+    async fn connect_happy_eyeballs_local<
+        R: crate::runtime::RuntimeLocal,
+        C: ConnectorLocal + Clone,
+    >(
+        connector: &C,
+        addrs: &[SocketAddr],
+        local: Option<std::net::IpAddr>,
+    ) -> io::Result<(C::Stream, SocketAddr)> {
+        race::<R, _, _, _, _>(
+            addrs,
+            TransportKind::Tcp,
+            None::<&CandidateRecords>,
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_local::<R, C>(connector, addr, local, ticket)
+                    .await
+                    .map_err(Error::Io)
+            },
+        )
+        .await
+        .map_err(into_io_error)
+    }
 
     #[derive(Debug)]
     struct DummyStream;
@@ -558,6 +370,7 @@ mod tests {
     struct PendingConnector {
         started: Arc<AtomicUsize>,
         dropped: Arc<AtomicUsize>,
+        finished: Arc<tokio::sync::Notify>,
     }
 
     struct AttemptGuard(Arc<AtomicUsize>);
@@ -568,10 +381,17 @@ mod tests {
         }
     }
 
-    async fn pending_attempt(connector: PendingConnector) -> io::Result<DummyStream> {
+    async fn pending_attempt(
+        connector: PendingConnector,
+        mut lifetime: TransportLifetime,
+    ) -> io::Result<DummyStream> {
         connector.started.fetch_add(1, Ordering::SeqCst);
-        let _guard = AttemptGuard(Arc::clone(&connector.dropped));
-        std::future::pending().await
+        let guard = AttemptGuard(Arc::clone(&connector.dropped));
+        lifetime.close_requested().await;
+        drop(guard);
+        lifetime.finish(Ok(()));
+        connector.finished.notify_one();
+        Err(io::ErrorKind::Interrupted.into())
     }
 
     impl ConnectorSend for PendingConnector {
@@ -580,16 +400,21 @@ mod tests {
         fn connect(
             &self,
             _addr: SocketAddr,
+            lifetime: TransportLifetime,
         ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-            pending_attempt(self.clone())
+            pending_attempt(self.clone(), lifetime)
         }
     }
 
     impl ConnectorLocal for PendingConnector {
         type Stream = DummyStream;
 
-        async fn connect(&self, _addr: SocketAddr) -> io::Result<Self::Stream> {
-            pending_attempt(self.clone()).await
+        async fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            pending_attempt(self.clone(), lifetime).await
         }
     }
 
@@ -638,8 +463,10 @@ mod tests {
         fn connect(
             &self,
             addr: SocketAddr,
+            lifetime: TransportLifetime,
         ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
             async move {
+                lifetime.finish(Ok(()));
                 if addr.port() == 1 {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
@@ -656,7 +483,12 @@ mod tests {
     impl ConnectorLocal for ErrorThenSuccessConnector {
         type Stream = DummyStream;
 
-        async fn connect(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            lifetime.finish(Ok(()));
             if addr.port() == 1 {
                 Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
@@ -887,6 +719,152 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
+    async fn withdrawn_candidate_returns_without_dialing_or_reporting_an_attempt() {
+        let records = CandidateRecords::default();
+        let admitted = std::cell::Cell::new(false);
+        let result = race_while::<crate::runtime::TokioRuntime, _, (), _, _>(
+            &["127.0.0.1:443".parse().unwrap()],
+            TransportKind::Quic,
+            Some(&records),
+            || async {
+                admitted.set(true);
+                Ok(())
+            },
+            || {
+                assert!(admitted.get());
+                false
+            },
+            |(), _, _| async { panic!("withdrawn candidate reached the connector") },
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(records.0.lock().unwrap().is_empty());
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn immediate_failures_preserve_minimum_spacing_between_each_dial() {
+        #[cfg(feature = "tokio")]
+        check_minimum_spacing::<crate::runtime::TokioRuntime>();
+        #[cfg(feature = "smol")]
+        check_minimum_spacing::<crate::runtime::SmolRuntime>();
+        #[cfg(feature = "compio")]
+        check_minimum_spacing::<crate::runtime::CompioRuntime>();
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    fn check_minimum_spacing<R: RuntimeCompletion>() {
+        let addrs = ["127.0.0.1:1", "[::1]:2", "127.0.0.1:3"].map(|s| s.parse().unwrap());
+        let starts = Mutex::new(Vec::new());
+        let result = R::block_on(race::<R, _, (), _, _>(
+            &addrs,
+            TransportKind::Tcp,
+            None::<&CandidateRecords>,
+            || std::future::ready(Ok(())),
+            |(), _, started| {
+                started.observe(async {
+                    starts.lock().unwrap().push(Instant::now());
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused).into())
+                })
+            },
+        ))
+        .unwrap();
+        assert!(result.is_err());
+        let starts = starts.into_inner().unwrap();
+        assert_eq!(starts.len(), addrs.len());
+        assert!(
+            starts
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= MIN_ATTEMPT_DELAY)
+        );
+    }
+
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    #[derive(Default, Clone)]
+    struct RecordDials<C>(C, Arc<Mutex<Vec<Instant>>>);
+
+    #[cfg(feature = "tokio")]
+    impl<C: ConnectorSend> ConnectorSend for RecordDials<C> {
+        type Stream = C::Stream;
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.1.lock().unwrap().push(Instant::now());
+            self.0.connect(addr, lifetime).await
+        }
+    }
+
+    #[cfg(feature = "compio")]
+    impl<C: ConnectorLocal + Clone> ConnectorLocal for RecordDials<C> {
+        type Stream = C::Stream;
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.1.lock().unwrap().push(Instant::now());
+            self.0.connect(addr, lifetime).await
+        }
+    }
+
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    async fn stalled_dial_spacing<C, F: Future<Output = io::Result<(S, SocketAddr)>>, S>(
+        connector: &RecordDials<C>,
+        dial: F,
+    ) {
+        let mut dial = pin!(dial);
+        assert!(futures_util::poll!(&mut dial).is_pending());
+        assert!(connector.1.lock().unwrap().is_empty());
+        // The race has queued the native task on this single-thread executor.
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(dial.await.is_err());
+        let starts = connector.1.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[1] - starts[0] >= MIN_ATTEMPT_DELAY, "{starts:?}");
+    }
+
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    fn refused_loopback_addrs() -> [SocketAddr; 2] {
+        let sockets = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        sockets
+            .each_ref()
+            .map(|socket| socket.local_addr().unwrap())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn supervised_tcp_dials_stay_spaced_after_executor_stall() {
+        use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+        let connector = RecordDials::<TcpConnector>::default();
+        let addrs = refused_loopback_addrs();
+        stalled_dial_spacing(
+            &connector,
+            connect_happy_eyeballs::<TokioRuntime, _>(&connector, &addrs, None),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn local_supervised_tcp_dials_stay_spaced_after_executor_stall() {
+        use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
+        CompioRuntime::block_on(async {
+            let connector = RecordDials::<TcpConnector>::default();
+            let addrs = refused_loopback_addrs();
+            stalled_dial_spacing(
+                &connector,
+                connect_happy_eyeballs_local::<CompioRuntime, _>(&connector, &addrs, None),
+            )
+            .await;
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
     async fn observed_connect_reports_each_candidate() {
         use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
@@ -896,11 +874,20 @@ mod tests {
         let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let records = CandidateRecords::default();
 
-        let (stream, connected_addr) = connect_happy_eyeballs_observed::<
-            TokioRuntime,
-            TcpConnector,
-            _,
-        >(&connector, &[bad_addr, good_addr], None, &records)
+        let (stream, connected_addr) = race::<TokioRuntime, _, _, _, _>(
+            &[bad_addr, good_addr],
+            TransportKind::Tcp,
+            Some(&records),
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_send::<TokioRuntime, TcpConnector>(
+                    &connector, addr, None, ticket,
+                )
+                .await
+                .map_err(Error::Io)
+            },
+        )
         .await
         .unwrap();
         assert_eq!(connected_addr, good_addr);
@@ -927,11 +914,20 @@ mod tests {
         let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let good_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
 
-        let (_, connected_addr) = connect_happy_eyeballs_observed::<
-            TokioRuntime,
-            ErrorThenSuccessConnector,
-            _,
-        >(&connector, &[bad_addr, good_addr], None, &records)
+        let (_, connected_addr) = race::<TokioRuntime, _, _, _, _>(
+            &[bad_addr, good_addr],
+            TransportKind::Tcp,
+            Some(&records),
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_send::<TokioRuntime, ErrorThenSuccessConnector>(
+                    &connector, addr, None, ticket,
+                )
+                .await
+                .map_err(Error::Io)
+            },
+        )
         .await
         .unwrap();
 
@@ -950,12 +946,20 @@ mod tests {
             let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
             let good_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
 
-            let (_, connected_addr) = connect_happy_eyeballs_local_observed::<
-                CompioRuntime,
-                ErrorThenSuccessConnector,
-                _,
-            >(
-                &connector, &[bad_addr, good_addr], None, &records
+            let (_, connected_addr) = race::<CompioRuntime, _, _, _, _>(
+                &[bad_addr, good_addr],
+                TransportKind::Tcp,
+                Some(&records),
+                test_ticket,
+                |ticket, addr, started| async move {
+                    let ticket = ticket.with_start(started);
+                    crate::runtime::transport::connect_local::<
+                        CompioRuntime,
+                        ErrorThenSuccessConnector,
+                    >(&connector, addr, None, ticket)
+                    .await
+                    .map_err(Error::Io)
+                },
             )
             .await
             .unwrap();
@@ -980,7 +984,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
-    async fn parent_cancellation_drops_tokio_attempts() {
+    async fn parent_cancellation_signals_tokio_attempts() {
         use crate::runtime::RuntimeCompletion;
         use crate::runtime::tokio_rt::TokioRuntime;
 
@@ -999,7 +1003,18 @@ mod tests {
 
         assert!(result.is_none(), "the cancellation deadline should win");
         assert_eq!(started.load(Ordering::SeqCst), 2);
-        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert!(
+            crate::timeout::race_deadline(
+                async {
+                    while dropped.load(Ordering::SeqCst) != 2 {
+                        connector.finished.notified().await;
+                    }
+                },
+                TokioRuntime::sleep(Duration::from_secs(5))
+            )
+            .await
+            .is_some()
+        );
     }
 
     #[cfg(feature = "compio")]
@@ -1092,7 +1107,7 @@ mod tests {
 
     #[cfg(feature = "compio")]
     #[test]
-    fn parent_cancellation_drops_compio_attempts() {
+    fn parent_cancellation_signals_compio_attempts() {
         use crate::runtime::RuntimeCompletion;
         use crate::runtime::compio_rt::CompioRuntime;
 
@@ -1112,7 +1127,18 @@ mod tests {
 
             assert!(result.is_none(), "the cancellation deadline should win");
             assert_eq!(started.load(Ordering::SeqCst), 2);
-            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+            assert!(
+                crate::timeout::race_deadline(
+                    async {
+                        while dropped.load(Ordering::SeqCst) != 2 {
+                            connector.finished.notified().await;
+                        }
+                    },
+                    CompioRuntime::sleep(Duration::from_secs(5))
+                )
+                .await
+                .is_some()
+            );
         });
     }
 
@@ -1263,7 +1289,7 @@ mod tests {
 
     #[cfg(feature = "smol")]
     #[test]
-    fn parent_cancellation_drops_smol_attempts() {
+    fn parent_cancellation_signals_smol_attempts() {
         use crate::runtime::RuntimeCompletion;
         use crate::runtime::smol_rt::SmolRuntime;
 
@@ -1283,7 +1309,18 @@ mod tests {
 
             assert!(result.is_none(), "the cancellation deadline should win");
             assert_eq!(started.load(Ordering::SeqCst), 2);
-            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+            assert!(
+                crate::timeout::race_deadline(
+                    async {
+                        while dropped.load(Ordering::SeqCst) != 2 {
+                            connector.finished.notified().await;
+                        }
+                    },
+                    SmolRuntime::sleep(Duration::from_secs(5))
+                )
+                .await
+                .is_some()
+            );
         });
     }
 
@@ -1304,6 +1341,54 @@ mod tests {
             .await;
             assert!(result.is_ok());
         });
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn waiting_for_capacity_keeps_polling_the_viable_first_dial() {
+        use crate::runtime::TokioRuntime;
+        use std::cell::Cell;
+
+        let addrs = pending_addrs();
+        let (ready, signal) = futures_channel::oneshot::channel();
+        let wake_first = Cell::new(Some(ready));
+        let first_dial = Cell::new(Some(signal));
+        let reservations = Cell::new(0);
+        let records = CandidateRecords::default();
+
+        let race = race::<TokioRuntime, _, _, _, _>(
+            &addrs,
+            TransportKind::Tcp,
+            Some(&records),
+            || {
+                let index = reservations.replace(reservations.get() + 1);
+                let signal = (index == 1).then(|| wake_first.take().unwrap());
+                async move {
+                    if let Some(signal) = signal {
+                        signal.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                }
+            },
+            |(), _, started| {
+                let signal = first_dial.take().expect("only one candidate was admitted");
+                started.observe(async move {
+                    signal.await.unwrap();
+                    Ok(())
+                })
+            },
+        );
+        let ((), winner) = tokio::time::timeout(Duration::from_secs(3), race)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner, addrs[0]);
+        assert_eq!(reservations.get(), 2);
+        assert_eq!(
+            *records.0.lock().unwrap(),
+            [(0, "started"), (0, "succeeded")]
+        );
     }
 
     /// Tests the DeadlineReached path: first address is non-routable (hangs),

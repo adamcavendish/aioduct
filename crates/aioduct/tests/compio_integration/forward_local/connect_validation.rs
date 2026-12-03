@@ -109,6 +109,14 @@ fn start_h2_connect_cleanup_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle
                 let (request, mut respond) =
                     tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
                         .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(request.uri().path(), "/sibling");
+                let mut sibling = respond.send_response(Response::new(()), false).unwrap();
+                let (request, mut respond) =
+                    tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
+                        .await
                         .expect("Local H2 CONNECT request timed out")
                         .unwrap()
                         .unwrap();
@@ -142,53 +150,32 @@ fn start_h2_connect_cleanup_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle
                 drop(tunnel);
                 server_reset.store(true, Ordering::Release);
 
-                enum FollowUp {
-                    Existing(Box<(Request<h2::RecvStream>, h2::server::SendResponse<Bytes>)>),
-                    Fresh(tokio::net::TcpStream),
-                }
-                let follow_up = tokio::select! {
-                    accepted = connection.accept() => match accepted {
-                        Some(Ok(request)) => FollowUp::Existing(Box::new(request)),
-                        Some(Err(_)) | None => {
-                            let (stream, _) = listener.accept().await.unwrap();
-                            FollowUp::Fresh(stream)
-                        }
-                    },
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted.unwrap();
-                        FollowUp::Fresh(stream)
-                    },
-                    _ = tokio::time::sleep(CLEANUP_TIMEOUT) => {
-                        panic!("Local H2 follow-up request timed out")
-                    }
-                };
-                match follow_up {
-                    FollowUp::Existing(existing) => {
-                        let (request, mut respond) = *existing;
-                        assert_eq!(request.uri().path(), "/after");
-                        respond
-                            .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                            .unwrap();
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(100), connection.accept())
-                                .await;
-                    }
-                    FollowUp::Fresh(stream) => {
-                        let mut fresh = h2::server::handshake(stream).await.unwrap();
-                        let (request, mut respond) =
-                            tokio::time::timeout(CLEANUP_TIMEOUT, fresh.accept())
-                                .await
-                                .expect("fresh Local H2 follow-up request timed out")
-                                .unwrap()
-                                .unwrap();
-                        assert_eq!(request.uri().path(), "/after");
-                        respond
-                            .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                            .unwrap();
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(100), fresh.accept()).await;
-                    }
-                }
+                sibling
+                    .send_data(Bytes::from_static(b"sibling"), true)
+                    .unwrap();
+                // Drive the last DATA to the peer. After the live sibling finishes,
+                // the abandoned CONNECT retires this transport before the next request.
+                let closed = tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
+                    .await
+                    .expect("H2 connection with an abandoned CONNECT stayed open");
+                assert!(
+                    !matches!(closed, Some(Ok(_))),
+                    "follow-up used the retired transport"
+                );
+                let (stream, _) = tokio::time::timeout(CLEANUP_TIMEOUT, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut fresh = h2::server::handshake(stream).await.unwrap();
+                let (request, mut respond) = tokio::time::timeout(CLEANUP_TIMEOUT, fresh.accept())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.uri().path(), "/after");
+                respond.send_response(Response::new(()), true).unwrap();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(100), fresh.accept())
+                    .await;
             });
     });
 
@@ -276,7 +263,7 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
 }
 
 #[test]
-fn forward_local_on_response_cannot_demote_h2_connect_and_releases_stream_permit() {
+fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
     let (addr, reset, server) = start_h2_connect_cleanup_server();
     let replacement_addr = super::super::start_server_with_tokio(|_request| async move {
         Ok::<_, std::convert::Infallible>(
@@ -290,9 +277,13 @@ fn forward_local_on_response_cannot_demote_h2_connect_and_releases_stream_permit
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_max_active_streams_per_connection(1)
+            .pool_max_connections_per_key(1)
+            .pool_connection_wait_timeout(CLEANUP_TIMEOUT)
+            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
             .build_local()
             .unwrap();
+        let sibling = client.get_local(&format!("http://{addr}/sibling")).unwrap()
+            .h2c_prior_knowledge().send().await.unwrap();
         let request = Request::builder()
             .method(http::Method::CONNECT)
             .uri("target.example:443")
@@ -318,6 +309,7 @@ fn forward_local_on_response_cannot_demote_h2_connect_and_releases_stream_permit
         );
         wait_for_cleanup(&reset, "Local H2 CONNECT stream").await;
 
+        assert_eq!(sibling.text().await.unwrap(), "sibling");
         let follow_up = compio_runtime::time::timeout(
             CLEANUP_TIMEOUT,
             client

@@ -3,9 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
-
-use crate::clock::Instant;
+use std::time::{Duration, Instant};
 
 /// Per-transport cumulative metrics shared across H2/H3 multiplex clones.
 ///
@@ -24,6 +22,11 @@ pub(crate) struct ConnectionMetrics {
 }
 
 impl ConnectionMetrics {
+    pub(crate) fn record_request(&self, body_size: u64) {
+        self.bytes_sent.fetch_add(body_size, Ordering::Relaxed);
+        self.requests_served.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn new(observation: Option<crate::observer::ConnectionObservationOwner>) -> Self {
         Self {
             association: std::sync::OnceLock::new(),
@@ -142,7 +145,7 @@ pub(crate) enum HttpConnection<B> {
     /// An HTTP/1.1 connection.
     H1(hyper::client::conn::http1::SendRequest<B>),
     /// An HTTP/2 connection.
-    H2(hyper::client::conn::http2::SendRequest<B>),
+    H2(hyper::client::conn::http2::SendRequest<super::H2Body<B>>),
     /// An HTTP/3 connection.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     H3(crate::h3_transport::H3Connection),
@@ -151,49 +154,68 @@ pub(crate) enum HttpConnection<B> {
 /// A pooled HTTP connection wrapper.
 pub(crate) struct PooledConnection<B> {
     pub(crate) conn: HttpConnection<B>,
+    /// Identifies the charged native transport across checkin, rekeying and multiplexed clones.
+    pub(crate) physical_id: Option<super::PhysicalId>,
+    pub(crate) h1_request_close: bool,
     pub(crate) remote_addr: Option<SocketAddr>,
     pub(crate) tls_info: Option<crate::tls::TlsInfo>,
     pub(crate) tls_handshake_duration: Option<Duration>,
     /// Subject Alternative Names from peer cert (for connection coalescing).
     pub(crate) sans: Arc<[String]>,
-    /// When this connection was established.
-    pub(crate) created_at: Instant,
+    #[cfg(feature = "rustls")]
+    pub(crate) peer_chain: Option<Arc<[rustls::pki_types::CertificateDer<'static>]>>,
+    #[cfg(all(feature = "rustls", feature = "http3"))]
+    pub(crate) alternative_service: bool,
+    /// Physical reservation time for a managed sender, shared by every clone.
+    pub(super) created_at: Instant,
     /// Per-transport cumulative metrics. Shared across H2/H3 multiplex clones
     /// so observer events report transport totals, not per-handle values.
     pub(crate) metrics: Arc<ConnectionMetrics>,
+    /// Explicit cancellation of Hyper tasks or the local H3 driver/uploads.
+    /// This does not certify disposal of Quinn's protocol core or routes.
+    pub(crate) task_group: Option<crate::runtime::task_group::TaskGroup>,
     /// True when this is a cloned handle for H2/H3 multiplexing.
     pub(crate) is_multiplex_clone: bool,
     /// Shared active stream count for H2/H3 multiplex clones.
     active_streams: Option<Arc<AtomicUsize>>,
     multiplex_retired: Arc<AtomicBool>,
+    pub(super) exchange_budget: Option<Arc<super::ExchangeBudget>>,
     /// Permit held by an active H2/H3 multiplex clone.
-    _active_stream_permit: Option<ActiveStreamPermit>,
-    /// Upgrade handle for Local path (!Send) HTTP/1.1 upgrades.
-    pub(crate) upgrade_handle_local: Option<crate::upgrade::UpgradeHandleLocal>,
+    pub(crate) active_stream_permit: Option<ActiveStreamPermit>,
+    /// Coordinates the Local HTTP/1 driver with its outstanding response.
+    pub(crate) local_h1_handoff: Option<crate::upgrade::LocalH1Handoff>,
     /// Weak reference to the pool this connection was checked out from.
     pub(crate) pool: Weak<std::sync::Mutex<super::PoolInner<B>>>,
     /// The pool key this connection was checked out under.
     pub(crate) key: Option<super::PoolKey>,
 }
 
-pub(crate) struct ActiveStreamPermit {
+pub(crate) enum ActiveStreamPermit {
+    Legacy {
+        _checkout: LegacyPermit,
+    },
+    H2(super::h2_exchange::H2Lease),
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    H3(Arc<super::H3Lease>),
+}
+
+pub(crate) struct LegacyPermit {
     active: Arc<AtomicUsize>,
-    retired: Arc<AtomicBool>,
 }
 
-impl ActiveStreamPermit {
-    pub(crate) fn retire_transport(&self) {
-        self.retired.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for ActiveStreamPermit {
+impl Drop for LegacyPermit {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl<B> PooledConnection<B> {
+    pub(crate) fn is_coalesced_for(&self, target: &super::PoolKey) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|owner| owner.origin != target.origin)
+    }
+
     /// Establishment completes before sharing metadata with the driver/pool.
     /// Drop an establishment-only receiver here without retaining it for reuse.
     pub(crate) fn observe_established(&mut self) {
@@ -212,41 +234,37 @@ impl<B> PooledConnection<B> {
         }
     }
 
-    /// Prevent this multiplexed transport and its idle clones from being reused.
-    pub(crate) fn retire_multiplex_transport(&mut self) {
-        if !self.is_h2_or_h3() {
+    /// An H1 sender is exclusive. Multiplexed handles can still share their
+    /// driver with live responses or tunnels.
+    pub(super) fn close_exclusive_h1(&self, physical: &super::scheduler::Scheduler<Self>) {
+        if self.is_h1() {
+            if let Some(id) = self.physical_id {
+                physical.retire(id);
+            } else if let Some(group) = &self.task_group {
+                group.close();
+            }
+        }
+    }
+
+    /// Withdraw the failed transport from its owner's indexes. Claimed exchanges
+    /// keep their leases until they finish, including on a coalesced connection.
+    pub(crate) fn retire_multiplex_transport(&self) {
+        if self.is_h1() || self.multiplex_retired.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut changes = Vec::new();
-        let removed;
-        if let (Some(pool), Some(key)) = (self.pool.upgrade(), self.key.as_ref())
-            && let Ok(mut inner) = pool.lock()
-        {
-            self.multiplex_retired.store(true, Ordering::Release);
-            if let Some(change) = self.metrics.reserve_eligibility(false) {
-                changes.push(change);
-            }
-            removed = inner.idle.remove(key);
-            if let Some(queue) = &removed {
-                for entry in queue {
-                    if let Some(change) = entry.connection.metrics.reserve_eligibility(false) {
-                        changes.push(change);
-                    }
-                }
-            }
-        } else {
-            self.multiplex_retired.store(true, Ordering::Release);
-            if let Some(change) = self.metrics.reserve_eligibility(false) {
-                changes.push(change);
-            }
-            removed = None;
+        let removed = self.pool.upgrade().and_then(|pool| {
+            let key = self.key.as_ref()?;
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_idle_transport(key, self)
+        });
+        if let Some(entry) = removed {
+            entry.dispose();
+        } else if let Some(budget) = &self.exchange_budget {
+            // A fresh transport can fail before it was ever available for reuse.
+            budget.withdraw();
+            budget.close_if_unused();
         }
-        self.pool = Weak::new();
-        self.key = None;
-        for change in changes {
-            change.dispatch();
-        }
-        drop(removed);
     }
 
     /// Wrap an HTTP/1.1 connection.
@@ -260,44 +278,62 @@ impl<B> PooledConnection<B> {
     ) -> Self {
         Self {
             conn: HttpConnection::H1(sender),
+            physical_id: None,
+            h1_request_close: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
             sans: Arc::from([]),
+            #[cfg(feature = "rustls")]
+            peer_chain: None,
+            #[cfg(all(feature = "rustls", feature = "http3"))]
+            alternative_service: false,
             created_at: Instant::now(),
             metrics: Arc::new(ConnectionMetrics::new(observation)),
+            task_group: None,
             is_multiplex_clone: false,
             active_streams: None,
             multiplex_retired: Arc::new(AtomicBool::new(false)),
-            _active_stream_permit: None,
-            upgrade_handle_local: None,
+            exchange_budget: None,
+            active_stream_permit: None,
+            local_h1_handoff: None,
             pool: Weak::new(),
             key: None,
         }
     }
 
     /// Wrap an HTTP/2 connection.
-    pub(crate) fn new_h2(sender: hyper::client::conn::http2::SendRequest<B>) -> Self {
+    pub(crate) fn new_h2(
+        sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
+    ) -> Self {
         Self::new_h2_with_observation(sender, None)
     }
 
     pub(crate) fn new_h2_with_observation(
-        sender: hyper::client::conn::http2::SendRequest<B>,
+        sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
     ) -> Self {
         Self {
             conn: HttpConnection::H2(sender),
+            physical_id: None,
+            h1_request_close: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
             sans: Arc::from([]),
+            #[cfg(feature = "rustls")]
+            peer_chain: None,
+            #[cfg(all(feature = "rustls", feature = "http3"))]
+            alternative_service: false,
             created_at: Instant::now(),
             metrics: Arc::new(ConnectionMetrics::new(observation)),
+            task_group: None,
             is_multiplex_clone: false,
             active_streams: Some(Arc::new(AtomicUsize::new(0))),
             multiplex_retired: Arc::new(AtomicBool::new(false)),
-            _active_stream_permit: None,
-            upgrade_handle_local: None,
+            exchange_budget: None,
+            active_stream_permit: None,
+            local_h1_handoff: None,
             pool: Weak::new(),
             key: None,
         }
@@ -310,25 +346,46 @@ impl<B> PooledConnection<B> {
     ) -> Self {
         Self {
             conn: HttpConnection::H3(sender),
+            physical_id: None,
+            h1_request_close: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
             sans: Arc::from([]),
+            #[cfg(feature = "rustls")]
+            peer_chain: None,
+            #[cfg(all(feature = "rustls", feature = "http3"))]
+            alternative_service: false,
             created_at: Instant::now(),
             metrics: Arc::new(ConnectionMetrics::new(observation)),
+            task_group: None,
             is_multiplex_clone: false,
             active_streams: Some(Arc::new(AtomicUsize::new(0))),
             multiplex_retired: Arc::new(AtomicBool::new(false)),
-            _active_stream_permit: None,
-            upgrade_handle_local: None,
+            exchange_budget: None,
+            active_stream_permit: None,
+            local_h1_handoff: None,
             pool: Weak::new(),
             key: None,
         }
     }
 
+    pub(super) fn lifetime_deadline(&self, lifetime: Option<Duration>) -> Option<Instant> {
+        lifetime.and_then(|limit| self.created_at.checked_add(limit))
+    }
+
     /// Returns true if the connection is ready to send a request.
     pub(crate) fn is_ready(&self) -> bool {
-        if self.multiplex_retired.load(Ordering::Acquire) {
+        if self.multiplex_retired.load(Ordering::Acquire)
+            || self
+                .exchange_budget
+                .as_ref()
+                .is_some_and(|budget| !budget.accepting())
+            || self
+                .task_group
+                .as_ref()
+                .is_some_and(|group| group.is_closing())
+        {
             return false;
         }
         match &self.conn {
@@ -349,16 +406,6 @@ impl<B> PooledConnection<B> {
         matches!(&self.conn, HttpConnection::H3(_))
     }
 
-    /// Whether the transport can return an untouched request when dispatch is
-    /// rejected before serialization.
-    pub(crate) fn supports_unsent_request_recovery(&self) -> bool {
-        match &self.conn {
-            HttpConnection::H1(_) | HttpConnection::H2(_) => true,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            HttpConnection::H3(_) => false,
-        }
-    }
-
     /// Returns true if this is an HTTP/2 or HTTP/3 multiplexed connection.
     pub(crate) fn is_h2_or_h3(&self) -> bool {
         match &self.conn {
@@ -369,11 +416,22 @@ impl<B> PooledConnection<B> {
         }
     }
 
-    /// Poll the H1 sender for readiness. Returns `Poll::Ready(true)` when
-    /// the connection is ready for a new request, or `Poll::Ready(false)` if
-    /// the connection has been closed/errored. For H2/H3 this always returns
-    /// `Poll::Ready(true)` immediately.
+    /// Poll H1 readiness or multiplexed local eligibility. Closing/retired
+    /// transports return `false`; H2/H3 eligibility does not prove peer stream
+    /// credit and does not wait for protocol admission.
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        if self.multiplex_retired.load(Ordering::Acquire)
+            || self
+                .exchange_budget
+                .as_ref()
+                .is_some_and(|budget| !budget.accepting())
+            || self
+                .task_group
+                .as_ref()
+                .is_some_and(|group| group.is_closing())
+        {
+            return Poll::Ready(false);
+        }
         match &mut self.conn {
             HttpConnection::H1(s) => match s.poll_ready(cx) {
                 Poll::Ready(Ok(())) => Poll::Ready(true),
@@ -389,40 +447,20 @@ impl<B> PooledConnection<B> {
         }
     }
 
-    fn acquire_multiplex_permit(
-        &self,
-        max_active: Option<NonZeroUsize>,
-    ) -> Option<ActiveStreamPermit> {
-        let active = self.active_streams.as_ref()?.clone();
-
-        if let Some(max_active) = max_active {
-            let max = max_active.get();
-            let mut current = active.load(Ordering::Acquire);
-            loop {
-                if current >= max {
-                    return None;
-                }
-                match active.compare_exchange_weak(
-                    current,
-                    current + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        return Some(ActiveStreamPermit {
-                            active,
-                            retired: self.multiplex_retired.clone(),
-                        });
-                    }
-                    Err(observed) => current = observed,
-                }
-            }
+    fn acquire_multiplex_permit(&self, max_active: NonZeroUsize) -> Option<ActiveStreamPermit> {
+        if let Some(budget) = &self.exchange_budget {
+            return budget.reserve(None);
         }
-
-        active.fetch_add(1, Ordering::AcqRel);
-        Some(ActiveStreamPermit {
-            active,
-            retired: self.multiplex_retired.clone(),
+        let active = self.active_streams.as_ref()?;
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < max_active.get()).then(|| count + 1)
+            })
+            .ok()?;
+        Some(ActiveStreamPermit::Legacy {
+            _checkout: LegacyPermit {
+                active: active.clone(),
+            },
         })
     }
 
@@ -435,10 +473,7 @@ impl<B> PooledConnection<B> {
 
     /// Record a completed request with the given body size.
     pub(crate) fn record_request(&self, body_size: u64) {
-        self.metrics
-            .bytes_sent
-            .fetch_add(body_size, Ordering::Relaxed);
-        self.metrics.requests_served.fetch_add(1, Ordering::Relaxed);
+        self.metrics.record_request(body_size);
     }
 
     /// Record bytes received from the response body.
@@ -449,7 +484,7 @@ impl<B> PooledConnection<B> {
     }
 
     pub(crate) fn take_active_stream_permit(&mut self) -> Option<ActiveStreamPermit> {
-        self._active_stream_permit.take()
+        self.active_stream_permit.take()
     }
 
     /// Return cumulative requests served on this transport.
@@ -474,13 +509,30 @@ impl<B> PooledConnection<B> {
     }
 }
 
+impl<B> PooledConnection<B> {
+    /// Relinquish only the HTTP handle count. An upgrade transfers the live
+    /// transport to its tunnel even when the response has an empty HTTP body.
+    pub(crate) fn detach_h1_for_upgrade(&mut self) {
+        if let Some(physical) = self.release_active_handle()
+            && let Some(id) = self.physical_id
+        {
+            physical.detach_h1(id);
+        }
+    }
+
+    fn release_active_handle(&mut self) -> Option<super::scheduler::Scheduler<Self>> {
+        let key = self.key.take()?;
+        let pool = self.pool.upgrade()?;
+        let mut inner = pool.lock().unwrap_or_else(|error| error.into_inner());
+        super::decrement_active(&mut inner, &key);
+        self.is_h1().then(|| inner.physical.clone())
+    }
+}
+
 impl<B> Drop for PooledConnection<B> {
     fn drop(&mut self) {
-        if let Some(ref key) = self.key
-            && let Some(pool_inner) = self.pool.upgrade()
-            && let Ok(mut inner) = pool_inner.lock()
-        {
-            super::decrement_active(&mut inner, key);
+        if let Some(physical) = self.release_active_handle() {
+            self.close_exclusive_h1(&physical);
         }
     }
 }
@@ -491,21 +543,34 @@ impl<B: 'static> PooledConnection<B> {
     /// Returns `None` for H1 connections (no multiplexing).
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn clone_for_multiplex(&self) -> Option<Self> {
-        self.clone_for_multiplex_with_limit(None)
+        self.clone_for_multiplex_with_limit(NonZeroUsize::MAX)
     }
 
     /// Clone the underlying send handle for H2/H3 multiplexing if capacity allows.
     ///
     /// Returns `None` for H1 connections or when the configured active stream
     /// limit for this connection has already been reached.
-    pub(crate) fn clone_for_multiplex_with_limit(
-        &self,
-        max_active: Option<NonZeroUsize>,
-    ) -> Option<Self> {
-        if self.multiplex_retired.load(Ordering::Acquire) {
+    pub(crate) fn clone_for_multiplex_with_limit(&self, max_active: NonZeroUsize) -> Option<Self> {
+        if self.multiplex_retired.load(Ordering::Acquire)
+            || self
+                .exchange_budget
+                .as_ref()
+                .is_some_and(|budget| !budget.accepting())
+            || self
+                .task_group
+                .as_ref()
+                .is_some_and(|group| group.is_closing())
+        {
             return None;
         }
         let active_stream_permit = self.acquire_multiplex_permit(max_active)?;
+        self.clone_multiplex_sender(Some(active_stream_permit))
+    }
+
+    pub(crate) fn clone_multiplex_sender(
+        &self,
+        permit: Option<ActiveStreamPermit>,
+    ) -> Option<Self> {
         let conn = match &self.conn {
             HttpConnection::H1(_) => return None,
             HttpConnection::H2(s) => HttpConnection::H2(s.clone()),
@@ -514,17 +579,25 @@ impl<B: 'static> PooledConnection<B> {
         };
         Some(Self {
             conn,
+            physical_id: self.physical_id,
+            h1_request_close: false,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info.clone(),
             tls_handshake_duration: self.tls_handshake_duration,
             sans: self.sans.clone(),
+            #[cfg(feature = "rustls")]
+            peer_chain: self.peer_chain.clone(),
+            #[cfg(all(feature = "rustls", feature = "http3"))]
+            alternative_service: self.alternative_service,
             created_at: self.created_at,
             metrics: Arc::clone(&self.metrics),
+            task_group: self.task_group.clone(),
             is_multiplex_clone: true,
             active_streams: self.active_streams.clone(),
             multiplex_retired: self.multiplex_retired.clone(),
-            _active_stream_permit: Some(active_stream_permit),
-            upgrade_handle_local: None,
+            active_stream_permit: permit,
+            exchange_budget: self.exchange_budget.clone(),
+            local_h1_handoff: None,
             pool: self.pool.clone(),
             key: self.key.clone(),
         })

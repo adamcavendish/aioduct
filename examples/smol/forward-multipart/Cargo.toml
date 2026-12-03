@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["smol"] }
+aioduct-example-support.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

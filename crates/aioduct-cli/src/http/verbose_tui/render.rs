@@ -248,8 +248,8 @@ fn render_facts_panel(f: &mut Frame, area: Rect, state: &TuiState) {
         };
         lines.push(Line::from(vec![Span::styled(
             format!(
-                "Pool: {} idle, {} active, {} hit rate",
-                pool.idle_pool_entries, pool.checked_out_pool_handles, hit_rate,
+                "Pool: {} connections, {} in flight, {} waiting, {} hit rate",
+                pool.connections, pool.in_flight_requests, pool.waiters, hit_rate,
             ),
             Style::default().fg(Color::DarkGray),
         )]));
@@ -953,11 +953,16 @@ fn render_summary_page(f: &mut Frame, area: Rect, state: &TuiState) {
             },
         ));
         lines.push(fact_line(
-            "Idle / active handles",
+            "Connections / reusable / draining",
             format!(
-                "{} / {}",
-                pool.idle_pool_entries, pool.checked_out_pool_handles
+                "{} / {} / {}",
+                pool.connections, pool.reusable_connections, pool.draining_connections
             ),
+            Color::White,
+        ));
+        lines.push(fact_line(
+            "In flight / waiting",
+            format!("{} / {}", pool.in_flight_requests, pool.waiters),
             Color::White,
         ));
     }

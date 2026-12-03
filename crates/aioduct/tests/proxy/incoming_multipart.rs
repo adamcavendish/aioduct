@@ -9,8 +9,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
-#[path = "../support/proxy_incoming_multipart.rs"]
-mod support;
+use aioduct_test_support::proxy_incoming_multipart as support;
 
 async fn start_forwarding_broker(
     client: HttpEngineSend<TokioRuntime, TcpConnector>,

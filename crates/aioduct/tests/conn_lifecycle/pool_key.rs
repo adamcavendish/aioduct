@@ -257,11 +257,15 @@ impl Unpin for KeepaliveCountingStream {}
 impl ConnectorSend for KeepaliveCountingConnector {
     type Stream = KeepaliveCountingStream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let counter = Arc::clone(&self.keepalive_calls);
         async move {
-            let stream = inner.connect(addr).await?;
+            let stream = inner.connect(addr, lifetime).await?;
             Ok(KeepaliveCountingStream {
                 inner: stream,
                 counter,
@@ -273,11 +277,12 @@ impl ConnectorSend for KeepaliveCountingConnector {
         &self,
         addr: SocketAddr,
         local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let counter = Arc::clone(&self.keepalive_calls);
         async move {
-            let stream = inner.connect_bound(addr, local).await?;
+            let stream = inner.connect_bound(addr, local, lifetime).await?;
             Ok(KeepaliveCountingStream {
                 inner: stream,
                 counter,
@@ -430,23 +435,10 @@ impl SlowFirstConnector {
 impl ConnectorSend for SlowFirstConnector {
     type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        let n = self.count.fetch_add(1, Ordering::SeqCst);
-        let inner = self.inner;
-        let delay = self.delay;
-        let slow_count = self.slow_count;
-        async move {
-            if n < slow_count {
-                tokio::time::sleep(delay).await;
-            }
-            inner.connect(addr).await
-        }
-    }
-
-    fn connect_bound(
+    fn connect(
         &self,
         addr: SocketAddr,
-        local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let n = self.count.fetch_add(1, Ordering::SeqCst);
         let inner = self.inner;
@@ -456,12 +448,72 @@ impl ConnectorSend for SlowFirstConnector {
             if n < slow_count {
                 tokio::time::sleep(delay).await;
             }
-            inner.connect_bound(addr, local).await
+            inner.connect(addr, lifetime).await
         }
     }
 
-    fn from_std_tcp(&self, stream: std::net::TcpStream) -> io::Result<Self::Stream> {
-        self.inner.from_std_tcp(stream)
+    fn connect_bound(
+        &self,
+        addr: SocketAddr,
+        local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        let n = self.count.fetch_add(1, Ordering::SeqCst);
+        let inner = self.inner;
+        let delay = self.delay;
+        let slow_count = self.slow_count;
+        async move {
+            if n < slow_count {
+                tokio::time::sleep(delay).await;
+            }
+            inner.connect_bound(addr, local, lifetime).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn h1_lifetime_includes_the_first_dial() {
+    for (cap, idle) in [(0, 10), (1, 10), (1, 0)] {
+        let (addr, peer) = aioduct_test_server::h1::h1_server().await;
+        let connector = SlowFirstConnector::new(Duration::from_millis(350), 1);
+        let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector)
+            .pool_max_connections_per_key(cap)
+            .pool_max_idle_connections_per_key(idle)
+            .pool_connection_wait_timeout(Duration::from_secs(3))
+            .pool_max_lifetime(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/");
+        let get = async || {
+            client
+                .get(&url)
+                .unwrap()
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        assert_eq!(get().await, "hello aioduct");
+        // Wait for the first sender's asynchronous return before attempting reuse.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.pool_stats().in_flight_requests != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(get().await, "hello aioduct");
+        assert_eq!(
+            (
+                peer.connections(),
+                peer.requests(),
+                client.pool_stats().max_lifetime_evictions
+            ),
+            (2, 2, 1),
+            "physical limit {cap}, idle limit {idle}"
+        );
     }
 }
 

@@ -36,79 +36,53 @@ impl Receiver for LocalConnectionObservationOwner {
     }
 }
 
-struct State<R> {
+// Only the HTTP/1 driver and its I/O wrapper hold this observation state.
+// Normal shutdown can drop the I/O before the driver returns. An upgrade
+// can keep it alive after the driver returns. Physical capacity is accounted
+// for separately by the scheduler and connector receipt.
+struct State<R: Receiver> {
     receiver: Option<R>,
-    established: bool,
+    phase: Phase,
+    driver_error: Option<Error>,
 }
 
-enum Delivery<R> {
-    Closed {
-        receiver: R,
-        error: Option<Error>,
-        at: Instant,
-    },
-    Detached {
-        receiver: R,
-        at: Instant,
-    },
+enum Phase {
+    Handshaking,
+    Established,
+    DriverFinished,
 }
 
-impl<R: Receiver> Delivery<R> {
-    fn dispatch(self) {
-        match self {
-            Self::Closed {
-                receiver,
-                error,
-                at,
-            } => receiver.closed(error, at),
-            Self::Detached { receiver, at } => receiver.detached(at),
-        }
-    }
-}
-
-impl<R> State<R> {
+impl<R: Receiver> State<R> {
     fn new(receiver: R) -> Self {
         Self {
             receiver: Some(receiver),
-            established: false,
+            phase: Phase::Handshaking,
+            driver_error: None,
         }
     }
 
     fn established(&mut self) {
-        self.established = true;
+        self.phase = Phase::Established;
     }
 
-    fn driver_ended(&mut self, error: Option<Error>) -> Option<Delivery<R>> {
-        if !self.established {
-            return None;
+    fn driver_ended(&mut self, error: Option<Error>) {
+        self.phase = Phase::DriverFinished;
+        if self.driver_error.is_none() {
+            self.driver_error = error;
         }
-        Some(Delivery::Closed {
-            receiver: self.receiver.take()?,
-            error,
-            at: Instant::now(),
-        })
     }
+}
 
-    fn released(&mut self) -> Option<Delivery<R>> {
-        if !self.established {
-            self.receiver.take();
-            return None;
+impl<R: Receiver> Drop for State<R> {
+    fn drop(&mut self) {
+        let Some(receiver) = self.receiver.take() else {
+            return;
+        };
+        match self.phase {
+            Phase::Handshaking => {}
+            Phase::Established => receiver.detached(Instant::now()),
+            Phase::DriverFinished => receiver.closed(self.driver_error.take(), Instant::now()),
         }
-        Some(Delivery::Detached {
-            receiver: self.receiver.take()?,
-            at: Instant::now(),
-        })
-    }
-
-    fn detach(&mut self) -> Option<Delivery<R>> {
-        if !self.established {
-            self.receiver.take();
-            return None;
-        }
-        Some(Delivery::Detached {
-            receiver: self.receiver.take()?,
-            at: Instant::now(),
-        })
     }
 }
 
@@ -128,19 +102,8 @@ impl SendTransportObservation {
         self.0.lock().established();
     }
 
-    pub(crate) fn driver_ended(&self, mut error: Option<Error>) {
-        let ready = self.0.lock().driver_ended(error.take());
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
-        // Rejected errors are also destroyed after unlocking.
-    }
-
-    pub(crate) fn detach(&self) {
-        let ready = self.0.lock().detach();
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
+    pub(crate) fn driver_ended(&self, error: Option<Error>) {
+        self.0.lock().driver_ended(error);
     }
 }
 
@@ -158,101 +121,28 @@ impl LocalTransportObservation {
         self.0.borrow_mut().established();
     }
 
-    pub(crate) fn driver_ended(&self, mut error: Option<Error>) {
-        let ready = self.0.borrow_mut().driver_ended(error.take());
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
+    pub(crate) fn driver_ended(&self, error: Option<Error>) {
+        self.0.borrow_mut().driver_ended(error);
     }
 }
 
-pub(crate) trait TransportRelease {
-    fn released(&self);
-    fn detach(&self);
-}
-
-impl TransportRelease for SendTransportObservation {
-    fn released(&self) {
-        let ready = self.0.lock().released();
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
-    }
-
-    fn detach(&self) {
-        SendTransportObservation::detach(self);
-    }
-}
-
-impl TransportRelease for LocalTransportObservation {
-    fn released(&self) {
-        let ready = self.0.borrow_mut().released();
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
-    }
-
-    fn detach(&self) {
-        let ready = self.0.borrow_mut().detach();
-        if let Some(ready) = ready {
-            ready.dispatch();
-        }
-    }
-}
-
-/// Only lifecycle subscribers install this wrapper. Read/write operations
-/// merely delegate; no polls, bytes, clocks, or callbacks are tracked here.
-struct TransportReleaseGuard<R: TransportRelease> {
-    observation: Option<R>,
-}
-
-impl<R: TransportRelease> TransportReleaseGuard<R> {
-    fn new(observation: R) -> Self {
-        Self {
-            observation: Some(observation),
-        }
-    }
-
-    fn detach(mut self) {
-        if let Some(observation) = self.observation.take() {
-            observation.detach();
-        }
-    }
-}
-
-impl<R: TransportRelease> Drop for TransportReleaseGuard<R> {
-    fn drop(&mut self) {
-        if let Some(observation) = self.observation.take() {
-            observation.released();
-        }
-    }
-}
-
-pub(crate) struct ObservedIo<T, R: TransportRelease> {
+/// The observation follows the wrapped I/O through a successful handoff.
+/// Fields drop in declaration order so the I/O is released first.
+pub(crate) struct ObservedIo<T, R> {
     inner: T,
-    observation: TransportReleaseGuard<R>,
+    _observation: R,
 }
 
-pub(crate) type SendObservedIo<T> = ObservedIo<T, SendTransportObservation>;
-impl<T, R: TransportRelease> ObservedIo<T, R> {
+impl<T, R> ObservedIo<T, R> {
     pub(crate) fn new(inner: T, observation: R) -> Self {
         Self {
             inner,
-            observation: TransportReleaseGuard::new(observation),
+            _observation: observation,
         }
-    }
-
-    pub(crate) fn into_inner(self) -> T {
-        let Self { inner, observation } = self;
-
-        // Detach from the observation lifecycle before extracting the inner value.
-        // Once detached, the observation handle is no longer interested in Drop events.
-        observation.detach();
-        inner
     }
 }
 
-impl<T: hyper::rt::Read + Unpin, R: TransportRelease + Unpin> hyper::rt::Read for ObservedIo<T, R> {
+impl<T: hyper::rt::Read + Unpin, R: Unpin> hyper::rt::Read for ObservedIo<T, R> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -262,9 +152,7 @@ impl<T: hyper::rt::Read + Unpin, R: TransportRelease + Unpin> hyper::rt::Read fo
     }
 }
 
-impl<T: hyper::rt::Write + Unpin, R: TransportRelease + Unpin> hyper::rt::Write
-    for ObservedIo<T, R>
-{
+impl<T: hyper::rt::Write + Unpin, R: Unpin> hyper::rt::Write for ObservedIo<T, R> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -296,7 +184,7 @@ impl<T: hyper::rt::Write + Unpin, R: TransportRelease + Unpin> hyper::rt::Write
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, ObservedIo, Receiver, State, TransportRelease};
+    use super::{Instant, ObservedIo, Receiver, State};
     use crate::Error;
     use std::{cell::RefCell, rc::Rc};
 
@@ -313,63 +201,50 @@ mod tests {
         }
     }
 
-    struct TestObservation(Rc<RefCell<Vec<&'static str>>>);
-
-    impl TransportRelease for TestObservation {
-        fn released(&self) {
-            self.0.borrow_mut().push("released");
-        }
-
-        fn detach(&self) {
-            self.0.borrow_mut().push("detached");
-        }
-    }
-
-    impl Drop for TestObservation {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("dropped");
+    #[test]
+    fn clean_shutdown_and_upgrade_report_close_after_both_owners_finish() {
+        for io_first in [true, false] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let driver = Rc::new(RefCell::new(State::new(TestReceiver(events.clone()))));
+            driver.borrow_mut().established();
+            let mut io = Some(ObservedIo::new((), driver.clone()));
+            if io_first {
+                drop(io.take());
+            }
+            assert!(events.borrow().is_empty());
+            driver.borrow_mut().driver_ended(None);
+            drop(driver);
+            if io.is_some() {
+                assert!(events.borrow().is_empty());
+            }
+            drop(io);
+            assert_eq!(*events.borrow(), ["closed"]);
         }
     }
 
     #[test]
-    fn into_inner_drops_detached_observation_and_preserves_io() {
+    fn cancellation_only_detaches_an_established_connection() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let inner = Rc::new(());
-        let io = ObservedIo::new(inner.clone(), TestObservation(events.clone()));
-
-        let extracted = io.into_inner();
-
-        assert_eq!(&*events.borrow(), &["detached", "dropped"]);
-        assert_eq!(Rc::strong_count(&events), 1);
-        assert!(Rc::ptr_eq(&extracted, &inner));
-        assert_eq!(Rc::strong_count(&inner), 2);
-        drop(extracted);
-        assert_eq!(Rc::strong_count(&inner), 1);
-        assert_eq!(&*events.borrow(), &["detached", "dropped"]);
+        drop(State::new(TestReceiver(events.clone())));
+        assert!(events.borrow().is_empty());
+        let mut established = State::new(TestReceiver(events.clone()));
+        established.established();
+        drop(established);
+        assert_eq!(*events.borrow(), ["detached"]);
     }
 
     #[test]
-    fn dropping_observed_io_releases_once() {
+    fn driver_error_waits_for_the_managed_io_owner() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        {
-            let _io = ObservedIo::new(Rc::new(()), TestObservation(events.clone()));
-        }
-
-        assert_eq!(&*events.borrow(), &["released", "dropped"]);
-    }
-
-    #[test]
-    fn clean_driver_completion_is_closed_not_detached() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut state = State::new(TestReceiver(events.clone()));
-        state.established();
-
-        state
-            .driver_ended(None)
-            .expect("clean completion delivery")
-            .dispatch();
-
-        assert_eq!(&*events.borrow(), &["closed"]);
-        assert!(state.released().is_none());
+        let driver = Rc::new(RefCell::new(State::new(TestReceiver(events.clone()))));
+        driver.borrow_mut().established();
+        let io = ObservedIo::new((), driver.clone());
+        driver
+            .borrow_mut()
+            .driver_ended(Some(Error::Other("driver failed".into())));
+        drop(driver);
+        assert!(events.borrow().is_empty());
+        drop(io);
+        assert_eq!(*events.borrow(), ["closed"]);
     }
 }

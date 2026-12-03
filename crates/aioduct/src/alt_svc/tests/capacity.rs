@@ -1,0 +1,156 @@
+use super::*;
+
+fn alternatives(protocol: &str, count: u16) -> String {
+    (1..=count)
+        .map(|port| format!(r#"{protocol}=":{port}""#))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn advertise(cache: &AltSvcCache, origin: &PoolOrigin, field: &str) {
+    cache.insert(origin.clone(), parse_fresh(field).unwrap());
+}
+
+#[test]
+fn dial_validation_uses_the_first_fresh_service_and_its_effective_authority() {
+    let cache = AltSvcCache::new();
+    let authority: http::uri::Authority = "Example.test:443".parse().unwrap();
+    let mut key = crate::pool::PoolKey::new(Scheme::HTTPS, authority.clone());
+    key.select_h3_endpoint(&authority, None);
+    assert!(cache.still_selects(&key, false));
+    advertise(&cache, &key.origin, r#"h3="EXAMPLE.test:443""#);
+    assert!(cache.still_selects(&key, false));
+    advertise(&cache, &key.origin, r#"h3=":8443""#);
+    assert!(!cache.still_selects(&key, false));
+    advertise(&cache, &key.origin, "clear");
+    assert!(cache.still_selects(&key, false));
+    key.select_h3_endpoint(&authority, Some(&(None, 8443)));
+    for (field, expected) in [
+        (r#"h2=":443", h3=":8443""#, true),
+        (r#"h3="EXAMPLE.test:8443""#, true),
+        (r#"h3=":443", h3=":8443""#, false),
+        (r#"h3=":443"; ma=0, h3=":8443""#, true),
+        (r#"h3="other.test:8443""#, false),
+        ("clear", false),
+    ] {
+        advertise(&cache, &key.origin, field);
+        assert_eq!(cache.still_selects(&key, true), expected, "{field}");
+    }
+    let mut entries = parse_fresh(r#"h3=":8443"; ma=10, h3=":443""#).unwrap();
+    entries[0].recorded_at -= Duration::from_secs(11);
+    cache.insert(key.origin.clone(), entries);
+    assert!(!cache.still_selects(&key, true));
+    key.select_h3_endpoint(&authority, Some(&(None, 443)));
+    assert!(cache.still_selects(&key, true));
+
+    key.select_h3_endpoint(&authority, Some(&(Some("[2001:db8::1]".into()), 8443)));
+    advertise(&cache, &key.origin, r#"h3="[2001:0db8:0:0:0:0:0:1]:8443""#);
+    assert!(cache.still_selects(&key, true));
+    advertise(
+        &cache,
+        &https_origin("other.test"),
+        &alternatives("h2", 5000),
+    );
+    assert!(!cache.still_selects(&key, true));
+}
+
+#[test]
+fn fifo_counts_services_and_reading_the_oldest_origin_keeps_its_position() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    let b = https_origin("b.example");
+    let c = https_origin("c.example");
+    advertise(&cache, &a, r#"h3=":101", h3=":102""#);
+    advertise(&cache, &b, &alternatives("h2", 4998));
+    assert_eq!(cache.lookup_h3(&a), Some((None, 101)));
+
+    advertise(&cache.clone(), &c, r#"h3=":201""#);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+    advertise(&cache, &c, r#"h3=":201", h3=":202""#);
+    assert_eq!(cache.lookup_h3(&a), None);
+}
+
+#[test]
+fn replacement_moves_to_the_tail_and_clear_returns_capacity() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    let b = https_origin("b.example");
+    let c = https_origin("c.example");
+    let d = https_origin("d.example");
+    advertise(&cache, &a, r#"h3=":101""#);
+    advertise(&cache, &b, r#"h3=":201""#);
+    advertise(&cache, &a, r#"h3=":102""#);
+    advertise(&cache, &c, &alternatives("h2", 4998));
+    assert_eq!(cache.lookup_h3(&b), Some((None, 201)));
+    advertise(&cache, &d, r#"h3=":301""#);
+    assert_eq!(cache.lookup_h3(&b), None);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+
+    advertise(&cache, &c, "clear");
+    advertise(&cache, &b, &alternatives("h2", 4998));
+    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+    assert_eq!(cache.lookup_h3(&d), Some((None, 301)));
+}
+
+#[test]
+fn a_single_oversized_field_keeps_its_last_5000_alternatives_in_order() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    let entries = parse_fresh(&alternatives("h3", 5002)).unwrap();
+    assert_eq!(entries.len(), 5000);
+    cache.insert(a.clone(), entries);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 3)));
+    advertise(&cache, &https_origin("b.example"), r#"h2=":8443""#);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 4)));
+}
+
+#[test]
+fn one_visit_origins_retain_at_most_5000_advertisements() {
+    let cache = AltSvcCache::new();
+    let entries = parse_fresh(r#"h3=":443""#).unwrap();
+    for index in 0..10_000 {
+        cache.insert(
+            https_origin(&format!("host{index}.example")),
+            entries.clone(),
+        );
+    }
+    assert_eq!(cache.lookup_h3(&https_origin("host4999.example")), None);
+    assert_eq!(
+        cache.lookup_h3(&https_origin("host5000.example")),
+        Some((None, 443))
+    );
+    let state = cache.inner.get().unwrap().lock().unwrap();
+    assert_eq!((state.origins.len(), state.count), (5000, 5000));
+}
+
+#[test]
+fn lookup_returns_expired_capacity_without_moving_the_remaining_services() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    let b = https_origin("b.example");
+    let mut entries = parse_fresh(r#"h3=":101"; ma=1, h3=":102""#).unwrap();
+    entries[0].recorded_at -= Duration::from_secs(2);
+    cache.insert(a.clone(), entries);
+    advertise(&cache, &b, &alternatives("h2", 4998));
+    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+    advertise(&cache, &https_origin("c.example"), r#"h2=":443""#);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+    advertise(&cache, &https_origin("d.example"), r#"h2=":443""#);
+    assert_eq!(cache.lookup_h3(&a), None);
+}
+
+#[test]
+fn expiry_frees_the_storage_of_a_mostly_empty_origin() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    let mut entries = parse_fresh(&alternatives("h3", 5000)).unwrap();
+    for entry in entries.iter_mut().skip(1) {
+        entry.max_age = Duration::from_secs(1);
+        entry.recorded_at -= Duration::from_secs(2);
+    }
+    cache.insert(a.clone(), entries);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 1)));
+    let state = cache.inner.get().unwrap().lock().unwrap();
+    assert_eq!(state.count, 1);
+    assert!(state.origins.peek(&a).unwrap().capacity() <= 4);
+}

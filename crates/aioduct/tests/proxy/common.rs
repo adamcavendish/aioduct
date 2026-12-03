@@ -130,11 +130,15 @@ impl Unpin for ProxyKeepaliveCountingStream {}
 impl ConnectorSend for ProxyKeepaliveCountingConnector {
     type Stream = ProxyKeepaliveCountingStream;
 
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let counter = Arc::clone(&self.keepalive_calls);
         async move {
-            let stream = inner.connect(addr).await?;
+            let stream = inner.connect(addr, lifetime).await?;
             Ok(ProxyKeepaliveCountingStream {
                 inner: stream,
                 counter,
@@ -146,11 +150,12 @@ impl ConnectorSend for ProxyKeepaliveCountingConnector {
         &self,
         addr: SocketAddr,
         local: IpAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let inner = self.inner;
         let counter = Arc::clone(&self.keepalive_calls);
         async move {
-            let stream = inner.connect_bound(addr, local).await?;
+            let stream = inner.connect_bound(addr, local, lifetime).await?;
             Ok(ProxyKeepaliveCountingStream {
                 inner: stream,
                 counter,

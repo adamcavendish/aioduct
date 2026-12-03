@@ -6,10 +6,10 @@ publish = false
 
 [dependencies]
 aioduct = { workspace = true, features = ["compio", "rustls", "rustls-ring"] }
+aioduct-example-support = { workspace = true, features = ["observability"] }
 bytes.workspace = true
 compio-runtime.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-nu-ansi-term.workspace = true

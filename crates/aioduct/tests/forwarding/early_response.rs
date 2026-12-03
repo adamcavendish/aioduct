@@ -328,7 +328,7 @@ async fn forward_real_incoming_early_response_https_h2_is_prompt_and_stream_isol
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_real_incoming_early_response_h3_is_prompt_and_stream_isolated() {
+async fn forward_real_incoming_early_response_h3_is_prompt_and_retires_the_abandoned_connection() {
     let observations = Arc::new(UploadObservations::default());
     let handler_observations = observations.clone();
     let (upstream, _, counter) =
@@ -387,5 +387,5 @@ async fn forward_real_incoming_early_response_h3_is_prompt_and_stream_isolated()
     )
     .await;
 
-    exercise(broker, http::Version::HTTP_11, &observations, &counter, 1).await;
+    exercise(broker, http::Version::HTTP_11, &observations, &counter, 2).await;
 }

@@ -1,12 +1,8 @@
 use std::future::Future;
-use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::Body;
@@ -45,20 +41,131 @@ where
     }
 }
 
+struct CompletionSignal {
+    completed_at: OnceLock<Instant>,
+    changed: event_listener::Event,
+}
+
+impl CompletionSignal {
+    fn deadline(&self, duration: Duration) -> Option<Instant> {
+        self.completed_at.get()?.checked_add(duration)
+    }
+
+    /// The upload driver can finish while the caller is parked. Charge the
+    /// elapsed time even if the caller first observes completion much later.
+    async fn first_byte_deadline<R: crate::runtime::RuntimeCompletion>(
+        self: Arc<Self>,
+        duration: Duration,
+    ) {
+        let completed_at = loop {
+            if let Some(at) = self.completed_at.get() {
+                break at;
+            }
+            let listener = self.changed.listen();
+            if self.completed_at.get().is_none() {
+                listener.await;
+            }
+        };
+        let remaining = duration.saturating_sub(completed_at.elapsed());
+        if !remaining.is_zero() {
+            R::sleep(remaining).await;
+        }
+    }
+
+    fn finish(&self) {
+        if self.completed_at.get().is_none() && self.completed_at.set(Instant::now()).is_ok() {
+            self.changed.notify(usize::MAX);
+        }
+    }
+}
+
+/// Tracks the upload whose final response headers the forwarder is waiting for.
+/// Hyper can return that exact body before submission. A reconstructed request
+/// starts a separate wait when its new body reaches the transport.
+pub(crate) struct FirstByte {
+    duration: Duration,
+    active: parking_lot::Mutex<Option<Arc<CompletionSignal>>>,
+}
+
+impl FirstByte {
+    pub(crate) fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            active: Default::default(),
+        }
+    }
+
+    pub(crate) fn prepare<B: Body>(
+        &self,
+        request: http::Request<B>,
+        wrap: impl FnOnce(BodyCompletion<B>) -> B,
+    ) -> http::Request<B> {
+        if let Some(signal) = request.extensions().get::<Arc<CompletionSignal>>() {
+            *self.active.lock() = Some(signal.clone());
+            return request;
+        }
+        let (mut head, body) = request.into_parts();
+        let (body, signal) = mark_body_completion(body);
+        *self.active.lock() = Some(signal.clone());
+        head.extensions.insert(signal);
+        http::Request::from_parts(head, wrap(body))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.active.lock().take();
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.active.lock().as_ref()?.deadline(self.duration)
+    }
+
+    pub(crate) async fn expired<R: crate::runtime::RuntimeCompletion>(&self) {
+        let mut active = None;
+        std::future::poll_fn(|cx| {
+            let selected = self.active.lock().clone();
+            match selected {
+                Some(signal) => {
+                    if active
+                        .as_ref()
+                        .is_none_or(|(old, _)| !Arc::ptr_eq(old, &signal))
+                    {
+                        let deadline = signal.clone().first_byte_deadline::<R>(self.duration);
+                        active = Some((signal, Box::pin(deadline)));
+                    }
+                }
+                None => active = None,
+            }
+            if let Some((_, timer)) = active.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
 pin_project! {
     /// Body wrapper that records when request upload has ended.
     pub(crate) struct BodyCompletion<B> {
         #[pin]
         inner: B,
-        complete: Arc<AtomicBool>,
+        complete: Arc<CompletionSignal>,
     }
 }
 
-pub(crate) fn mark_body_completion<B>(body: B) -> (BodyCompletion<B>, Arc<AtomicBool>)
+fn mark_body_completion<B>(body: B) -> (BodyCompletion<B>, Arc<CompletionSignal>)
 where
     B: Body,
 {
-    let complete = Arc::new(AtomicBool::new(body.is_end_stream()));
+    let complete = Arc::new(CompletionSignal {
+        completed_at: OnceLock::new(),
+        changed: Default::default(),
+    });
+    if body.is_end_stream() {
+        complete.finish();
+    }
     (
         BodyCompletion {
             inner: body,
@@ -82,16 +189,16 @@ where
         let mut this = self.project();
         match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(None) => {
-                this.complete.store(true, Ordering::Release);
+                this.complete.finish();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
-                this.complete.store(true, Ordering::Release);
+                this.complete.finish();
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(Some(Ok(frame))) => {
                 if this.inner.is_end_stream() {
-                    this.complete.store(true, Ordering::Release);
+                    this.complete.finish();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -105,71 +212,6 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
-    }
-}
-
-pin_project! {
-    /// Timeout that starts after request upload completes.
-    pub(crate) struct FirstByteTimeout<F, R>
-    where
-        R: crate::runtime::RuntimeCompletion,
-    {
-        #[pin]
-        future: F,
-        request_body_complete: Arc<AtomicBool>,
-        duration: Duration,
-        #[pin]
-        sleep: Option<R::Sleep>,
-        _runtime: PhantomData<R>,
-    }
-}
-
-impl<F, R> FirstByteTimeout<F, R>
-where
-    R: crate::runtime::RuntimeCompletion,
-{
-    pub(crate) fn new(
-        future: F,
-        request_body_complete: Arc<AtomicBool>,
-        duration: Duration,
-    ) -> Self {
-        Self {
-            future,
-            request_body_complete,
-            duration,
-            sleep: None,
-            _runtime: PhantomData,
-        }
-    }
-}
-
-impl<F, R, T, E> Future for FirstByteTimeout<F, R>
-where
-    F: Future<Output = Result<T, E>>,
-    R: crate::runtime::RuntimeCompletion,
-    E: From<crate::error::Error>,
-{
-    type Output = Result<T, E>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        if let Poll::Ready(result) = this.future.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-
-        if this.request_body_complete.load(Ordering::Acquire) {
-            if this.sleep.as_ref().get_ref().is_none() {
-                this.sleep.set(Some(R::sleep(*this.duration)));
-            }
-            if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
-                && let Poll::Ready(()) = sleep.poll(cx)
-            {
-                this.sleep.set(None);
-                return Poll::Ready(Err(crate::error::Error::Timeout.into()));
-            }
-        }
-
-        Poll::Pending
     }
 }
 

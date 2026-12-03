@@ -1,0 +1,500 @@
+use super::*;
+use crate::body::RequestBodySend;
+use crate::client::replay::RequestReplayPolicy;
+use crate::client::{BodyReplayability, HttpEngineSend};
+use crate::observer::{
+    ConnectionAcquisitionEvent, Interest, NoopConnectionObservation, Observer, PoolLookupResult,
+    RequestInfo, RequestObservation,
+};
+use crate::pool::{PoolKey, PooledConnection, ProtocolHint, ProxyRoute};
+use crate::runtime::executor::poll_executor;
+use crate::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
+use http_body_util::BodyExt as _;
+use std::future::Future as _;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+
+type Core = HttpEngineCore<RequestBodySend>;
+
+fn test_request_body(bytes: &'static [u8]) -> RequestBodySend {
+    http_body_util::Full::new(bytes::Bytes::from_static(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+async fn assert_recovered_request(
+    mut pooled: PooledConnection<RequestBodySend>,
+    uri: http::Uri,
+    expected_uri: &str,
+) {
+    for already_submitted in [false, true] {
+        let retry = crate::client::RetryDispatch::default();
+        if already_submitted {
+            assert!(retry.hand_to_hyper());
+        }
+        let request = http::Request::post("/upload")
+            .extension(retry.clone())
+            .body(test_request_body(b"one-shot-upload"))
+            .unwrap();
+        let result = Core::try_send_on_pooled_connection(
+            &mut pooled,
+            request,
+            uri.clone(),
+            crate::observer::NoopAttemptStartObserver,
+        )
+        .await;
+        let recovered = match result {
+            Err(PooledSendError::Recovered { request, .. }) => *request,
+            Ok(_) => panic!("closed pooled dispatcher unexpectedly returned a response"),
+            Err(PooledSendError::Failed(error)) => {
+                panic!("closed pooled dispatcher did not return the exact request: {error}")
+            }
+        };
+
+        assert_eq!(
+            retry.is_submitted(),
+            already_submitted,
+            "returning the intact request preserves its prior handoff state"
+        );
+        assert_eq!(recovered.method(), http::Method::POST);
+        assert_eq!(recovered.uri(), expected_uri);
+        assert_eq!(
+            recovered.into_body().collect().await.unwrap().to_bytes(),
+            bytes::Bytes::from_static(b"one-shot-upload")
+        );
+    }
+    let retry = crate::client::RetryDispatch::default();
+    let request = http::Request::post("/upload")
+        .extension(retry.clone())
+        .body(test_request_body(b"one-shot-upload"))
+        .unwrap();
+    // The fresh dispatch entry point also refunds an intact Hyper return.
+    Core::send_on_connection(
+        &mut pooled,
+        request,
+        uri,
+        crate::observer::NoopAttemptStartObserver,
+    )
+    .await
+    .unwrap_err();
+    assert!(!retry.is_submitted());
+    assert_eq!(pooled.requests_served(), 0);
+}
+
+#[tokio::test]
+async fn pooled_h1_rejection_recovers_exact_unsent_request() {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    drop(connection);
+    drop(server_io);
+
+    assert_recovered_request(
+        PooledConnection::new_h1(sender),
+        "http://example.com/upload".parse().unwrap(),
+        "/upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pooled_h2_rejection_recovers_exact_unsent_request() {
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<TokioRuntime>())
+            .serve_connection(
+                TokioIo::new(server_io),
+                hyper::service::service_fn(|_request| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Empty::<bytes::Bytes>::new(),
+                    ))
+                }),
+            )
+            .await;
+    });
+
+    let (sender, connection) = hyper::client::conn::http2::handshake(
+        poll_executor::<TokioRuntime>(),
+        TokioIo::new(client_io),
+    )
+    .await
+    .expect("h2 handshake");
+    drop(connection);
+
+    let uri = "https://example.com/upload";
+    assert_recovered_request(PooledConnection::new_h2(sender), uri.parse().unwrap(), uri).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        let (request, reply) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        conn.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
+        let _ = conn.accept().await;
+        drop(reply);
+    });
+    let (sender, connection) = hyper::client::conn::http2::handshake(
+        poll_executor::<TokioRuntime>(),
+        TokioIo::new(client_io),
+    )
+    .await
+    .unwrap();
+    let driver = tokio::spawn(connection);
+    let mut conn = PooledConnection::new_h2(sender);
+    let uri: http::Uri = "https://example.test/upload".parse().unwrap();
+    let request = http::Request::post(uri.clone())
+        .body(test_request_body(b"post"))
+        .unwrap();
+    let result = Core::try_send_on_pooled_connection(
+        &mut conn,
+        request,
+        uri,
+        crate::observer::NoopAttemptStartObserver,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(PooledSendError::Failed(_))),
+        "the peer accepted the POST"
+    );
+    let error = Error::Hyper(driver.await.unwrap().expect_err("remote GOAWAY"));
+    assert!(
+        remote_h2_error(&error).is_some_and(h2::Error::is_go_away),
+        "{error:?}"
+    );
+    let reason = Core::stale_replay_reason(&conn, &error).unwrap();
+    assert!(
+        !RequestReplayPolicy::new(&http::Method::POST, BodyReplayability::Replayable)
+            .permits(reason)
+    );
+    assert!(RequestReplayPolicy::new(&http::Method::GET, BodyReplayability::Empty).permits(reason));
+    assert!(Core::should_evict_after_send_failure(&conn, &error));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (client_io, mut server_io) = tokio::io::duplex(8192);
+    let server = tokio::spawn(async move {
+        let mut received = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !received
+            .windows(b"one-shot-upload".len())
+            .any(|window| window == b"one-shot-upload")
+        {
+            let read = server_io.read(&mut buf).await.unwrap();
+            assert_ne!(read, 0, "client closed before serializing the request body");
+            received.extend_from_slice(&buf[..read]);
+        }
+    });
+
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let mut pooled = PooledConnection::new_h1(sender);
+    let request = http::Request::post("/upload")
+        .header(http::header::HOST, "example.com")
+        .header(http::header::CONTENT_LENGTH, "15")
+        .body(test_request_body(b"one-shot-upload"))
+        .unwrap();
+    let uri = "http://example.com/upload".parse().unwrap();
+
+    let result = Core::try_send_on_pooled_connection(
+        &mut pooled,
+        request,
+        uri,
+        crate::observer::NoopAttemptStartObserver,
+    )
+    .await;
+    match result {
+        Err(PooledSendError::Failed(_)) => {}
+        Err(PooledSendError::Recovered { .. }) => {
+            panic!("request was recovered after its body reached the transport")
+        }
+        Ok(_) => panic!("server closed without sending a response"),
+    }
+    assert_eq!(pooled.requests_served(), 1);
+    server.await.unwrap();
+    driver.await.unwrap();
+}
+
+struct DropDispatchOnHit<D> {
+    drivers: Mutex<Vec<D>>,
+}
+
+impl<D: 'static> Observer for DropDispatchOnHit<D> {
+    type Context = ();
+    type Observation = Self;
+    type ConnectionObservation = NoopConnectionObservation;
+    fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+        (
+            Interest::CONNECTION_ACQUISITION,
+            Self {
+                drivers: Mutex::new(std::mem::take(&mut *self.drivers.lock().unwrap())),
+            },
+        )
+    }
+
+    fn begin_connection(&self) -> (Interest, NoopConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+}
+
+impl<D: 'static> RequestObservation for DropDispatchOnHit<D> {
+    fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+        if matches!(
+            event,
+            ConnectionAcquisitionEvent::PoolLookup {
+                result: PoolLookupResult::Hit,
+                ..
+            }
+        ) {
+            drop(self.drivers.lock().unwrap().pop());
+        }
+    }
+}
+
+async fn h1_closed_after_checkout<B>()
+-> (PooledConnection<B>, DropDispatchOnHit<impl std::any::Any>)
+where
+    B: http_body::Body<Data = bytes::Bytes, Error = crate::Error> + 'static,
+{
+    // Make the sender ready at checkout, then drop its connection driver from
+    // the checkout observer to force the readiness-to-dispatch race.
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (sender, connection) =
+        hyper::client::conn::http1::handshake::<_, B>(TokioIo::new(client_io))
+            .await
+            .expect("h1 handshake");
+    let mut connection = Box::pin(connection);
+    std::future::poll_fn(|cx| {
+        assert!(connection.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    let observer = DropDispatchOnHit {
+        drivers: Mutex::new(vec![(connection, server_io)]),
+    };
+    (PooledConnection::new_h1(sender), observer)
+}
+
+#[tokio::test]
+async fn exact_h2_return_from_a_second_sender_is_terminal() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/upload");
+    let key = PoolKey::with_hint_and_route(
+        http::uri::Scheme::HTTP,
+        addr.to_string().parse().unwrap(),
+        ProtocolHint::H2c,
+        ProxyRoute::DIRECT,
+    );
+    let mut drivers = Vec::new();
+    let mut connections = Vec::new();
+    for _ in 0..2 {
+        let (io, peer) = tokio::io::duplex(65536);
+        let (sender, driver) = hyper::client::conn::http2::handshake(
+            poll_executor::<TokioRuntime>(),
+            TokioIo::new(io),
+        )
+        .await
+        .unwrap();
+        connections.push(PooledConnection::new_h2(sender));
+        drivers.push((driver, peer));
+    }
+    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .observer(DropDispatchOnHit {
+            drivers: Mutex::new(drivers),
+        })
+        .retry(crate::RetryConfig::default().max_retries(0))
+        .build()
+        .unwrap();
+    for connection in connections {
+        engine.core.pool.checkin(key.clone(), connection);
+    }
+    let error: Error = engine
+        .post(&url)
+        .unwrap()
+        .h2c_prior_knowledge()
+        .body_stream(test_request_body(b"one shot"))
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .unwrap_err()
+        .into();
+    assert!(
+        matches!(error, Error::Hyper(ref cause) if cause.is_canceled()),
+        "{error:?}"
+    );
+    let stats = engine.pool_stats();
+    assert_eq!((stats.checkout_hits, stats.stale_reuse_retries), (2, 1));
+    assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+}
+
+#[tokio::test]
+async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let received_tx = Arc::new(Mutex::new(Some(received_tx)));
+    let origin = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let received_tx = received_tx.clone();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                    let received_tx = received_tx.clone();
+                    async move {
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        if let Some(sender) = received_tx.lock().unwrap().take() {
+                            let _ = sender.send(body);
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .header(http::header::CONNECTION, "close")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"fresh",
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (pooled, observer) = h1_closed_after_checkout().await;
+    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .observer(observer)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let uri: http::Uri = format!("http://{addr}/upload").parse().unwrap();
+    let pool_key = PoolKey::with_hint_and_route(
+        http::uri::Scheme::HTTP,
+        uri.authority().unwrap().clone(),
+        ProtocolHint::Auto,
+        ProxyRoute::DIRECT,
+    );
+    engine.core.pool.checkin(pool_key, pooled);
+
+    let stream = futures_util::stream::iter([Ok::<_, crate::Error>(hyper::body::Frame::data(
+        bytes::Bytes::from_static(b"one-shot-upload"),
+    ))]);
+    let body: RequestBodySend = http_body_util::StreamBody::new(stream).boxed_unsync();
+    let request = http::Request::post("/upload")
+        .header(http::header::HOST, addr.to_string())
+        .header(http::header::CONTENT_LENGTH, "15")
+        .body(body)
+        .unwrap();
+
+    let observation = crate::observer::SendRequestObservationHandle::new(
+        engine.observer.as_ref(),
+        RequestInfo {
+            method: request.method(),
+            initial_uri: &uri,
+        },
+        None,
+    )
+    .unwrap();
+    let attempt_observer = observation.attempt_observer().unwrap();
+    let response = engine
+        .execute_single_with_hint_send(
+            request,
+            &uri,
+            ProtocolHint::Auto,
+            None,
+            crate::client::AttemptTimeouts::new(Some(std::time::Duration::from_secs(5)), None),
+            None,
+            Some(std::time::Duration::from_secs(5)),
+            None,
+            false,
+            BodyReplayability::OneShot,
+            Some(&attempt_observer),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.text().await.unwrap(), "fresh");
+    assert_eq!(
+        received_rx.await.unwrap(),
+        bytes::Bytes::from_static(b"one-shot-upload")
+    );
+    assert_eq!(engine.pool_stats().stale_reuse_retries, 1);
+    origin.await.unwrap();
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[tokio::test]
+async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stale() {
+    let (quic, h3_count) = version_fallback_peer().await;
+    let (origin, _, tcp) = aioduct_test_server::tls::tls_server_with(
+        &[b"h2", b"http/1.1"],
+        aioduct_test_server::h1::hello,
+    )
+    .await;
+    let (pooled, observer) = h1_closed_after_checkout().await;
+    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .observer(observer)
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .alt_svc_h3(true)
+        .unwrap()
+        .pool_max_connections_per_key(1)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("https://{origin}/fallback");
+    let uri: Uri = url.parse().unwrap();
+    let mut advertisement = http::HeaderMap::new();
+    advertisement.insert(
+        http::header::ALT_SVC,
+        format!("h3=\":{}\"", quic.port()).parse().unwrap(),
+    );
+    engine
+        .core
+        .cache_alt_svc(&uri, &advertisement, std::time::Duration::ZERO);
+    let auto = PoolKey::new(http::uri::Scheme::HTTPS, uri.authority().unwrap().clone());
+    engine.core.pool.checkin(auto, pooled);
+
+    let response = engine.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_11);
+    response.bytes().await.unwrap();
+    assert_eq!(
+        (h3_count.requests(), tcp.connections(), tcp.requests()),
+        (1, 1, 1)
+    );
+    let stats = engine.pool_stats();
+    assert_eq!(stats.stale_reuse_retries, 1);
+    assert!(
+        stats
+            .hosts
+            .iter()
+            .any(|host| host.protocol_hint == "Http1" && host.connections == 1)
+    );
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+async fn version_fallback_peer() -> (std::net::SocketAddr, aioduct_test_server::ConnectionCounter) {
+    let (quic, _, h3_count) = aioduct_test_server::h3::h3_server_streaming_with_transport(
+        Arc::new(quinn::TransportConfig::default()),
+        |_, mut stream, _| async move { stream.stop_stream(h3::error::Code::H3_VERSION_FALLBACK) },
+    )
+    .await;
+    (quic, h3_count)
+}
+
+mod first_byte;

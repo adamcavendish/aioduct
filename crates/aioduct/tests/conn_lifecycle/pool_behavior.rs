@@ -292,7 +292,7 @@ async fn idle_timeout_evicts_connection() {
 async fn max_idle_per_host_limits_pool() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_connections_per_key(1)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -313,12 +313,12 @@ async fn max_idle_per_host_limits_pool() {
 
 // ── Slow / Partial Body Timing ─────────────────────────────────────────
 
-// #210: pool_max_idle_per_host(0) should disable connection pooling entirely.
+// #210: pool_max_idle_connections_per_key(0) should disable connection pooling entirely.
 #[tokio::test]
 async fn pool_max_idle_zero_disables_reuse() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_idle_per_host(0)
+        .pool_max_idle_connections_per_key(0)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -333,7 +333,7 @@ async fn pool_max_idle_zero_disables_reuse() {
     assert_eq!(
         counter.connections(),
         3,
-        "pool_max_idle_per_host(0) should open a fresh connection every time, got {}",
+        "pool_max_idle_connections_per_key(0) should open a fresh connection every time, got {}",
         counter.connections()
     );
 }

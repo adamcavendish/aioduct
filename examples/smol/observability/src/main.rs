@@ -1,7 +1,5 @@
-#[path = "../../../common/observability/mod.rs"]
-mod observability;
-#[path = "../../smol_threads.rs"]
-mod smol_threads;
+use aioduct_example_support::observability;
+use aioduct_example_support::smol_threads;
 
 use std::time::Duration;
 
@@ -12,7 +10,8 @@ use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::Frame;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    smol_threads::configure();
+    // SAFETY: main has not started any other threads.
+    unsafe { smol_threads::configure() };
     let fixture = observability::fixture::FixtureServer::start()?;
 
     smol::block_on(async {

@@ -36,11 +36,37 @@ impl<B> HttpEngineCore<B> {
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, Error> {
         if let Some(ip) = parse_ip_literal(host) {
-            // IP-literal hosts bypass the address-family filter: an explicit
-            // literal is the caller's deliberate choice.
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
+        self.resolve_with_family(host, port, |addrs| self.address_family.apply(addrs))
+            .await
+    }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) async fn resolve_h3_authority(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+        if let Some(ip) = parse_ip_literal(host) {
+            // Certificate verification still uses the original IP literal.
+            return Ok(vec![std::net::SocketAddr::new(ip.to_canonical(), port)]);
+        }
+        self.resolve_with_family(host, port, |mut addrs| {
+            for addr in &mut addrs {
+                *addr = crate::h3_transport::transport_addr(*addr);
+            }
+            self.address_family.apply(addrs)
+        })
+        .await
+    }
+
+    async fn resolve_with_family(
+        &self,
+        host: &str,
+        port: u16,
+        apply_family: impl FnOnce(Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr>,
+    ) -> Result<Vec<std::net::SocketAddr>, Error> {
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, port = port, "dns.resolve.start");
 
@@ -57,7 +83,7 @@ impl<B> HttpEngineCore<B> {
 
         // Apply the configured address-family preference to resolver output.
         let result = result.and_then(|addrs| {
-            let filtered = self.address_family.apply(addrs);
+            let filtered = apply_family(addrs);
             if filtered.is_empty() {
                 Err(Error::InvalidUrl(format!(
                     "no {:?} addresses for {host}:{port}",
@@ -78,14 +104,35 @@ impl<B> HttpEngineCore<B> {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) fn cache_alt_svc(&self, uri: &http::Uri, headers: &http::HeaderMap) {
+    pub(crate) fn cache_alt_svc(
+        &self,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+        delay: std::time::Duration,
+    ) {
         use http::header::ALT_SVC;
-        if let Some(authority) = uri.authority()
-            && let Some(alt_svc_value) = headers.get(ALT_SVC)
-            && let Ok(value_str) = alt_svc_value.to_str()
+        use http::uri::Scheme;
+
+        #[cfg(unix)]
+        if self.unix_socket.is_some() {
+            return;
+        }
+        // libcurl applies each field line as a replacement for this origin.
+        // Only the last line that changes the cache needs to be published.
+        if uri.scheme() == Some(&Scheme::HTTPS)
+            && let Some(authority) = uri.authority()
+            && headers.contains_key(ALT_SVC)
         {
-            let entries = crate::alt_svc::parse_alt_svc(value_str);
-            self.alt_svc_cache.insert(authority.clone(), entries);
+            let age = crate::alt_svc::response_age(headers, delay);
+            if let Some(entries) = headers
+                .get_all(ALT_SVC)
+                .iter()
+                .rev()
+                .find_map(|value| crate::alt_svc::parse_alt_svc(value.to_str().ok()?, age))
+            {
+                let origin = crate::pool::PoolOrigin::new(Scheme::HTTPS, authority);
+                self.alt_svc_cache.insert(origin, entries);
+            }
         }
     }
 }

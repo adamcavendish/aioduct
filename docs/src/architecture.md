@@ -116,7 +116,7 @@ address, and the HTTP/3 endpoint prevents an Alt-Svc change from reusing a QUIC
 connection to an older endpoint.
 
 Connections are stored in a `VecDeque` per full key. On checkout, expired
-connections are evicted. On checkin, the pool respects `max_idle_per_host`.
+connections are evicted. On checkin, the pool respects `pool_max_idle_connections_per_key`.
 HTTP/2 and HTTP/3 connections can be shared across concurrent requests because
 they multiplex streams.
 

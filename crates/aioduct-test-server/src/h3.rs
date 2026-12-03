@@ -23,6 +23,17 @@ pub async fn h3_server_with(
     + Clone
     + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    h3_server_on("127.0.0.1:0".parse().unwrap(), handler).await
+}
+
+pub async fn h3_server_on(
+    bind: SocketAddr,
+    handler: impl Fn(http::Request<()>, Bytes) -> (http::StatusCode, Bytes)
+    + Send
+    + Sync
+    + Clone
+    + 'static,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     install_crypto_provider();
 
     let cert = generate_self_signed(&["localhost"]);
@@ -41,8 +52,7 @@ pub async fn h3_server_with(
         h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
 
-    let endpoint =
-        h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = h3_quinn::quinn::Endpoint::server(server_config, bind).unwrap();
     let addr = endpoint.local_addr().unwrap();
 
     let counter = ConnectionCounter::new();

@@ -8,6 +8,8 @@ use crate::pool::ProtocolHint;
 
 #[derive(Clone)]
 struct ReplayableRequestMetadata {
+    retry_dispatch: Option<super::RetryDispatch>,
+    rejected_alias: Option<std::sync::Arc<crate::pool::RejectedAlias>>,
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
     send_attempt_observer: Option<crate::observer::SendAttemptObserver>,
     automatic_host: Option<super::connection_lifecycle::AutomaticHost>,
@@ -23,6 +25,10 @@ struct ReplayableRequestMetadata {
 impl ReplayableRequestMetadata {
     fn capture(extensions: &http::Extensions) -> Self {
         Self {
+            retry_dispatch: extensions.get::<super::RetryDispatch>().cloned(),
+            rejected_alias: extensions
+                .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
+                .cloned(),
             observation_attempt_counter: extensions
                 .get::<crate::observer::RequestAttemptCounter>()
                 .cloned(),
@@ -53,6 +59,12 @@ impl ReplayableRequestMetadata {
     }
 
     fn restore(self, extensions: &mut http::Extensions) {
+        if let Some(dispatch) = self.retry_dispatch {
+            extensions.insert(dispatch);
+        }
+        if let Some(alias) = self.rejected_alias {
+            extensions.insert(alias);
+        }
         if let Some(counter) = self.observation_attempt_counter {
             extensions.insert(counter);
         }
