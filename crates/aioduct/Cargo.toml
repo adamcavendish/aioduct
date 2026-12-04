@@ -28,7 +28,7 @@ dot = ["hickory-dns", "hickory-resolver/tls-ring", "hickory-resolver/webpki-root
 blocking = []
 tokio = ["dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:smol", "dep:async-io", "dep:futures-io"]
-compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:async-io", "dep:futures-io"]
+compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:async-io", "dep:futures-io"]
 http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:futures-util", "dep:libc", "dep:lru", "dep:windows-sys"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
@@ -119,6 +119,7 @@ wasmtime-wasi = { workspace = true, features = ["p2"], optional = true }
 wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+compio-buf = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

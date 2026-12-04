@@ -18,6 +18,9 @@ provider when the host transport needs TLS:
 aioduct = { version = "0.2.6", features = ["wasmtime", "tokio", "rustls", "rustls-ring"] }
 ```
 
+Hosts embedding the 0.3 source tree should use version 51 of `wasmtime`,
+`wasmtime-wasi`, and `wasmtime-wasi-http`.
+
 ## Quick Start
 
 The fastest local path is the runnable examples. They build the WASI Preview 2
@@ -110,8 +113,7 @@ use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::bindings::Command as WasiCommand;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
-use wasmtime_wasi_http::WasiHttpCtx;
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 struct HostState {
     table: ResourceTable,

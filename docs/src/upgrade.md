@@ -91,7 +91,7 @@ right to claim the tunnel with the aioduct response.
 ### HTTP/1.1 CONNECT with status 204
 
 HTTP/1.1 CONNECT establishes a tunnel on any 2xx response. In aioduct 0.3
-with Hyper 1.12.0, Tokio and smol cannot claim the tunnel after a 204. On
+with Hyper 1.13.0, Tokio and smol cannot claim the tunnel after a 204. On
 Compio the handoff can fail if the peer sends tunnel data with the headers.
 If you control the peer, returning `200 Connection Established` works
 across all three runtimes.

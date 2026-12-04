@@ -9,10 +9,10 @@ use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
 use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimeLocal, TransportLifetime};
-use compio_driver::{SharedFd, ToSharedFd, op::CloseSocket};
+use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
 
-type CompioPollFd = compio_runtime::fd::PollFd<socket2::Socket>;
+type CompioPollFd = compio_runtime::fd::PollFd<compio_net::SocketWithState>;
 
 /// Compio async runtime implementation using native io_uring/IOCP for TCP I/O.
 pub struct CompioRuntime;
@@ -181,12 +181,7 @@ async fn connect_tcp(
     local: Option<std::net::IpAddr>,
     mut lifetime: TransportLifetime,
 ) -> io::Result<CompioTcpStream> {
-    let created = if addr.is_ipv4() {
-        compio_net::TcpSocket::new_v4().await
-    } else {
-        compio_net::TcpSocket::new_v6().await
-    };
-    let socket = match created {
+    let socket = match new_tcp_socket(addr).await {
         Ok(socket) => socket,
         Err(error) => {
             lifetime.finish(Ok(()));
@@ -195,7 +190,7 @@ async fn connect_tcp(
     };
     // Register the single close owner on the originating runtime before any
     // fallible bind, connect, option setting or readiness registration.
-    let fd = socket.to_shared_fd();
+    let close_owner = socket.clone();
     let cancel = compio_runtime::CancelToken::new();
     let cancel_dial = cancel.clone();
     let stream_close = lifetime.close_on_drop();
@@ -205,7 +200,7 @@ async fn connect_tcp(
         // The readiness handle and any pending operations must first release
         // their fd references. Cleanup runs on this runtime even if a stream
         // is dropped between calls to the blocking client.
-        let result = close_socket(fd).await;
+        let result = close_owner.close().await;
         lifetime.finish(result);
     });
 
@@ -220,31 +215,54 @@ async fn connect_tcp(
             })
         });
         if let Some(ip) = local {
-            socket.bind(SocketAddr::new(ip, 0)).await?;
+            let local = SocketAddr::new(ip, 0).into();
+            #[cfg(unix)]
+            compio_runtime::submit(compio_driver::op::Bind::new(socket.to_shared_fd(), local))
+                .await
+                .0?;
+            #[cfg(windows)]
+            socket2::SockRef::from(&socket).bind(&local)?;
         }
-        let stream = socket.connect(addr).await?;
-        stream.set_nodelay(true)?;
-        CompioTcpStream::new(stream, stream_close)
+        let (result, _connect) =
+            compio_runtime::submit(Connect::new(socket.to_shared_fd(), addr.into()))
+                .await
+                .into_parts();
+        result?;
+        #[cfg(windows)]
+        _connect.update_context()?;
+        socket.set_nodelay(true)?;
+        CompioTcpStream::new(socket, stream_close)
     }
     .with_cancel(cancel)
     .await
 }
 
-async fn close_socket(fd: SharedFd<socket2::Socket>) -> io::Result<()> {
-    // take() stores its waker in the shared fd. A waker carrying a Compio
-    // cancel token owns the driver, which may still own a readiness operation
-    // on this fd. Keep that wait outside with_cancel so teardown breaks the
-    // ownership chain even when the runtime never polls another completion.
-    let socket = fd
-        .take()
-        .await
-        .ok_or_else(|| io::Error::other("TCP socket has another close owner"))?;
-    compio_runtime::submit(CloseSocket::new(socket.into()))
-        .with_cancel(compio_runtime::CancelToken::new())
-        .await
-        .into_parts()
-        .0
-        .map(|_| ())
+// TcpSocket::connect consumes the only handle even on failure. A TcpStream
+// built from the same unconnected socket lets the close task keep a clone
+// through bind, connect and readiness registration.
+async fn new_tcp_socket(addr: SocketAddr) -> io::Result<compio_net::TcpStream> {
+    use socket2::{Domain, Protocol, Type};
+
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    #[cfg(unix)]
+    let socket = {
+        use compio_buf::IntoInner;
+        let create = compio_driver::op::CreateSocket::new(
+            domain.into(),
+            Type::STREAM.into(),
+            Protocol::TCP.into(),
+        );
+        let (result, create) = compio_runtime::submit(create).await.into_parts();
+        result?;
+        create.into_inner()
+    };
+    #[cfg(windows)]
+    let socket = socket2::Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    compio_net::TcpStream::from_std(socket.into())
 }
 
 // ── CompioTcpStream ──────────────────────────────────────────────────────────

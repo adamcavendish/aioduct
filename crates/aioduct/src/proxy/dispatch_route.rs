@@ -259,11 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_canonicalizes_case_preserving_http_schemes() {
-        let uppercase = "HTTP".parse::<Scheme>().unwrap();
-        assert_eq!(uppercase.as_str(), "HTTP");
-        assert_ne!(uppercase, Scheme::HTTP, "proof premise changed");
-
+    fn destination_canonicalizes_mixed_case_http_schemes() {
         for (value, expected_scheme, expected_port) in [
             ("HTTP://EXAMPLE.test/path", Scheme::HTTP, 80),
             ("HtTpS://EXAMPLE.test/path", Scheme::HTTPS, 443),

@@ -174,12 +174,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The [HTTP/3 guide](docs/src/http3.md#quinn-revision-for-the-03-source-tree)
   documents the constructor behavior checked on each upgrade and the
   separate crates.io release requirement.
-- Refresh workspace and Cloudflare Worker dependencies, including the HTTP
-  transports, compression libraries, synchronization primitives, and telemetry
-  examples.
+- Refresh the HTTP transports, compression libraries, synchronization
+  primitives, and telemetry examples. The workspace uses Hyper 1.13, h2
+  0.4.21, Tokio 1.54.1, and the Compio 0.20.0-beta.2 component releases.
+  The Cloudflare Worker fixture uses worker-rs and worker-build 0.9.0 with
+  Wrangler 4.171.0.
 - **BREAKING CHANGE**: Raise the minimum supported Rust version from 1.95 to 1.97.
 - **BREAKING CHANGE**: Upgrade the optional Wasmtime host integration from
-  Wasmtime 46 to 50. Hosts enabling `wasmtime` must use matching Wasmtime 50
+  Wasmtime 46 to 51. Hosts enabling `wasmtime` must use matching Wasmtime 51
   `wasmtime`, `wasmtime-wasi`, and `wasmtime-wasi-http` dependencies. Import
   `WasiHttpView`, `WasiHttpCtxView`, and `WasiHttpHooks` from the
   `wasmtime_wasi_http` crate root instead of its `p2` module.
@@ -256,7 +258,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `into_inner()` detaches channel observation and returns a `RawUpgraded`
   handle implementing Hyper's `Read` and `Write`. Read previously buffered
   bytes directly from that handle.
-  Hyper 1.12.0 has a known limitation with
+  Hyper 1.13.0 has a known limitation with
   [HTTP/1.1 CONNECT returning 204](docs/src/upgrade.md#http11-connect-with-status-204).
 - **Breaking** Native HTTP/1 upgrades and HTTP/2 CONNECT tunnels are claimed
   through `response.upgrade().await?`. Migrate H2 callers using

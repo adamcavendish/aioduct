@@ -177,8 +177,10 @@ replacement carrying an SSE can serve the upload on a spare stream. If it
 must wait, the upload joins the FIFO tail with its original request deadline
 and any first-byte deadline already running. This also lets an already-authorized
 replay proceed when Hyper returns it intact before submission. A second
-returned request ends recovery. When Hyper reports `DispatchGone` without the
-one-shot body, the caller receives the error. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
+returned request ends recovery. If Hyper has taken a one-shot body and is
+waiting for peer stream capacity when a graceful GOAWAY closes the connection,
+Hyper 1.13 reports cancellation and aioduct returns that error to the caller.
+[RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
 ### HTTP/3 (QUIC) Pooling
 

@@ -255,10 +255,7 @@ async fn late_goaway<R, B, T, E>(
         .await
         .expect_err("one-shot body was not returned")
         .into();
-    assert!(
-        matches!(error, crate::Error::Hyper(ref cause) if cause.is_user()),
-        "{error:?}"
-    );
+    assert!(error.is_closed(), "{error:?}");
     assert!(poll(&mut expiring).is_pending());
     assert!(poll(&mut queued).is_pending());
     assert_eq!(pool.snapshot().waiters, 6);
