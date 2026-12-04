@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cargo install --quiet --locked --version 0.8.7 worker-build
+cargo install --quiet --locked --version 0.9.0 worker-build
 
 (
     cd "$workspace_dir"
@@ -29,7 +29,7 @@ server_pid=$!
 
 (
     cd "$fixture_dir"
-    npx --yes wrangler@4.115.0 dev --port 8787 --ip 127.0.0.1
+    npx --yes wrangler@4.171.0 dev --port 8787 --ip 127.0.0.1
 ) &
 wrangler_pid=$!
 

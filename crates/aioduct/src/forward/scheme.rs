@@ -47,10 +47,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonicalizes_case_preserving_standard_schemes() {
+    fn canonicalizes_mixed_case_http_schemes() {
         for (raw, expected) in [("HTTP", Scheme::HTTP), ("HtTpS", Scheme::HTTPS)] {
             let scheme = raw.parse::<Scheme>().unwrap();
-            assert_ne!(scheme, expected, "proof premise changed for {raw}");
             assert_eq!(canonical_http_scheme(&scheme).unwrap(), expected);
         }
     }

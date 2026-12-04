@@ -175,7 +175,7 @@ jobs:
       - name: Run browser WASM integration tests
         run: just test-wasm
       - name: Install pinned worker-build
-        run: cargo install --locked --version 0.8.7 worker-build
+        run: cargo install --locked --version 0.9.0 worker-build
       - name: Run Cloudflare Worker integration tests
         run: just test-wasm-worker
 

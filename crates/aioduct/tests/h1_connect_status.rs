@@ -192,7 +192,7 @@ macro_rules! connect_cases {
             }
 
             #[test]
-            #[ignore = "Hyper 1.12.0 classifies 204 before checking the CONNECT method"]
+            #[ignore = "Hyper 1.13.0 classifies 204 before checking the CONNECT method"]
             fn connect_204() {
                 run(&[204]);
             }

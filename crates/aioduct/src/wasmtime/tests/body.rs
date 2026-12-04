@@ -64,6 +64,10 @@ async fn deadline_body_wakes_pending_body() {
 
 #[tokio::test]
 async fn wasmtime_body_wrapper_preserves_host_deadline_mapping() {
+    use ::wasmtime::component::ResourceTable;
+    use ::wasmtime_wasi_http::p2::bindings::http::types;
+    use ::wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView};
+
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
     let policy = ExactOriginPolicy::new("http://example.com")
@@ -72,13 +76,14 @@ async fn wasmtime_body_wrapper_preserves_host_deadline_mapping() {
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
-    let host = WasiHttpHost::builder()
+    let mut host = WasiHttpHost::builder()
         .transport(PendingResponseTransport)
         .policy(policy)
         .build()
         .expect("host should build");
     let cfg = config();
     let incoming = host
+        .clone()
         .send_inner(request("http://example.com/".to_string()), cfg)
         .await
         .expect("host should return response headers");
@@ -91,15 +96,20 @@ async fn wasmtime_body_wrapper_preserves_host_deadline_mapping() {
     let mut stream = body.take_stream().expect("body stream should be available");
     stream.ready().await;
     let err = stream.read(1).expect_err("deadline should surface");
-    match err {
-        StreamError::LastOperationFailed(error) => {
-            assert!(matches!(
-                error.downcast_ref::<ErrorCode>(),
-                Some(ErrorCode::HttpResponseTimeout)
-            ));
-        }
-        other => panic!("expected last operation failure, got {other:?}"),
-    }
+    let StreamError::LastOperationFailed(error) = err else {
+        panic!("expected last operation failure, got {err:?}");
+    };
+    let mut table = ResourceTable::new();
+    let error = table.push(error).unwrap();
+    let mut view = WasiHttpCtxView {
+        ctx: &mut WasiHttpCtx::new(),
+        hooks: &mut host,
+        table: &mut table,
+    };
+    assert!(matches!(
+        types::Host::http_error_code(&mut view, error).unwrap(),
+        Some(types::ErrorCode::HttpResponseTimeout)
+    ));
     let captured = reasons.lock().expect("observer lock");
     assert_eq!(captured.as_slice(), &[RejectionReason::Deadline]);
 }

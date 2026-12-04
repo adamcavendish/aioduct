@@ -4,4 +4,4 @@ compatibility_date = "2026-07-29"
 
 [build]
 # Keep the existing bundler packaging path while updating the worker toolchain.
-command = "cargo install --quiet --locked --version 0.8.7 worker-build && worker-build --release --no-panic-recovery"
+command = "cargo install --quiet --locked --version 0.9.0 worker-build && worker-build --release --no-panic-recovery"
