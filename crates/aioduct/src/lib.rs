@@ -254,8 +254,10 @@ pub use response::Response;
 pub use runtime::SystemResolver;
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{
-    BlockingRuntime, ConnectorLocal, ConnectorSend, FallbackResolver, Resolve, RuntimeCompletion,
-    RuntimeLocal, RuntimePoll, SocketConfig, StaticResolver,
+    BlockingRuntime, ConnectorLocal, ConnectorSend, EndpointAnswer, EndpointAnswers,
+    EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope, EndpointView,
+    FallbackResolver, Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+    StaticResolver,
 };
 #[cfg(feature = "wasi-p2")]
 pub use traits::OwnedWasiRequestBuilder;

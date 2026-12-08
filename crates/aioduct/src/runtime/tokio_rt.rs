@@ -266,6 +266,12 @@ impl super::Resolve for DefaultResolver {
             Ok(addrs)
         })
     }
+
+    fn resolve_endpoints(&self, query: super::EndpointQuery) -> super::EndpointAnswers {
+        super::endpoint_resolution::system_endpoint_answers(
+            self.resolve_all(&query.host, query.port),
+        )
+    }
 }
 
 // -- TokioSleep: bridges hyper::rt::Sleep to tokio::time::Sleep --

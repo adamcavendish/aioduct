@@ -1,3 +1,5 @@
+mod discovery;
+
 use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -10,7 +12,7 @@ use hickory_resolver::{
     net::runtime::TokioRuntimeProvider,
 };
 
-use crate::runtime::Resolve;
+use crate::runtime::{EndpointAnswers, EndpointQuery, Resolve};
 
 /// DNS resolver backed by Hickory DNS (formerly Trust-DNS).
 ///
@@ -18,6 +20,7 @@ use crate::runtime::Resolve;
 #[derive(Clone)]
 pub struct HickoryResolver {
     resolver: Arc<TokioResolver>,
+    discovery: Arc<discovery::Discovery>,
 }
 
 impl HickoryResolver {
@@ -26,37 +29,26 @@ impl HickoryResolver {
     /// If the system configuration cannot be loaded, falls back to
     /// `hickory_resolver`'s default resolver configuration.
     pub fn new() -> io::Result<Self> {
-        let mut builder = match TokioResolver::builder_tokio() {
-            Ok(builder) => builder,
-            Err(err) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    error = %err,
-                    "hickory.resolver.system_config_fallback"
-                );
-                #[cfg(not(feature = "tracing"))]
-                let _ = err;
-                TokioResolver::builder_with_config(
-                    ResolverConfig::default(),
-                    TokioRuntimeProvider::default(),
-                )
-            }
-        };
-        prefer_ipv4_and_ipv6(builder.options_mut());
-        let resolver = builder.build().map_err(io::Error::other)?;
-        Ok(Self {
-            resolver: Arc::new(resolver),
-        })
+        let system = hickory_resolver::system_conf::read_system_conf();
+        #[cfg(feature = "tracing")]
+        if let Err(error) = &system {
+            tracing::debug!(%error, "hickory.resolver.system_config_fallback");
+        }
+        let (config, mut opts) = system.unwrap_or_default();
+        prefer_ipv4_and_ipv6(&mut opts);
+        Self::from_config(config, opts)
     }
 
     /// Create a resolver from explicit config and options.
     pub fn from_config(config: ResolverConfig, opts: ResolverOpts) -> Result<Self, std::io::Error> {
+        let discovery = Arc::new(discovery::Discovery::new(&config, &opts));
         let resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)
             .build()
             .map_err(std::io::Error::other)?;
         Ok(Self {
             resolver: Arc::new(resolver),
+            discovery,
         })
     }
 }
@@ -113,6 +105,10 @@ impl Resolve for HickoryResolver {
                 .map_err(|e| io::Error::other(format!("DNS resolution failed: {e}")))?;
             socket_addrs_from_ips(lookup.iter(), port)
         })
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        self.discovery.resolve(self.resolver.clone(), query)
     }
 }
 

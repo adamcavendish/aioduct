@@ -1,3 +1,4 @@
+mod endpoint_resolution;
 pub(crate) mod executor;
 mod fallback_resolver;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9,6 +10,10 @@ mod traits;
 pub(crate) mod transport;
 pub use transport::TransportLifetime;
 
+pub use endpoint_resolution::{
+    EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
+    EndpointScope, EndpointView,
+};
 pub use fallback_resolver::FallbackResolver;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub use system_resolver::SystemResolver;
@@ -22,6 +27,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+
+use crate::Error;
 
 /// Custom DNS resolver trait.
 ///
@@ -45,6 +52,20 @@ pub trait Resolve: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
         let fut = self.resolve(host, port);
         Box::pin(async move { fut.await.map(|a| vec![a]) })
+    }
+
+    /// Resolve complete endpoint sets and their DNS scope for discovery.
+    ///
+    /// Existing implementations that only provide addresses through
+    /// [`Resolve::resolve`] or [`Resolve::resolve_all`] return an
+    /// [`Error::Unsupported`] here. Opt in by supplying a complete address
+    /// set for each reported scope and family.
+    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
+        Box::pin(futures_util::stream::once(async {
+            Err(Error::Unsupported(
+                "resolver does not provide complete endpoint sets".to_owned(),
+            ))
+        }))
     }
 }
 
@@ -102,8 +123,12 @@ impl Resolve for StaticResolver {
         port: u16,
     ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
         if let Some(addrs) = self.overrides.get(host) {
-            let addr = addrs[0];
-            return Box::pin(async move { Ok(addr) });
+            let addr = addrs.first().copied();
+            return Box::pin(async move {
+                addr.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "empty static address set")
+                })
+            });
         }
         if let Some(ref fallback) = self.fallback {
             return fallback.resolve(host, port);
@@ -126,6 +151,22 @@ impl Resolve for StaticResolver {
         }
         let msg = format!("no resolver configured for {host}:{port}");
         Box::pin(async move { Err(io::Error::new(io::ErrorKind::AddrNotAvailable, msg)) })
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        if let Some(addresses) = self.overrides.get(&query.host) {
+            let answer = endpoint_resolution::complete_endpoints(addresses.clone());
+            return Box::pin(futures_util::stream::once(async { Ok(answer) }));
+        }
+        if let Some(fallback) = &self.fallback {
+            return fallback.resolve_endpoints(query);
+        }
+        Box::pin(futures_util::stream::once(async move {
+            Err(Error::InvalidUrl(format!(
+                "no DNS resolver configured for {}:{}",
+                query.host, query.port
+            )))
+        }))
     }
 }
 

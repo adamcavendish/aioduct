@@ -499,6 +499,12 @@ impl super::Resolve for DefaultResolver {
             Ok(addrs)
         }))
     }
+
+    fn resolve_endpoints(&self, query: super::EndpointQuery) -> super::EndpointAnswers {
+        super::endpoint_resolution::system_endpoint_answers(
+            self.resolve_all(&query.host, query.port),
+        )
+    }
 }
 
 /// Wrapper that unsafely implements `Send` for a `!Send` future.
