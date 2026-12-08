@@ -515,7 +515,7 @@ async fn pooled_goaway(action: AfterGoaway) {
         if action == AfterGoaway::Deadline {
             post = post.timeout(Duration::from_millis(300));
         }
-        post.send().await.map_err(crate::SendError::into_error)
+        post.send().await
     });
     assert!(futures_util::poll!(&mut b).is_pending());
     assert_eq!(
@@ -532,7 +532,7 @@ async fn pooled_goaway(action: AfterGoaway) {
     if action == AfterGoaway::FullQueue {
         let err = b.as_mut().await.unwrap_err();
         assert_eq!(
-            err.pool_limit().unwrap().kind(),
+            err.pool_limit_kind().unwrap(),
             crate::PoolLimitKind::MaxWaiters
         );
     } else {
@@ -557,7 +557,7 @@ async fn pooled_goaway(action: AfterGoaway) {
                 );
             } else {
                 assert!(error.is_timeout());
-                assert!(error.pool_error().is_none(), "{error:?}");
+                assert!(error.pool_limit_kind().is_none(), "{error:?}");
             }
         }
     }
@@ -724,8 +724,9 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
         };
         let (result, ()) = within::<TokioRuntime, _>(futures_util::future::join(post, serve)).await;
         if refuse_again {
+            let error = result.unwrap_err();
             assert_eq!(
-                replay_evidence(result.unwrap_err().error()),
+                replay_evidence(error.inner().unwrap_or(&error)),
                 Some(H3ReplayEvidence::ProvenUnprocessed)
             );
             assert_eq!(polls.load(Ordering::SeqCst), 0);

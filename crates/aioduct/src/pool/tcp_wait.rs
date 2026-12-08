@@ -5,7 +5,7 @@
 use super::scheduler::{AcquireError, Acquired, Effects};
 use super::*;
 use crate::client::ConnectionDeadline;
-use crate::error::{PoolLimitError, PoolLimitKind};
+use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
 use std::future::{Future, poll_fn};
@@ -328,12 +328,14 @@ impl<B: 'static> ConnectionPool<B> {
             }
         }
         .map_err(|error| match error {
-            AcquireError::Capacity => {
-                PoolLimitError::new(PoolLimitKind::MaxConnectionsPerKey, limit).into()
-            }
-            AcquireError::QueueFull => {
-                PoolLimitError::new(PoolLimitKind::MaxWaiters, Some(self.max_waiters)).into()
-            }
+            AcquireError::Capacity => AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxConnectionsPerKey,
+                limit,
+            },
+            AcquireError::QueueFull => AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxWaiters,
+                limit: Some(self.max_waiters),
+            },
             AcquireError::Timeout => admission.timeout_error(),
             AcquireError::Closed => std::io::Error::other("connection pool is closed").into(),
         });

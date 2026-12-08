@@ -1,7 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use super::{MessageSignatureBase, MessageSignatureError};
+use super::MessageSignatureBase;
+use crate::error::AioductError;
 
 /// Synchronous signer used by native automatic request signing.
 ///
@@ -13,21 +14,21 @@ use super::{MessageSignatureBase, MessageSignatureError};
 /// the returned bytes.
 pub trait MessageSignatureSigner: Send + Sync + 'static {
     /// Sign the provided signature base bytes and return the raw signature bytes.
-    fn sign(&self, signature_base: &[u8]) -> Result<Vec<u8>, MessageSignatureError>;
+    fn sign(&self, signature_base: &[u8]) -> Result<Vec<u8>, AioductError>;
 }
 
 impl<F> MessageSignatureSigner for F
 where
-    F: Fn(&[u8]) -> Result<Vec<u8>, MessageSignatureError> + Send + Sync + 'static,
+    F: Fn(&[u8]) -> Result<Vec<u8>, AioductError> + Send + Sync + 'static,
 {
-    fn sign(&self, signature_base: &[u8]) -> Result<Vec<u8>, MessageSignatureError> {
+    fn sign(&self, signature_base: &[u8]) -> Result<Vec<u8>, AioductError> {
         self(signature_base)
     }
 }
 
 /// Boxed future returned by a send-runtime asynchronous message signer.
 pub type MessageSignatureAsyncSigningFuture =
-    Pin<Box<dyn Future<Output = Result<Vec<u8>, MessageSignatureError>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, AioductError>> + Send + 'static>>;
 
 /// Asynchronous signer used by native send-runtime automatic request signing.
 ///
@@ -42,7 +43,7 @@ pub trait MessageSignatureAsyncSigner: Send + Sync + 'static {
 impl<F, Fut> MessageSignatureAsyncSigner for F
 where
     F: Fn(MessageSignatureBase) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Vec<u8>, MessageSignatureError>> + Send + 'static,
+    Fut: Future<Output = Result<Vec<u8>, AioductError>> + Send + 'static,
 {
     fn sign(&self, signature_base: MessageSignatureBase) -> MessageSignatureAsyncSigningFuture {
         Box::pin(self(signature_base))
@@ -51,7 +52,7 @@ where
 
 /// Boxed future returned by a local-runtime asynchronous message signer.
 pub type MessageSignatureLocalAsyncSigningFuture =
-    Pin<Box<dyn Future<Output = Result<Vec<u8>, MessageSignatureError>> + 'static>>;
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, AioductError>> + 'static>>;
 
 /// Asynchronous signer used by native local-runtime automatic request signing.
 ///
@@ -68,7 +69,7 @@ pub trait MessageSignatureLocalAsyncSigner: Send + Sync + 'static {
 impl<F, Fut> MessageSignatureLocalAsyncSigner for F
 where
     F: Fn(MessageSignatureBase) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Vec<u8>, MessageSignatureError>> + 'static,
+    Fut: Future<Output = Result<Vec<u8>, AioductError>> + 'static,
 {
     fn sign_local(
         &self,

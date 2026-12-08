@@ -530,7 +530,10 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
         release.send(()).unwrap();
         let error = post.await.unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::AioductError::Timeout),
+            matches!(
+                error.inner().unwrap_or(&error),
+                aioduct::AioductError::Timeout
+            ),
             "{error:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -594,7 +597,13 @@ fn blocking_client_reuses_a_live_connection() {
 
 fn assert_request_timeout(error: impl Into<aioduct::AioductError>) {
     let error = error.into();
-    assert!(matches!(error, aioduct::AioductError::Timeout), "{error:?}");
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            aioduct::AioductError::Timeout
+        ),
+        "{error:?}"
+    );
 }
 
 #[derive(Clone, Default)]

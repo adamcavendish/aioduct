@@ -473,7 +473,7 @@ async fn error_carries_url_context() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.url().path(), "/the-path");
+    assert_eq!(err.url().unwrap().path(), "/the-path");
     assert_eq!(err.remote_addr(), Some(expected_remote));
     assert!(err.is_connect());
 
@@ -483,7 +483,7 @@ async fn error_carries_url_context() {
         "Display should include URL, got: {display}"
     );
 
-    let inner: aioduct::AioductError = err.into();
+    let inner: aioduct::AioductError = err;
     assert!(inner.is_connect());
 }
 
@@ -528,7 +528,7 @@ async fn send_error_display_includes_url_for_connection_error() {
     let display = format!("{err}");
     assert!(
         display.contains("/test-path"),
-        "SendError Display should include URL, got: {display}"
+        "the error display should include the URL, got: {display}"
     );
 }
 

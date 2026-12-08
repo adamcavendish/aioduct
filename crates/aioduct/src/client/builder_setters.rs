@@ -403,8 +403,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
         let ns = NameServerConfig::https(server_ip, std::sync::Arc::from(server_name), None);
         let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
-        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())
-            .map_err(crate::error::AioductError::Io)?;
+        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())?;
         Ok(self.resolver(resolver))
     }
 
@@ -431,8 +430,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
         let ns = NameServerConfig::tls(server_ip, std::sync::Arc::from(server_name));
         let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
-        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())
-            .map_err(crate::error::AioductError::Io)?;
+        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())?;
         Ok(self.resolver(resolver))
     }
 
@@ -703,10 +701,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// This is the fallible operator-config path. It rejects empty input,
     /// private keys, unsupported PEM sections, malformed input, and
     /// certificates rustls will not accept as trust roots.
-    pub fn add_root_certificates_pem_bundle(
-        self,
-        pem: &[u8],
-    ) -> Result<Self, crate::tls::TlsPemBundleError> {
+    pub fn add_root_certificates_pem_bundle(self, pem: &[u8]) -> Result<Self, crate::AioductError> {
         let certs = crate::tls::Certificate::from_pem_bundle(pem)?;
         Ok(self.add_root_certificates(&certs))
     }

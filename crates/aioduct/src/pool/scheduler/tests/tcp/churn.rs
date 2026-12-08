@@ -122,18 +122,21 @@ async fn burst<R, B, T, E>(
     );
     sample("saturated");
     let full: crate::AioductError = send(0).await.unwrap_err().into();
-    let limit = full.pool_limit().unwrap();
-    assert_eq!(limit.kind(), crate::PoolLimitKind::MaxWaiters);
-    assert_eq!(limit.limit(), Some(HOSTS));
+    assert_eq!(
+        full.pool_limit_kind(),
+        Some(crate::PoolLimitKind::MaxWaiters)
+    );
+    assert_eq!(full.pool_limit_value(), Some(HOSTS));
     waiters.truncate(HOSTS / 2);
     assert_eq!(physical.0.lock().unwrap().waiters.len(), HOSTS / 2);
     // Keep all remaining callers parked until the pool has reclaimed their tickets.
     until::<R>(|| physical.0.lock().unwrap().waiters.is_empty()).await;
     assert_eq!(pool.snapshot().in_flight_requests, HOSTS);
     for result in join_all(waiters).await {
+        let error: crate::AioductError = result.unwrap_err().into();
         assert!(matches!(
-            result.unwrap_err().into().pool_error(),
-            Some(crate::PoolError::WaitTimeout)
+            error.inner().unwrap_or(&error),
+            crate::AioductError::PoolWaitTimeout
         ));
     }
     release.send(true).unwrap();

@@ -31,7 +31,7 @@ impl DeniedHeaderPolicy {
         self.prefixes.push(prefix);
     }
 
-    pub(crate) fn validate_config(&self) -> Result<(), PolicyError> {
+    pub(crate) fn validate_config(&self) -> Result<(), WasiHostError> {
         for prefix in &self.prefixes {
             validate_denied_header_prefix(prefix)?;
         }
@@ -63,14 +63,14 @@ pub struct ExactOriginPolicy {
 
 impl ExactOriginPolicy {
     /// Create a policy for one allowed origin, for example `https://api.local:8443`.
-    pub fn new(origin: &str) -> Result<Self, PolicyError> {
+    pub fn new(origin: &str) -> Result<Self, crate::AioductError> {
         let uri: Uri = origin
             .parse()
-            .map_err(|error| PolicyError::InvalidOrigin(format!("{error}")))?;
+            .map_err(|error| WasiHostError::InvalidOrigin(format!("{error}")))?;
         if let Some(path_and_query) = uri.path_and_query()
             && path_and_query.as_str() != "/"
         {
-            return Err(PolicyError::OriginMustNotContainPath);
+            return Err(WasiHostError::OriginMustNotContainPath.into());
         }
         let parsed = Origin::from_uri(&uri)?;
         let origin_uri = origin_uri(&uri)?;
@@ -160,10 +160,10 @@ impl ExactOriginPolicy {
         self
     }
 
-    pub(crate) fn validate_config(&self) -> Result<(), PolicyError> {
+    pub(crate) fn validate_config(&self) -> Result<(), WasiHostError> {
         for name in self.injected_headers.keys() {
             if DEFAULT_FORBIDDEN_HEADERS.contains(name) {
-                return Err(PolicyError::InjectedForbiddenHeader(name.clone()));
+                return Err(WasiHostError::InjectedForbiddenHeader(name.clone()));
             }
         }
         self.denied_headers.validate_config()?;
@@ -303,10 +303,10 @@ impl ExactOriginPolicy {
     }
 }
 
-/// Build errors for [`crate::wasmtime::WasiHttpHost`].
+/// WASI HTTP host setup and policy errors.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum BuildError {
+pub enum WasiHostError {
     /// No policy was configured.
     #[error("missing WASI HTTP host policy")]
     MissingPolicy,
@@ -315,29 +315,6 @@ pub enum BuildError {
     #[error("missing WASI HTTP host transport")]
     MissingTransport,
 
-    /// The configured policy is invalid.
-    #[error(transparent)]
-    Policy(#[from] PolicyError),
-
-    /// The native transport could not be built.
-    #[error(transparent)]
-    Transport(#[from] crate::AioductError),
-
-    /// The local-runtime host transport worker could not be started.
-    #[cfg(feature = "compio")]
-    #[error("failed to start WASI HTTP local transport worker")]
-    WorkerThread(#[source] std::io::Error),
-
-    /// The local-runtime host transport worker exited before it was ready.
-    #[cfg(feature = "compio")]
-    #[error("WASI HTTP local transport worker exited during startup")]
-    WorkerStartup,
-}
-
-/// Policy construction errors.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum PolicyError {
     /// The origin string is not a valid URI.
     #[error("invalid origin: {0}")]
     InvalidOrigin(String),
@@ -361,6 +338,16 @@ pub enum PolicyError {
     /// A denied header prefix is empty or not a valid HTTP header-name prefix.
     #[error("denied header prefix is invalid: {0}")]
     InvalidDeniedHeaderPrefix(&'static str),
+
+    /// The local-runtime host transport worker could not be started.
+    #[cfg(feature = "compio")]
+    #[error("failed to start WASI HTTP local transport worker")]
+    WorkerThread(#[source] std::io::Error),
+
+    /// The local-runtime host transport worker exited before it was ready.
+    #[cfg(feature = "compio")]
+    #[error("WASI HTTP local transport worker exited during startup")]
+    WorkerStartup,
 }
 
 /// Low-cardinality reason for a host-side request rejection.
@@ -403,18 +390,18 @@ struct Origin {
 }
 
 impl Origin {
-    fn from_uri(uri: &Uri) -> Result<Self, PolicyError> {
+    fn from_uri(uri: &Uri) -> Result<Self, WasiHostError> {
         let scheme = uri
             .scheme_str()
-            .ok_or_else(|| PolicyError::InvalidOrigin("missing scheme".into()))?;
+            .ok_or_else(|| WasiHostError::InvalidOrigin("missing scheme".into()))?;
         if !matches!(scheme, "http" | "https") {
-            return Err(PolicyError::UnsupportedScheme(scheme.into()));
+            return Err(WasiHostError::UnsupportedScheme(scheme.into()));
         }
-        let authority = uri.authority().ok_or(PolicyError::MissingAuthority)?;
+        let authority = uri.authority().ok_or(WasiHostError::MissingAuthority)?;
         let port = authority
             .port_u16()
             .or_else(|| default_port(scheme))
-            .ok_or_else(|| PolicyError::InvalidOrigin("missing port".into()))?;
+            .ok_or_else(|| WasiHostError::InvalidOrigin("missing port".into()))?;
         Ok(Self {
             scheme: scheme.into(),
             host: authority.host().to_ascii_lowercase(),
@@ -431,21 +418,21 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-fn origin_uri(uri: &Uri) -> Result<Uri, PolicyError> {
+fn origin_uri(uri: &Uri) -> Result<Uri, WasiHostError> {
     let mut parts = http::uri::Parts::default();
     parts.scheme = uri.scheme().cloned();
     parts.authority = uri.authority().cloned();
     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
-    Uri::from_parts(parts).map_err(|error| PolicyError::InvalidOrigin(format!("{error}")))
+    Uri::from_parts(parts).map_err(|error| WasiHostError::InvalidOrigin(format!("{error}")))
 }
 
 pub(crate) fn is_sensitive_header_name(name: &HeaderName) -> bool {
     name == AUTHORIZATION || name == COOKIE || name == PROXY_AUTHORIZATION
 }
 
-fn validate_denied_header_prefix(prefix: &'static str) -> Result<(), PolicyError> {
+fn validate_denied_header_prefix(prefix: &'static str) -> Result<(), WasiHostError> {
     if prefix.is_empty() || HeaderName::from_bytes(prefix.as_bytes()).is_err() {
-        return Err(PolicyError::InvalidDeniedHeaderPrefix(prefix));
+        return Err(WasiHostError::InvalidDeniedHeaderPrefix(prefix));
     }
     Ok(())
 }

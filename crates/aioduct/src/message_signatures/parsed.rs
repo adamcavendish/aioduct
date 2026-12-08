@@ -14,6 +14,7 @@ use super::{
     MessageSignatureRequestContext, MessageSignatureResponseContext,
     MessageSignatureStructuredFieldType,
 };
+use crate::error::AioductError;
 
 /// Parsed RFC 9421 signature material selected by label.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,10 +29,7 @@ pub struct MessageSignature {
 
 impl MessageSignature {
     /// Parse `Signature-Input` and `Signature` fields and select one label.
-    pub fn from_headers(
-        headers: &HeaderMap,
-        label: impl AsRef<str>,
-    ) -> Result<Self, MessageSignatureError> {
+    pub fn from_headers(headers: &HeaderMap, label: impl AsRef<str>) -> Result<Self, AioductError> {
         let label = label.as_ref();
         validate_label(label)?;
 
@@ -98,7 +96,7 @@ impl MessageSignature {
         target_uri: &Uri,
         request_target: &Uri,
         headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request(method, target_uri, request_target, headers);
         self.signature_base_for_context(&context)
     }
@@ -110,7 +108,7 @@ impl MessageSignature {
     pub fn signature_base_for_request_context(
         &self,
         request: MessageSignatureRequestContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request_with_trailers(
             request.method(),
             request.target_uri(),
@@ -126,7 +124,7 @@ impl MessageSignature {
         &self,
         status: StatusCode,
         headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::response(status, headers);
         self.signature_base_for_context(&context)
     }
@@ -138,7 +136,7 @@ impl MessageSignature {
     pub fn response_signature_base_for_context(
         &self,
         response: MessageSignatureResponseContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::response_with_trailers(
             response.status(),
             response.headers(),
@@ -156,7 +154,7 @@ impl MessageSignature {
         request_headers: &HeaderMap,
         status: StatusCode,
         response_headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request_response(
             method,
             target_uri,
@@ -177,7 +175,7 @@ impl MessageSignature {
         &self,
         request: MessageSignatureRequestContext<'_>,
         response: MessageSignatureResponseContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::from_request_response_contexts(request, response);
         self.signature_base_for_context(&context)
     }
@@ -185,7 +183,7 @@ impl MessageSignature {
     pub(crate) fn signature_base_for_context(
         &self,
         context: &MessageSignatureContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         validate_component_set(&self.components, true)?;
 
         let mut lines = Vec::with_capacity(self.components.len() + 1);
@@ -202,7 +200,9 @@ impl MessageSignature {
 
         let value = lines.join("\n");
         if !value.is_ascii() {
-            return Err(MessageSignatureError::NonAsciiSignatureBase);
+            return Err(AioductError::from(
+                MessageSignatureError::NonAsciiSignatureBase,
+            ));
         }
         Ok(MessageSignatureBase::new(value))
     }
@@ -218,42 +218,47 @@ impl MessageSignature {
     }
 }
 
-fn find_label<'a>(
-    entries: &'a [(String, String)],
-    label: &str,
-) -> Result<&'a str, MessageSignatureError> {
+fn find_label<'a>(entries: &'a [(String, String)], label: &str) -> Result<&'a str, AioductError> {
     entries
         .iter()
         .find(|(entry_label, _)| entry_label == label)
         .map(|(_, value)| value.as_str())
-        .ok_or_else(|| MessageSignatureError::MissingSignatureLabel(label.to_owned()))
+        .ok_or_else(|| {
+            AioductError::from(MessageSignatureError::MissingSignatureLabel(
+                label.to_owned(),
+            ))
+        })
 }
 
-fn parse_signature_bytes(member: &str) -> Result<Vec<u8>, MessageSignatureError> {
+fn parse_signature_bytes(member: &str) -> Result<Vec<u8>, AioductError> {
     let Some(encoded) = member
         .strip_prefix(':')
         .and_then(|value| value.strip_suffix(':'))
     else {
-        return Err(MessageSignatureError::MalformedSignatureHeader(SIGNATURE));
+        return Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(SIGNATURE),
+        ));
     };
     if encoded.contains(';') {
-        return Err(MessageSignatureError::MalformedSignatureHeader(SIGNATURE));
+        return Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(SIGNATURE),
+        ));
     }
     base64::engine::general_purpose::STANDARD
         .decode(encoded.as_bytes())
-        .map_err(|_| MessageSignatureError::MalformedSignatureHeader(SIGNATURE))
+        .map_err(|_| AioductError::from(MessageSignatureError::MalformedSignatureHeader(SIGNATURE)))
 }
 
 fn parse_signature_input_member(
     member: &str,
-) -> Result<(Vec<MessageSignatureComponent>, MessageSignatureParams), MessageSignatureError> {
+) -> Result<(Vec<MessageSignatureComponent>, MessageSignatureParams), AioductError> {
     let mut parser = SignatureInputParser::new(member, SIGNATURE_INPUT);
     parser.parse()
 }
 
 pub(crate) fn parse_accept_signature_member(
     member: &str,
-) -> Result<(Vec<MessageSignatureComponent>, AcceptSignatureParams), MessageSignatureError> {
+) -> Result<(Vec<MessageSignatureComponent>, AcceptSignatureParams), AioductError> {
     let mut parser = SignatureInputParser::new(member, ACCEPT_SIGNATURE);
     parser.parse_accept_signature_request()
 }
@@ -283,8 +288,7 @@ impl<'a> SignatureInputParser<'a> {
 
     fn parse(
         &mut self,
-    ) -> Result<(Vec<MessageSignatureComponent>, MessageSignatureParams), MessageSignatureError>
-    {
+    ) -> Result<(Vec<MessageSignatureComponent>, MessageSignatureParams), AioductError> {
         let components = self.parse_component_list()?;
         let params = self.parse_signature_params()?;
         self.ensure_empty()?;
@@ -293,17 +297,14 @@ impl<'a> SignatureInputParser<'a> {
 
     fn parse_accept_signature_request(
         &mut self,
-    ) -> Result<(Vec<MessageSignatureComponent>, AcceptSignatureParams), MessageSignatureError>
-    {
+    ) -> Result<(Vec<MessageSignatureComponent>, AcceptSignatureParams), AioductError> {
         let components = self.parse_component_list()?;
         let params = self.parse_accept_signature_params()?;
         self.ensure_empty()?;
         Ok((components, params))
     }
 
-    fn parse_component_list(
-        &mut self,
-    ) -> Result<Vec<MessageSignatureComponent>, MessageSignatureError> {
+    fn parse_component_list(&mut self) -> Result<Vec<MessageSignatureComponent>, AioductError> {
         if !self.consume_if(b'(') {
             return Err(self.malformed());
         }
@@ -333,7 +334,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn parse_component(&mut self) -> Result<MessageSignatureComponent, MessageSignatureError> {
+    fn parse_component(&mut self) -> Result<MessageSignatureComponent, AioductError> {
         let component_name = self.parse_string()?;
         let mut component = component_from_name(&component_name, self.header)?;
 
@@ -350,7 +351,7 @@ impl<'a> SignatureInputParser<'a> {
         Ok(component)
     }
 
-    fn parse_signature_params(&mut self) -> Result<MessageSignatureParams, MessageSignatureError> {
+    fn parse_signature_params(&mut self) -> Result<MessageSignatureParams, AioductError> {
         let mut params = MessageSignatureParams::default();
         while self.consume_if(b';') {
             let key = self.parse_key()?;
@@ -384,9 +385,7 @@ impl<'a> SignatureInputParser<'a> {
         Ok(params)
     }
 
-    fn parse_accept_signature_params(
-        &mut self,
-    ) -> Result<AcceptSignatureParams, MessageSignatureError> {
+    fn parse_accept_signature_params(&mut self) -> Result<AcceptSignatureParams, AioductError> {
         let mut params = AcceptSignatureParams::default();
         while self.consume_if(b';') {
             let key = self.parse_key()?;
@@ -422,7 +421,7 @@ impl<'a> SignatureInputParser<'a> {
         Ok(params)
     }
 
-    fn parse_parameter_value(&mut self) -> Result<ParameterValue, MessageSignatureError> {
+    fn parse_parameter_value(&mut self) -> Result<ParameterValue, AioductError> {
         match self.peek() {
             Some(b'"') => self.parse_string().map(ParameterValue::String),
             Some(b'?') => self.parse_boolean().map(ParameterValue::Boolean),
@@ -448,7 +447,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, MessageSignatureError> {
+    fn parse_string(&mut self) -> Result<String, AioductError> {
         if !self.consume_if(b'"') {
             return Err(self.malformed());
         }
@@ -476,7 +475,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn parse_key(&mut self) -> Result<String, MessageSignatureError> {
+    fn parse_key(&mut self) -> Result<String, AioductError> {
         let start = self.pos;
         match self.peek() {
             Some(byte) if byte.is_ascii_lowercase() || byte == b'*' => {
@@ -492,7 +491,7 @@ impl<'a> SignatureInputParser<'a> {
         Ok(as_ascii_string(&self.input[start..self.pos]))
     }
 
-    fn parse_boolean(&mut self) -> Result<bool, MessageSignatureError> {
+    fn parse_boolean(&mut self) -> Result<bool, AioductError> {
         if !self.consume_if(b'?') {
             return Err(self.malformed());
         }
@@ -503,7 +502,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<ParameterValue, MessageSignatureError> {
+    fn parse_number(&mut self) -> Result<ParameterValue, AioductError> {
         let negative = self.consume_if(b'-');
         let start = self.pos;
         if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
@@ -530,7 +529,7 @@ impl<'a> SignatureInputParser<'a> {
         }))
     }
 
-    fn parse_byte_sequence(&mut self) -> Result<(), MessageSignatureError> {
+    fn parse_byte_sequence(&mut self) -> Result<(), AioductError> {
         if !self.consume_if(b':') {
             return Err(self.malformed());
         }
@@ -544,7 +543,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn parse_display_string(&mut self) -> Result<(), MessageSignatureError> {
+    fn parse_display_string(&mut self) -> Result<(), AioductError> {
         if !self.consume_if(b'%') || !self.consume_if(b'"') {
             return Err(self.malformed());
         }
@@ -574,7 +573,7 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn ensure_empty(&self) -> Result<(), MessageSignatureError> {
+    fn ensure_empty(&self) -> Result<(), AioductError> {
         if self.pos == self.input.len() {
             Ok(())
         } else {
@@ -582,8 +581,8 @@ impl<'a> SignatureInputParser<'a> {
         }
     }
 
-    fn malformed(&self) -> MessageSignatureError {
-        MessageSignatureError::MalformedSignatureHeader(self.header)
+    fn malformed(&self) -> AioductError {
+        AioductError::from(MessageSignatureError::MalformedSignatureHeader(self.header))
     }
 
     fn consume_if(&mut self, byte: u8) -> bool {
@@ -609,7 +608,7 @@ impl<'a> SignatureInputParser<'a> {
 fn component_from_name(
     name: &str,
     header: &'static str,
-) -> Result<MessageSignatureComponent, MessageSignatureError> {
+) -> Result<MessageSignatureComponent, AioductError> {
     match name {
         "@method" => Ok(MessageSignatureComponent::method()),
         "@scheme" => Ok(MessageSignatureComponent::scheme()),
@@ -620,15 +619,17 @@ fn component_from_name(
         "@query" => Ok(MessageSignatureComponent::query()),
         "@query-param" => Ok(MessageSignatureComponent::parsed_query_param()),
         "@status" => Ok(MessageSignatureComponent::status()),
-        "@signature-params" => Err(MessageSignatureError::UnsupportedComponent(
-            "\"@signature-params\"".to_owned(),
+        "@signature-params" => Err(AioductError::from(
+            MessageSignatureError::UnsupportedComponent("\"@signature-params\"".to_owned()),
         )),
-        _ if name.starts_with('@') => Err(MessageSignatureError::UnsupportedComponent(format!(
-            "\"{name}\""
-        ))),
+        _ if name.starts_with('@') => Err(AioductError::from(
+            MessageSignatureError::UnsupportedComponent(format!("\"{name}\"")),
+        )),
         _ => {
             if name != name.to_ascii_lowercase() {
-                return Err(MessageSignatureError::MalformedSignatureHeader(header));
+                return Err(AioductError::from(
+                    MessageSignatureError::MalformedSignatureHeader(header),
+                ));
             }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| MessageSignatureError::MalformedSignatureHeader(header))?;
@@ -641,7 +642,7 @@ fn component_parameter(
     key: &str,
     value: Option<ParameterValue>,
     header: &'static str,
-) -> Result<MessageSignatureComponentParameter, MessageSignatureError> {
+) -> Result<MessageSignatureComponentParameter, AioductError> {
     match key {
         "sf" => {
             require_true_or_absent(value, header)?;
@@ -665,47 +666,57 @@ fn component_parameter(
         "name" => Ok(MessageSignatureComponentParameter::Name(
             required_string_parameter(value, header)?,
         )),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 
 fn require_true_or_absent(
     value: Option<ParameterValue>,
     header: &'static str,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     match value {
         None | Some(ParameterValue::Boolean(true)) => Ok(()),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 
 fn required_string_parameter(
     value: Option<ParameterValue>,
     header: &'static str,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     match value {
         Some(ParameterValue::String(value)) => Ok(value),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 
 fn required_u64_parameter(
     value: Option<ParameterValue>,
     header: &'static str,
-) -> Result<u64, MessageSignatureError> {
+) -> Result<u64, AioductError> {
     match value {
         Some(ParameterValue::Integer(value)) if value >= 0 => Ok(value as u64),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 
 fn require_absent_parameter(
     value: Option<ParameterValue>,
     header: &'static str,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     match value {
         None => Ok(()),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 

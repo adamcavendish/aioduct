@@ -1,10 +1,13 @@
 use super::*;
+use crate::AioductError;
 
 #[test]
 fn exact_origin_rejects_path() {
     assert!(matches!(
         ExactOriginPolicy::new("https://example.com/path"),
-        Err(PolicyError::OriginMustNotContainPath)
+        Err(AioductError::WasiHost(
+            WasiHostError::OriginMustNotContainPath
+        ))
     ));
 }
 
@@ -15,7 +18,9 @@ fn builder_rejects_forbidden_injected_header() {
         .inject_header(http::header::HOST, HeaderValue::from_static("example.com"));
     assert!(matches!(
         WasiHttpHost::builder().policy(policy).build(),
-        Err(BuildError::Policy(PolicyError::InjectedForbiddenHeader(_)))
+        Err(AioductError::WasiHost(
+            WasiHostError::InjectedForbiddenHeader(_)
+        ))
     ));
 }
 
@@ -30,7 +35,7 @@ fn builder_rejects_invalid_denied_header_prefixes() {
             .policy(policy)
             .build()
         {
-            Err(BuildError::Policy(PolicyError::InvalidDeniedHeaderPrefix(value))) => {
+            Err(AioductError::WasiHost(WasiHostError::InvalidDeniedHeaderPrefix(value))) => {
                 assert_eq!(value, prefix);
             }
             Ok(_) => panic!("expected invalid denied prefix error, got host"),
@@ -48,7 +53,7 @@ fn builder_requires_explicit_transport_without_tokio_default() {
     let policy = ExactOriginPolicy::new("http://example.com").expect("policy should build");
     assert!(matches!(
         WasiHttpHost::builder().policy(policy).build(),
-        Err(BuildError::MissingTransport)
+        Err(AioductError::WasiHost(WasiHostError::MissingTransport))
     ));
 }
 

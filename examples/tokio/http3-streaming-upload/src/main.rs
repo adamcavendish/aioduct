@@ -68,7 +68,8 @@ async fn demonstrate_write_timeout() -> Result<(), aioduct::AioductError> {
         .send()
         .await
         .expect_err("a stalled body producer must reach the write timeout");
-    assert!(error.error().is_write_timeout());
+    let inner = error.inner().unwrap_or(&error);
+    assert!(inner.is_write_timeout());
     println!("stalled producer failed closed: {error}");
     Ok(())
 }
@@ -95,10 +96,8 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
         .send()
         .await
         .expect_err("HTTP/3 request trailers are intentionally unsupported");
-    assert!(matches!(
-        error.error(),
-        aioduct::AioductError::Unsupported(_)
-    ));
+    let inner = error.inner().unwrap_or(&error);
+    assert!(matches!(inner, aioduct::AioductError::Unsupported(_)));
     println!("request trailers failed closed: {error}");
     Ok(())
 }

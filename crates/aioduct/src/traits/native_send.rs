@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt};
 use crate::body::BodyStreamSend;
 use crate::client::HttpEngineSend;
-use crate::error::{AioductError, SendError};
+use crate::error::AioductError;
 use crate::response::Response;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
@@ -135,7 +135,7 @@ where
         self
     }
 
-    async fn send(self) -> Result<Response, SendError> {
+    async fn send(self) -> Result<Response, AioductError> {
         self.inner.send().await
     }
 }

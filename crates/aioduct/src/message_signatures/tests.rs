@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::AioductError;
 use std::cell::Cell;
 
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, DATE, HOST, HeaderName};
@@ -67,15 +68,11 @@ fn response_digest_verification_headers(content_digest: HeaderValue) -> HeaderMa
     headers
 }
 
-fn accept_verification(
-    _: MessageSignatureVerificationInput<'_>,
-) -> Result<bool, MessageSignatureError> {
+fn accept_verification(_: MessageSignatureVerificationInput<'_>) -> Result<bool, AioductError> {
     Ok(true)
 }
 
-fn reject_verification(
-    _: MessageSignatureVerificationInput<'_>,
-) -> Result<bool, MessageSignatureError> {
+fn reject_verification(_: MessageSignatureVerificationInput<'_>) -> Result<bool, AioductError> {
     Ok(false)
 }
 
@@ -319,7 +316,9 @@ fn query_param_missing_and_duplicate_values_error() {
             &HeaderMap::new(),
         )
         .unwrap_err();
-    assert!(matches!(err, MessageSignatureError::MissingQueryParam(name) if name == "Pet"));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingQueryParam(name)) if name == "Pet")
+    );
 
     let duplicate_cfg = MessageSignatureConfig::new("sig1")
         .unwrap()
@@ -334,7 +333,9 @@ fn query_param_missing_and_duplicate_values_error() {
             &HeaderMap::new(),
         )
         .unwrap_err();
-    assert!(matches!(err, MessageSignatureError::DuplicateQueryParam(name) if name == "Pet"));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateQueryParam(name)) if name == "Pet")
+    );
 }
 
 #[test]
@@ -375,7 +376,9 @@ fn missing_header_errors() {
         )
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::MissingHeader(name) if name == DATE));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingHeader(name)) if name == DATE)
+    );
 }
 
 #[test]
@@ -440,11 +443,9 @@ fn byte_sequence_parameter_is_only_supported_for_header_fields() {
         )
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnsupportedComponentParameters(component)
-            if component == "\"@method\";bs"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponentParameters(component)) if component == "\"@method\";bs")
+    );
 }
 
 #[test]
@@ -492,10 +493,9 @@ fn structured_field_rejects_malformed_values_and_non_header_targets() {
     let err = cfg
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::MalformedStructuredField(field) if field == name
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MalformedStructuredField(field)) if field == name)
+    );
 
     let cfg = MessageSignatureConfig::new("sig1")
         .unwrap()
@@ -508,11 +508,9 @@ fn structured_field_rejects_malformed_values_and_non_header_targets() {
             &HeaderMap::new(),
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnsupportedComponentParameters(component)
-            if component == "\"@method\";sf"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponentParameters(component)) if component == "\"@method\";sf")
+    );
 }
 
 #[test]
@@ -603,20 +601,17 @@ fn dictionary_key_missing_malformed_and_duplicate_values() {
     let err = cfg
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::MissingDictionaryKey { field, key }
-            if field == name && key == "a"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingDictionaryKey { field, key }) if field == name && key == "a")
+    );
 
     headers.insert(name.clone(), HeaderValue::from_static("a=(unterminated"));
     let err = cfg
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::MalformedStructuredField(field) if field == name
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MalformedStructuredField(field)) if field == name)
+    );
 
     headers.insert(name.clone(), HeaderValue::from_static("a=1, a=2"));
     let base = cfg
@@ -652,11 +647,9 @@ fn dictionary_key_rejects_duplicate_member_identities() {
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateComponent(component)
-            if component == "\"example-dict\";sf;key=\"a\""
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateComponent(component)) if component == "\"example-dict\";sf;key=\"a\"")
+    );
 
     let cfg = MessageSignatureConfig::new("sig1")
         .unwrap()
@@ -684,11 +677,9 @@ fn dictionary_key_rejects_duplicate_member_identities() {
         )
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateComponent(component)
-            if component == "\"example-dict\";sf;key=\"a\";req"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateComponent(component)) if component == "\"example-dict\";sf;key=\"a\";req")
+    );
 }
 
 #[test]
@@ -709,11 +700,9 @@ fn dictionary_key_rejects_duplicate_structured_field_parameters() {
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnsupportedComponentParameters(component)
-            if component == "\"example-dict\";sf;sf;key=\"a\""
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponentParameters(component)) if component == "\"example-dict\";sf;sf;key=\"a\"")
+    );
 }
 
 #[test]
@@ -735,7 +724,7 @@ fn duplicate_components_error() {
         .unwrap_err();
 
     assert!(
-        matches!(err, MessageSignatureError::DuplicateComponent(component) if component == "\"@method\"")
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateComponent(component)) if component == "\"@method\"")
     );
 }
 
@@ -782,7 +771,7 @@ fn headers_from_signature_rejects_duplicate_components() {
         .unwrap_err();
 
     assert!(
-        matches!(err, MessageSignatureError::DuplicateComponent(component) if component == "\"@method\"")
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateComponent(component)) if component == "\"@method\"")
     );
 }
 
@@ -796,18 +785,20 @@ fn structured_fields_integer_parameters_must_be_in_range() {
         .unwrap_err();
 
     assert!(matches!(
-        err,
-        MessageSignatureError::InvalidIntegerParameter {
+        err.message_signature(),
+        Some(MessageSignatureError::InvalidIntegerParameter {
             parameter: "created",
             value: 1_000_000_000_000_000,
-        }
+        })
     ));
 }
 
 #[test]
 fn invalid_label_errors() {
     let err = MessageSignatureConfig::new("Sig1").unwrap_err();
-    assert!(matches!(err, MessageSignatureError::InvalidLabel(label) if label == "Sig1"));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::InvalidLabel(label)) if label == "Sig1")
+    );
 }
 
 #[test]
@@ -929,8 +920,10 @@ fn insert_into_rejects_invalid_existing_signature_dictionaries() {
     malformed.insert("signature", HeaderValue::from_static("old=:AA:"));
     let err = generated.clone().insert_into(&mut malformed).unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("signature-input")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader(
+            "signature-input"
+        ))
     ));
 
     let mut duplicate = HeaderMap::new();
@@ -940,19 +933,17 @@ fn insert_into_rejects_invalid_existing_signature_dictionaries() {
     );
     duplicate.insert("signature", HeaderValue::from_static("old=:AA:"));
     let err = generated.clone().insert_into(&mut duplicate).unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateSignatureLabel { header, label }
-            if header == "signature-input" && label == "old"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateSignatureLabel { header, label }) if *header == "signature-input" && label == "old")
+    );
 
     let mut mismatched = HeaderMap::new();
     mismatched.insert("signature-input", HeaderValue::from_static("old=()"));
     mismatched.insert("signature", HeaderValue::from_static("other=:AA:"));
     let err = generated.insert_into(&mut mismatched).unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MismatchedSignatureLabels
+        err.message_signature(),
+        Some(MessageSignatureError::MismatchedSignatureLabels)
     ));
 }
 
@@ -1053,10 +1044,9 @@ fn parsed_signature_requires_structured_field_type_for_sf_components() {
     let err = signature
         .signature_base(&Method::GET, &target_uri, &request_target, &headers)
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnknownStructuredFieldType(field) if field == list
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnknownStructuredFieldType(field)) if field == list)
+    );
 
     let base = signature
         .with_structured_field_type(list.clone(), MessageSignatureStructuredFieldType::List)
@@ -1109,15 +1099,17 @@ fn parsed_signature_reports_selection_and_header_errors() {
     missing.insert("signature-input", HeaderValue::from_static("sig1=()"));
     missing.insert("signature", HeaderValue::from_static("sig1=::"));
     let err = MessageSignature::from_headers(&missing, "sig2").unwrap_err();
-    assert!(matches!(err, MessageSignatureError::MissingSignatureLabel(label) if label == "sig2"));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingSignatureLabel(label)) if label == "sig2")
+    );
 
     let mut mismatched = HeaderMap::new();
     mismatched.insert("signature-input", HeaderValue::from_static("sig1=()"));
     mismatched.insert("signature", HeaderValue::from_static("sig2=::"));
     let err = MessageSignature::from_headers(&mismatched, "sig1").unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MismatchedSignatureLabels
+        err.message_signature(),
+        Some(MessageSignatureError::MismatchedSignatureLabels)
     ));
 
     let mut duplicate = HeaderMap::new();
@@ -1127,11 +1119,9 @@ fn parsed_signature_reports_selection_and_header_errors() {
     );
     duplicate.insert("signature", HeaderValue::from_static("sig1=::"));
     let err = MessageSignature::from_headers(&duplicate, "sig1").unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateSignatureLabel { header, label }
-            if header == "signature-input" && label == "sig1"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateSignatureLabel { header, label }) if *header == "signature-input" && label == "sig1")
+    );
 
     let mut malformed_input = HeaderMap::new();
     malformed_input.insert(
@@ -1141,8 +1131,10 @@ fn parsed_signature_reports_selection_and_header_errors() {
     malformed_input.insert("signature", HeaderValue::from_static("sig1=::"));
     let err = MessageSignature::from_headers(&malformed_input, "sig1").unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("signature-input")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader(
+            "signature-input"
+        ))
     ));
 
     let mut malformed_signature = HeaderMap::new();
@@ -1153,8 +1145,8 @@ fn parsed_signature_reports_selection_and_header_errors() {
     malformed_signature.insert("signature", HeaderValue::from_static(r#"sig1="not-bytes""#));
     let err = MessageSignature::from_headers(&malformed_signature, "sig1").unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("signature")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader("signature"))
     ));
 }
 
@@ -1169,11 +1161,9 @@ fn parsed_signature_rejects_signature_params_component() {
 
     let err = MessageSignature::from_headers(&headers, "sig1").unwrap_err();
 
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnsupportedComponent(component)
-            if component == "\"@signature-params\""
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponent(component)) if component == "\"@signature-params\"")
+    );
 }
 
 #[test]
@@ -1338,11 +1328,11 @@ fn trailer_components_require_attached_trailer_fields() {
         .unwrap_err();
 
     assert!(matches!(
-        err,
-        MessageSignatureError::ComponentNotAvailable {
+        err.message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "trailers",
             ..
-        }
+        })
     ));
 }
 
@@ -1402,11 +1392,11 @@ fn response_signature_rejects_components_from_wrong_context() {
         .response_signature_base(StatusCode::OK, &response_headers)
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::ComponentNotAvailable {
+        err.message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 
     let err = MessageSignatureConfig::new("sig1")
@@ -1415,11 +1405,11 @@ fn response_signature_rejects_components_from_wrong_context() {
         .response_signature_base(StatusCode::OK, &response_headers)
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::ComponentNotAvailable {
+        err.message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 
     let err = MessageSignatureConfig::new("sig1")
@@ -1434,11 +1424,9 @@ fn response_signature_rejects_components_from_wrong_context() {
             &response_headers,
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnsupportedComponentParameters(component)
-            if component == "\"@status\";req"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponentParameters(component)) if component == "\"@status\";req")
+    );
 }
 
 #[test]
@@ -1519,11 +1507,14 @@ fn accept_signature_parses_rfc_style_request() {
     assert_eq!(entry.params().tag(), Some("app-123"));
     entry.validate_request_target().unwrap();
     assert!(matches!(
-        entry.validate_response_target().unwrap_err(),
-        MessageSignatureError::ComponentNotAvailable {
+        entry
+            .validate_response_target()
+            .unwrap_err()
+            .message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 }
 
@@ -1610,22 +1601,24 @@ fn accept_signature_allows_empty_covered_component_request() {
 fn accept_signature_reports_header_errors() {
     let err = AcceptSignature::parse(r#"sig1=("@method");created=100"#).unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("accept-signature")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader(
+            "accept-signature"
+        ))
     ));
 
     let err = AcceptSignature::parse(r#"sig1=("@method");unknown="dropped""#).unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("accept-signature")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader(
+            "accept-signature"
+        ))
     ));
 
     let err = AcceptSignature::parse(r#"sig1=("@method"), sig1=("@path")"#).unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateSignatureLabel { header, label }
-            if header == "accept-signature" && label == "sig1"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateSignatureLabel { header, label }) if *header == "accept-signature" && label == "sig1")
+    );
 
     let err = AcceptSignature::new()
         .entry(
@@ -1640,11 +1633,9 @@ fn accept_signature_reports_header_errors() {
         )
         .header_value()
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateSignatureLabel { header, label }
-            if header == "accept-signature" && label == "sig1"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateSignatureLabel { header, label }) if *header == "accept-signature" && label == "sig1")
+    );
 }
 
 #[test]
@@ -1654,11 +1645,14 @@ fn accept_signature_validates_target_message_components() {
         .component(MessageSignatureComponent::method());
     request.validate_request_target().unwrap();
     assert!(matches!(
-        request.validate_request_response_target().unwrap_err(),
-        MessageSignatureError::ComponentNotAvailable {
+        request
+            .validate_request_response_target()
+            .unwrap_err()
+            .message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 
     let response = AcceptSignatureEntry::new("sig1")
@@ -1666,11 +1660,14 @@ fn accept_signature_validates_target_message_components() {
         .component(MessageSignatureComponent::status());
     response.validate_response_target().unwrap();
     assert!(matches!(
-        response.validate_request_target().unwrap_err(),
-        MessageSignatureError::ComponentNotAvailable {
+        response
+            .validate_request_target()
+            .unwrap_err()
+            .message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "request",
             ..
-        }
+        })
     ));
 
     let related_request_response = AcceptSignatureEntry::new("sig1")
@@ -1683,11 +1680,12 @@ fn accept_signature_validates_target_message_components() {
     assert!(matches!(
         related_request_response
             .validate_response_target()
-            .unwrap_err(),
-        MessageSignatureError::ComponentNotAvailable {
+            .unwrap_err()
+            .message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 }
 
@@ -1791,8 +1789,8 @@ fn accept_signature_fulfillment_reports_unfulfillable_requests() {
         .request_signature_configs(&AcceptSignatureFulfillment::new())
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::UnfulfillableAcceptSignatureParameter("created")
+        err.message_signature(),
+        Some(MessageSignatureError::UnfulfillableAcceptSignatureParameter("created"))
     ));
 
     let conflicting_algorithm =
@@ -1801,8 +1799,8 @@ fn accept_signature_fulfillment_reports_unfulfillable_requests() {
         .request_signature_configs(&AcceptSignatureFulfillment::new().algorithm("rsa-pss-sha512"))
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::UnfulfillableAcceptSignatureParameter("alg")
+        err.message_signature(),
+        Some(MessageSignatureError::UnfulfillableAcceptSignatureParameter("alg"))
     ));
 
     let response_only = AcceptSignature::parse(r#"sig1=("@status")"#).unwrap();
@@ -1810,11 +1808,11 @@ fn accept_signature_fulfillment_reports_unfulfillable_requests() {
         .request_signature_configs(&AcceptSignatureFulfillment::new())
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::ComponentNotAvailable {
+        err.message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "request",
             ..
-        }
+        })
     ));
 }
 
@@ -2015,11 +2013,11 @@ fn parsed_response_signature_can_verify_with_policy() {
         .verify_response(&policy, response, &accept_verification)
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::ComponentNotAvailable {
+        err.message_signature(),
+        Some(MessageSignatureError::ComponentNotAvailable {
             context: "response",
             ..
-        }
+        })
     ));
 
     let mut request_headers = HeaderMap::new();
@@ -2104,10 +2102,9 @@ fn verification_policy_applies_required_structured_field_type() {
             &|_: MessageSignatureVerificationInput<'_>| Ok(true),
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnknownStructuredFieldType(field) if field == list
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnknownStructuredFieldType(field)) if field == list)
+    );
 
     let policy = MessageSignatureVerificationPolicy::new()
         .validation_time(100)
@@ -2225,7 +2222,10 @@ fn verification_policy_rejects_mismatched_request_content_digest_before_signatur
         })
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2254,7 +2254,10 @@ fn verification_policy_checks_sha256_content_digest_dictionary_member_before_sig
         })
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2320,7 +2323,7 @@ fn verification_policy_rejects_malformed_and_unsupported_content_digest_before_s
             .unwrap_err();
 
         assert_eq!(
-            std::mem::discriminant(&err),
+            std::mem::discriminant(err.message_signature().expect("signature error")),
             std::mem::discriminant(&expected)
         );
         assert_eq!(verifier_calls.get(), 0);
@@ -2385,7 +2388,10 @@ fn verification_policy_checks_request_trailer_content_digest_before_signature() 
         })
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2416,7 +2422,10 @@ fn verification_policy_checks_response_trailer_content_digest_before_signature()
         })
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2462,7 +2471,10 @@ fn verification_policy_checks_related_request_content_digest_before_signature() 
         )
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2505,7 +2517,10 @@ fn verification_policy_checks_related_request_trailer_content_digest_before_sign
         )
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::ContentDigestMismatch));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::ContentDigestMismatch)
+    ));
     assert_eq!(verifier_calls.get(), 0);
 }
 
@@ -2575,7 +2590,9 @@ fn verification_policy_reports_selection_and_header_errors() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(err, MessageSignatureError::MissingSignatureLabel(label) if label == "sig2"));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingSignatureLabel(label)) if label == "sig2")
+    );
 
     let mut malformed = HeaderMap::new();
     malformed.insert("signature-input", HeaderValue::from_static("sig1=("));
@@ -2591,8 +2608,10 @@ fn verification_policy_reports_selection_and_header_errors() {
         )
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::MalformedSignatureHeader("signature-input")
+        err.message_signature(),
+        Some(MessageSignatureError::MalformedSignatureHeader(
+            "signature-input"
+        ))
     ));
 
     let mut duplicate = HeaderMap::new();
@@ -2611,11 +2630,9 @@ fn verification_policy_reports_selection_and_header_errors() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::DuplicateSignatureLabel { header, label }
-            if header == "signature-input" && label == "sig1"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::DuplicateSignatureLabel { header, label }) if *header == "signature-input" && label == "sig1")
+    );
 }
 
 #[test]
@@ -2634,7 +2651,10 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(err, MessageSignatureError::MissingValidationTime));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::MissingValidationTime)
+    ));
 
     let err = MessageSignatureVerificationPolicy::new()
         .required_component(MessageSignatureComponent::authority())
@@ -2647,11 +2667,9 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::MissingRequiredComponent(component)
-            if component == "\"@authority\""
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::MissingRequiredComponent(component)) if component == "\"@authority\"")
+    );
 
     let err = MessageSignatureVerificationPolicy::new()
         .accepted_algorithm("other")
@@ -2664,11 +2682,9 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnacceptableAlgorithm(Some(algorithm))
-            if algorithm == "test-alg"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnacceptableAlgorithm(Some(algorithm))) if algorithm == "test-alg")
+    );
 
     let err = MessageSignatureVerificationPolicy::new()
         .accepted_key_id("other")
@@ -2681,10 +2697,9 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
             &accept_verification,
         )
         .unwrap_err();
-    assert!(matches!(
-        err,
-        MessageSignatureError::UnknownKeyId(Some(key_id)) if key_id == "test-key"
-    ));
+    assert!(
+        matches!(err.message_signature(), Some(MessageSignatureError::UnknownKeyId(Some(key_id))) if key_id == "test-key")
+    );
 
     let err = MessageSignatureVerificationPolicy::new()
         .validation_time(151)
@@ -2698,11 +2713,11 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
         )
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::SignatureExpired {
+        err.message_signature(),
+        Some(MessageSignatureError::SignatureExpired {
             expires: 150,
             now: 151
-        }
+        })
     ));
 
     let err = MessageSignatureVerificationPolicy::new()
@@ -2718,12 +2733,12 @@ fn verification_policy_rejects_unacceptable_signature_metadata() {
         )
         .unwrap_err();
     assert!(matches!(
-        err,
-        MessageSignatureError::SignatureTooOld {
+        err.message_signature(),
+        Some(MessageSignatureError::SignatureTooOld {
             created: 100,
             now: 125,
             max_age: 20,
-        }
+        })
     ));
 }
 
@@ -2744,5 +2759,8 @@ fn verification_policy_rejects_failed_verifier_callback() {
         )
         .unwrap_err();
 
-    assert!(matches!(err, MessageSignatureError::VerificationFailed));
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::VerificationFailed)
+    ));
 }

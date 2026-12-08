@@ -119,7 +119,7 @@ also works while the expired caller stays unpolled and no new requests arrive.
 That future can still own its unsent upload body. Total request expiry yields
 `AioductError::Timeout`, first-byte expiry yields `AioductError::ReadTimeout`, connection
 expiry yields `AioductError::ConnectTimeout`, and pool wait expiry yields
-`PoolError::WaitTimeout`. All four satisfy `is_timeout()`.
+`AioductError::PoolWaitTimeout`. All four satisfy `is_timeout()`.
 Claiming a dial slot ends the pool wait. Replacement DNS, dialing and proxy
 negotiation still count toward the applicable request, connect and first-byte
 deadlines, including time the caller spends unpolled.

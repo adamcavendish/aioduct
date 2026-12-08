@@ -53,7 +53,10 @@ async fn h3_transport_write_times_out_when_flow_control_stalls() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::AioductError::WriteTimeout),
+        matches!(
+            error.inner().unwrap_or(&error),
+            aioduct::AioductError::WriteTimeout
+        ),
         "expected H3 transport write timeout, got {error:?}"
     );
 }

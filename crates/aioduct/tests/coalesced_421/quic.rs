@@ -201,8 +201,8 @@ async fn publication_wakes_dns_and_an_exact_h3_request_can_take_the_last_slot() 
     dns.send(true).unwrap();
     let error = queued.await.unwrap().unwrap_err();
     assert!(matches!(
-        error.into_error(),
-        aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
+        error.inner().unwrap_or(&error),
+        aioduct::AioductError::PoolWaitTimeout
     ));
     let wire = peer.requests();
     assert_eq!(
@@ -544,10 +544,9 @@ async fn equivalent_ipv6_spellings_share_the_h3_physical_limit() {
                 "{wire:?}"
             );
             let error = result.unwrap_err();
-            let limit = error.pool_limit().unwrap();
             assert_eq!(
-                (limit.kind(), limit.limit()),
-                (aioduct::PoolLimitKind::MaxConnectionsPerKey, Some(1))
+                (error.pool_limit_kind(), error.pool_limit_value()),
+                (Some(aioduct::PoolLimitKind::MaxConnectionsPerKey), Some(1))
             );
         } else {
             assert!(futures_util::poll!(&mut next).is_pending());

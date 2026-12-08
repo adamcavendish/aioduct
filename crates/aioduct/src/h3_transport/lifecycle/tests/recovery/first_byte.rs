@@ -229,14 +229,14 @@ impl FirstExpiry {
     }
 
     fn assert_error(self, error: crate::AioductError) {
-        use crate::{AioductError, PoolError};
+        use crate::AioductError;
         assert!(
             matches!(
                 (self, &error),
                 (Self::FirstByte, AioductError::ReadTimeout)
                     | (Self::Total, AioductError::Timeout)
                     | (Self::Connect, AioductError::ConnectTimeout)
-                    | (Self::Pool, AioductError::Pool(PoolError::WaitTimeout))
+                    | (Self::Pool, AioductError::PoolWaitTimeout)
             ),
             "{self:?} expired first, got {error:?}"
         );

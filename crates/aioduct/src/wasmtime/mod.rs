@@ -21,7 +21,7 @@ mod policy;
 mod transport;
 
 pub use host::{WasiHttpHost, WasiHttpHostBuilder};
-pub use policy::{BuildError, ExactOriginPolicy, PolicyError, RejectionReason};
+pub use policy::{ExactOriginPolicy, RejectionReason, WasiHostError};
 #[cfg(feature = "smol")]
 pub use transport::SmolTransportBuilder;
 #[cfg(feature = "tokio")]

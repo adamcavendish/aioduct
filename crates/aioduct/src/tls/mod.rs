@@ -23,6 +23,9 @@ use std::io;
 use std::pin::Pin;
 
 #[cfg(feature = "rustls")]
+use crate::error::AioductError;
+
+#[cfg(feature = "rustls")]
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     std::sync::Arc::new(crypto_provider_value())
 }
@@ -265,10 +268,11 @@ impl Certificate {
     }
 
     /// Create one or more certificates from PEM-encoded bytes.
-    pub fn from_pem(pem: &[u8]) -> io::Result<Vec<Self>> {
+    pub fn from_pem(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
         let mut reader = io::BufReader::new(pem);
-        let certs =
-            rustls_pemfile::certs(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let certs = rustls_pemfile::certs(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(pem_parse_error)?;
         Ok(certs.into_iter().map(|der| Self { der }).collect())
     }
 
@@ -277,15 +281,17 @@ impl Certificate {
     /// Unlike [`Certificate::from_pem`], this rejects empty input, bundles
     /// without certificates, private keys, unsupported PEM sections, malformed
     /// input, and certificates rustls will not accept as trust roots.
-    pub fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>, TlsPemBundleError> {
+    pub fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
         if pem.iter().all(u8::is_ascii_whitespace) {
-            return Err(TlsPemBundleError::Empty);
+            return Err(TlsPemBundleError::Empty.into());
         }
         validate_pem_bundle_sections(pem)?;
 
         let mut reader = io::BufReader::new(pem);
         let mut certs = Vec::new();
-        while let Some(item) = rustls_pemfile::read_one(&mut reader)? {
+        while let Some(item) =
+            rustls_pemfile::read_one(&mut reader).map_err(TlsPemBundleError::Malformed)?
+        {
             match item {
                 rustls_pemfile::Item::X509Certificate(der) => {
                     certs.push(Self { der });
@@ -293,34 +299,41 @@ impl Certificate {
                 rustls_pemfile::Item::Pkcs1Key(_)
                 | rustls_pemfile::Item::Pkcs8Key(_)
                 | rustls_pemfile::Item::Sec1Key(_) => {
-                    return Err(TlsPemBundleError::PrivateKey);
+                    return Err(TlsPemBundleError::PrivateKey.into());
                 }
                 rustls_pemfile::Item::SubjectPublicKeyInfo(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("PUBLIC KEY"));
+                    return Err(TlsPemBundleError::UnsupportedSection("PUBLIC KEY").into());
                 }
                 rustls_pemfile::Item::Crl(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("X509 CRL"));
+                    return Err(TlsPemBundleError::UnsupportedSection("X509 CRL").into());
                 }
                 rustls_pemfile::Item::Csr(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("CERTIFICATE REQUEST"));
+                    return Err(TlsPemBundleError::UnsupportedSection("CERTIFICATE REQUEST").into());
                 }
                 _ => {
-                    return Err(TlsPemBundleError::UnsupportedSection("unknown"));
+                    return Err(TlsPemBundleError::UnsupportedSection("unknown").into());
                 }
             }
         }
 
         if certs.is_empty() {
-            return Err(TlsPemBundleError::NoCertificates);
+            return Err(TlsPemBundleError::NoCertificates.into());
         }
 
         let mut roots = rustls::RootCertStore::empty();
         for cert in &certs {
-            roots.add(cert.der.clone())?;
+            roots
+                .add(cert.der.clone())
+                .map_err(TlsPemBundleError::from)?;
         }
 
         Ok(certs)
     }
+}
+
+#[cfg(feature = "rustls")]
+fn pem_parse_error(error: io::Error) -> AioductError {
+    TlsPemBundleError::Malformed(error).into()
 }
 
 #[cfg(feature = "rustls")]
@@ -409,14 +422,20 @@ pub struct Identity {
 #[cfg(feature = "rustls")]
 impl Identity {
     /// Create an identity from PEM-encoded certificate chain and private key.
-    pub fn from_pem(pem: &[u8]) -> io::Result<Self> {
+    pub fn from_pem(pem: &[u8]) -> Result<Self, AioductError> {
         let mut reader = io::BufReader::new(pem);
-        let certs =
-            rustls_pemfile::certs(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let certs = rustls_pemfile::certs(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(pem_parse_error)?;
         let mut reader = io::BufReader::new(pem);
-        let key = rustls_pemfile::private_key(&mut reader)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "no private key found in PEM")
-        })?;
+        let key = rustls_pemfile::private_key(&mut reader)
+            .map_err(pem_parse_error)?
+            .ok_or_else(|| {
+                pem_parse_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "no private key found in PEM",
+                ))
+            })?;
         Ok(Self { certs, key })
     }
 }
@@ -438,9 +457,11 @@ impl CertificateRevocationList {
     }
 
     /// Create one or more CRLs from PEM-encoded bytes.
-    pub fn from_pem(pem: &[u8]) -> io::Result<Vec<Self>> {
+    pub fn from_pem(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
         let mut reader = io::BufReader::new(pem);
-        let crls = rustls_pemfile::crls(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let crls = rustls_pemfile::crls(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(pem_parse_error)?;
         Ok(crls.into_iter().map(|der| Self { der }).collect())
     }
 }
@@ -565,9 +586,12 @@ mod tests {
 
     #[test]
     fn certificate_from_pem_bundle_rejects_empty() {
+        let error = Certificate::from_pem_bundle(b" \n\t")
+            .err()
+            .expect("empty bundle must fail");
         assert!(matches!(
-            Certificate::from_pem_bundle(b" \n\t"),
-            Err(TlsPemBundleError::Empty)
+            error.tls_pem_bundle(),
+            Some(TlsPemBundleError::Empty)
         ));
     }
 
@@ -577,9 +601,12 @@ mod tests {
         let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
         let mut pem = ca.cert.pem();
         pem.push_str(&ca.signing_key.serialize_pem());
+        let error = Certificate::from_pem_bundle(pem.as_bytes())
+            .err()
+            .expect("bundle must fail");
         assert!(matches!(
-            Certificate::from_pem_bundle(pem.as_bytes()),
-            Err(TlsPemBundleError::PrivateKey)
+            error.tls_pem_bundle(),
+            Some(TlsPemBundleError::PrivateKey)
         ));
     }
 
@@ -589,9 +616,12 @@ mod tests {
         let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
         let mut pem = ca.cert.pem();
         pem.push_str("-----BEGIN BREAKFAST CLUB-----\nqw==\n-----END BREAKFAST CLUB-----\n");
+        let error = Certificate::from_pem_bundle(pem.as_bytes())
+            .err()
+            .expect("private key bundle must fail");
         assert!(matches!(
-            Certificate::from_pem_bundle(pem.as_bytes()),
-            Err(TlsPemBundleError::UnsupportedSection("unknown"))
+            error.tls_pem_bundle(),
+            Some(TlsPemBundleError::UnsupportedSection("unknown"))
         ));
     }
 
@@ -600,9 +630,12 @@ mod tests {
         install_crypto();
         let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
         let pem = format!("{}\nnot a pem block\n", ca.cert.pem());
+        let error = Certificate::from_pem_bundle(pem.as_bytes())
+            .err()
+            .expect("private key bundle must fail");
         assert!(matches!(
-            Certificate::from_pem_bundle(pem.as_bytes()),
-            Err(TlsPemBundleError::UnsupportedSection("unknown"))
+            error.tls_pem_bundle(),
+            Some(TlsPemBundleError::UnsupportedSection("unknown"))
         ));
     }
 
@@ -630,7 +663,11 @@ mod tests {
         let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
         let pem = ca.cert.pem();
         let err = Identity::from_pem(pem.as_bytes()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            err.tls_pem_bundle(),
+            Some(TlsPemBundleError::Malformed(source))
+                if source.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]

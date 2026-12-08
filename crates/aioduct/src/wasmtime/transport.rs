@@ -20,7 +20,7 @@ use http_body_util::BodyExt;
 use pin_project_lite::pin_project;
 
 #[cfg(feature = "compio")]
-use super::BuildError;
+use super::WasiHostError;
 use super::sealed;
 
 /// Tokio transport builder accepted by
@@ -178,7 +178,7 @@ impl CompioHostTransport {
     /// transport builder on the worker thread.
     pub fn from_builder_factory<O>(
         transport: impl FnOnce() -> CompioTransportBuilder<O> + Send + 'static,
-    ) -> Result<Self, BuildError>
+    ) -> Result<Self, crate::AioductError>
     where
         O: crate::observer::Observer,
     {
@@ -190,7 +190,7 @@ impl CompioHostTransport {
     }
 
     /// Start a host transport worker with the default compio transport.
-    pub fn new() -> Result<Self, BuildError> {
+    pub fn new() -> Result<Self, crate::AioductError> {
         Self::from_builder_factory(crate::CompioClient::builder)
     }
 }
@@ -258,7 +258,7 @@ struct LocalForwardRequest {
 fn spawn_compio_worker<O>(
     transport: impl FnOnce() -> CompioTransportBuilder<O> + Send + 'static,
     mut receiver: mpsc::Receiver<LocalForwardRequest>,
-) -> Result<(), BuildError>
+) -> Result<(), crate::AioductError>
 where
     O: crate::observer::Observer,
 {
@@ -293,10 +293,10 @@ where
                 let _ = ready_sender.send(Err(error));
             }
         })
-        .map_err(BuildError::WorkerThread)?;
+        .map_err(|error| crate::AioductError::from(WasiHostError::WorkerThread(error)))?;
     ready_receiver
         .recv()
-        .map_err(|_| BuildError::WorkerStartup)??;
+        .map_err(|_| crate::AioductError::from(WasiHostError::WorkerStartup))??;
     Ok(())
 }
 

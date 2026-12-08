@@ -419,13 +419,12 @@ async fn pool_max_connections_per_key_caps_concurrent_fresh_dials() {
             }
             Err(err) => {
                 assert!(err.is_pool_limit(), "expected pool limit error, got: {err}");
-                let limit = err.pool_limit().expect("pool limit details");
                 assert_eq!(
-                    limit.kind(),
-                    aioduct::PoolLimitKind::MaxConnectionsPerKey,
+                    err.pool_limit_kind(),
+                    Some(aioduct::PoolLimitKind::MaxConnectionsPerKey),
                     "unexpected pool limit kind"
                 );
-                assert_eq!(limit.limit(), Some(1));
+                assert_eq!(err.pool_limit_value(), Some(1));
                 assert!(!err.is_connect());
                 assert!(!err.is_timeout());
                 cap_errors += 1;

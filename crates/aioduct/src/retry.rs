@@ -237,7 +237,7 @@ pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
         | AioductError::Timeout
         | AioductError::ConnectTimeout
         | AioductError::ReadTimeout => true,
-        AioductError::RemoteAddr { source, .. } => source
+        AioductError::Context { source, .. } => source
             .downcast_ref::<AioductError>()
             .is_some_and(is_retryable_error),
         _ => false,

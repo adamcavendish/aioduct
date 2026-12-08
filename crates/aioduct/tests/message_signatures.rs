@@ -26,19 +26,21 @@ fn basic_config() -> MessageSignatureConfig {
         .component(MessageSignatureComponent::request_target())
 }
 
-fn sign_new(_: &[u8]) -> Result<Vec<u8>, MessageSignatureError> {
+fn sign_new(_: &[u8]) -> Result<Vec<u8>, AioductError> {
     Ok(b"new".to_vec())
 }
 
-fn fail_signing(_: &[u8]) -> Result<Vec<u8>, MessageSignatureError> {
-    Err(MessageSignatureError::Signer("failed".to_owned()))
+fn fail_signing(_: &[u8]) -> Result<Vec<u8>, AioductError> {
+    Err(AioductError::from(MessageSignatureError::Signer(
+        "failed".to_owned(),
+    )))
 }
 
 #[tokio::test]
 async fn automatic_signing_covers_configured_headers() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -104,7 +106,7 @@ async fn async_automatic_signing_covers_configured_headers() {
         async move {
             tokio::task::yield_now().await;
             signer_bases.lock().unwrap().push(base.into_string());
-            Ok::<_, MessageSignatureError>(b"async".to_vec())
+            Ok::<_, AioductError>(b"async".to_vec())
         }
     };
     let config = MessageSignatureConfig::new("sig1")
@@ -249,7 +251,7 @@ async fn signer_error_aborts_request() {
         .await
         .unwrap_err();
     assert!(matches!(
-        err.into_error(),
+        err.inner().unwrap_or(&err),
         AioductError::MessageSignature(MessageSignatureError::Signer(message)) if message == "failed"
     ));
 }
@@ -268,7 +270,9 @@ async fn async_signer_error_aborts_request_before_dispatch() {
     .await;
     let signer = |_base: MessageSignatureBase| async move {
         tokio::task::yield_now().await;
-        Err::<Vec<u8>, _>(MessageSignatureError::Signer("async failed".to_owned()))
+        Err::<Vec<u8>, _>(AioductError::from(MessageSignatureError::Signer(
+            "async failed".to_owned(),
+        )))
     };
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .message_signature_async(basic_config(), signer)
@@ -282,7 +286,7 @@ async fn async_signer_error_aborts_request_before_dispatch() {
         .await
         .unwrap_err();
     assert!(matches!(
-        err.into_error(),
+        err.inner().unwrap_or(&err),
         AioductError::MessageSignature(MessageSignatureError::Signer(message)) if message == "async failed"
     ));
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
@@ -292,7 +296,7 @@ async fn async_signer_error_aborts_request_before_dispatch() {
 async fn digest_retry_signature_covers_retry_authorization() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -353,7 +357,7 @@ async fn digest_retry_signature_covers_retry_authorization() {
 async fn automatic_content_digest_is_inserted_before_signing() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -414,7 +418,7 @@ async fn automatic_content_digest_is_inserted_before_signing() {
 async fn automatic_content_digest_preserves_manual_header() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -552,7 +556,7 @@ async fn automatic_content_digest_rejects_streaming_body_without_manual_digest()
         .unwrap_err();
 
     assert!(
-        matches!(err.into_error(), AioductError::Unsupported(message) if message.contains("automatic Content-Digest"))
+        matches!(err.inner().unwrap_or(&err), AioductError::Unsupported(message) if message.contains("automatic Content-Digest"))
     );
 }
 
@@ -560,7 +564,7 @@ async fn automatic_content_digest_rejects_streaming_body_without_manual_digest()
 async fn automatic_content_digest_accepts_streaming_body_with_explicit_helper_value() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -631,7 +635,7 @@ async fn automatic_content_digest_accepts_streaming_body_with_explicit_helper_va
 async fn forwarding_signature_covers_rewritten_upstream_request() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -707,7 +711,7 @@ async fn forwarding_async_signing_is_included_in_timeout() {
     .await;
     let signer = |_base: MessageSignatureBase| async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        Ok::<_, MessageSignatureError>(b"late".to_vec())
+        Ok::<_, AioductError>(b"late".to_vec())
     };
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .message_signature_async(basic_config(), signer)
@@ -771,7 +775,7 @@ async fn forwarding_stale_retry_preserves_signed_headers() {
 async fn stale_connection_replay_is_resigned() {
     let sign_count = Arc::new(AtomicUsize::new(0));
     let signer_count = sign_count.clone();
-    let signer = move |_base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |_base: &[u8]| -> Result<Vec<u8>, AioductError> {
         let count = signer_count.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(format!("signed-{count}").into_bytes())
     };
@@ -814,7 +818,7 @@ async fn signing_covers_netrc_credentials_and_application_trace_headers() {
             let base = std::str::from_utf8(base).unwrap();
             assert!(base.contains("\"authorization\": Basic dXNlcjpwYXNz"));
             assert!(base.contains("\"traceparent\": application-context"));
-            Ok::<_, MessageSignatureError>(b"signed".to_vec())
+            Ok::<_, AioductError>(b"signed".to_vec())
         })
         .build()
         .unwrap();

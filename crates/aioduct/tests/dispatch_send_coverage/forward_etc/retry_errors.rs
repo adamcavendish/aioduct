@@ -76,8 +76,9 @@ async fn non_retryable_error_is_returned() {
         )
         .send()
         .await;
+    let error = result.unwrap_err();
     assert!(matches!(
-        result.unwrap_err().error(),
+        error.inner().unwrap_or(&error),
         aioduct::AioductError::HttpsOnly(_)
     ));
 }

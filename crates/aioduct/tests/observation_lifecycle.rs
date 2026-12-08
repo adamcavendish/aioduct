@@ -297,6 +297,7 @@ impl SelectedBodyFailure {
     }
 
     fn assert_error(self, error: &aioduct::AioductError) {
+        let error = error.inner().unwrap_or(error);
         match self {
             Self::Truncated => assert!(matches!(error, aioduct::AioductError::Hyper(_))),
             Self::ReadTimeout => assert!(matches!(error, aioduct::AioductError::ReadTimeout)),
@@ -457,7 +458,7 @@ async fn selected_body_failures_bypass_retry_with_and_without_cache_or_observati
             let error = if matches!(mode, ObservationMode::Noop) {
                 let result = builder.build().unwrap().get(&url).unwrap().send().await;
                 if cache {
-                    result.unwrap_err().into_error()
+                    result.unwrap_err()
                 } else {
                     result.unwrap().bytes().await.unwrap_err()
                 }
@@ -475,7 +476,7 @@ async fn selected_body_failures_bypass_retry_with_and_without_cache_or_observati
                 }
                 let result = request.send().await;
                 if cache {
-                    result.unwrap_err().into_error()
+                    result.unwrap_err()
                 } else {
                     result.unwrap().bytes().await.unwrap_err()
                 }
@@ -1680,7 +1681,10 @@ async fn request_timeout_still_covers_internal_cache_preread() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
+    assert!(matches!(
+        error.inner().unwrap_or(&error),
+        aioduct::AioductError::Timeout
+    ));
     task.abort();
     let finished = records.finishes.lock().unwrap();
     assert_eq!(finished.len(), 1);

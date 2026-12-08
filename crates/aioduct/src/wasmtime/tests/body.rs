@@ -156,8 +156,9 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         ErrorCode::DestinationNotFound
     ));
     assert!(matches!(
-        map_aioduct_error(crate::AioductError::RemoteAddr {
-            remote_addr: "127.0.0.1:80".parse().expect("address should parse"),
+        map_aioduct_error(crate::AioductError::Context {
+            url: None,
+            remote_addr: Some("127.0.0.1:80".parse().expect("address should parse")),
             source: Box::new(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "reset",

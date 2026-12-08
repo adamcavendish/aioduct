@@ -44,7 +44,9 @@ pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
                 ErrorCode::HttpProtocolError
             }
         }
-        crate::AioductError::Pool(_) => ErrorCode::ConnectionLimitReached,
+        crate::AioductError::PoolLimit { .. } | crate::AioductError::PoolWaitTimeout => {
+            ErrorCode::ConnectionLimitReached
+        }
         crate::AioductError::Io(error) => io_error_code(&error),
         crate::AioductError::Other(source) => {
             if let Some(code) = request_trailer_policy_error_code_from_error(source.as_ref()) {
@@ -57,7 +59,7 @@ pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
                 ErrorCode::InternalError(Some("transport".into()))
             }
         }
-        crate::AioductError::RemoteAddr { source, .. } => {
+        crate::AioductError::Context { source, .. } => {
             if let Some(error) = source.downcast_ref::<std::io::Error>() {
                 io_error_code(error)
             } else {
@@ -71,15 +73,14 @@ pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
 pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Option<ErrorCode> {
     match error {
         crate::AioductError::Timeout => Some(ErrorCode::HttpResponseTimeout),
-        crate::AioductError::ConnectTimeout
-        | crate::AioductError::Pool(crate::error::PoolError::WaitTimeout) => {
+        crate::AioductError::ConnectTimeout | crate::AioductError::PoolWaitTimeout => {
             Some(ErrorCode::ConnectionTimeout)
         }
         crate::AioductError::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
         crate::AioductError::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
         crate::AioductError::Hyper(error) => timeout_code_from_error(error),
         crate::AioductError::Other(source) => timeout_code_from_error(source.as_ref()),
-        crate::AioductError::RemoteAddr { source, .. } => timeout_code_from_error(source.as_ref()),
+        crate::AioductError::Context { source, .. } => timeout_code_from_error(source.as_ref()),
         _ => None,
     }
 }

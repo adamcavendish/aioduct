@@ -3,9 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{
-    HttpEngineSend, MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError,
-};
+use aioduct::{AioductError, HttpEngineSend, MessageSignatureComponent, MessageSignatureConfig};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, Response};
@@ -21,7 +19,7 @@ fn connect_signature_config() -> MessageSignatureConfig {
 
 fn connect_recording_signer(
     bases: Arc<Mutex<Vec<String>>>,
-) -> impl Fn(&[u8]) -> Result<Vec<u8>, MessageSignatureError> + Send + Sync + 'static {
+) -> impl Fn(&[u8]) -> Result<Vec<u8>, AioductError> + Send + Sync + 'static {
     move |base| {
         bases
             .lock()

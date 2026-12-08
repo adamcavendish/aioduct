@@ -1,7 +1,7 @@
 use http::header::HeaderName;
 
-use super::MessageSignatureError;
 use super::params::serialize_sf_string;
+use crate::error::AioductError;
 use crate::structured_fields;
 
 /// A component covered by an RFC 9421 HTTP Message Signature.
@@ -104,7 +104,7 @@ impl MessageSignatureComponent {
     ///
     /// The input is the decoded parameter name. It is serialized using the
     /// percent-encoded form required by RFC 9421's `;name` parameter.
-    pub fn query_param(name: impl Into<String>) -> Result<Self, MessageSignatureError> {
+    pub fn query_param(name: impl Into<String>) -> Result<Self, AioductError> {
         let name = name.into();
         let name = encode_query_param_component(&name);
         Self::new(MessageSignatureComponentKind::QueryParam).name(name)
@@ -149,7 +149,7 @@ impl MessageSignatureComponent {
     }
 
     /// Attach the `;key` component parameter.
-    pub fn key(mut self, key: impl Into<String>) -> Result<Self, MessageSignatureError> {
+    pub fn key(mut self, key: impl Into<String>) -> Result<Self, AioductError> {
         let key = key.into();
         validate_component_string(&key)?;
         self.parameters
@@ -337,7 +337,7 @@ impl MessageSignatureComponent {
     pub(crate) fn with_parsed_parameter(
         mut self,
         parameter: MessageSignatureComponentParameter,
-    ) -> Result<Self, MessageSignatureError> {
+    ) -> Result<Self, AioductError> {
         match &parameter {
             MessageSignatureComponentParameter::Key(value)
             | MessageSignatureComponentParameter::Name(value) => validate_component_string(value)?,
@@ -368,7 +368,7 @@ impl MessageSignatureComponent {
         matches!(&self.kind, MessageSignatureComponentKind::Header(_))
     }
 
-    pub(crate) fn identifier(&self) -> Result<String, MessageSignatureError> {
+    pub(crate) fn identifier(&self) -> Result<String, AioductError> {
         let mut out = match &self.kind {
             MessageSignatureComponentKind::Method => "\"@method\"".to_owned(),
             MessageSignatureComponentKind::Scheme => "\"@scheme\"".to_owned(),
@@ -423,7 +423,7 @@ impl MessageSignatureComponent {
         }
     }
 
-    fn name(mut self, name: impl Into<String>) -> Result<Self, MessageSignatureError> {
+    fn name(mut self, name: impl Into<String>) -> Result<Self, AioductError> {
         let name = name.into();
         validate_component_string(&name)?;
         self.parameters
@@ -443,7 +443,7 @@ impl MessageSignatureStructuredFieldType {
 }
 
 impl MessageSignatureComponentParameter {
-    fn write_to(&self, out: &mut String) -> Result<(), MessageSignatureError> {
+    fn write_to(&self, out: &mut String) -> Result<(), AioductError> {
         match self {
             Self::StructuredField => out.push_str(";sf"),
             Self::Key(key) => {
@@ -473,7 +473,7 @@ impl MessageSignatureComponentParameter {
     }
 }
 
-fn validate_component_string(value: &str) -> Result<(), MessageSignatureError> {
+fn validate_component_string(value: &str) -> Result<(), AioductError> {
     serialize_sf_string(value).map(|_| ())
 }
 

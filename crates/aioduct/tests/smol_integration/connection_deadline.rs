@@ -14,9 +14,9 @@ use smol::io::{AsyncReadExt, AsyncWriteExt};
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn assert_connect_timeout(error: &aioduct::SendError) {
+fn assert_connect_timeout(error: &aioduct::AioductError) {
     assert!(
-        matches!(error.error(), AioductError::ConnectTimeout),
+        matches!(error.inner().unwrap_or(error), AioductError::ConnectTimeout),
         "expected ConnectTimeout, got: {error:?}"
     );
 }

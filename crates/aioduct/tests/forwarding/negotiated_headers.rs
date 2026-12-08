@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use aioduct::HttpEngineSend;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError};
+use aioduct::{AioductError, MessageSignatureComponent, MessageSignatureConfig};
 use bytes::Bytes;
 use http::header::TE;
 use http_body_util::Full;
@@ -188,7 +188,7 @@ async fn forward_signature_covers_te_after_tls_negotiates_http2() {
         .await;
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()

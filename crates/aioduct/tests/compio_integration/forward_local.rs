@@ -373,7 +373,7 @@ fn test_compio_forward_h2c_options_signature_uses_asterisk_semantics() {
             .unwrap()
             .component(MessageSignatureComponent::target_uri())
             .component(MessageSignatureComponent::request_target());
-        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::MessageSignatureError> {
+        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::AioductError> {
             signer_bases
                 .lock()
                 .unwrap()
@@ -965,7 +965,7 @@ fn test_compio_forward_response_message_signature() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let bases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let signer_bases = bases.clone();
-        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::MessageSignatureError> {
+        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::AioductError> {
             signer_bases
                 .lock()
                 .unwrap()
@@ -1025,7 +1025,7 @@ fn test_compio_forward_response_content_digest_is_signed() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let bases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let signer_bases = bases.clone();
-        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::MessageSignatureError> {
+        let signer = move |base: &[u8]| -> Result<Vec<u8>, aioduct::AioductError> {
             signer_bases
                 .lock()
                 .unwrap()
@@ -1140,7 +1140,7 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
             let calls = signer_calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                std::future::pending::<Result<Vec<u8>, aioduct::MessageSignatureError>>().await
+                std::future::pending::<Result<Vec<u8>, aioduct::AioductError>>().await
             }
         };
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
@@ -1345,7 +1345,7 @@ fn test_compio_forward_async_signing_is_included_in_timeout() {
             .component(MessageSignatureComponent::request_target());
         let signer = |_base: MessageSignatureBase| async move {
             std::future::pending::<()>().await;
-            Ok::<_, aioduct::MessageSignatureError>(b"late".to_vec())
+            Ok::<_, aioduct::AioductError>(b"late".to_vec())
         };
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .message_signature_async_local(config, signer)

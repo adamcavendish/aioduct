@@ -6,6 +6,7 @@ use super::{
     MessageSignature, MessageSignatureComponent, MessageSignatureComponentParameter,
     MessageSignatureError, MessageSignatureParams, MessageSignatureStructuredFieldType,
 };
+use crate::error::AioductError;
 
 /// Inputs provided to a caller-owned RFC 9421 signature verifier.
 #[derive(Clone, Copy, Debug)]
@@ -165,20 +166,14 @@ impl<'a> MessageSignatureResponseContext<'a> {
 /// Caller-owned cryptographic verifier for RFC 9421 signatures.
 pub trait MessageSignatureVerifier {
     /// Verify signature bytes over a rebuilt signature base.
-    fn verify(
-        &self,
-        input: MessageSignatureVerificationInput<'_>,
-    ) -> Result<bool, MessageSignatureError>;
+    fn verify(&self, input: MessageSignatureVerificationInput<'_>) -> Result<bool, AioductError>;
 }
 
 impl<F> MessageSignatureVerifier for F
 where
-    F: for<'a> Fn(MessageSignatureVerificationInput<'a>) -> Result<bool, MessageSignatureError>,
+    F: for<'a> Fn(MessageSignatureVerificationInput<'a>) -> Result<bool, AioductError>,
 {
-    fn verify(
-        &self,
-        input: MessageSignatureVerificationInput<'_>,
-    ) -> Result<bool, MessageSignatureError> {
+    fn verify(&self, input: MessageSignatureVerificationInput<'_>) -> Result<bool, AioductError> {
         self(input)
     }
 }
@@ -329,7 +324,7 @@ impl MessageSignatureVerificationPolicy {
         target_uri: &Uri,
         request_target: &Uri,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let request =
             MessageSignatureRequestContext::new(method, target_uri, request_target, headers);
         self.verify_request_context(request, label, verifier)
@@ -341,7 +336,7 @@ impl MessageSignatureVerificationPolicy {
         request: MessageSignatureRequestContext<'_>,
         label: impl AsRef<str>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let headers = request.headers();
         let signature = MessageSignature::from_headers(headers, label)?;
         self.verify_parsed_request(&signature, request, verifier)
@@ -353,7 +348,7 @@ impl MessageSignatureVerificationPolicy {
         response: MessageSignatureResponseContext<'_>,
         label: impl AsRef<str>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let signature = MessageSignature::from_headers(response.headers(), label)?;
         self.verify_parsed_response(&signature, response, verifier)
     }
@@ -365,7 +360,7 @@ impl MessageSignatureVerificationPolicy {
         response: MessageSignatureResponseContext<'_>,
         label: impl AsRef<str>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let signature = MessageSignature::from_headers(response.headers(), label)?;
         self.verify_parsed_request_response(&signature, request, response, verifier)
     }
@@ -375,7 +370,7 @@ impl MessageSignatureVerificationPolicy {
         signature: &MessageSignature,
         request: MessageSignatureRequestContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let signature = self.signature_with_structured_field_types(signature);
         self.validate_policy(&signature)?;
         verify_covered_content_digests(&signature, Some(request), None)?;
@@ -388,7 +383,7 @@ impl MessageSignatureVerificationPolicy {
         signature: &MessageSignature,
         response: MessageSignatureResponseContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let signature = self.signature_with_structured_field_types(signature);
         self.validate_policy(&signature)?;
         verify_covered_content_digests(&signature, None, Some(response))?;
@@ -402,7 +397,7 @@ impl MessageSignatureVerificationPolicy {
         request: MessageSignatureRequestContext<'_>,
         response: MessageSignatureResponseContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let signature = self.signature_with_structured_field_types(signature);
         self.validate_policy(&signature)?;
         verify_covered_content_digests(&signature, Some(request), Some(response))?;
@@ -415,7 +410,7 @@ impl MessageSignatureVerificationPolicy {
         signature: &MessageSignature,
         signature_base: &[u8],
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         if verifier.verify(MessageSignatureVerificationInput::new(
             signature.label(),
             signature.params(),
@@ -424,11 +419,13 @@ impl MessageSignatureVerificationPolicy {
         ))? {
             Ok(())
         } else {
-            Err(MessageSignatureError::VerificationFailed)
+            Err(AioductError::from(
+                MessageSignatureError::VerificationFailed,
+            ))
         }
     }
 
-    fn validate_policy(&self, signature: &MessageSignature) -> Result<(), MessageSignatureError> {
+    fn validate_policy(&self, signature: &MessageSignature) -> Result<(), AioductError> {
         self.validate_required_components(signature)?;
         self.validate_algorithm(signature.params())?;
         self.validate_key_id(signature.params())?;
@@ -472,7 +469,7 @@ impl MessageSignatureVerificationPolicy {
     fn validate_required_components(
         &self,
         signature: &MessageSignature,
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         for required in &self.required_components {
             let required_key = required.comparison_key();
             if signature
@@ -480,23 +477,22 @@ impl MessageSignatureVerificationPolicy {
                 .iter()
                 .all(|component| component.comparison_key() != required_key)
             {
-                return Err(MessageSignatureError::MissingRequiredComponent(
-                    required.identifier()?,
+                return Err(AioductError::from(
+                    MessageSignatureError::MissingRequiredComponent(required.identifier()?),
                 ));
             }
         }
         Ok(())
     }
 
-    fn validate_algorithm(
-        &self,
-        params: &MessageSignatureParams,
-    ) -> Result<(), MessageSignatureError> {
+    fn validate_algorithm(&self, params: &MessageSignatureParams) -> Result<(), AioductError> {
         if self.accepted_algorithms.is_empty() {
             return Ok(());
         }
         let Some(algorithm) = params.algorithm() else {
-            return Err(MessageSignatureError::UnacceptableAlgorithm(None));
+            return Err(AioductError::from(
+                MessageSignatureError::UnacceptableAlgorithm(None),
+            ));
         };
         if self
             .accepted_algorithms
@@ -505,21 +501,20 @@ impl MessageSignatureVerificationPolicy {
         {
             Ok(())
         } else {
-            Err(MessageSignatureError::UnacceptableAlgorithm(Some(
-                algorithm.to_owned(),
-            )))
+            Err(AioductError::from(
+                MessageSignatureError::UnacceptableAlgorithm(Some(algorithm.to_owned())),
+            ))
         }
     }
 
-    fn validate_key_id(
-        &self,
-        params: &MessageSignatureParams,
-    ) -> Result<(), MessageSignatureError> {
+    fn validate_key_id(&self, params: &MessageSignatureParams) -> Result<(), AioductError> {
         if self.accepted_key_ids.is_empty() {
             return Ok(());
         }
         let Some(key_id) = params.key_id() else {
-            return Err(MessageSignatureError::UnknownKeyId(None));
+            return Err(AioductError::from(MessageSignatureError::UnknownKeyId(
+                None,
+            )));
         };
         if self
             .accepted_key_ids
@@ -528,24 +523,29 @@ impl MessageSignatureVerificationPolicy {
         {
             Ok(())
         } else {
-            Err(MessageSignatureError::UnknownKeyId(Some(key_id.to_owned())))
+            Err(AioductError::from(MessageSignatureError::UnknownKeyId(
+                Some(key_id.to_owned()),
+            )))
         }
     }
 
-    fn validate_timestamps(
-        &self,
-        params: &MessageSignatureParams,
-    ) -> Result<(), MessageSignatureError> {
+    fn validate_timestamps(&self, params: &MessageSignatureParams) -> Result<(), AioductError> {
         if self.require_created && params.created().is_none() {
-            return Err(MessageSignatureError::MissingSignatureParameter("created"));
+            return Err(AioductError::from(
+                MessageSignatureError::MissingSignatureParameter("created"),
+            ));
         }
         if self.max_age.is_some() && self.validation_time.is_none() {
-            return Err(MessageSignatureError::MissingValidationTime);
+            return Err(AioductError::from(
+                MessageSignatureError::MissingValidationTime,
+            ));
         }
         if self.validation_time.is_none()
             && (params.created().is_some() || params.expires().is_some())
         {
-            return Err(MessageSignatureError::MissingValidationTime);
+            return Err(AioductError::from(
+                MessageSignatureError::MissingValidationTime,
+            ));
         }
 
         let Some(now) = self.validation_time else {
@@ -554,28 +554,34 @@ impl MessageSignatureVerificationPolicy {
 
         if let Some(created) = params.created() {
             if created > now.saturating_add(self.clock_skew) {
-                return Err(MessageSignatureError::SignatureCreatedInFuture { created, now });
+                return Err(AioductError::from(
+                    MessageSignatureError::SignatureCreatedInFuture { created, now },
+                ));
             }
             if let Some(max_age) = self.max_age {
                 let latest = created
                     .saturating_add(max_age)
                     .saturating_add(self.clock_skew);
                 if now > latest {
-                    return Err(MessageSignatureError::SignatureTooOld {
+                    return Err(AioductError::from(MessageSignatureError::SignatureTooOld {
                         created,
                         now,
                         max_age,
-                    });
+                    }));
                 }
             }
         } else if self.max_age.is_some() {
-            return Err(MessageSignatureError::MissingSignatureParameter("created"));
+            return Err(AioductError::from(
+                MessageSignatureError::MissingSignatureParameter("created"),
+            ));
         }
 
         if let Some(expires) = params.expires()
             && now > expires.saturating_add(self.clock_skew)
         {
-            return Err(MessageSignatureError::SignatureExpired { expires, now });
+            return Err(AioductError::from(
+                MessageSignatureError::SignatureExpired { expires, now },
+            ));
         }
 
         Ok(())
@@ -586,7 +592,7 @@ fn verify_covered_content_digests(
     signature: &MessageSignature,
     request: Option<MessageSignatureRequestContext<'_>>,
     response: Option<MessageSignatureResponseContext<'_>>,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     let mut checked_request_headers = false;
     let mut checked_request_trailers = false;
     let mut checked_response_headers = false;
@@ -685,14 +691,16 @@ fn content_digest_fields<'a>(
     component: &MessageSignatureComponent,
     headers: &'a HeaderMap,
     trailers: Option<&'a HeaderMap>,
-) -> Result<&'a HeaderMap, MessageSignatureError> {
+) -> Result<&'a HeaderMap, AioductError> {
     if component.has_trailer_parameter() {
         match trailers {
             Some(trailers) => Ok(trailers),
-            None => Err(MessageSignatureError::ComponentNotAvailable {
-                component: component.identifier()?,
-                context: "trailers",
-            }),
+            None => Err(AioductError::from(
+                MessageSignatureError::ComponentNotAvailable {
+                    component: component.identifier()?,
+                    context: "trailers",
+                },
+            )),
         }
     } else {
         Ok(headers)
@@ -725,7 +733,7 @@ impl MessageSignature {
         request_target: &Uri,
         headers: &HeaderMap,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         let request =
             MessageSignatureRequestContext::new(method, target_uri, request_target, headers);
         policy.verify_parsed_request(self, request, verifier)
@@ -737,7 +745,7 @@ impl MessageSignature {
         policy: &MessageSignatureVerificationPolicy,
         request: MessageSignatureRequestContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         policy.verify_parsed_request(self, request, verifier)
     }
 
@@ -747,7 +755,7 @@ impl MessageSignature {
         policy: &MessageSignatureVerificationPolicy,
         response: MessageSignatureResponseContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         policy.verify_parsed_response(self, response, verifier)
     }
 
@@ -758,7 +766,7 @@ impl MessageSignature {
         request: MessageSignatureRequestContext<'_>,
         response: MessageSignatureResponseContext<'_>,
         verifier: &(impl MessageSignatureVerifier + ?Sized),
-    ) -> Result<(), MessageSignatureError> {
+    ) -> Result<(), AioductError> {
         policy.verify_parsed_request_response(self, request, response, verifier)
     }
 }

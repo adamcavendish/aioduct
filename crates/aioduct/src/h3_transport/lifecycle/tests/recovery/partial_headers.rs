@@ -256,11 +256,11 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
                 );
             }
             assert_eq!(
-                is_endpoint_failure(error.error()),
+                is_endpoint_failure(error.inner().unwrap_or(&error)),
                 shutdown != Shutdown::CloseAfterGoaway
             );
             assert_eq!(
-                replay_evidence(error.error()),
+                replay_evidence(error.inner().unwrap_or(&error)),
                 Some(H3ReplayEvidence::Ambiguous)
             );
             assert_eq!(a_polls.load(Ordering::SeqCst), 0);

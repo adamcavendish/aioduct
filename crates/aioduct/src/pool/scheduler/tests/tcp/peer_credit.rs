@@ -180,7 +180,13 @@ fn upload() -> (crate::body::RequestBodySend, std::sync::Weak<[u8]>) {
 
 fn assert_request_timeout(error: impl Into<crate::AioductError>) {
     let error = error.into();
-    assert!(matches!(error, crate::AioductError::Timeout), "{error:?}");
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            crate::AioductError::Timeout
+        ),
+        "{error:?}"
+    );
 }
 
 async fn late_goaway<R, B, T, E>(
@@ -276,7 +282,10 @@ async fn late_goaway<R, B, T, E>(
     assert_eq!(returned.bytes().await.unwrap(), "one-shot upload");
     let error = expiring.await.expect_err("first-byte deadline expired");
     assert!(
-        matches!(error, crate::AioductError::ReadTimeout),
+        matches!(
+            error.inner().unwrap_or(&error),
+            crate::AioductError::ReadTimeout
+        ),
         "{error:?}"
     );
     drop(parked);

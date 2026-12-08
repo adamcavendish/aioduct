@@ -125,9 +125,10 @@ async fn proxy_deadline_reports_failure_and_user_cancellation_reports_cancellati
                 }
                 drop(send);
             } else {
+                let error = send.await.unwrap_err();
                 assert!(
                     matches!(
-                        send.await.unwrap_err().into_error(),
+                        error.inner().unwrap_or(&error),
                         aioduct::AioductError::ConnectTimeout
                     ),
                     "{proxy:?}"
@@ -264,8 +265,9 @@ async fn adaptive_h2c_probe_timeout_and_cancellation_do_not_publish_a_connection
             }
             drop(send);
         } else {
+            let error = send.await.unwrap_err();
             assert!(matches!(
-                send.await.unwrap_err(),
+                error.inner().unwrap_or(&error),
                 aioduct::AioductError::ConnectTimeout
             ));
         }
@@ -492,8 +494,9 @@ async fn origin_tls_timeout_and_cancellation_preserve_the_completed_tcp_phase() 
             }
             drop(send);
         } else {
+            let error = send.await.unwrap_err();
             assert!(matches!(
-                send.await.unwrap_err().into_error(),
+                error.inner().unwrap_or(&error),
                 aioduct::AioductError::ConnectTimeout
             ));
         }
@@ -590,8 +593,9 @@ async fn quic_timeout_and_user_cancellation_are_observed_before_http3_setup() {
             }
             drop(send);
         } else {
+            let error = send.await.unwrap_err();
             assert!(matches!(
-                send.await.unwrap_err().into_error(),
+                error.inner().unwrap_or(&error),
                 aioduct::AioductError::ConnectTimeout
             ));
         }
@@ -762,8 +766,9 @@ async fn establishment_timeout_and_cancellation_are_distinct_terminals() {
             }
             drop(send);
         } else {
+            let error = send.await.unwrap_err();
             assert!(matches!(
-                send.await.unwrap_err().into_error(),
+                error.inner().unwrap_or(&error),
                 aioduct::AioductError::ConnectTimeout
             ));
         }

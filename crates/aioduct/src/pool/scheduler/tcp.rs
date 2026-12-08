@@ -3,7 +3,7 @@
 use super::{
     Candidate, CapacityKey, Effects, Lease, NativeCache, Phase, PhysicalId, Reservation, Scheduler,
 };
-use crate::error::{PoolLimitError, PoolLimitKind};
+use crate::error::PoolLimitKind;
 use crate::pool::{PoolKey, PooledConnection};
 use crate::runtime::transport::DialTicket;
 use std::future::Future;
@@ -27,12 +27,13 @@ impl<T> Scheduler<T> {
         if state.closed {
             return Err(std::io::Error::other("connection pool is closed").into());
         }
-        let id = state.reserve(key, Instant::now()).ok_or_else(|| {
-            PoolLimitError::new(
-                PoolLimitKind::MaxConnectionsPerKey,
-                Some(state.limits.connections),
-            )
-        })?;
+        let id =
+            state
+                .reserve(key, Instant::now())
+                .ok_or_else(|| crate::AioductError::PoolLimit {
+                    kind: PoolLimitKind::MaxConnectionsPerKey,
+                    limit: Some(state.limits.connections),
+                })?;
         Ok(self.dial_candidates(
             key,
             Some(Reservation {

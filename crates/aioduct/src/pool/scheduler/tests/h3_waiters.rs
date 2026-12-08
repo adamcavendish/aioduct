@@ -1,6 +1,6 @@
 use super::*;
 use crate::h3_transport::test_peer::{accept_sse, endpoint};
-use crate::{Response, SendError, SseEvent, TokioClient};
+use crate::{AioductError, Response, SseEvent, TokioClient};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
 use http_body_util::BodyExt;
@@ -14,7 +14,7 @@ fn post<'a>(
     path: &'static str,
     timeout: Duration,
 ) -> (
-    impl Future<Output = Result<Response, SendError>> + use<'a>,
+    impl Future<Output = Result<Response, AioductError>> + use<'a>,
     Arc<AtomicUsize>,
 ) {
     let polls = Arc::new(AtomicUsize::new(0));
@@ -53,7 +53,7 @@ async fn echo(peer: &mut Peer, path: &str, id: u64) {
     stream.finish().await.unwrap();
 }
 
-async fn check_echo(result: Result<Response, SendError>, path: &str) {
+async fn check_echo(result: Result<Response, AioductError>, path: &str) {
     let response = result.unwrap();
     assert_eq!(
         (response.version(), response.status()),
@@ -193,8 +193,9 @@ async fn exercise(action: BeforeClaim) {
             // The caller still owns C's future and its unpolled upload body.
             assert_eq!(c_polls.load(Ordering::SeqCst), 0);
             assert_eq!(Arc::strong_count(&c_polls), 2);
+            let c_error = c.await.unwrap_err();
             assert!(matches!(
-                c.await.unwrap_err().error(),
+                c_error.inner().unwrap_or(&c_error),
                 crate::AioductError::Timeout
             ));
         }
@@ -227,7 +228,10 @@ async fn exercise(action: BeforeClaim) {
         if action == BeforeClaim::GoawayThenTimeout {
             let error = c.await.unwrap_err();
             assert!(
-                matches!(error.error(), crate::AioductError::Timeout),
+                matches!(
+                    error.inner().unwrap_or(&error),
+                    crate::AioductError::Timeout
+                ),
                 "{error:?}"
             );
             assert_eq!(tickets(), [younger]);
@@ -319,8 +323,9 @@ async fn exercise(action: BeforeClaim) {
         if let Some(expired) = survivor.take() {
             assert!(Instant::now() >= oldest.1);
             assert_eq!(Arc::strong_count(&c_polls), 2);
+            let expired_error = expired.await.unwrap_err();
             assert!(matches!(
-                expired.await.unwrap_err().error(),
+                expired_error.inner().unwrap_or(&expired_error),
                 crate::AioductError::Timeout
             ));
         }

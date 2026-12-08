@@ -4,9 +4,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aioduct::{
-    MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError, TokioClient,
-};
+use aioduct::{AioductError, MessageSignatureComponent, MessageSignatureConfig, TokioClient};
 use aioduct_test_server::tls::{make_client_config, tls_server_with};
 use bytes::Bytes;
 use http::{Response, Version};
@@ -140,7 +138,7 @@ async fn signed_host_is_present_before_signing_and_on_the_wire() {
         .timeout(Duration::from_secs(5))
         .message_signature(
             config,
-            move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+            move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
                 assert!(
                     std::str::from_utf8(base)
                         .unwrap()
@@ -290,10 +288,9 @@ async fn signing_authority_does_not_add_host() {
             &cert,
         )))
         .timeout(Duration::from_secs(5))
-        .message_signature(
-            config,
-            |_: &[u8]| -> Result<Vec<u8>, MessageSignatureError> { Ok(b"signature".to_vec()) },
-        )
+        .message_signature(config, |_: &[u8]| -> Result<Vec<u8>, AioductError> {
+            Ok(b"signature".to_vec())
+        })
         .build()
         .unwrap();
     let response = client

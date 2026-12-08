@@ -44,7 +44,7 @@ async fn h3_request_trailers_fail_closed() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
+        matches!(error.inner().unwrap_or(&error), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
         "{error:?}"
     );
 }
@@ -88,7 +88,7 @@ async fn h3_request_trailers_fail_closed_when_an_early_response_races_them() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
+        matches!(error.inner().unwrap_or(&error), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
         "{error:?}"
     );
 }

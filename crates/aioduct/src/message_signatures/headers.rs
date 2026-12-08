@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::MessageSignatureError;
+use crate::error::AioductError;
 use crate::structured_fields;
 
 pub(crate) const SIGNATURE_INPUT: &str = "signature-input";
@@ -22,7 +23,7 @@ pub struct MessageSignatureHeaders {
 
 impl MessageSignatureHeaders {
     /// Merge the generated label into a header map.
-    pub fn insert_into(self, headers: &mut HeaderMap) -> Result<(), MessageSignatureError> {
+    pub fn insert_into(self, headers: &mut HeaderMap) -> Result<(), AioductError> {
         let generated_input = single_generated_member(
             SIGNATURE_INPUT,
             self.signature_input
@@ -56,10 +57,7 @@ impl MessageSignatureHeaders {
     }
 }
 
-pub(crate) fn remove_label(
-    headers: &mut HeaderMap,
-    label: &str,
-) -> Result<(), MessageSignatureError> {
+pub(crate) fn remove_label(headers: &mut HeaderMap, label: &str) -> Result<(), AioductError> {
     let mut signature_input = existing_dictionary(headers, SIGNATURE_INPUT)?;
     let mut signature = existing_dictionary(headers, SIGNATURE)?;
 
@@ -77,7 +75,7 @@ pub(crate) fn remove_label(
 pub(crate) fn existing_dictionary(
     headers: &HeaderMap,
     name: &'static str,
-) -> Result<Vec<(String, String)>, MessageSignatureError> {
+) -> Result<Vec<(String, String)>, AioductError> {
     let Some(value) = combined_header_value(headers, name)? else {
         return Ok(Vec::new());
     };
@@ -89,7 +87,7 @@ pub(crate) fn existing_dictionary(
 fn combined_header_value(
     headers: &HeaderMap,
     name: &'static str,
-) -> Result<Option<String>, MessageSignatureError> {
+) -> Result<Option<String>, AioductError> {
     let values = headers.get_all(HeaderName::from_static(name));
     let mut out = Vec::new();
     for value in values {
@@ -109,26 +107,30 @@ fn single_generated_member(
     header: &'static str,
     value: &str,
     label: &str,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let entries = structured_fields::dictionary(value)
         .map_err(|_| MessageSignatureError::MalformedSignatureHeader(header))?;
     match entries.as_slice() {
         [(entry_label, member)] if entry_label == label => Ok(member.clone()),
-        _ => Err(MessageSignatureError::MalformedSignatureHeader(header)),
+        _ => Err(AioductError::from(
+            MessageSignatureError::MalformedSignatureHeader(header),
+        )),
     }
 }
 
 pub(crate) fn reject_duplicate_labels(
     header: &'static str,
     entries: &[(String, String)],
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     let mut seen = HashSet::new();
     for (label, _) in entries {
         if !seen.insert(label.as_str()) {
-            return Err(MessageSignatureError::DuplicateSignatureLabel {
-                header,
-                label: label.clone(),
-            });
+            return Err(AioductError::from(
+                MessageSignatureError::DuplicateSignatureLabel {
+                    header,
+                    label: label.clone(),
+                },
+            ));
         }
     }
     Ok(())
@@ -137,12 +139,14 @@ pub(crate) fn reject_duplicate_labels(
 pub(crate) fn ensure_matching_labels(
     signature_input: &[(String, String)],
     signature: &[(String, String)],
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     if signature_input.is_empty() && signature.is_empty() {
         return Ok(());
     }
     if signature_input.len() != signature.len() {
-        return Err(MessageSignatureError::MismatchedSignatureLabels);
+        return Err(AioductError::from(
+            MessageSignatureError::MismatchedSignatureLabels,
+        ));
     }
     let signature_labels = signature
         .iter()
@@ -154,7 +158,9 @@ pub(crate) fn ensure_matching_labels(
     {
         Ok(())
     } else {
-        Err(MessageSignatureError::MismatchedSignatureLabels)
+        Err(AioductError::from(
+            MessageSignatureError::MismatchedSignatureLabels,
+        ))
     }
 }
 
@@ -177,7 +183,7 @@ fn insert_dictionary(
     headers: &mut HeaderMap,
     name: &'static str,
     entries: &[(String, String)],
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     let value = structured_fields::serialize_dictionary(entries);
     headers.insert(
         HeaderName::from_static(name),
@@ -195,7 +201,7 @@ fn set_dictionary(
     headers: &mut HeaderMap,
     name: &'static str,
     entries: &[(String, String)],
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     if entries.is_empty() {
         headers.remove(HeaderName::from_static(name));
         Ok(())

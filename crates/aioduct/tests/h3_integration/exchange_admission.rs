@@ -108,7 +108,7 @@ async fn cancelling_before_quic_allocates_a_stream_hands_the_slot_to_the_waiter(
     let mut waiter = Box::pin(get("waiter"));
     assert!(futures_util::poll!(&mut waiter).is_pending());
     let full = get("overflow").await.unwrap_err();
-    assert_eq!(full.pool_limit().unwrap().kind(), PoolLimitKind::MaxWaiters);
+    assert_eq!(full.pool_limit_kind().unwrap(), PoolLimitKind::MaxWaiters);
     assert_eq!(count.requests(), 1);
     let stats = client.pool_stats();
     assert_eq!(
@@ -187,7 +187,10 @@ async fn request_timeout_before_max_streams_hands_the_slot_to_the_oldest_waiter(
 
     let error = opening.await.unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::AioductError::Timeout),
+        matches!(
+            error.inner().unwrap_or(&error),
+            aioduct::AioductError::Timeout
+        ),
         "{error:?}"
     );
     // Only the oldest waiter is being driven. It must claim the refunded
@@ -298,7 +301,7 @@ async fn first_h3_request_counts_with_zero_wait_and_with_unlimited_physical_capa
             .await;
         if physical == 1 {
             assert_eq!(
-                next.unwrap_err().pool_limit().unwrap().kind(),
+                next.unwrap_err().pool_limit_kind().unwrap(),
                 aioduct::PoolLimitKind::MaxConnectionsPerKey
             );
             assert_eq!((count.connections(), count.requests()), (1, 1));

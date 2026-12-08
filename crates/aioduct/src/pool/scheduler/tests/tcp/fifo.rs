@@ -1,6 +1,6 @@
 use super::super::poll;
 use super::*;
-use crate::error::{PoolError, PoolLimitKind};
+use crate::error::PoolLimitKind;
 use crate::pool::scheduler::Assignment;
 use std::future::Future;
 use std::io::Write;
@@ -60,10 +60,9 @@ async fn handoff<R: RuntimeCompletion, B: 'static>(
     let id = *physical.0.lock().unwrap().physical.keys().next().unwrap();
     if mode == AfterAssignment::NoWaiters {
         let error = request("over-budget").await.unwrap_err();
-        let limit = error.pool_limit().unwrap();
         assert_eq!(
-            (limit.kind(), limit.limit()),
-            (PoolLimitKind::MaxWaiters, Some(0))
+            (error.pool_limit_kind(), error.pool_limit_value()),
+            (Some(PoolLimitKind::MaxWaiters), Some(0))
         );
         assert!(physical.0.lock().unwrap().waiters.is_empty());
         assert_eq!(finish_first.await.unwrap(), "a");
@@ -76,9 +75,8 @@ async fn handoff<R: RuntimeCompletion, B: 'static>(
     if matches!(mode, AfterAssignment::Claim | AfterAssignment::Cancel) {
         assert!(poll(&mut c).is_pending());
         let full = request("over-budget").await.unwrap_err();
-        let limit = full.pool_limit().unwrap();
-        assert_eq!(limit.kind(), PoolLimitKind::MaxWaiters);
-        assert_eq!(limit.limit(), Some(2));
+        assert_eq!(full.pool_limit_kind(), Some(PoolLimitKind::MaxWaiters));
+        assert_eq!(full.pool_limit_value(), Some(2));
     }
     assert_eq!(finish_first.await.unwrap(), "a");
     until::<R>(|| {
@@ -112,7 +110,10 @@ async fn handoff<R: RuntimeCompletion, B: 'static>(
             // A new arrival or B's own poll must release the same sender once.
             R::sleep(Duration::from_millis(160)).await;
             let error = b.await.unwrap_err();
-            assert!(matches!(error.pool_error(), Some(PoolError::WaitTimeout)));
+            assert!(matches!(
+                error.inner().unwrap_or(&error),
+                crate::AioductError::PoolWaitTimeout
+            ));
             assert!(error.is_timeout());
         }
     }
@@ -202,8 +203,9 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(
     );
     assert_eq!(waiting.await.unwrap(), "ok");
     assert_eq!(pool.snapshot().waiters, 0);
+    let expired = expired.await.unwrap_err();
     assert!(matches!(
-        expired.await.unwrap_err(),
+        expired.inner().unwrap_or(&expired),
         crate::AioductError::Timeout
     ));
     until::<R>(|| charged(&physical) == 0).await;
@@ -499,7 +501,7 @@ macro_rules! client_fifo {
                     assert_eq!(a.text().await.unwrap(), "a");
                     assert_eq!(next.await.unwrap().text().await.unwrap(), "next");
                     let error = expired.await.unwrap_err();
-                    assert!(matches!(error, crate::AioductError::Timeout), "{error:?}");
+                    assert!(matches!(error.inner().unwrap_or(&error), crate::AioductError::Timeout), "{error:?}");
                     assert_eq!(client.pool_stats().waiters, 0);
                     crate::timeout::race_deadline(
                         until::<$rt>(|| client.pool_stats().connections == 0),

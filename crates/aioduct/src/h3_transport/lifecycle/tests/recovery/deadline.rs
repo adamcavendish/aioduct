@@ -31,7 +31,6 @@ impl Budget {
                     .timeout(duration)
                     .send()
                     .await
-                    .map_err(crate::SendError::into_error)
             }
             Self::FirstByte | Self::ConnectBeforeFirstByte => {
                 let incoming = http::Request::post("/upload")
@@ -52,9 +51,10 @@ impl Budget {
     }
 
     fn assert_expired(self, error: crate::AioductError) {
+        let error = error.inner().unwrap_or(&error);
         assert!(
             matches!(
-                (self, &error),
+                (self, error),
                 (Self::Total, crate::AioductError::Timeout)
                     | (Self::FirstByte, crate::AioductError::ReadTimeout)
                     | (
@@ -386,7 +386,7 @@ async fn parked_replacement_dial(connect_first: bool) {
     let error = post.await.unwrap_err();
     assert!(
         matches!(
-            (connect_first, error.error()),
+            (connect_first, error.inner().unwrap_or(&error)),
             (true, crate::AioductError::ConnectTimeout) | (false, crate::AioductError::Timeout)
         ),
         "{error:?}"
@@ -439,8 +439,8 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
                 if let Some((started, gate)) = gate {
                     started.send(()).unwrap();
                     gate.await.unwrap();
-                    return Err(crate::MessageSignatureError::Signer(
-                        "late signature".into(),
+                    return Err(crate::AioductError::from(
+                        crate::MessageSignatureError::Signer("late signature".into()),
                     ));
                 }
                 Ok(b"signed".to_vec())
@@ -502,7 +502,10 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     release.send(()).unwrap();
     let error = post.await.unwrap_err();
     assert!(
-        matches!(error.error(), crate::AioductError::Timeout),
+        matches!(
+            error.inner().unwrap_or(&error),
+            crate::AioductError::Timeout
+        ),
         "{error:?}"
     );
     assert_eq!(

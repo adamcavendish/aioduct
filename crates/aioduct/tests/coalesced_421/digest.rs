@@ -1,7 +1,7 @@
 use super::*;
 use aioduct::{
-    MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError,
-    RetryBudget,
+    AioductError, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
+    MessageSignatureError, RetryBudget,
 };
 use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -158,7 +158,9 @@ async fn digest_signer_error_releases_eligibility_for_the_configured_retry() {
                     && observed.fetch_add(1, Ordering::SeqCst) == 2;
                 async move {
                     if fail {
-                        return Err(MessageSignatureError::Signer("test signer".into()));
+                        return Err(AioductError::from(MessageSignatureError::Signer(
+                            "test signer".into(),
+                        )));
                     }
                     Ok(vec![1])
                 }
@@ -228,8 +230,9 @@ async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
         }
         tokio::time::sleep(timeout).await;
         resume.notify_one();
+        let error = send.await.unwrap_err();
         assert!(matches!(
-            send.await.unwrap_err().into_error(),
+            error.inner().unwrap_or(&error),
             aioduct::AioductError::Timeout
         ));
         assert_eq!(

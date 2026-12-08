@@ -542,7 +542,8 @@ async fn refund_while_signing(peer: Peer, cancel: bool) {
         drop(request);
     } else {
         let error = request.await.unwrap_err();
-        assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
+        let check = error.inner().unwrap_or(&error);
+        assert!(matches!(check, aioduct::AioductError::Timeout));
     }
     assert_eq!(budget.available(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -578,7 +579,8 @@ async fn retry_after_is_bounded_by_the_original_deadline() {
         .await
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
+    let check = error.inner().unwrap_or(&error);
+    assert!(matches!(check, aioduct::AioductError::Timeout));
     assert_eq!(peer.requests().len(), 2);
     assert_eq!(
         budget.available(),
@@ -673,7 +675,8 @@ async fn recovery_waits_at_the_target_cap_until_its_deadline() {
     assert!(futures_util::poll!(&mut next).is_pending());
     assert_eq!(client.pool_stats().waiters, 1);
     let error = recovery.await.unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
+    let check = error.inner().unwrap_or(&error);
+    assert!(matches!(check, aioduct::AioductError::Timeout));
     assert_eq!(budget.available(), 1);
     assert_eq!(classified_errors.load(Ordering::Relaxed), 0);
     assert_eq!(client.pool_stats().waiters, 1);
@@ -822,8 +825,8 @@ async fn alias_checkout_respects_an_older_waiter_for_its_target() {
         .await
         .unwrap_err();
     assert_eq!(
-        error.pool_limit().unwrap().kind(),
-        aioduct::PoolLimitKind::MaxWaiters
+        error.pool_limit_kind(),
+        Some(aioduct::PoolLimitKind::MaxWaiters)
     );
     drop(older);
     assert_eq!(
@@ -889,8 +892,9 @@ async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await.unwrap();
         assert_eq!(client.pool_stats().waiters, 0);
+        let older_error = older_b.await.unwrap_err();
         assert!(matches!(
-            older_b.await.unwrap_err().into_error(),
+            older_error.inner().unwrap_or(&older_error),
             aioduct::AioductError::Timeout
         ));
         let wire = peer.requests();
@@ -1122,10 +1126,9 @@ async fn zero_wait_alias<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer
     let std::task::Poll::Ready(Err(error)) = result else {
         panic!("zero wait at capacity must complete while alias DNS is pending");
     };
-    let limit = error.pool_limit().unwrap();
     assert_eq!(
-        (limit.kind(), limit.limit()),
-        (aioduct::PoolLimitKind::MaxConnectionsPerKey, Some(1))
+        (error.pool_limit_kind(), error.pool_limit_value()),
+        (Some(aioduct::PoolLimitKind::MaxConnectionsPerKey), Some(1))
     );
 
     dns.send(true).unwrap();
@@ -1223,14 +1226,14 @@ async fn pending_alias_dns_respects_the_waiter_limit_and_pool_deadline() {
     let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut younger) else {
         panic!("a full FIFO must reject the younger request while DNS is pending");
     };
-    let limit = error.pool_limit().unwrap();
     assert_eq!(
-        (limit.kind(), limit.limit()),
-        (aioduct::PoolLimitKind::MaxWaiters, Some(1))
+        (error.pool_limit_kind(), error.pool_limit_value()),
+        (Some(aioduct::PoolLimitKind::MaxWaiters), Some(1))
     );
+    let older_error = older.await.unwrap_err();
     assert!(matches!(
-        older.await.unwrap_err().into_error(),
-        aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
+        older_error.inner().unwrap_or(&older_error),
+        aioduct::AioductError::PoolWaitTimeout
     ));
     assert_eq!(*starts.borrow(), 3);
     let stats = client.pool_stats();
@@ -1421,8 +1424,8 @@ async fn a_fast_alias_respects_the_full_target_queue_while_its_dns_is_pending() 
         .await
         .unwrap_err();
     assert_eq!(
-        error.pool_limit().unwrap().kind(),
-        aioduct::PoolLimitKind::MaxWaiters
+        error.pool_limit_kind(),
+        Some(aioduct::PoolLimitKind::MaxWaiters)
     );
     release.send(true).unwrap();
     assert_eq!(

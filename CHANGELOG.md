@@ -198,7 +198,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without automatic retry attempts.
 
 - **Breaking** Rename the public error type to `aioduct::AioductError`.
-  Variants, accessors and the `SendError` returned by `send()` are unchanged.
+- **Breaking** Unify every public error entry point on `AioductError`.
+  `send()` returns `AioductError`; the request URL
+  and remote address move to `AioductError::Context`, readable through `url()`
+  and `inner()`. Pool limits and blocking misuse are variants (`PoolLimit`,
+  `PoolWaitTimeout`,
+  `BlockingInAsyncRuntime`, `BlockingSessionPoisoned`,
+  `BlockingNestedSession`). `SendError`, `PoolError`, `PoolLimitError`,
+  `BlockingRuntimeError`, `BuildError`, and `PolicyError` are removed.
+  `MessageSignatureError`, `TlsPemBundleError`, and `WasiHostError` remain as
+  payload detail types reached through `message_signature()`,
+  `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
 - Update the locked smol executor dependency to async-executor 1.14.1, which

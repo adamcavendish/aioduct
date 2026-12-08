@@ -13,6 +13,7 @@ dependencies = [
  "event-listener",
  "futures-channel",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",

@@ -7,6 +7,7 @@ use super::component::{
 };
 use super::verification::{MessageSignatureRequestContext, MessageSignatureResponseContext};
 use super::{MessageSignatureComponent, MessageSignatureError};
+use crate::error::AioductError;
 use crate::structured_fields;
 
 #[allow(dead_code)]
@@ -120,7 +121,7 @@ impl<'a> MessageSignatureContext<'a> {
     pub(crate) fn component_value(
         &self,
         component: &MessageSignatureComponent,
-    ) -> Result<String, MessageSignatureError> {
+    ) -> Result<String, AioductError> {
         let identifier = component.identifier()?;
         if component.related_request_parameter_count() > 1 {
             return Err(unsupported_component_parameters(component)?);
@@ -157,10 +158,12 @@ impl<'a> MessageSignatureContext<'a> {
                 trailers,
             } => {
                 if component.has_related_request_parameter() {
-                    return Err(MessageSignatureError::ComponentNotAvailable {
-                        component: identifier,
-                        context: "response",
-                    });
+                    return Err(AioductError::from(
+                        MessageSignatureError::ComponentNotAvailable {
+                            component: identifier,
+                            context: "response",
+                        },
+                    ));
                 }
                 ensure_component_target(
                     component,
@@ -225,20 +228,20 @@ fn ensure_component_target(
     component: &MessageSignatureComponent,
     identifier: &str,
     context: MessageSignatureContextKind,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     match (context, component.target()) {
-        (MessageSignatureContextKind::Request, MessageSignatureComponentTarget::Response) => {
-            Err(MessageSignatureError::ComponentNotAvailable {
+        (MessageSignatureContextKind::Request, MessageSignatureComponentTarget::Response) => Err(
+            AioductError::from(MessageSignatureError::ComponentNotAvailable {
                 component: identifier.to_owned(),
                 context: "request",
-            })
-        }
-        (MessageSignatureContextKind::Response, MessageSignatureComponentTarget::Request) => {
-            Err(MessageSignatureError::ComponentNotAvailable {
+            }),
+        ),
+        (MessageSignatureContextKind::Response, MessageSignatureComponentTarget::Request) => Err(
+            AioductError::from(MessageSignatureError::ComponentNotAvailable {
                 component: identifier.to_owned(),
                 context: "response",
-            })
-        }
+            }),
+        ),
         _ => Ok(()),
     }
 }
@@ -250,7 +253,7 @@ fn request_component_value(
     request_target: &Uri,
     headers: &HeaderMap,
     trailers: Option<&HeaderMap>,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     match component.kind() {
         MessageSignatureComponentKind::QueryParam => query_param_value(component, target_uri),
         MessageSignatureComponentKind::Header(name) => {
@@ -261,7 +264,7 @@ fn request_component_value(
         MessageSignatureComponentKind::Scheme => target_uri
             .scheme_str()
             .map(|scheme| scheme.to_ascii_lowercase())
-            .ok_or(MessageSignatureError::MissingScheme),
+            .ok_or_else(|| AioductError::from(MessageSignatureError::MissingScheme)),
         MessageSignatureComponentKind::Authority => canonical_authority(target_uri),
         MessageSignatureComponentKind::RequestTarget => Ok(request_target.to_string()),
         MessageSignatureComponentKind::TargetUri => Ok(target_uri.to_string()),
@@ -286,7 +289,7 @@ fn response_component_value(
     status: StatusCode,
     headers: &HeaderMap,
     trailers: Option<&HeaderMap>,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     match component.kind() {
         MessageSignatureComponentKind::Status if component.has_parameters() => {
             Err(unsupported_component_parameters(component)?)
@@ -304,7 +307,7 @@ fn header_component_value(
     headers: &HeaderMap,
     trailers: Option<&HeaderMap>,
     name: &HeaderName,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let original_component = component;
     if component.trailer_parameter_count() > 1 {
         return Err(unsupported_component_parameters(component)?);
@@ -314,10 +317,12 @@ fn header_component_value(
         match trailers {
             Some(trailers) => trailers,
             None => {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: component.identifier()?,
-                    context: "trailers",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: component.identifier()?,
+                        context: "trailers",
+                    },
+                ));
             }
         }
     } else {
@@ -336,8 +341,8 @@ fn header_component_value(
         canonical_header_dictionary_member_value(fields, name, key)
     } else if component.has_only_structured_field_parameter() {
         let Some(field_type) = component.structured_field_type() else {
-            return Err(MessageSignatureError::UnknownStructuredFieldType(
-                name.clone(),
+            return Err(AioductError::from(
+                MessageSignatureError::UnknownStructuredFieldType(name.clone()),
             ));
         };
         canonical_header_structured_field_value(fields, name, field_type)
@@ -354,7 +359,7 @@ fn canonical_header_dictionary_member_value(
     headers: &HeaderMap,
     name: &HeaderName,
     key: &str,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let value = canonical_header_value(headers, name)?;
     let dictionary: structured_fields::Dictionary =
         structured_fields::parse_dictionary_field(&value)
@@ -362,9 +367,11 @@ fn canonical_header_dictionary_member_value(
     dictionary
         .member(key)
         .map(|member| member.serialize())
-        .ok_or_else(|| MessageSignatureError::MissingDictionaryKey {
-            field: name.clone(),
-            key: key.to_owned(),
+        .ok_or_else(|| {
+            AioductError::from(MessageSignatureError::MissingDictionaryKey {
+                field: name.clone(),
+                key: key.to_owned(),
+            })
         })
 }
 
@@ -372,7 +379,7 @@ fn canonical_header_structured_field_value(
     headers: &HeaderMap,
     name: &HeaderName,
     field_type: super::MessageSignatureStructuredFieldType,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let value = canonical_header_value(headers, name)?;
     let value: structured_fields::StructuredFieldValue =
         structured_fields::parse_field_value(&value, field_type.into_structured_field_type())
@@ -383,27 +390,33 @@ fn canonical_header_structured_field_value(
 fn query_param_value(
     component: &MessageSignatureComponent,
     target_uri: &Uri,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let Some(name) = component.query_param_name() else {
         return Err(unsupported_component_parameters(component)?);
     };
     let Some(query) = target_uri.query() else {
-        return Err(MessageSignatureError::MissingQueryParam(name.to_owned()));
+        return Err(AioductError::from(
+            MessageSignatureError::MissingQueryParam(name.to_owned()),
+        ));
     };
 
     let mut value = None;
     for (query_name, query_value) in url::form_urlencoded::parse(query.as_bytes()) {
         if encode_query_param_component(&query_name) == name {
             if value.is_some() {
-                return Err(MessageSignatureError::DuplicateQueryParam(name.to_owned()));
+                return Err(AioductError::from(
+                    MessageSignatureError::DuplicateQueryParam(name.to_owned()),
+                ));
             }
             value = Some(encode_query_param_component(&query_value));
         }
     }
-    value.ok_or_else(|| MessageSignatureError::MissingQueryParam(name.to_owned()))
+    value.ok_or_else(|| {
+        AioductError::from(MessageSignatureError::MissingQueryParam(name.to_owned()))
+    })
 }
 
-pub(crate) fn canonical_authority(uri: &Uri) -> Result<String, MessageSignatureError> {
+pub(crate) fn canonical_authority(uri: &Uri) -> Result<String, AioductError> {
     let scheme = uri.scheme_str().map(|s| s.to_ascii_lowercase());
     let authority = uri
         .authority()
@@ -426,7 +439,7 @@ pub(crate) fn canonical_authority(uri: &Uri) -> Result<String, MessageSignatureE
 pub(crate) fn canonical_header_value(
     headers: &HeaderMap,
     name: &HeaderName,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let values = headers.get_all(name);
     let mut out = Vec::new();
     for value in values {
@@ -435,12 +448,16 @@ pub(crate) fn canonical_header_value(
             .map_err(|_| MessageSignatureError::UnsupportedHeaderValue(name.clone()))?;
         let value = normalize_field_value(value);
         if value.contains('\n') || value.contains('\r') {
-            return Err(MessageSignatureError::NewlineInComponentValue);
+            return Err(AioductError::from(
+                MessageSignatureError::NewlineInComponentValue,
+            ));
         }
         out.push(value);
     }
     if out.is_empty() {
-        return Err(MessageSignatureError::MissingHeader(name.clone()));
+        return Err(AioductError::from(MessageSignatureError::MissingHeader(
+            name.clone(),
+        )));
     }
     Ok(out.join(", "))
 }
@@ -448,7 +465,7 @@ pub(crate) fn canonical_header_value(
 fn canonical_header_byte_sequence_value(
     headers: &HeaderMap,
     name: &HeaderName,
-) -> Result<String, MessageSignatureError> {
+) -> Result<String, AioductError> {
     let values = headers.get_all(name);
     let mut out = Vec::new();
     for value in values {
@@ -459,7 +476,9 @@ fn canonical_header_byte_sequence_value(
         ));
     }
     if out.is_empty() {
-        return Err(MessageSignatureError::MissingHeader(name.clone()));
+        return Err(AioductError::from(MessageSignatureError::MissingHeader(
+            name.clone(),
+        )));
     }
     Ok(out.join(", "))
 }
@@ -480,17 +499,17 @@ fn trim_field_value_bytes(mut value: &[u8]) -> &[u8] {
 
 fn unsupported_component(
     component: &MessageSignatureComponent,
-) -> Result<MessageSignatureError, MessageSignatureError> {
-    Ok(MessageSignatureError::UnsupportedComponent(
-        component.identifier()?,
+) -> Result<AioductError, AioductError> {
+    Ok(AioductError::from(
+        MessageSignatureError::UnsupportedComponent(component.identifier()?),
     ))
 }
 
 fn unsupported_component_parameters(
     component: &MessageSignatureComponent,
-) -> Result<MessageSignatureError, MessageSignatureError> {
-    Ok(MessageSignatureError::UnsupportedComponentParameters(
-        component.identifier()?,
+) -> Result<AioductError, AioductError> {
+    Ok(AioductError::from(
+        MessageSignatureError::UnsupportedComponentParameters(component.identifier()?),
     ))
 }
 
@@ -530,11 +549,11 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(
-            err,
-            MessageSignatureError::ComponentNotAvailable {
+            err.message_signature(),
+            Some(MessageSignatureError::ComponentNotAvailable {
                 context: "response",
                 ..
-            }
+            })
         ));
     }
 
@@ -572,11 +591,11 @@ mod tests {
             .component_value(&MessageSignatureComponent::method())
             .unwrap_err();
         assert!(matches!(
-            err,
-            MessageSignatureError::ComponentNotAvailable {
+            err.message_signature(),
+            Some(MessageSignatureError::ComponentNotAvailable {
                 context: "response",
                 ..
-            }
+            })
         ));
     }
 
@@ -593,11 +612,9 @@ mod tests {
             .component_value(&MessageSignatureComponent::method().related_request())
             .unwrap_err();
 
-        assert!(matches!(
-            err,
-            MessageSignatureError::UnsupportedComponentParameters(component)
-                if component == "\"@method\";req"
-        ));
+        assert!(
+            matches!(err.message_signature(), Some(MessageSignatureError::UnsupportedComponentParameters(component)) if component == "\"@method\";req")
+        );
     }
 
     #[test]
@@ -609,11 +626,11 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(
-            err,
-            MessageSignatureError::ComponentNotAvailable {
+            err.message_signature(),
+            Some(MessageSignatureError::ComponentNotAvailable {
                 context: "response",
                 ..
-            }
+            })
         ));
     }
 }
