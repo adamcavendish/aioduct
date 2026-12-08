@@ -29,7 +29,7 @@ blocking = []
 tokio = ["dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:smol", "dep:async-io", "dep:futures-io"]
 compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:async-io", "dep:futures-io"]
-http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:futures-util", "dep:libc", "dep:lru", "dep:windows-sys"]
+http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru", "dep:windows-sys"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -40,7 +40,6 @@ wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-s
 wasi-p2 = ["dep:wasi"]
 wasmtime = [
     "dep:async-io",
-    "dep:futures-util",
     "dep:wasmtime",
     "dep:wasmtime-wasi",
     "dep:wasmtime-wasi-http",
@@ -65,7 +64,6 @@ flate2 = { workspace = true, optional = true }
 futures-channel.workspace = true
 futures-core.workspace = true
 futures-io = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 h2.workspace = true
 h3 = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }
@@ -112,6 +110,7 @@ zstd = { workspace = true, optional = true }
 async-io = { workspace = true, optional = true }
 atomic-waker.workspace = true
 event-listener.workspace = true
+futures-util.workspace = true
 parking_lot.workspace = true
 socket2.workspace = true
 wasmtime = { workspace = true, optional = true }
