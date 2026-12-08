@@ -12,7 +12,7 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineSend, ReplayReason,
     RequestReplayPolicy,
 };
-use crate::error::{AioductError, BuilderError, SendError};
+use crate::error::{AioductError, BuilderError};
 use crate::pool::ProtocolHint;
 use crate::response::Response;
 use crate::retry::RetryConfig;
@@ -619,18 +619,18 @@ where
 
     /// Send the request and return the response.
     ///
-    /// On failure, returns [`SendError`] which includes the URL that was being
-    /// requested. Use [`SendError::into_error()`] to discard URL context, or
-    /// call convenience methods like [`SendError::is_timeout()`] directly.
+    /// On failure, returns [`AioductError`] with the URL that was being
+    /// requested. Read it with [`AioductError::url()`], or call classifiers
+    /// such as [`AioductError::is_timeout()`] directly.
     #[allow(
         clippy::result_large_err,
-        reason = "Keep the public SendError return type without adding an allocation on failure"
+        reason = "Keep the public error return type without adding an allocation on failure"
     )]
-    pub async fn send(self) -> Result<Response, SendError> {
+    pub async fn send(self) -> Result<Response, AioductError> {
         let mut this = self;
         let url = this.uri.clone();
         if let Some(error) = this.builder_error.take() {
-            return Err(SendError::new(error.into_error(), url));
+            return Err(error.into_error().with_url(url));
         }
         let client = this.client.try_clone_for_lifetime();
         let mut observation = if this.observation_disabled {
@@ -729,7 +729,7 @@ where
         if let (Err(error), Some(observation)) = (&result, &mut observation) {
             observation.finish_failed(error);
         }
-        result.map_err(|error| SendError::new(error, url))
+        result.map_err(|error| error.with_url(url))
     }
 
     async fn send_once(

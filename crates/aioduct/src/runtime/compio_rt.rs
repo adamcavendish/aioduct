@@ -55,7 +55,7 @@ impl BlockingRuntime for CompioRuntime {
             .0
             .1
             .try_borrow_mut()
-            .map_err(|_| crate::error::BlockingRuntimeError::NestedSession)?;
+            .map_err(|_| crate::error::AioductError::BlockingNestedSession)?;
         Ok(session.0.0.block_on(future))
     }
 }
@@ -760,9 +760,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(crate::error::AioductError::BlockingRuntime(
-                crate::error::BlockingRuntimeError::NestedSession
-            ))
+            Err(crate::error::AioductError::BlockingNestedSession)
         ));
     }
 

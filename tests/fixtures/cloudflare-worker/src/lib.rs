@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use aioduct::{Error as AioductError, WasmClient};
+use aioduct::{AioductError, WasmClient};
 use worker::{Context, Env, Fetch, Request, Response, Result, Url, event};
 
 const STATUS_URL: &str = "http://127.0.0.1:9877/status/204";

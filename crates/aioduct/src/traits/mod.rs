@@ -21,7 +21,7 @@ use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 
-use crate::error::{AioductError, SendError};
+use crate::error::AioductError;
 
 /// Unified HTTP client trait — consumers program against this.
 ///
@@ -111,7 +111,7 @@ pub trait RequestBuilderExt: Sized {
     fn version(self, version: http::Version) -> Self;
 
     /// Send the request and return the response.
-    fn send(self) -> impl Future<Output = Result<Self::Response, SendError>>;
+    fn send(self) -> impl Future<Output = Result<Self::Response, AioductError>>;
 }
 
 /// Common interface for reading HTTP responses.

@@ -20,12 +20,14 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::net::TcpListener;
 
-fn unused_signature(_: &[u8]) -> Result<Vec<u8>, MessageSignatureError> {
+fn unused_signature(_: &[u8]) -> Result<Vec<u8>, AioductError> {
     Ok(b"unused".to_vec())
 }
 
-fn fail_response_signature(_: &[u8]) -> Result<Vec<u8>, MessageSignatureError> {
-    Err(MessageSignatureError::Signer("response failed".to_owned()))
+fn fail_response_signature(_: &[u8]) -> Result<Vec<u8>, AioductError> {
+    Err(AioductError::from(MessageSignatureError::Signer(
+        "response failed".to_owned(),
+    )))
 }
 
 #[derive(Clone, Default)]
@@ -109,7 +111,7 @@ async fn forward_response_signature_covers_response_hook_and_strips_hop_by_hop()
 
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -191,7 +193,7 @@ async fn forward_response_content_digest_is_signed_and_preserves_body() {
 
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -476,7 +478,7 @@ async fn forward_response_signature_related_request_uses_inbound_request() {
 
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -536,7 +538,7 @@ async fn forward_response_signature_uses_semantic_h2_options_target() {
     .await;
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -611,7 +613,7 @@ async fn forward_response_signature_accepts_absolute_inbound_target_uri() {
 
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -734,7 +736,7 @@ async fn forward_response_signature_replaces_owned_label_and_preserves_others() 
 
     let bases = Arc::new(Mutex::new(Vec::new()));
     let signer_bases = bases.clone();
-    let signer = move |base: &[u8]| -> Result<Vec<u8>, MessageSignatureError> {
+    let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
         signer_bases
             .lock()
             .unwrap()
@@ -843,7 +845,7 @@ async fn forward_response_async_signing_is_included_in_timeout() {
 
     let signer = |_base: MessageSignatureBase| async move {
         std::future::pending::<()>().await;
-        Ok::<_, MessageSignatureError>(b"late".to_vec())
+        Ok::<_, AioductError>(b"late".to_vec())
     };
     let config = MessageSignatureConfig::new("sig1")
         .unwrap()

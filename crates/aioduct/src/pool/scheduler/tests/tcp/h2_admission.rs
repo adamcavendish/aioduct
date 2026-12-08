@@ -1,7 +1,7 @@
 //! A response larger than the stream window stays open until the caller reads it.
 use super::super::poll;
 use super::*;
-use crate::error::{PoolError, PoolLimitKind};
+use crate::error::PoolLimitKind;
 use crate::pool::ProtocolHint;
 use aioduct_test_server::ConnectionCounter;
 use bytes::Bytes;
@@ -72,14 +72,16 @@ async fn exercise<B, T>(
     };
     let error = result.expect_err("unread A occupies the only exchange");
     if wait.is_zero() {
-        let limit = error.pool_limit().unwrap();
         assert_eq!(
-            (limit.kind(), limit.limit()),
-            (PoolLimitKind::MaxConnectionsPerKey, Some(1))
+            (error.pool_limit_kind(), error.pool_limit_value()),
+            (Some(PoolLimitKind::MaxConnectionsPerKey), Some(1))
         );
     } else {
         assert!(
-            matches!(error.pool_error(), Some(PoolError::WaitTimeout)),
+            matches!(
+                error.inner().unwrap_or(&error),
+                crate::AioductError::PoolWaitTimeout
+            ),
             "{error:?}"
         );
     }
@@ -170,8 +172,8 @@ macro_rules! test_routes {
                         .expect("a full local budget must reject immediately with zero wait")
                         .unwrap_err();
                     assert_eq!(
-                        error.pool_limit().unwrap().kind(),
-                        PoolLimitKind::MaxConnectionsPerKey
+                        error.pool_limit_kind(),
+                        Some(PoolLimitKind::MaxConnectionsPerKey)
                     );
                     release.send(true).unwrap();
                     for request in held {

@@ -50,7 +50,7 @@ impl BlockingRuntime for SmolRuntime {
         future: F,
     ) -> Result<F::Output, crate::error::AioductError> {
         if BLOCKING_DEPTH.with(std::cell::Cell::get) {
-            return Err(crate::error::BlockingRuntimeError::NestedSession.into());
+            return Err(crate::error::AioductError::BlockingNestedSession);
         }
         BLOCKING_DEPTH.with(|depth| depth.set(true));
         struct DepthGuard;
@@ -63,7 +63,7 @@ impl BlockingRuntime for SmolRuntime {
         let _guard = session
             .0
             .lock()
-            .map_err(|_| crate::error::BlockingRuntimeError::SessionPoisoned)?;
+            .map_err(|_| crate::error::AioductError::BlockingSessionPoisoned)?;
         Ok(smol::block_on(future))
     }
 }
@@ -489,9 +489,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(crate::error::AioductError::BlockingRuntime(
-                crate::error::BlockingRuntimeError::NestedSession
-            ))
+            Err(crate::error::AioductError::BlockingNestedSession)
         ));
     }
 
@@ -509,9 +507,7 @@ mod tests {
         let result = SmolRuntime::block_on_session(&session, async { 42 });
         assert!(matches!(
             result,
-            Err(crate::error::AioductError::BlockingRuntime(
-                crate::error::BlockingRuntimeError::SessionPoisoned
-            ))
+            Err(crate::error::AioductError::BlockingSessionPoisoned)
         ));
     }
 

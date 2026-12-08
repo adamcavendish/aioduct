@@ -121,7 +121,7 @@ async fn exercise<R: RuntimeCompletion, B: 'static>(
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             let refused = request().await.unwrap_err();
-            assert_eq!(refused.pool_limit().unwrap().limit(), Some(1));
+            assert_eq!(refused.pool_limit_value(), Some(1));
             finish(failed, &listener);
         })
         .await;
@@ -305,7 +305,7 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             super::Phase::Closing
         );
         let refused = client.get(URL).unwrap().send().await.unwrap_err();
-        assert_eq!(refused.pool_limit().unwrap().limit(), Some(1));
+        assert_eq!(refused.pool_limit_value(), Some(1));
 
         drop(socket);
         server.join().unwrap(); // The peer observed EOF, but the receipt is still outstanding.

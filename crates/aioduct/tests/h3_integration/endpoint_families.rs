@@ -22,8 +22,9 @@ async fn mapped_dns_result_uses_ipv4_preference_and_original_tls_name() {
         if family == AddressFamily::Ipv4Only {
             assert_eq!(result.unwrap().version(), http::Version::HTTP_3);
         } else {
+            let error = result.unwrap_err();
             assert!(matches!(
-                result.unwrap_err().error(),
+                error.inner().unwrap_or(&error),
                 aioduct::AioductError::InvalidUrl(_)
             ));
             assert!(client.pool_stats().hosts.is_empty());

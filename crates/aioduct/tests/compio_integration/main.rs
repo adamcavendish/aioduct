@@ -48,7 +48,7 @@ async fn hello(_req: Request<hyper::body::Incoming>) -> Result<Response<Full<Byt
     Ok(Response::new(Full::new(Bytes::from("hello aioduct"))))
 }
 
-fn compio_signature(_: &[u8]) -> Result<Vec<u8>, aioduct::MessageSignatureError> {
+fn compio_signature(_: &[u8]) -> Result<Vec<u8>, aioduct::AioductError> {
     Ok(b"compio".to_vec())
 }
 
@@ -237,7 +237,7 @@ fn test_compio_async_local_message_signature() {
             ));
             std::future::ready(()).await;
             assert!(signature.as_ref().0);
-            Ok::<_, aioduct::MessageSignatureError>(signature.as_ref().1.clone())
+            Ok::<_, aioduct::AioductError>(signature.as_ref().1.clone())
         };
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .message_signature_async_local(config, signer)

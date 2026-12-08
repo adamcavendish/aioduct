@@ -559,13 +559,17 @@ let resp = client.get("http://example.com")?.send().await?;
 
 ## Error Handling
 
-Async `send()` returns `SendError` on failure. It keeps the redacted request URL
-next to the underlying `AioductError`, exposes helpers such as `is_timeout()`,
-`is_connect()`, `is_status()`, and `status()`, and implements `source()` so
-standard error-chain traversal works. `AioductError::root_cause()` and
-`SendError::root_cause()` return the deepest source, and display output includes
-hidden nested causes for boxed TLS or catch-all errors when the outer message
-would otherwise omit the useful detail.
+Every fallible API returns `AioductError`. The RFC 9421 signature helpers keep
+`MessageSignatureError` as their detail payload, reachable through
+`AioductError::message_signature()`. Send-phase failures are wrapped in
+`AioductError::Context`, which carries the redacted request URL and, when known,
+the remote address. `AioductError::url()` reads the URL and `inner()` returns the
+wrapped failure when you need to match its variant; classifiers such as
+`is_timeout()`, `is_connect()`, `is_status()`, and `status()` see through the
+context. `source()` supports standard error-chain traversal, and `root_cause()`
+returns the deepest source. Display output includes hidden nested causes for
+boxed TLS or catch-all errors when the outer message would otherwise omit the
+useful detail.
 
 Timeout helpers distinguish the configured phases:
 
@@ -575,6 +579,7 @@ Timeout helpers distinguish the configured phases:
 | `ConnectTimeout` | Connection establishment deadline from `connect_timeout()` |
 | `ReadTimeout` | Gap between response body chunks from `read_timeout()` |
 | `WriteTimeout` | Gap between request body chunks from `write_timeout()` |
+| `PoolWaitTimeout` | Connection pool wait from `pool_connection_wait_timeout()` |
 
 ### Reading the body of an error response
 
@@ -895,8 +900,13 @@ use aioduct::AioductError;
 // AioductError::Hyper(_)        — hyper protocol errors
 // AioductError::Io(_)           — I/O errors
 // AioductError::Tls(_)          — TLS errors
-// AioductError::Pool(_)         — connection pool errors
-// PoolLimitKind          — what pool limit was reached
+// AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
+// AioductError::PoolWaitTimeout — the pool wait deadline elapsed
+// AioductError::Blocking*       — blocking client misuse variants
+// AioductError::Context { url, .. } — a failure with request context
+// AioductError::MessageSignature(_) — RFC 9421 detail payload
+// AioductError::TlsPemBundle(_) — strict PEM CA-bundle detail (rustls)
+// AioductError::WasiHost(_)     — WASI HTTP host setup detail (wasmtime)
 // AioductError::Timeout         — request timed out
 // AioductError::ConnectTimeout  — connection establishment timed out
 // AioductError::ReadTimeout     — reading response timed out
@@ -917,3 +927,10 @@ use aioduct::AioductError;
 | `is_write_timeout()` | Returns `true` if the error is an upload timeout |
 | `is_connect()`  | Returns `true` if the error occurred during connect |
 | `is_pool_limit()` | Returns `true` if the error is a pool limit (client-side backpressure) |
+| `pool_limit_kind()` | Returns the `PoolLimitKind` that was reached, if any |
+| `pool_limit_value()` | Returns the configured limit value when known |
+| `url()` | Returns the request URL attached to a send-phase failure |
+| `inner()` | Returns the wrapped failure behind the request context |
+| `message_signature()` | Returns the RFC 9421 detail payload, if any |
+| `tls_pem_bundle()` | Returns the PEM CA-bundle detail payload, if any |
+| `wasi_host()` | Returns the WASI HTTP host detail payload, if any |

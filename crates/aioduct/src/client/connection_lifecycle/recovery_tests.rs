@@ -331,10 +331,9 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
-        .unwrap_err()
-        .into();
+        .unwrap_err();
     assert!(
-        matches!(error, AioductError::Hyper(ref cause) if cause.is_canceled()),
+        matches!(error.inner(), Some(AioductError::Hyper(cause)) if cause.is_canceled()),
         "{error:?}"
     );
     let stats = engine.pool_stats();

@@ -23,24 +23,15 @@ impl UnsupportedCapability {
 /// Boxed error type for dynamic dispatch.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Errors raised while running a blocking client session.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum BlockingRuntimeError {
-    /// A blocking client was used from within an async runtime.
-    #[error("blocking client cannot be used from within an async runtime")]
-    InAsyncRuntime,
-
-    /// The blocking runtime session lock was poisoned.
-    #[error("blocking runtime session is poisoned")]
-    SessionPoisoned,
-
-    /// A blocking runtime session was entered recursively.
-    #[error("nested blocking runtime session")]
-    NestedSession,
-}
-
 /// Errors that can occur during HTTP operations.
+///
+/// This is the public error type for every fallible aioduct API. Match it
+/// directly, or use a classifier such as [`is_timeout`], [`is_pool_limit`], or
+/// [`url`] when only the failure class matters.
+///
+/// [`is_timeout`]: AioductError::is_timeout
+/// [`is_pool_limit`]: AioductError::is_pool_limit
+/// [`url`]: AioductError::url
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AioductError {
@@ -111,28 +102,57 @@ pub enum AioductError {
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
-    /// A connection pool error, such as a configured limit being reached.
-    #[error(transparent)]
-    Pool(#[from] PoolError),
+    /// A configured pool limit prevented a request from proceeding.
+    #[error("{}", pool_limit_message(.kind, .limit))]
+    PoolLimit {
+        /// The specific limit that was reached.
+        kind: PoolLimitKind,
+        /// The configured limit value, when known.
+        limit: Option<usize>,
+    },
+
+    /// The configured pool wait deadline elapsed before a resource was claimed.
+    #[error("connection pool wait timed out")]
+    PoolWaitTimeout,
+
+    /// A blocking client was used from within an async runtime.
+    #[error("blocking client cannot be used from within an async runtime")]
+    BlockingInAsyncRuntime,
+
+    /// The blocking runtime session lock was poisoned.
+    #[error("blocking runtime session is poisoned")]
+    BlockingSessionPoisoned,
+
+    /// A blocking runtime session was entered recursively.
+    #[error("nested blocking runtime session")]
+    BlockingNestedSession,
 
     /// An HTTP Message Signatures error.
     #[error(transparent)]
     MessageSignature(#[from] crate::message_signatures::MessageSignatureError),
 
-    /// An error raised by a blocking runtime session.
+    /// Strict PEM CA-bundle parsing failed.
+    #[cfg(feature = "rustls")]
     #[error(transparent)]
-    BlockingRuntime(#[from] BlockingRuntimeError),
+    TlsPemBundle(#[from] crate::tls::TlsPemBundleError),
+
+    /// WASI HTTP host setup failed.
+    #[cfg(feature = "wasmtime")]
+    #[error(transparent)]
+    WasiHost(#[from] crate::wasmtime::WasiHostError),
 
     /// A catch-all for other errors.
     #[error("{0}")]
     Other(#[source] BoxError),
 
-    /// A transport error associated with the resolved remote address.
-    #[error("{source} (remote address: {remote_addr})")]
-    RemoteAddr {
-        /// The remote address used by the failing transport operation.
-        remote_addr: SocketAddr,
-        /// The underlying transport error.
+    /// A failure carrying the request URL and the resolved remote address.
+    #[error("{}", context_message(.source, .url, .remote_addr))]
+    Context {
+        /// The URL being requested, when known.
+        url: Option<Box<Uri>>,
+        /// The remote address used by the failing operation, when known.
+        remote_addr: Option<SocketAddr>,
+        /// The underlying failure.
         #[source]
         source: BoxError,
     },
@@ -173,65 +193,6 @@ impl BuilderError {
     }
 }
 
-/// Errors originating from the connection pool.
-///
-/// This type is exposed through [`AioductError::Pool`]. It is `#[non_exhaustive]` so
-/// new pool failure modes (for example acquire timeouts or pool shutdown) can
-/// be added without a breaking change. Match with a wildcard arm.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum PoolError {
-    /// A configured pool limit prevented a request from proceeding.
-    #[error(transparent)]
-    Limit(#[from] PoolLimitError),
-    /// The configured pool wait deadline elapsed before a resource was claimed.
-    #[error("connection pool wait timed out")]
-    WaitTimeout,
-}
-
-/// A configured pool limit prevented a request from proceeding.
-///
-/// This is client-side backpressure, not a network failure: it does not
-/// classify as a connect failure or a timeout. Callers can detect it with
-/// [`AioductError::is_pool_limit`] and respond by queuing, retrying later, or lowering
-/// concurrency.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolLimitError {
-    kind: PoolLimitKind,
-    limit: Option<usize>,
-}
-
-impl PoolLimitError {
-    pub(crate) fn new(kind: PoolLimitKind, limit: Option<usize>) -> Self {
-        Self { kind, limit }
-    }
-
-    /// The specific limit that was reached.
-    pub fn kind(&self) -> PoolLimitKind {
-        self.kind
-    }
-
-    /// The configured limit value, when known.
-    pub fn limit(&self) -> Option<usize> {
-        self.limit
-    }
-}
-
-impl std::fmt::Display for PoolLimitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let description = match self.kind {
-            PoolLimitKind::MaxWaiters => "max pool waiters reached",
-            PoolLimitKind::MaxConnectionsPerKey => "max physical connections per key reached",
-        };
-        match self.limit {
-            Some(limit) => write!(f, "pool limit reached: {description} (limit: {limit})"),
-            None => write!(f, "pool limit reached: {description}"),
-        }
-    }
-}
-
-impl std::error::Error for PoolLimitError {}
-
 /// The specific pool limit that was reached.
 ///
 /// `#[non_exhaustive]` so additional limit kinds (for example a global
@@ -246,144 +207,94 @@ pub enum PoolLimitKind {
     MaxWaiters,
 }
 
-impl From<PoolLimitError> for AioductError {
-    fn from(error: PoolLimitError) -> Self {
-        AioductError::Pool(PoolError::Limit(error))
-    }
-}
-
-/// An error paired with the URL that was being requested.
-///
-/// Returned by [`RequestBuilderSend::send()`](crate::request::RequestBuilderSend::send)
-/// to provide context about which URL caused the failure.
-#[derive(Debug)]
-pub struct SendError {
-    error: AioductError,
-    url: Uri,
-}
-
-impl std::fmt::Display for SendError {
+impl std::fmt::Display for PoolLimitKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(root) = self.error.hidden_root_cause() {
-            write!(
-                f,
-                "{}: {} for url ({})",
-                self.error,
-                root,
-                redact_url(&self.url)
-            )
-        } else {
-            write!(f, "{} for url ({})", self.error, redact_url(&self.url))
-        }
-    }
-}
-
-impl std::error::Error for SendError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-impl SendError {
-    pub(crate) fn new(error: AioductError, url: Uri) -> Self {
-        Self { error, url }
-    }
-
-    /// Returns the URL that was being requested when this error occurred.
-    pub fn url(&self) -> &Uri {
-        &self.url
-    }
-
-    /// Returns a reference to the underlying error.
-    pub fn error(&self) -> &AioductError {
-        &self.error
-    }
-
-    /// Consumes this error and returns the underlying [`AioductError`].
-    pub fn into_error(self) -> AioductError {
-        self.error
-    }
-
-    /// Returns `true` if the underlying error is a timeout.
-    pub fn is_timeout(&self) -> bool {
-        self.error.is_timeout()
-    }
-
-    /// Returns `true` if the underlying error is a connect failure.
-    pub fn is_connect(&self) -> bool {
-        self.error.is_connect()
-    }
-
-    /// Returns `true` if the underlying error is a DNS resolution failure.
-    pub fn is_dns(&self) -> bool {
-        self.error.is_dns()
-    }
-
-    /// Returns `true` if the underlying error indicates a reused connection was closed.
-    pub fn is_closed(&self) -> bool {
-        self.error.is_closed()
-    }
-
-    /// Returns `true` if the underlying error is an HTTP status error.
-    pub fn is_status(&self) -> bool {
-        self.error.is_status()
-    }
-
-    /// Returns `true` if the underlying error is a redirect error.
-    pub fn is_redirect(&self) -> bool {
-        self.error.is_redirect()
-    }
-
-    /// Returns the status code if the underlying error is a status error.
-    pub fn status(&self) -> Option<http::StatusCode> {
-        self.error.status()
-    }
-
-    /// Returns `true` if the underlying error originates from the connection pool.
-    pub fn is_pool(&self) -> bool {
-        self.error.is_pool()
-    }
-
-    /// Returns `true` if the underlying error is a connection pool limit.
-    pub fn is_pool_limit(&self) -> bool {
-        self.error.is_pool_limit()
-    }
-
-    /// Returns the [`PoolError`] if the underlying error is a pool error.
-    pub fn pool_error(&self) -> Option<&PoolError> {
-        self.error.pool_error()
-    }
-
-    /// Returns the [`PoolLimitError`] if the underlying error is a pool limit failure.
-    pub fn pool_limit(&self) -> Option<&PoolLimitError> {
-        self.error.pool_limit()
-    }
-
-    /// Returns the deepest source in the underlying error chain.
-    pub fn root_cause(&self) -> &(dyn std::error::Error + 'static) {
-        self.error.root_cause()
-    }
-
-    /// Returns the remote address associated with the underlying transport error, if known.
-    pub fn remote_addr(&self) -> Option<SocketAddr> {
-        self.error.remote_addr()
-    }
-}
-
-impl From<SendError> for AioductError {
-    fn from(e: SendError) -> Self {
-        e.error
+        let description = match self {
+            Self::MaxConnectionsPerKey => "max physical connections per key reached",
+            Self::MaxWaiters => "max pool waiters reached",
+        };
+        f.write_str(description)
     }
 }
 
 impl AioductError {
-    pub(crate) fn with_remote_addr(self, remote_addr: SocketAddr) -> Self {
+    /// Attach the URL that produced this error.
+    pub(crate) fn with_url(self, url: Uri) -> Self {
         match self {
-            AioductError::RemoteAddr { .. } => self,
-            source => AioductError::RemoteAddr {
+            AioductError::Context {
+                url: existing @ Some(_),
                 remote_addr,
+                source,
+            } => AioductError::Context {
+                url: existing,
+                remote_addr,
+                source,
+            },
+            AioductError::Context {
+                url: None,
+                remote_addr,
+                source,
+            } => AioductError::Context {
+                url: Some(Box::new(url)),
+                remote_addr,
+                source,
+            },
+            source => AioductError::Context {
+                url: Some(Box::new(url)),
+                remote_addr: None,
                 source: Box::new(source),
             },
+        }
+    }
+
+    /// Attach the remote address that produced this error.
+    pub(crate) fn with_remote_addr(self, remote_addr: SocketAddr) -> Self {
+        match self {
+            AioductError::Context {
+                url,
+                remote_addr: existing,
+                source,
+            } => AioductError::Context {
+                url,
+                remote_addr: existing.or(Some(remote_addr)),
+                source,
+            },
+            source => AioductError::Context {
+                url: None,
+                remote_addr: Some(remote_addr),
+                source: Box::new(source),
+            },
+        }
+    }
+
+    fn context_source(&self) -> Option<&AioductError> {
+        match self {
+            AioductError::Context { source, .. } => source.downcast_ref::<AioductError>(),
+            _ => None,
+        }
+    }
+
+    /// Returns the wrapped failure when this error carries request context.
+    ///
+    /// Send-phase failures are wrapped in [`AioductError::Context`] with the
+    /// request URL. Match through this accessor to reach the variant, or use a
+    /// classifier such as [`is_timeout`](AioductError::is_timeout), which sees
+    /// through the context.
+    pub fn inner(&self) -> Option<&AioductError> {
+        self.context_source()
+    }
+
+    /// Returns the request URL attached to this error, if known.
+    ///
+    /// Send-phase failures carry the URL that was requested.
+    pub fn url(&self) -> Option<&Uri> {
+        match self {
+            AioductError::Context { url, source, .. } => url.as_deref().or_else(|| {
+                source
+                    .downcast_ref::<AioductError>()
+                    .and_then(AioductError::url)
+            }),
+            _ => None,
         }
     }
 
@@ -400,7 +311,7 @@ impl AioductError {
     pub fn is_connect(&self) -> bool {
         match self {
             AioductError::Io(_) | AioductError::Tls(_) | AioductError::ConnectTimeout => true,
-            AioductError::RemoteAddr { source, .. } => {
+            AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
                     .is_some_and(AioductError::is_connect)
@@ -432,8 +343,8 @@ impl AioductError {
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout
             | AioductError::WriteTimeout
-            | AioductError::Pool(PoolError::WaitTimeout) => true,
-            AioductError::RemoteAddr { source, .. } => {
+            | AioductError::PoolWaitTimeout => true,
+            AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
                     .is_some_and(AioductError::is_timeout)
@@ -448,58 +359,70 @@ impl AioductError {
     /// Returns the remote address associated with this transport error, if known.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
         match self {
-            AioductError::RemoteAddr { remote_addr, .. } => Some(*remote_addr),
+            AioductError::Context {
+                remote_addr,
+                source,
+                ..
+            } => remote_addr.or_else(|| {
+                source
+                    .downcast_ref::<AioductError>()
+                    .and_then(AioductError::remote_addr)
+            }),
             _ => None,
         }
     }
 
     /// Returns `true` if the error is an HTTP status error.
     pub fn is_status(&self) -> bool {
-        matches!(self, AioductError::Status(_))
+        match self {
+            AioductError::Status(_) => true,
+            AioductError::Context { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_status),
+            _ => false,
+        }
     }
 
     /// Returns the status code if this is a [`AioductError::Status`] variant.
     pub fn status(&self) -> Option<http::StatusCode> {
         match self {
             AioductError::Status(code) => Some(*code),
+            AioductError::Context { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .and_then(AioductError::status),
             _ => None,
         }
     }
 
     /// Returns `true` if the error is a redirect error.
     pub fn is_redirect(&self) -> bool {
-        matches!(
-            self,
-            AioductError::Redirect(_) | AioductError::TooManyRedirects(_)
-        )
+        match self {
+            AioductError::Redirect(_) | AioductError::TooManyRedirects(_) => true,
+            AioductError::Context { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_redirect),
+            _ => false,
+        }
     }
 
     /// Returns `true` if the error was caused by a DNS resolution failure.
     pub fn is_dns(&self) -> bool {
         match self {
-            AioductError::RemoteAddr { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_dns),
-            AioductError::Io(e) => {
-                // OS DNS errors on Linux (glibc): "Name or service not known"
-                // OS DNS errors on macOS: "nodename nor servname provided"
-                let msg = e.to_string();
-                msg.contains("dns")
-                    || msg.contains("resolve")
-                    || msg.contains("Name or service not known")
-                    || msg.contains("nodename nor servname")
-                    || msg.contains("no DNS resolver")
+            AioductError::Context { source, .. } => {
+                source
+                    .downcast_ref::<AioductError>()
+                    .is_some_and(AioductError::is_dns)
+                    || source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(is_dns_io_error)
             }
+            AioductError::Io(e) => is_dns_io_error(e),
             AioductError::Hyper(e) => {
                 // Walk the Hyper source chain for I/O DNS errors
                 let mut source = std::error::Error::source(e);
                 while let Some(err) = source {
                     if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                        let msg = io_err.to_string();
-                        return msg.contains("dns")
-                            || msg.contains("resolve")
-                            || msg.contains("Name or service not known")
-                            || msg.contains("nodename nor servname");
+                        return is_dns_io_error(io_err);
                     }
                     source = err.source();
                 }
@@ -520,29 +443,24 @@ impl AioductError {
     pub fn is_closed(&self) -> bool {
         use std::error::Error as _;
         match self {
-            AioductError::RemoteAddr { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_closed),
+            AioductError::Context { source, .. } => {
+                source
+                    .downcast_ref::<AioductError>()
+                    .is_some_and(AioductError::is_closed)
+                    || source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(is_closed_io_error)
+            }
             AioductError::Hyper(e) => {
                 if e.is_canceled() || e.is_closed() || e.is_incomplete_message() {
                     return true;
                 }
                 if let Some(io_err) = e.source().and_then(|s| s.downcast_ref::<std::io::Error>()) {
-                    return matches!(
-                        io_err.kind(),
-                        std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    );
+                    return is_closed_io_error(io_err);
                 }
                 false
             }
-            AioductError::Io(e) => matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionAborted
-            ),
+            AioductError::Io(e) => is_closed_io_error(e),
             _ => false,
         }
     }
@@ -551,7 +469,7 @@ impl AioductError {
     pub fn is_write_timeout(&self) -> bool {
         match self {
             AioductError::WriteTimeout => true,
-            AioductError::RemoteAddr { source, .. } => source
+            AioductError::Context { source, .. } => source
                 .downcast_ref::<AioductError>()
                 .is_some_and(AioductError::is_write_timeout),
             _ => false,
@@ -561,8 +479,8 @@ impl AioductError {
     /// Returns `true` if the error originates from the connection pool.
     pub fn is_pool(&self) -> bool {
         match self {
-            AioductError::Pool(_) => true,
-            AioductError::RemoteAddr { source, .. } => source
+            AioductError::PoolLimit { .. } | AioductError::PoolWaitTimeout => true,
+            AioductError::Context { source, .. } => source
                 .downcast_ref::<AioductError>()
                 .is_some_and(AioductError::is_pool),
             _ => false,
@@ -579,51 +497,100 @@ impl AioductError {
     /// [`is_timeout`]: AioductError::is_timeout
     pub fn is_pool_limit(&self) -> bool {
         match self {
-            AioductError::Pool(PoolError::Limit(_)) => true,
-            AioductError::RemoteAddr { source, .. } => source
+            AioductError::PoolLimit { .. } => true,
+            AioductError::Context { source, .. } => source
                 .downcast_ref::<AioductError>()
                 .is_some_and(AioductError::is_pool_limit),
             _ => false,
         }
     }
 
-    /// Returns the [`PoolError`] if this is a [`AioductError::Pool`] variant.
-    pub fn pool_error(&self) -> Option<&PoolError> {
+    /// Returns the specific limit when this is an [`AioductError::PoolLimit`] failure.
+    pub fn pool_limit_kind(&self) -> Option<PoolLimitKind> {
         match self {
-            AioductError::Pool(e) => Some(e),
-            AioductError::RemoteAddr { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .and_then(AioductError::pool_error),
-            _ => None,
+            AioductError::PoolLimit { kind, .. } => Some(*kind),
+            _ => self
+                .context_source()
+                .and_then(AioductError::pool_limit_kind),
         }
     }
 
-    /// Returns the [`PoolLimitError`] if this error is a pool limit failure.
-    pub fn pool_limit(&self) -> Option<&PoolLimitError> {
+    /// Returns the RFC 9421 detail payload, if this is a signature failure.
+    pub fn message_signature(&self) -> Option<&crate::message_signatures::MessageSignatureError> {
         match self {
-            AioductError::Pool(PoolError::Limit(e)) => Some(e),
-            AioductError::RemoteAddr { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .and_then(AioductError::pool_limit),
-            _ => None,
+            AioductError::MessageSignature(error) => Some(error),
+            _ => self
+                .context_source()
+                .and_then(AioductError::message_signature),
         }
     }
 
-    fn hidden_root_cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        let mut source = std::error::Error::source(self)?;
-        let mut nested = false;
-
-        while let Some(next) = source.source() {
-            nested = true;
-            source = next;
-        }
-
-        if nested && !self.to_string().contains(&source.to_string()) {
-            Some(source)
-        } else {
-            None
+    /// Returns the PEM CA-bundle detail payload, if this is a TLS parse failure.
+    #[cfg(feature = "rustls")]
+    pub fn tls_pem_bundle(&self) -> Option<&crate::tls::TlsPemBundleError> {
+        match self {
+            AioductError::TlsPemBundle(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::tls_pem_bundle),
         }
     }
+
+    /// Returns the WASI HTTP host detail payload, if this is a host setup failure.
+    #[cfg(feature = "wasmtime")]
+    pub fn wasi_host(&self) -> Option<&crate::wasmtime::WasiHostError> {
+        match self {
+            AioductError::WasiHost(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::wasi_host),
+        }
+    }
+
+    /// Returns the configured limit value when it is known.
+    ///
+    /// `None` covers a failure that is not a pool limit and a limit that has no
+    /// numeric value.
+    pub fn pool_limit_value(&self) -> Option<usize> {
+        match self {
+            AioductError::PoolLimit { limit, .. } => *limit,
+            _ => self
+                .context_source()
+                .and_then(AioductError::pool_limit_value),
+        }
+    }
+}
+
+fn pool_limit_message(kind: &PoolLimitKind, limit: &Option<usize>) -> String {
+    match limit {
+        Some(limit) => format!("pool limit reached: {kind} (limit: {limit})"),
+        None => format!("pool limit reached: {kind}"),
+    }
+}
+
+fn context_message(
+    source: &BoxError,
+    url: &Option<Box<Uri>>,
+    remote_addr: &Option<SocketAddr>,
+) -> String {
+    let mut message = source.to_string();
+
+    let mut deepest = source.as_ref() as &(dyn std::error::Error + 'static);
+    let mut nested = false;
+    while let Some(next) = deepest.source() {
+        nested = true;
+        deepest = next;
+    }
+    if nested {
+        let root = deepest.to_string();
+        if !message.contains(&root) {
+            message.push_str(&format!(": {root}"));
+        }
+    }
+
+    if let Some(remote_addr) = remote_addr {
+        message.push_str(&format!(" (remote address: {remote_addr})"));
+    }
+    if let Some(url) = url {
+        message.push_str(&format!(" for url ({})", redact_url(url)));
+    }
+    message
 }
 
 fn is_connect_io_error(error: &std::io::Error) -> bool {
@@ -636,6 +603,24 @@ fn is_connect_io_error(error: &std::io::Error) -> bool {
             | std::io::ErrorKind::AddrInUse
             | std::io::ErrorKind::NotConnected
     )
+}
+
+fn is_closed_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn is_dns_io_error(error: &std::io::Error) -> bool {
+    let msg = error.to_string();
+    msg.contains("dns")
+        || msg.contains("resolve")
+        || msg.contains("Name or service not known")
+        || msg.contains("nodename nor servname")
+        || msg.contains("no DNS resolver")
 }
 
 fn redact_url(uri: &Uri) -> String {
@@ -664,6 +649,10 @@ fn redact_url(uri: &Uri) -> String {
 mod tests {
     use super::*;
 
+    fn with_url(error: AioductError, url: Uri) -> AioductError {
+        error.with_url(url)
+    }
+
     #[derive(Debug, thiserror::Error)]
     #[error("outer layer")]
     struct OuterLayer {
@@ -688,26 +677,24 @@ mod tests {
     }
 
     #[test]
-    fn blocking_runtime_errors_remain_strongly_typed() {
+    fn blocking_runtime_failures_are_strongly_typed() {
         let cases = [
             (
-                BlockingRuntimeError::InAsyncRuntime,
+                AioductError::BlockingInAsyncRuntime,
                 "blocking client cannot be used from within an async runtime",
             ),
             (
-                BlockingRuntimeError::SessionPoisoned,
+                AioductError::BlockingSessionPoisoned,
                 "blocking runtime session is poisoned",
             ),
             (
-                BlockingRuntimeError::NestedSession,
+                AioductError::BlockingNestedSession,
                 "nested blocking runtime session",
             ),
         ];
 
-        for (source, message) in cases {
-            let error: AioductError = source.into();
+        for (error, message) in cases {
             assert_eq!(error.to_string(), message);
-            assert!(matches!(error, AioductError::BlockingRuntime(_)));
         }
     }
 
@@ -765,46 +752,49 @@ mod tests {
 
     #[test]
     fn pool_limit_error_classification_and_details() {
-        let limit = PoolLimitError::new(PoolLimitKind::MaxConnectionsPerKey, Some(1));
-        let err = AioductError::from(PoolError::from(limit.clone()));
+        let err = AioductError::PoolLimit {
+            kind: PoolLimitKind::MaxConnectionsPerKey,
+            limit: Some(1),
+        };
 
         assert!(err.is_pool());
         assert!(err.is_pool_limit());
         assert!(!err.is_connect());
         assert!(!err.is_timeout());
         assert_eq!(
-            err.pool_error().map(|e| e.to_string()),
-            Some(limit.to_string())
-        );
-        assert_eq!(
-            err.pool_limit().map(PoolLimitError::kind),
+            err.pool_limit_kind(),
             Some(PoolLimitKind::MaxConnectionsPerKey)
         );
-        assert_eq!(err.pool_limit().and_then(PoolLimitError::limit), Some(1));
+        assert_eq!(err.pool_limit_value(), Some(1));
         assert!(
             err.to_string()
                 .contains("max physical connections per key reached")
         );
+        assert!(err.to_string().contains("limit: 1"));
     }
 
     #[test]
-    fn send_error_pool_limit_delegates_to_inner_error() {
+    fn url_context_preserves_pool_limit_details() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(
-            AioductError::from(PoolError::from(PoolLimitError::new(
-                PoolLimitKind::MaxConnectionsPerKey,
-                Some(2),
-            ))),
+        let err = with_url(
+            AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxConnectionsPerKey,
+                limit: Some(2),
+            },
             uri,
         );
 
         assert!(err.is_pool());
         assert!(err.is_pool_limit());
         assert_eq!(
-            err.pool_limit().map(PoolLimitError::kind),
+            err.pool_limit_kind(),
             Some(PoolLimitKind::MaxConnectionsPerKey)
         );
-        assert_eq!(err.pool_limit().and_then(PoolLimitError::limit), Some(2));
+        assert_eq!(err.pool_limit_value(), Some(2));
+        assert_eq!(
+            err.url().map(|url| url.to_string()),
+            Some("http://example.com/".to_owned())
+        );
     }
 
     #[test]
@@ -889,8 +879,8 @@ mod tests {
     #[test]
     fn send_error_accessors() {
         let uri: Uri = "http://example.com/path".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri.clone());
-        assert_eq!(*err.url(), uri);
+        let err = with_url(AioductError::Timeout, uri.clone());
+        assert_eq!(err.url(), Some(&uri));
         assert!(err.is_timeout());
         assert!(!err.is_connect());
         assert!(!err.is_status());
@@ -901,7 +891,7 @@ mod tests {
     #[test]
     fn send_error_status_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Status(http::StatusCode::NOT_FOUND), uri);
+        let err = with_url(AioductError::Status(http::StatusCode::NOT_FOUND), uri);
         assert!(err.is_status());
         assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
         assert!(!err.is_timeout());
@@ -910,7 +900,7 @@ mod tests {
     #[test]
     fn send_error_connect_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::ConnectTimeout, uri);
+        let err = with_url(AioductError::ConnectTimeout, uri);
         assert!(err.is_connect());
         assert!(err.is_timeout());
     }
@@ -934,7 +924,7 @@ mod tests {
     fn send_error_remote_addr_delegates_to_inner_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let remote_addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let err = SendError::new(
+        let err = with_url(
             AioductError::ConnectTimeout.with_remote_addr(remote_addr),
             uri,
         );
@@ -947,14 +937,14 @@ mod tests {
     #[test]
     fn send_error_redirect_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Redirect("no location".into()), uri);
+        let err = with_url(AioductError::Redirect("no location".into()), uri);
         assert!(err.is_redirect());
     }
 
     #[test]
     fn send_error_display() {
         let uri: Uri = "http://example.com/path".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri);
+        let err = with_url(AioductError::Timeout, uri);
         let msg = err.to_string();
         assert!(msg.contains("request timeout"));
         assert!(msg.contains("example.com"));
@@ -964,31 +954,8 @@ mod tests {
     fn send_error_source() {
         use std::error::Error as StdError;
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri);
+        let err = with_url(AioductError::Timeout, uri);
         assert!(err.source().is_some());
-    }
-
-    #[test]
-    fn send_error_error_ref() {
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri);
-        assert!(err.error().is_timeout());
-    }
-
-    #[test]
-    fn send_error_into_error() {
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri);
-        let inner = err.into_error();
-        assert!(inner.is_timeout());
-    }
-
-    #[test]
-    fn send_error_into_from() {
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let send_err = SendError::new(AioductError::ReadTimeout, uri);
-        let err: AioductError = send_err.into();
-        assert!(matches!(err, AioductError::ReadTimeout));
     }
 
     #[test]
@@ -1016,7 +983,7 @@ mod tests {
     #[test]
     fn send_error_root_cause_forwards_to_underlying_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(
+        let err = with_url(
             AioductError::Other(Box::new(OuterLayer { source: InnerLayer })),
             uri,
         );
@@ -1027,7 +994,7 @@ mod tests {
     #[test]
     fn send_error_display_includes_hidden_root_cause_and_redacts_url() {
         let uri: Uri = "http://user:password@example.com/path".parse().unwrap();
-        let err = SendError::new(
+        let err = with_url(
             AioductError::Tls(Box::new(OuterLayer { source: InnerLayer })),
             uri,
         );
@@ -1220,7 +1187,7 @@ mod tests {
     fn send_error_is_dns_for_os_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         // Linux glibc getaddrinfo failure message
-        let err = SendError::new(
+        let err = with_url(
             AioductError::Io(std::io::Error::other(
                 "failed to lookup address information: Name or service not known",
             )),
@@ -1232,7 +1199,7 @@ mod tests {
     #[test]
     fn send_error_is_dns_false() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(AioductError::Timeout, uri);
+        let err = with_url(AioductError::Timeout, uri);
         assert!(!err.is_dns());
     }
 

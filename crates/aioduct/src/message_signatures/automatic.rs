@@ -10,6 +10,7 @@ use super::{
     MessageSignatureError, MessageSignatureHeaders, MessageSignatureLocalAsyncSigner,
     MessageSignatureSigner,
 };
+use crate::error::AioductError;
 
 #[derive(Clone)]
 pub(crate) struct AutomaticMessageSignature {
@@ -82,7 +83,7 @@ impl AutomaticMessageSignature {
         target_uri: &Uri,
         request_target: &Uri,
         headers: &mut HeaderMap,
-    ) -> Result<PreparedAutomaticMessageSignature, MessageSignatureError> {
+    ) -> Result<PreparedAutomaticMessageSignature, AioductError> {
         headers::remove_label(headers, self.config.label())?;
         let base = self
             .config
@@ -96,7 +97,7 @@ impl AutomaticMessageSignature {
 
     pub(crate) fn forward_response_requirements(
         &self,
-    ) -> Result<ForwardResponseSignatureRequirements, MessageSignatureError> {
+    ) -> Result<ForwardResponseSignatureRequirements, AioductError> {
         self.config.validate_components()?;
 
         let mut requirements = ForwardResponseSignatureRequirements::default();
@@ -112,8 +113,10 @@ impl AutomaticMessageSignature {
                     component.target(),
                     MessageSignatureComponentTarget::Response
                 ) {
-                    return Err(MessageSignatureError::UnsupportedComponentParameters(
-                        component.identifier()?,
+                    return Err(AioductError::from(
+                        MessageSignatureError::UnsupportedComponentParameters(
+                            component.identifier()?,
+                        ),
                     ));
                 }
                 if matches!(
@@ -125,10 +128,12 @@ impl AutomaticMessageSignature {
                     requirements.requires_full_downstream_target_uri = true;
                 }
             } else if matches!(component.target(), MessageSignatureComponentTarget::Request) {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: component.identifier()?,
-                    context: "response",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: component.identifier()?,
+                        context: "response",
+                    },
+                ));
             }
         }
 
@@ -139,7 +144,7 @@ impl AutomaticMessageSignature {
         &self,
         status: StatusCode,
         headers: &mut HeaderMap,
-    ) -> Result<PreparedAutomaticMessageSignature, MessageSignatureError> {
+    ) -> Result<PreparedAutomaticMessageSignature, AioductError> {
         headers::remove_label(headers, self.config.label())?;
         let base = self.config.response_signature_base(status, headers)?;
         Ok(PreparedAutomaticMessageSignature {
@@ -157,7 +162,7 @@ impl AutomaticMessageSignature {
         request_headers: &HeaderMap,
         status: StatusCode,
         response_headers: &mut HeaderMap,
-    ) -> Result<PreparedAutomaticMessageSignature, MessageSignatureError> {
+    ) -> Result<PreparedAutomaticMessageSignature, AioductError> {
         headers::remove_label(response_headers, self.config.label())?;
         let base = self.config.request_response_signature_base(
             method,
@@ -176,21 +181,21 @@ impl AutomaticMessageSignature {
 }
 
 impl PreparedAutomaticMessageSignature {
-    pub(crate) async fn sign_send(self) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    pub(crate) async fn sign_send(self) -> Result<MessageSignatureHeaders, AioductError> {
         let signature = match self.signer {
             AutomaticMessageSignatureSigner::Sync(signer) => signer.sign(self.base.as_bytes())?,
             AutomaticMessageSignatureSigner::AsyncSend(signer) => signer.sign(self.base).await?,
             AutomaticMessageSignatureSigner::AsyncLocal(_) => {
-                return Err(MessageSignatureError::Signer(
+                return Err(AioductError::from(MessageSignatureError::Signer(
                     "local async message signature signer cannot run on the send signing path"
                         .to_owned(),
-                ));
+                )));
             }
         };
         self.config.headers_from_signature(signature)
     }
 
-    pub(crate) async fn sign_local(self) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    pub(crate) async fn sign_local(self) -> Result<MessageSignatureHeaders, AioductError> {
         let signature = match self.signer {
             AutomaticMessageSignatureSigner::Sync(signer) => signer.sign(self.base.as_bytes())?,
             AutomaticMessageSignatureSigner::AsyncSend(signer) => signer.sign(self.base).await?,

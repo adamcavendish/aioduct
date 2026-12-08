@@ -6,6 +6,7 @@ use super::headers::{ACCEPT_SIGNATURE, existing_dictionary, reject_duplicate_lab
 use super::params::AcceptSignatureParams;
 use super::parsed::parse_accept_signature_member;
 use super::{MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError};
+use crate::error::AioductError;
 use crate::structured_fields;
 
 /// Parsed or generated RFC 9421 `Accept-Signature` requests.
@@ -51,14 +52,14 @@ impl AcceptSignature {
     }
 
     /// Parse an `Accept-Signature` field value.
-    pub fn parse(value: &str) -> Result<Self, MessageSignatureError> {
+    pub fn parse(value: &str) -> Result<Self, AioductError> {
         let entries = structured_fields::dictionary(value)
             .map_err(|_| MessageSignatureError::MalformedSignatureHeader(ACCEPT_SIGNATURE))?;
         Self::from_dictionary_entries(entries)
     }
 
     /// Parse combined `Accept-Signature` fields from a header map.
-    pub fn from_headers(headers: &HeaderMap) -> Result<Self, MessageSignatureError> {
+    pub fn from_headers(headers: &HeaderMap) -> Result<Self, AioductError> {
         Self::from_dictionary_entries(existing_dictionary(headers, ACCEPT_SIGNATURE)?)
     }
 
@@ -74,19 +75,19 @@ impl AcceptSignature {
     }
 
     /// Format this value as an `Accept-Signature` header value.
-    pub fn header_value(&self) -> Result<HeaderValue, MessageSignatureError> {
+    pub fn header_value(&self) -> Result<HeaderValue, AioductError> {
         let entries = self.dictionary_entries()?;
         let value = structured_fields::serialize_dictionary(&entries);
         HeaderValue::from_str(&value).map_err(|source| {
-            MessageSignatureError::InvalidGeneratedHeader {
+            AioductError::from(MessageSignatureError::InvalidGeneratedHeader {
                 header: "Accept-Signature",
                 source,
-            }
+            })
         })
     }
 
     /// Insert this value into a header map as `Accept-Signature`.
-    pub fn insert_into(&self, headers: &mut HeaderMap) -> Result<(), MessageSignatureError> {
+    pub fn insert_into(&self, headers: &mut HeaderMap) -> Result<(), AioductError> {
         headers.insert(
             HeaderName::from_static(ACCEPT_SIGNATURE),
             self.header_value()?,
@@ -95,7 +96,7 @@ impl AcceptSignature {
     }
 
     /// Validate that all entries can target a request message.
-    pub fn validate_request_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_request_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::Request)
     }
 
@@ -103,7 +104,7 @@ impl AcceptSignature {
     pub fn request_signature_configs(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<Vec<MessageSignatureConfig>, MessageSignatureError> {
+    ) -> Result<Vec<MessageSignatureConfig>, AioductError> {
         self.entries
             .iter()
             .map(|entry| entry.request_signature_config(fulfillment))
@@ -111,7 +112,7 @@ impl AcceptSignature {
     }
 
     /// Validate that all entries can target a response message.
-    pub fn validate_response_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_response_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::Response)
     }
 
@@ -119,7 +120,7 @@ impl AcceptSignature {
     pub fn response_signature_configs(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<Vec<MessageSignatureConfig>, MessageSignatureError> {
+    ) -> Result<Vec<MessageSignatureConfig>, AioductError> {
         self.entries
             .iter()
             .map(|entry| entry.response_signature_config(fulfillment))
@@ -127,7 +128,7 @@ impl AcceptSignature {
     }
 
     /// Validate that all entries can target a response with its related request.
-    pub fn validate_request_response_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_request_response_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::RequestResponse)
     }
 
@@ -136,7 +137,7 @@ impl AcceptSignature {
     pub fn request_response_signature_configs(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<Vec<MessageSignatureConfig>, MessageSignatureError> {
+    ) -> Result<Vec<MessageSignatureConfig>, AioductError> {
         self.entries
             .iter()
             .map(|entry| entry.request_response_signature_config(fulfillment))
@@ -145,7 +146,7 @@ impl AcceptSignature {
 
     fn from_dictionary_entries(
         dictionary_entries: Vec<(String, String)>,
-    ) -> Result<Self, MessageSignatureError> {
+    ) -> Result<Self, AioductError> {
         reject_duplicate_labels(ACCEPT_SIGNATURE, &dictionary_entries)?;
         let mut entries = Vec::with_capacity(dictionary_entries.len());
         for (label, member) in dictionary_entries {
@@ -162,17 +163,17 @@ impl AcceptSignature {
         Ok(Self { entries })
     }
 
-    fn dictionary_entries(&self) -> Result<Vec<(String, String)>, MessageSignatureError> {
+    fn dictionary_entries(&self) -> Result<Vec<(String, String)>, AioductError> {
         let entries = self
             .entries
             .iter()
             .map(|entry| Ok((entry.label.clone(), entry.member_value()?)))
-            .collect::<Result<Vec<_>, MessageSignatureError>>()?;
+            .collect::<Result<Vec<_>, AioductError>>()?;
         reject_duplicate_labels(ACCEPT_SIGNATURE, &entries)?;
         Ok(entries)
     }
 
-    fn validate_target(&self, target: AcceptSignatureTarget) -> Result<(), MessageSignatureError> {
+    fn validate_target(&self, target: AcceptSignatureTarget) -> Result<(), AioductError> {
         for entry in &self.entries {
             entry.validate_target(target)?;
         }
@@ -225,7 +226,7 @@ impl AcceptSignatureFulfillment {
 
 impl AcceptSignatureEntry {
     /// Create a signature request entry for the given output signature label.
-    pub fn new(label: impl Into<String>) -> Result<Self, MessageSignatureError> {
+    pub fn new(label: impl Into<String>) -> Result<Self, AioductError> {
         let label = label.into();
         validate_label(&label)?;
         Ok(Self {
@@ -311,7 +312,7 @@ impl AcceptSignatureEntry {
     }
 
     /// Validate that this request can target a request message.
-    pub fn validate_request_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_request_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::Request)
     }
 
@@ -319,13 +320,13 @@ impl AcceptSignatureEntry {
     pub fn request_signature_config(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<MessageSignatureConfig, MessageSignatureError> {
+    ) -> Result<MessageSignatureConfig, AioductError> {
         self.validate_request_target()?;
         self.signature_config(fulfillment)
     }
 
     /// Validate that this request can target a response message.
-    pub fn validate_response_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_response_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::Response)
     }
 
@@ -333,13 +334,13 @@ impl AcceptSignatureEntry {
     pub fn response_signature_config(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<MessageSignatureConfig, MessageSignatureError> {
+    ) -> Result<MessageSignatureConfig, AioductError> {
         self.validate_response_target()?;
         self.signature_config(fulfillment)
     }
 
     /// Validate that this request can target a response with its related request.
-    pub fn validate_request_response_target(&self) -> Result<(), MessageSignatureError> {
+    pub fn validate_request_response_target(&self) -> Result<(), AioductError> {
         self.validate_target(AcceptSignatureTarget::RequestResponse)
     }
 
@@ -348,7 +349,7 @@ impl AcceptSignatureEntry {
     pub fn request_response_signature_config(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<MessageSignatureConfig, MessageSignatureError> {
+    ) -> Result<MessageSignatureConfig, AioductError> {
         self.validate_request_response_target()?;
         self.signature_config(fulfillment)
     }
@@ -356,7 +357,7 @@ impl AcceptSignatureEntry {
     fn signature_config(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
-    ) -> Result<MessageSignatureConfig, MessageSignatureError> {
+    ) -> Result<MessageSignatureConfig, AioductError> {
         let mut config = MessageSignatureConfig::new(self.label.clone())?
             .components_iter(self.components.iter().cloned());
 
@@ -400,7 +401,7 @@ impl AcceptSignatureEntry {
         Ok(config)
     }
 
-    fn member_value(&self) -> Result<String, MessageSignatureError> {
+    fn member_value(&self) -> Result<String, AioductError> {
         validate_component_set(&self.components, true)?;
         if let Some(ref value) = self.parsed_value {
             return Ok(value.clone());
@@ -419,7 +420,7 @@ impl AcceptSignatureEntry {
         Ok(value)
     }
 
-    fn validate_target(&self, target: AcceptSignatureTarget) -> Result<(), MessageSignatureError> {
+    fn validate_target(&self, target: AcceptSignatureTarget) -> Result<(), AioductError> {
         validate_component_set(&self.components, true)?;
         for component in &self.components {
             validate_component_target(component, target)?;
@@ -432,9 +433,11 @@ fn fulfill_requested_integer(
     parameter: &'static str,
     requested: bool,
     fulfilled: Option<u64>,
-) -> Result<Option<u64>, MessageSignatureError> {
+) -> Result<Option<u64>, AioductError> {
     if requested && fulfilled.is_none() {
-        return Err(MessageSignatureError::UnfulfillableAcceptSignatureParameter(parameter));
+        return Err(AioductError::from(
+            MessageSignatureError::UnfulfillableAcceptSignatureParameter(parameter),
+        ));
     }
     Ok(fulfilled)
 }
@@ -443,11 +446,11 @@ fn fulfill_requested_string(
     parameter: &'static str,
     requested: Option<&str>,
     fulfilled: Option<&str>,
-) -> Result<Option<String>, MessageSignatureError> {
+) -> Result<Option<String>, AioductError> {
     match (requested, fulfilled) {
-        (Some(requested), Some(fulfilled)) if requested != fulfilled => {
-            Err(MessageSignatureError::UnfulfillableAcceptSignatureParameter(parameter))
-        }
+        (Some(requested), Some(fulfilled)) if requested != fulfilled => Err(AioductError::from(
+            MessageSignatureError::UnfulfillableAcceptSignatureParameter(parameter),
+        )),
         (Some(requested), _) => Ok(Some(requested.to_owned())),
         (None, Some(fulfilled)) => Ok(Some(fulfilled.to_owned())),
         (None, None) => Ok(None),
@@ -457,43 +460,49 @@ fn fulfill_requested_string(
 fn validate_component_target(
     component: &MessageSignatureComponent,
     target: AcceptSignatureTarget,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     let identifier = component.identifier()?;
     if component.related_request_parameter_count() > 1 {
-        return Err(MessageSignatureError::UnsupportedComponentParameters(
-            identifier,
+        return Err(AioductError::from(
+            MessageSignatureError::UnsupportedComponentParameters(identifier),
         ));
     }
 
     match target {
         AcceptSignatureTarget::Request => {
             if component.has_related_request_parameter() {
-                return Err(MessageSignatureError::UnsupportedComponentParameters(
-                    identifier,
+                return Err(AioductError::from(
+                    MessageSignatureError::UnsupportedComponentParameters(identifier),
                 ));
             }
             if matches!(
                 component.target(),
                 MessageSignatureComponentTarget::Response
             ) {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: identifier,
-                    context: "request",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: identifier,
+                        context: "request",
+                    },
+                ));
             }
         }
         AcceptSignatureTarget::Response => {
             if component.has_related_request_parameter() {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: identifier,
-                    context: "response",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: identifier,
+                        context: "response",
+                    },
+                ));
             }
             if matches!(component.target(), MessageSignatureComponentTarget::Request) {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: identifier,
-                    context: "response",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: identifier,
+                        context: "response",
+                    },
+                ));
             }
         }
         AcceptSignatureTarget::RequestResponse => {
@@ -502,15 +511,17 @@ fn validate_component_target(
                     component.target(),
                     MessageSignatureComponentTarget::Response
                 ) {
-                    return Err(MessageSignatureError::UnsupportedComponentParameters(
-                        identifier,
+                    return Err(AioductError::from(
+                        MessageSignatureError::UnsupportedComponentParameters(identifier),
                     ));
                 }
             } else if matches!(component.target(), MessageSignatureComponentTarget::Request) {
-                return Err(MessageSignatureError::ComponentNotAvailable {
-                    component: identifier,
-                    context: "response",
-                });
+                return Err(AioductError::from(
+                    MessageSignatureError::ComponentNotAvailable {
+                        component: identifier,
+                        context: "response",
+                    },
+                ));
             }
         }
     }

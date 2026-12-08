@@ -13,8 +13,8 @@ use http_body_util::BodyExt;
 use super::TokioTransportBuilder;
 use super::transport::HostForwardOptions;
 use super::{
-    BuildError, DeadlineBody, ExactOriginPolicy, RejectionReason, RequestLimitBody,
-    ResponseLimitBody, WasiHostTransport, map_aioduct_error, map_wasi_body_error,
+    DeadlineBody, ExactOriginPolicy, RejectionReason, RequestLimitBody, ResponseLimitBody,
+    WasiHostError, WasiHostTransport, map_aioduct_error, map_wasi_body_error,
 };
 
 /// Host-side implementation of Wasmtime's WASI HTTP hooks.
@@ -210,8 +210,8 @@ impl WasiHttpHostBuilder {
     }
 
     /// Build the Wasmtime WASI HTTP hook.
-    pub fn build(self) -> Result<WasiHttpHost, BuildError> {
-        let policy = self.policy.ok_or(BuildError::MissingPolicy)?;
+    pub fn build(self) -> Result<WasiHttpHost, crate::AioductError> {
+        let policy = self.policy.ok_or(WasiHostError::MissingPolicy)?;
         policy.validate_config()?;
         let transport = match self.transport {
             Some(TransportConfig::Built(transport)) => transport,
@@ -230,11 +230,11 @@ enum TransportConfig {
 }
 
 #[cfg(feature = "tokio")]
-fn default_transport() -> Result<Arc<dyn WasiHostTransport>, BuildError> {
+fn default_transport() -> Result<Arc<dyn WasiHostTransport>, crate::AioductError> {
     Ok(Arc::new(crate::TokioClient::builder().build()?))
 }
 
 #[cfg(not(feature = "tokio"))]
-fn default_transport() -> Result<Arc<dyn WasiHostTransport>, BuildError> {
-    Err(BuildError::MissingTransport)
+fn default_transport() -> Result<Arc<dyn WasiHostTransport>, crate::AioductError> {
+    Err(WasiHostError::MissingTransport.into())
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{
     ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt,
 };
-use crate::error::{AioductError, SendError};
+use crate::error::AioductError;
 use crate::wasi_p2::{WasiBodyStream, WasiClient, WasiResponse};
 
 impl SseResponseExt for WasiResponse {
@@ -134,9 +134,9 @@ where
         self
     }
 
-    async fn send(self) -> Result<WasiResponse, SendError> {
+    async fn send(self) -> Result<WasiResponse, AioductError> {
         let url = self.inner.uri().clone();
-        self.inner.send().map_err(|e| SendError::new(e, url))
+        self.inner.send().map_err(|e| e.with_url(url))
     }
 }
 

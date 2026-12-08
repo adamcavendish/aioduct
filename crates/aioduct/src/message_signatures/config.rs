@@ -10,6 +10,7 @@ use super::{
     MessageSignatureRequestContext, MessageSignatureResponseContext, MessageSignatureSigner,
     MessageSignatureStructuredFieldType,
 };
+use crate::error::AioductError;
 
 /// Configuration for generating an RFC 9421 request signature base and headers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,7 +26,7 @@ impl MessageSignatureConfig {
     ///
     /// The label is serialized as a Structured Fields dictionary key in both
     /// `Signature-Input` and `Signature`.
-    pub fn new(label: impl Into<String>) -> Result<Self, MessageSignatureError> {
+    pub fn new(label: impl Into<String>) -> Result<Self, AioductError> {
         let label = label.into();
         validate_label(&label)?;
         Ok(Self {
@@ -125,7 +126,7 @@ impl MessageSignatureConfig {
         target_uri: &Uri,
         request_target: &Uri,
         headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request(method, target_uri, request_target, headers);
         self.signature_base_for_context(&context)
     }
@@ -137,7 +138,7 @@ impl MessageSignatureConfig {
     pub fn signature_base_for_request_context(
         &self,
         request: MessageSignatureRequestContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request_with_trailers(
             request.method(),
             request.target_uri(),
@@ -153,7 +154,7 @@ impl MessageSignatureConfig {
         &self,
         status: StatusCode,
         headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::response(status, headers);
         self.signature_base_for_context(&context)
     }
@@ -165,7 +166,7 @@ impl MessageSignatureConfig {
     pub fn response_signature_base_for_context(
         &self,
         response: MessageSignatureResponseContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::response_with_trailers(
             response.status(),
             response.headers(),
@@ -183,7 +184,7 @@ impl MessageSignatureConfig {
         request_headers: &HeaderMap,
         status: StatusCode,
         response_headers: &HeaderMap,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::request_response(
             method,
             target_uri,
@@ -204,7 +205,7 @@ impl MessageSignatureConfig {
         &self,
         request: MessageSignatureRequestContext<'_>,
         response: MessageSignatureResponseContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         let context = MessageSignatureContext::from_request_response_contexts(request, response);
         self.signature_base_for_context(&context)
     }
@@ -212,7 +213,7 @@ impl MessageSignatureConfig {
     pub(crate) fn signature_base_for_context(
         &self,
         context: &MessageSignatureContext<'_>,
-    ) -> Result<MessageSignatureBase, MessageSignatureError> {
+    ) -> Result<MessageSignatureBase, AioductError> {
         self.validate_components()?;
 
         let mut lines = Vec::with_capacity(self.components.len() + 1);
@@ -227,7 +228,9 @@ impl MessageSignatureConfig {
         lines.push(format!("\"@signature-params\": {signature_params}"));
         let value = lines.join("\n");
         if !value.is_ascii() {
-            return Err(MessageSignatureError::NonAsciiSignatureBase);
+            return Err(AioductError::from(
+                MessageSignatureError::NonAsciiSignatureBase,
+            ));
         }
         Ok(MessageSignatureBase::new(value))
     }
@@ -236,7 +239,7 @@ impl MessageSignatureConfig {
     pub fn headers_from_signature(
         &self,
         signature: impl AsRef<[u8]>,
-    ) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    ) -> Result<MessageSignatureHeaders, AioductError> {
         self.validate_components()?;
 
         let signature_params = self.signature_params_value()?;
@@ -272,7 +275,7 @@ impl MessageSignatureConfig {
         request_target: &Uri,
         headers: &HeaderMap,
         signer: &(impl MessageSignatureSigner + ?Sized),
-    ) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    ) -> Result<MessageSignatureHeaders, AioductError> {
         let base = self.signature_base(method, target_uri, request_target, headers)?;
         let signature = signer.sign(base.as_bytes())?;
         self.headers_from_signature(signature)
@@ -283,7 +286,7 @@ impl MessageSignatureConfig {
         &self,
         request: MessageSignatureRequestContext<'_>,
         signer: &(impl MessageSignatureSigner + ?Sized),
-    ) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    ) -> Result<MessageSignatureHeaders, AioductError> {
         let base = self.signature_base_for_request_context(request)?;
         let signature = signer.sign(base.as_bytes())?;
         self.headers_from_signature(signature)
@@ -295,7 +298,7 @@ impl MessageSignatureConfig {
         status: StatusCode,
         headers: &HeaderMap,
         signer: &(impl MessageSignatureSigner + ?Sized),
-    ) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    ) -> Result<MessageSignatureHeaders, AioductError> {
         let base = self.response_signature_base(status, headers)?;
         let signature = signer.sign(base.as_bytes())?;
         self.headers_from_signature(signature)
@@ -306,17 +309,17 @@ impl MessageSignatureConfig {
         &self,
         response: MessageSignatureResponseContext<'_>,
         signer: &(impl MessageSignatureSigner + ?Sized),
-    ) -> Result<MessageSignatureHeaders, MessageSignatureError> {
+    ) -> Result<MessageSignatureHeaders, AioductError> {
         let base = self.response_signature_base_for_context(response)?;
         let signature = signer.sign(base.as_bytes())?;
         self.headers_from_signature(signature)
     }
 
-    pub(crate) fn validate_components(&self) -> Result<(), MessageSignatureError> {
+    pub(crate) fn validate_components(&self) -> Result<(), AioductError> {
         validate_component_set(&self.components, true)
     }
 
-    fn signature_params_value(&self) -> Result<String, MessageSignatureError> {
+    fn signature_params_value(&self) -> Result<String, AioductError> {
         let mut out = String::new();
         out.push('(');
         for (index, component) in self.components.iter().enumerate() {
@@ -334,9 +337,9 @@ impl MessageSignatureConfig {
 pub(crate) fn validate_component_set(
     components: &[MessageSignatureComponent],
     allow_empty: bool,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     if components.is_empty() && !allow_empty {
-        return Err(MessageSignatureError::EmptyComponents);
+        return Err(AioductError::from(MessageSignatureError::EmptyComponents));
     }
 
     let mut seen = HashSet::new();
@@ -344,12 +347,16 @@ pub(crate) fn validate_component_set(
     for component in components {
         let identifier = component.identifier()?;
         if !seen.insert(component.comparison_key()) {
-            return Err(MessageSignatureError::DuplicateComponent(identifier));
+            return Err(AioductError::from(
+                MessageSignatureError::DuplicateComponent(identifier),
+            ));
         }
         if let Some(identity) = component.dictionary_key_identity()
             && !seen_dictionary_keys.insert(identity)
         {
-            return Err(MessageSignatureError::DuplicateComponent(identifier));
+            return Err(AioductError::from(
+                MessageSignatureError::DuplicateComponent(identifier),
+            ));
         }
     }
     Ok(())
@@ -358,37 +365,49 @@ pub(crate) fn validate_component_set(
 pub(crate) fn ensure_component_value(
     component: &MessageSignatureComponent,
     value: &str,
-) -> Result<(), MessageSignatureError> {
+) -> Result<(), AioductError> {
     if value.contains('\n') || value.contains('\r') {
-        return Err(MessageSignatureError::NewlineInComponentValue);
+        return Err(AioductError::from(
+            MessageSignatureError::NewlineInComponentValue,
+        ));
     }
     if value
         .chars()
         .any(|c| c.is_ascii_control() && (c != '\t' || !component.is_header_field()))
     {
-        return Err(MessageSignatureError::ControlCharacterInComponentValue);
+        return Err(AioductError::from(
+            MessageSignatureError::ControlCharacterInComponentValue,
+        ));
     }
     if !component.is_header_field()
         && (value.chars().next().is_some_and(char::is_whitespace)
             || value.chars().last().is_some_and(char::is_whitespace))
     {
-        return Err(MessageSignatureError::InvalidDerivedComponentWhitespace);
+        return Err(AioductError::from(
+            MessageSignatureError::InvalidDerivedComponentWhitespace,
+        ));
     }
     Ok(())
 }
 
-pub(crate) fn validate_label(label: &str) -> Result<(), MessageSignatureError> {
+pub(crate) fn validate_label(label: &str) -> Result<(), AioductError> {
     let mut chars = label.chars();
     let Some(first) = chars.next() else {
-        return Err(MessageSignatureError::InvalidLabel(label.to_owned()));
+        return Err(AioductError::from(MessageSignatureError::InvalidLabel(
+            label.to_owned(),
+        )));
     };
     if !(first.is_ascii_lowercase() || first == '*') {
-        return Err(MessageSignatureError::InvalidLabel(label.to_owned()));
+        return Err(AioductError::from(MessageSignatureError::InvalidLabel(
+            label.to_owned(),
+        )));
     }
     if chars.any(|c| {
         !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '*'))
     }) {
-        return Err(MessageSignatureError::InvalidLabel(label.to_owned()));
+        return Err(AioductError::from(MessageSignatureError::InvalidLabel(
+            label.to_owned(),
+        )));
     }
     Ok(())
 }

@@ -833,7 +833,7 @@ async fn digest_retry_respects_configured_retry_budget() {
 
 #[tokio::test]
 async fn send_error_contains_url() {
-    // Exercises the SendError wrapping at line 333
+    // Exercises the request-context wrapping at line 333
     let client = test_client();
     let err = client
         .get("http://127.0.0.1:1/specific-path")
@@ -843,8 +843,9 @@ async fn send_error_contains_url() {
         .await
         .unwrap_err();
     assert!(
-        err.url().to_string().contains("specific-path"),
-        "SendError should contain the request URL, got: {}",
+        err.url()
+            .is_some_and(|url| url.to_string().contains("specific-path")),
+        "the error should contain the request URL, got: {:?}",
         err.url()
     );
 }

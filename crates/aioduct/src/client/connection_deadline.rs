@@ -105,7 +105,7 @@ impl DispatchDeadline {
             DeadlineKind::Request => AioductError::Timeout,
             DeadlineKind::FirstByte => AioductError::ReadTimeout,
             DeadlineKind::Connect => AioductError::ConnectTimeout,
-            DeadlineKind::PoolWait => crate::PoolError::WaitTimeout.into(),
+            DeadlineKind::PoolWait => crate::AioductError::PoolWaitTimeout,
         }
     }
 
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(pool, Some(end));
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
-            AioductError::Pool(crate::PoolError::WaitTimeout)
+            AioductError::PoolWaitTimeout
         ));
         dial.timeout = Some(Duration::from_secs(4));
         assert!(matches!(

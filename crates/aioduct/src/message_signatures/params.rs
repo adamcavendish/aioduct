@@ -1,4 +1,5 @@
 use super::MessageSignatureError;
+use crate::error::AioductError;
 
 const MAX_STRUCTURED_FIELDS_INTEGER: u64 = 999_999_999_999_999;
 
@@ -57,7 +58,7 @@ impl MessageSignatureParams {
         self.tag.as_deref()
     }
 
-    pub(crate) fn serialize(&self) -> Result<String, MessageSignatureError> {
+    pub(crate) fn serialize(&self) -> Result<String, AioductError> {
         let mut out = String::new();
         if let Some(created) = self.created {
             out.push_str(";created=");
@@ -118,7 +119,7 @@ impl AcceptSignatureParams {
         self.tag.as_deref()
     }
 
-    pub(crate) fn serialize(&self) -> Result<String, MessageSignatureError> {
+    pub(crate) fn serialize(&self) -> Result<String, AioductError> {
         let mut out = String::new();
         if self.created {
             out.push_str(";created");
@@ -146,23 +147,22 @@ impl AcceptSignatureParams {
     }
 }
 
-fn serialize_sf_integer(
-    parameter: &'static str,
-    value: u64,
-) -> Result<String, MessageSignatureError> {
+fn serialize_sf_integer(parameter: &'static str, value: u64) -> Result<String, AioductError> {
     if value > MAX_STRUCTURED_FIELDS_INTEGER {
-        return Err(MessageSignatureError::InvalidIntegerParameter { parameter, value });
+        return Err(AioductError::from(
+            MessageSignatureError::InvalidIntegerParameter { parameter, value },
+        ));
     }
     Ok(value.to_string())
 }
 
-pub(crate) fn serialize_sf_string(value: &str) -> Result<String, MessageSignatureError> {
+pub(crate) fn serialize_sf_string(value: &str) -> Result<String, AioductError> {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
         if !c.is_ascii() || c.is_ascii_control() {
-            return Err(MessageSignatureError::InvalidStringParameter(
-                value.to_owned(),
+            return Err(AioductError::from(
+                MessageSignatureError::InvalidStringParameter(value.to_owned()),
             ));
         }
         if c == '"' || c == '\\' {

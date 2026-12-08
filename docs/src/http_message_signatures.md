@@ -128,13 +128,13 @@ let policy = MessageSignatureVerificationPolicy::new()
 ```
 
 If a parsed `;sf` component has no configured type, rebuilding the signature
-base fails with `MessageSignatureError::UnknownStructuredFieldType`. `;key`
+base fails with `AioductError::MessageSignature(MessageSignatureError::UnknownStructuredFieldType)`. `;key`
 components already identify Dictionary Structured Field members and do not need
 a separate type argument.
 
 Missing covered headers, duplicate component identifiers, invalid labels,
 non-ASCII generated signature bases, and covered header values that cannot be
-represented as ASCII header fields return `MessageSignatureError`.
+represented as ASCII header fields return an `AioductError::MessageSignature` payload.
 
 ## Native Automatic Signing
 
@@ -436,7 +436,7 @@ related request field with `;req`, attach the related request body to
 `MessageSignatureRequestContext`. If no body bytes are attached, verification
 preserves the previous signature-only behavior and does not check the digest
 field. Malformed digest fields, digest fields without `sha-256`, and mismatched
-body bytes fail closed with `MessageSignatureError` before your verifier runs.
+body bytes fail closed with an `AioductError::MessageSignature` payload before your verifier runs.
 Attach trailer maps with `with_trailers(...)` when the selected signature covers
 trailer fields with `;tr`; without an attached trailer map, those covered
 components fail closed before the verifier runs.

@@ -14,9 +14,9 @@ use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-fn assert_connect_timeout(error: &aioduct::SendError) {
+fn assert_connect_timeout(error: &aioduct::AioductError) {
     assert!(
-        matches!(error.error(), AioductError::ConnectTimeout),
+        matches!(error.inner().unwrap_or(error), AioductError::ConnectTimeout),
         "expected ConnectTimeout, got: {error:?}"
     );
 }

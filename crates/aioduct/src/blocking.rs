@@ -206,8 +206,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
         self,
     ) -> Result<BlockingResponse<<C::RequestBuilder as RequestBuilderExt>::Response, R>, AioductError>
     {
-        let resp =
-            R::block_on_session(&self.session, self.inner.send())?.map_err(|e| e.into_error())?;
+        let resp = R::block_on_session(&self.session, self.inner.send())??;
         Ok(BlockingResponse {
             inner: resp,
             session: self.session.clone(),

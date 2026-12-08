@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt};
 use crate::body::{BodyStreamLocal, ResponseBodyLocal};
 use crate::client::HttpEngineLocal;
-use crate::error::{AioductError, SendError};
+use crate::error::AioductError;
 use crate::response::Response;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
@@ -123,9 +123,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> R
         self
     }
 
-    async fn send(self) -> Result<Response<ResponseBodyLocal>, SendError> {
+    async fn send(self) -> Result<Response<ResponseBodyLocal>, AioductError> {
         let url = self.inner.uri().clone();
-        self.inner.send().await.map_err(|e| SendError::new(e, url))
+        self.inner.send().await.map_err(|e| e.with_url(url))
     }
 }
 

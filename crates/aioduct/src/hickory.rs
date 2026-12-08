@@ -28,7 +28,7 @@ impl HickoryResolver {
     ///
     /// If the system configuration cannot be loaded, falls back to
     /// `hickory_resolver`'s default resolver configuration.
-    pub fn new() -> io::Result<Self> {
+    pub fn new() -> Result<Self, crate::AioductError> {
         let system = hickory_resolver::system_conf::read_system_conf();
         #[cfg(feature = "tracing")]
         if let Err(error) = &system {
@@ -40,12 +40,15 @@ impl HickoryResolver {
     }
 
     /// Create a resolver from explicit config and options.
-    pub fn from_config(config: ResolverConfig, opts: ResolverOpts) -> Result<Self, std::io::Error> {
+    pub fn from_config(
+        config: ResolverConfig,
+        opts: ResolverOpts,
+    ) -> Result<Self, crate::AioductError> {
         let discovery = Arc::new(discovery::Discovery::new(&config, &opts));
         let resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)
             .build()
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| crate::AioductError::Io(std::io::Error::other(error)))?;
         Ok(Self {
             resolver: Arc::new(resolver),
             discovery,
