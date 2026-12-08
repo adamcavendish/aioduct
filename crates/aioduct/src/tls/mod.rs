@@ -86,7 +86,7 @@ impl TlsVersion {
     pub(crate) fn filter_versions(
         min: Option<TlsVersion>,
         max: Option<TlsVersion>,
-    ) -> Result<Vec<&'static rustls::SupportedProtocolVersion>, crate::error::Error> {
+    ) -> Result<Vec<&'static rustls::SupportedProtocolVersion>, crate::error::AioductError> {
         let all = [TlsVersion::Tls1_2, TlsVersion::Tls1_3];
         let versions: Vec<_> = all
             .into_iter()
@@ -106,7 +106,7 @@ impl TlsVersion {
             .map(|v| v.to_rustls())
             .collect();
         if versions.is_empty() {
-            return Err(crate::error::Error::Other(
+            return Err(crate::error::AioductError::Other(
                 "no TLS versions match the configured min/max constraints".into(),
             ));
         }

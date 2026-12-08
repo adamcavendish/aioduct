@@ -550,7 +550,7 @@ same policy to an already parsed signature.
 
 ```rust,no_run
 # use aioduct::TokioClient;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 let resp = client.get("http://example.com")?.send().await?;
 # Ok(())
@@ -560,17 +560,17 @@ let resp = client.get("http://example.com")?.send().await?;
 ## Error Handling
 
 Async `send()` returns `SendError` on failure. It keeps the redacted request URL
-next to the underlying `Error`, exposes helpers such as `is_timeout()`,
+next to the underlying `AioductError`, exposes helpers such as `is_timeout()`,
 `is_connect()`, `is_status()`, and `status()`, and implements `source()` so
-standard error-chain traversal works. `Error::root_cause()` and
+standard error-chain traversal works. `AioductError::root_cause()` and
 `SendError::root_cause()` return the deepest source, and display output includes
 hidden nested causes for boxed TLS or catch-all errors when the outer message
 would otherwise omit the useful detail.
 
 Timeout helpers distinguish the configured phases:
 
-| Error | Typical source |
-|-------|----------------|
+| AioductError | Typical source |
+|--------------|------------------|
 | `Timeout` | Overall request deadline from `timeout()` |
 | `ConnectTimeout` | Connection establishment deadline from `connect_timeout()` |
 | `ReadTimeout` | Gap between response body chunks from `read_timeout()` |
@@ -578,7 +578,7 @@ Timeout helpers distinguish the configured phases:
 
 ### Reading the body of an error response
 
-`error_for_status()` turns a 4xx/5xx into `Error::Status(code)` and does not
+`error_for_status()` turns a 4xx/5xx into `AioductError::Status(code)` and does not
 capture the body, so the error value stays cheap. When you need the error
 payload (an API's JSON error message, for example), read it as a separate stage:
 `status()` is a synchronous, non-consuming check, so gate on it and then read the
@@ -586,7 +586,7 @@ body yourself.
 
 ```rust,no_run
 # use aioduct::TokioClient;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 let resp = client.get("http://example.com/api")?.send().await?;
 if resp.status().is_client_error() || resp.status().is_server_error() {
@@ -614,7 +614,7 @@ The response type returned after sending a request. `ResponseBodySend` is return
 
 ```rust,no_run
 # use aioduct::TokioClient;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 # let resp = client.get("http://example.com")?.send().await?;
 let status = resp.status();           // StatusCode
@@ -630,7 +630,7 @@ let url = resp.url();                 // &Uri — final URL after redirects
 
 ```rust,no_run
 # use aioduct::TokioClient;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 // Consume the response, returning Err for 4xx/5xx
 let resp = client.get("http://example.com")?.send().await?
@@ -648,7 +648,7 @@ let text = resp.text().await?;
 
 ```rust,no_run
 # use aioduct::TokioClient;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 // As bytes
 let bytes = client.get("http://example.com")?.send().await?.bytes().await?;
@@ -680,7 +680,7 @@ and per-request behavior controls, including `body()`, `form()`, `timeout()`,
 
 ```rust,no_run
 # #[cfg(all(feature = "blocking", feature = "tokio"))]
-# fn example() -> Result<(), aioduct::Error> {
+# fn example() -> Result<(), aioduct::AioductError> {
 use aioduct::{BlockingTokioClient, TokioClient};
 
 let client = BlockingTokioClient::new(TokioClient::new());
@@ -799,7 +799,7 @@ and [compio](https://github.com/adamcavendish/aioduct/tree/main/examples/compio/
 ### Independent SSE observations
 
 Select `Interest::SSE_LIFECYCLE` for `on_response_sse(ResponseSseEvent)` callbacks:
-`Started` at conversion, original borrowed `Error`, reliable `Ended` when no next
+`Started` at conversion, original borrowed `AioductError`, reliable `Ended` when no next
 event remains, and `Abandoned` when the unfinished stream is dropped. An error
 does not itself end SSE or prevent parser recovery. Cancelling one `next()` future
 does not abandon the still-owned stream. There are no successful-message, Pending,
@@ -888,24 +888,24 @@ while let Some(frame) = body.frame().await {
 ## Error Types
 
 ```rust,no_run
-use aioduct::Error;
+use aioduct::AioductError;
 
-// Error variants:
-// Error::Http(_)         — http crate errors
-// Error::Hyper(_)        — hyper protocol errors
-// Error::Io(_)           — I/O errors
-// Error::Tls(_)          — TLS errors
-// Error::Pool(_)         — connection pool errors
+// AioductError variants:
+// AioductError::Http(_)         — http crate errors
+// AioductError::Hyper(_)        — hyper protocol errors
+// AioductError::Io(_)           — I/O errors
+// AioductError::Tls(_)          — TLS errors
+// AioductError::Pool(_)         — connection pool errors
 // PoolLimitKind          — what pool limit was reached
-// Error::Timeout         — request timed out
-// Error::ConnectTimeout  — connection establishment timed out
-// Error::ReadTimeout     — reading response timed out
-// Error::WriteTimeout    — writing request body timed out
-// Error::InvalidUrl(_)   — URL parse or scheme errors
-// Error::InvalidHeader(_) — header name or value errors
-// Error::Unsupported(_)  — runtime or transport does not support an option
-// Error::Status(_)       — HTTP 4xx/5xx from error_for_status()
-// Error::Other(_)        — other boxed errors
+// AioductError::Timeout         — request timed out
+// AioductError::ConnectTimeout  — connection establishment timed out
+// AioductError::ReadTimeout     — reading response timed out
+// AioductError::WriteTimeout    — writing request body timed out
+// AioductError::InvalidUrl(_)   — URL parse or scheme errors
+// AioductError::InvalidHeader(_) — header name or value errors
+// AioductError::Unsupported(_)  — runtime or transport does not support an option
+// AioductError::Status(_)       — HTTP 4xx/5xx from error_for_status()
+// AioductError::Other(_)        — other boxed errors
 ```
 
 ### Error Convenience Methods

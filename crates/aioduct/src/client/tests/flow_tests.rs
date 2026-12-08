@@ -86,7 +86,7 @@ async fn builder_http3_0rtt_fails_closed_for_any_setter_order() {
         Ok(_) => panic!("enabling HTTP/3 0-RTT must fail closed"),
     };
     assert!(
-        matches!(&after_http3, crate::error::Error::Unsupported(message) if message.contains("0-RTT")),
+        matches!(&after_http3, crate::error::AioductError::Unsupported(message) if message.contains("0-RTT")),
         "unexpected error: {after_http3:?}"
     );
 
@@ -101,7 +101,7 @@ async fn builder_http3_0rtt_fails_closed_for_any_setter_order() {
         Ok(_) => panic!("enabling HTTP/3 0-RTT must fail closed"),
     };
     assert!(
-        matches!(&before_http3, crate::error::Error::Unsupported(message) if message.contains("0-RTT")),
+        matches!(&before_http3, crate::error::AioductError::Unsupported(message) if message.contains("0-RTT")),
         "unexpected error: {before_http3:?}"
     );
 }
@@ -137,14 +137,14 @@ async fn builder_http3_without_tls_returns_error() {
     assert!(result.is_err(), "http3(true) without TLS should return Err");
     let err = result.unwrap_err();
     match err {
-        crate::error::Error::Other(msg) => {
+        crate::error::AioductError::Other(msg) => {
             let msg_str = msg.to_string();
             assert!(
                 msg_str.contains("TLS"),
                 "error message should mention TLS, got: {msg_str}"
             );
         }
-        other => panic!("expected Error::Other mentioning TLS, got {other:?}"),
+        other => panic!("expected AioductError::Other mentioning TLS, got {other:?}"),
     }
 }
 
@@ -305,7 +305,7 @@ fn process_redirect_307_post_without_body_fails() {
     let result = core.process_redirect(&resp, &uri, Method::POST, None, &mut headers, None);
     let err = result.unwrap_err();
     match err {
-        crate::error::Error::Redirect(msg) => {
+        crate::error::AioductError::Redirect(msg) => {
             assert!(
                 msg.contains("cannot replay"),
                 "expected 'cannot replay' error, got: {msg}"
@@ -337,7 +337,7 @@ fn process_redirect_unexpected_status_returns_error() {
     let result = core.process_redirect(&resp, &uri, Method::GET, None, &mut headers, None);
     let err = result.unwrap_err();
     match err {
-        crate::error::Error::Redirect(msg) => {
+        crate::error::AioductError::Redirect(msg) => {
             assert!(
                 msg.contains("unexpected redirect status"),
                 "expected 'unexpected redirect status', got: {msg}"
@@ -468,7 +468,7 @@ fn process_redirect_missing_location_returns_error() {
     let result = core.process_redirect(&resp, &uri, Method::GET, None, &mut headers, None);
     let err = result.unwrap_err();
     match err {
-        crate::error::Error::Redirect(msg) => {
+        crate::error::AioductError::Redirect(msg) => {
             assert!(msg.contains("Location"), "got: {msg}");
         }
         other => panic!("expected Redirect error, got {other:?}"),
@@ -818,7 +818,7 @@ fn post_execute_redirect_https_only_rejects_http_target() {
     let result = core.post_execute(&resp, &Method::GET, &uri, &mut headers, None, None);
     let err = result.unwrap_err();
     assert!(
-        matches!(err, crate::error::Error::HttpsOnly(_)),
+        matches!(err, crate::error::AioductError::HttpsOnly(_)),
         "expected HttpsOnly error, got: {err:?}"
     );
 }

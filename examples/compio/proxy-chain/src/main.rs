@@ -2,12 +2,12 @@ use std::env;
 
 use aioduct::{CompioClient, ProxyChain, ProxyConfig};
 
-fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::Error> {
+fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::AioductError> {
     ProxyConfig::detect_from_url(value)
-        .ok_or_else(|| aioduct::Error::InvalidUrl("invalid proxy URL".into()))
+        .ok_or_else(|| aioduct::AioductError::InvalidUrl("invalid proxy URL".into()))
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let args = env::args().skip(1).collect::<Vec<_>>();
         if args.len() != 3 {

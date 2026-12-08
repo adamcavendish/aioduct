@@ -21,7 +21,7 @@ use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 
-use crate::error::{Error, SendError};
+use crate::error::{AioductError, SendError};
 
 /// Unified HTTP client trait — consumers program against this.
 ///
@@ -32,35 +32,35 @@ pub trait HttpClient: Clone + 'static {
     type RequestBuilder: RequestBuilderExt;
 
     /// Start a request with the given HTTP method and URL.
-    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, Error>;
+    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError>;
 
     /// Start a GET request.
-    fn get(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn get(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::GET, uri)
     }
 
     /// Start a HEAD request.
-    fn head(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn head(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::HEAD, uri)
     }
 
     /// Start a POST request.
-    fn post(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn post(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::POST, uri)
     }
 
     /// Start a PUT request.
-    fn put(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn put(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::PUT, uri)
     }
 
     /// Start a PATCH request.
-    fn patch(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn patch(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::PATCH, uri)
     }
 
     /// Start a DELETE request.
-    fn delete(&self, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn delete(&self, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         self.request(Method::DELETE, uri)
     }
 }
@@ -126,14 +126,14 @@ pub trait ResponseExt {
     fn headers(&self) -> &HeaderMap;
 
     /// Consume the response and return the body as bytes.
-    fn bytes(self) -> impl Future<Output = Result<Bytes, Error>>;
+    fn bytes(self) -> impl Future<Output = Result<Bytes, AioductError>>;
 
     /// Consume the response and return the body as a UTF-8 string.
-    fn text(self) -> impl Future<Output = Result<String, Error>>;
+    fn text(self) -> impl Future<Output = Result<String, AioductError>>;
 
     /// Consume the response and deserialize the body as JSON.
     #[cfg(feature = "json")]
-    fn json<T: serde::de::DeserializeOwned>(self) -> impl Future<Output = Result<T, Error>>;
+    fn json<T: serde::de::DeserializeOwned>(self) -> impl Future<Output = Result<T, AioductError>>;
 
     /// Convert the response into an async byte stream.
     fn into_bytes_stream(self) -> Self::ByteStream;
@@ -147,7 +147,7 @@ pub trait ByteStreamExt {
     /// `Self: Send` and `for<'a> Self::Next<'a>: Send`. Local streams need not
     /// satisfy these bounds. The latter bound can require `'static` for streams
     /// borrowing external data due to current compiler limitations.
-    type Next<'a>: Future<Output = Option<Result<Bytes, Error>>>
+    type Next<'a>: Future<Output = Option<Result<Bytes, AioductError>>>
     where
         Self: 'a;
 
@@ -171,7 +171,7 @@ pub trait SseStreamExt: Sized {
     /// Named future returned by `next`. Send callers may additionally require
     /// `Self: Send` and `for<'a> Self::Next<'a>: Send`, as with `ByteStreamExt`.
     /// This HRTB can imply `'static` for borrowed third-party streams on current Rust.
-    type Next<'a>: Future<Output = Option<Result<crate::sse::SseEvent, Error>>>
+    type Next<'a>: Future<Output = Option<Result<crate::sse::SseEvent, AioductError>>>
     where
         Self: 'a;
     /// Return the next protocol event, or None when the SSE stream has ended.
@@ -180,7 +180,7 @@ pub trait SseStreamExt: Sized {
     fn with_max_payload_size(self, max: usize) -> Self;
 }
 
-impl<B: http_body::Body<Data = Bytes, Error = Error> + Unpin> SseStreamExt
+impl<B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin> SseStreamExt
     for crate::sse::SseStream<B>
 {
     type Next<'a>

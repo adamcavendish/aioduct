@@ -3,7 +3,7 @@ use std::time::Duration;
 use aioduct::{RateLimiter, TokioClient};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Rate limit to 5 requests per second
     let client = TokioClient::builder()
         .rate_limiter(RateLimiter::new(5, Duration::from_secs(1)))

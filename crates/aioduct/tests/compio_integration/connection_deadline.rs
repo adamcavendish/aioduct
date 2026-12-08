@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use aioduct::runtime::ConnectorLocal;
 use aioduct::runtime::compio_rt::CompioTcpStream;
-use aioduct::{Error, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{AioductError, ProxyChain, ProxyConfig, Resolve};
 
 use super::*;
 
@@ -225,7 +225,7 @@ fn local_dns_resolution_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -251,7 +251,7 @@ fn local_tcp_connect_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(connector.attempts(), 1);
@@ -292,7 +292,7 @@ fn local_pool_coordination_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(
@@ -302,7 +302,7 @@ fn local_pool_coordination_uses_the_connection_deadline() {
         );
         let first_error = first.await.unwrap().unwrap_err();
         assert!(
-            matches!(first_error, Error::ConnectTimeout),
+            matches!(first_error, AioductError::ConnectTimeout),
             "expected first request to time out, got: {first_error:?}"
         );
     });
@@ -328,7 +328,7 @@ fn local_origin_tls_handshake_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -361,7 +361,7 @@ fn local_connect_response_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(
@@ -399,7 +399,7 @@ fn local_socks4_negotiation_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -430,7 +430,7 @@ fn local_socks5_negotiation_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -466,7 +466,7 @@ fn local_chained_proxy_hops_share_one_connection_budget() {
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::ConnectTimeout),
+            matches!(error, AioductError::ConnectTimeout),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(

@@ -3,7 +3,7 @@
 use aioduct::{TokioClient, HttpCache, InMemoryCacheStore};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let cache = HttpCache::with_store(
         InMemoryCacheStore::new(256),
     );

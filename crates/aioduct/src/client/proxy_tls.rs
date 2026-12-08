@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::proxy::{ProxyEstablishmentPlan, ProxyScheme};
 use crate::tls::{RustlsConnector, TlsStream};
 
@@ -9,10 +9,10 @@ fn http1_connector(connector: &RustlsConnector) -> RustlsConnector {
     connector
 }
 
-fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), Error> {
+fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), AioductError> {
     match stream.tls_connection().alpn_protocol() {
         Some(b"http/1.1") => Ok(()),
-        Some(protocol) => Err(Error::Tls(
+        Some(protocol) => Err(AioductError::Tls(
             format!(
                 "HTTPS proxy negotiated unsupported ALPN protocol `{}`; textual CONNECT requires `http/1.1`",
                 String::from_utf8_lossy(protocol)
@@ -28,12 +28,12 @@ fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), Error> {
 pub(super) fn preflight_https_proxy_hops(
     connector: &RustlsConnector,
     plan: &ProxyEstablishmentPlan,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     for hop in [Some(plan.first()), plan.second()].into_iter().flatten() {
         if hop.scheme() == &ProxyScheme::Https {
             connector
                 .preflight_https_proxy(hop.endpoint().host())
-                .map_err(|error| Error::Tls(Box::new(error)))?;
+                .map_err(|error| AioductError::Tls(Box::new(error)))?;
         }
     }
     Ok(())
@@ -43,7 +43,7 @@ pub(super) async fn connect_send<S>(
     connector: &RustlsConnector,
     host: &str,
     stream: S,
-) -> Result<TlsStream<S>, Error>
+) -> Result<TlsStream<S>, AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
 {
@@ -51,7 +51,7 @@ where
     let stream = connector
         .connect_https_proxy_send(host, stream)
         .await
-        .map_err(|error| Error::Tls(Box::new(error)))?;
+        .map_err(|error| AioductError::Tls(Box::new(error)))?;
     validate_http1_alpn(&stream)?;
     Ok(stream)
 }
@@ -61,7 +61,7 @@ pub(super) async fn connect_local<S>(
     connector: &RustlsConnector,
     host: &str,
     stream: S,
-) -> Result<TlsStream<S>, Error>
+) -> Result<TlsStream<S>, AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
@@ -69,7 +69,7 @@ where
     let stream = connector
         .connect_https_proxy_local(host, stream)
         .await
-        .map_err(|error| Error::Tls(Box::new(error)))?;
+        .map_err(|error| AioductError::Tls(Box::new(error)))?;
     validate_http1_alpn(&stream)?;
     Ok(stream)
 }
@@ -140,9 +140,9 @@ mod tests {
     }
 
     #[cfg(feature = "rustls-aws-lc-rs")]
-    fn assert_ech_proxy_rejection(error: Error) {
+    fn assert_ech_proxy_rejection(error: AioductError) {
         assert!(
-            matches!(error, Error::Tls(ref source) if source.to_string().contains("cannot inherit an ECH-enabled origin configuration")),
+            matches!(error, AioductError::Tls(ref source) if source.to_string().contains("cannot inherit an ECH-enabled origin configuration")),
             "{error}"
         );
     }

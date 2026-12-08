@@ -50,7 +50,7 @@ impl crate::ConnectionObservation for UpgradeObserver {
         use crate::ConnectionObservationEvent::{Closed, Detached};
         let terminal = match event {
             Closed {
-                error: Some(crate::Error::Hyper(_)),
+                error: Some(crate::AioductError::Hyper(_)),
                 ..
             } => Terminal::HyperError,
             Closed { error: None, .. } => Terminal::Closed,

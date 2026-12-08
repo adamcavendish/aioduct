@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::body::{
     BodyEnd, LocalBodyObserver, LocalObservationHandle, SendBodyObserver, SendObservationHandle,
 };
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::{Interest, ResponseSseEvent, SseStatisticsSnapshot};
 
 use super::stream::SseSink;
@@ -39,7 +39,7 @@ pub(super) trait HttpOwner {
     fn receiver(&self) -> Option<Self::Receiver>;
     fn is_terminal(&self) -> bool;
     fn complete(&self);
-    fn fail(&self, error: &Error);
+    fn fail(&self, error: &AioductError);
 }
 
 impl HttpOwner for SendObservationHandle {
@@ -56,7 +56,7 @@ impl HttpOwner for SendObservationHandle {
         self.finish(BodyEnd::Complete);
     }
 
-    fn fail(&self, error: &Error) {
+    fn fail(&self, error: &AioductError) {
         self.fail(error);
     }
 }
@@ -75,7 +75,7 @@ impl HttpOwner for LocalObservationHandle {
         self.finish(BodyEnd::Complete);
     }
 
-    fn fail(&self, error: &Error) {
+    fn fail(&self, error: &AioductError) {
         self.fail(error);
     }
 }
@@ -159,7 +159,7 @@ impl<H: HttpOwner> SseSink for Option<Box<SseContinuation<H>>> {
         }
     }
 
-    fn body_error(&mut self, error: &Error) {
+    fn body_error(&mut self, error: &AioductError) {
         if let Some(continuation) = self
             && let Some(http) = continuation.http.take()
         {
@@ -167,7 +167,7 @@ impl<H: HttpOwner> SseSink for Option<Box<SseContinuation<H>>> {
         }
     }
 
-    fn error(&mut self, error: &Error) {
+    fn error(&mut self, error: &AioductError) {
         if let Some(sse) = self
             .as_ref()
             .and_then(|continuation| continuation.sse.as_ref())

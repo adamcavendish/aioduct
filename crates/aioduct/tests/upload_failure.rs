@@ -61,7 +61,7 @@ async fn streaming_upload_server_rst_mid_body_error() {
     // Build a large streaming body (many chunks totalling ~1MB) so the
     // upload is definitely in-flight when the RST arrives.
     let chunk_data = Bytes::from(vec![b'x'; 1024]);
-    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::Error>> = (0..1024)
+    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>> = (0..1024)
         .map(|_| Ok(hyper::body::Frame::data(chunk_data.clone())))
         .collect();
 

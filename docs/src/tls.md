@@ -31,7 +31,7 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls-native-roots", "rust
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // with_rustls() configures WebPKI root certificates automatically
     let client = TokioClient::with_rustls();
 
@@ -203,7 +203,7 @@ let client = TokioClient::builder()
 
 ## Error Handling
 
-TLS errors surface as `Error::Tls(Box<dyn std::error::Error + Send + Sync>)`. Common failure modes:
+TLS errors surface as `AioductError::Tls(Box<dyn std::error::Error + Send + Sync>)`. Common failure modes:
 
 - Certificate verification failure (expired, wrong hostname, untrusted CA)
 - No TLS connector configured (HTTPS URL without the `rustls` backend and a rustls provider, or without a `.tls()` builder call for a custom connector)

@@ -37,7 +37,7 @@ impl RuntimeCompletion for TestRuntime {
         YieldOnce(false)
     }
 
-    fn block_on<F: Future>(_future: F) -> Result<F::Output, crate::Error> {
+    fn block_on<F: Future>(_future: F) -> Result<F::Output, crate::AioductError> {
         unreachable!("tests poll the reaper directly")
     }
 }

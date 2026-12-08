@@ -14,7 +14,7 @@ pub(super) async fn exercise<R, B, T>(
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
     crate::Response<T>: SseResponseExt,
 {
     let assert_open = |exchanges, waiters| {
@@ -131,7 +131,7 @@ pub(super) async fn claimed_at_lifetime<R, B, T>(
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
 {
     let a = get().await;
     let (_, mut stream_a) = peer.events.recv().await.unwrap();
@@ -212,7 +212,7 @@ pub(super) async fn drain<R, B, T>(
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
     crate::Response<T>: SseResponseExt,
 {
     let a = get("/events").await;

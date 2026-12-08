@@ -3,7 +3,7 @@
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .max_download_speed(1_048_576) // 1 MB/s
         .build()?;

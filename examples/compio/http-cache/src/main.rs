@@ -1,6 +1,6 @@
 use aioduct::{CompioClient, HttpCache};
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Create an in-memory HTTP cache
         let cache = HttpCache::new();

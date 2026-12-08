@@ -202,7 +202,7 @@ async fn publication_wakes_dns_and_an_exact_h3_request_can_take_the_last_slot() 
     let error = queued.await.unwrap().unwrap_err();
     assert!(matches!(
         error.into_error(),
-        aioduct::Error::Pool(aioduct::PoolError::WaitTimeout)
+        aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
     ));
     let wire = peer.requests();
     assert_eq!(

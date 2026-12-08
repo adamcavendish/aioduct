@@ -101,7 +101,7 @@ async fn exercise<R: RuntimeCompletion, B: 'static>(
     calls: &AtomicUsize,
     listener: TcpListener,
     cleanup: oneshot::Receiver<Cleanup>,
-    request: impl AsyncFn() -> Result<String, crate::Error>,
+    request: impl AsyncFn() -> Result<String, crate::AioductError>,
 ) {
     let physical = pool.inner.lock().unwrap().physical.clone();
     let mut held = None;

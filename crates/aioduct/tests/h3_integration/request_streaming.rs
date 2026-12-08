@@ -47,7 +47,7 @@ async fn h3_sends_headers_before_waiting_for_streaming_body() {
     let (body_tx, body_rx) = tokio::sync::oneshot::channel();
     let body_stream = futures_util::stream::once(async move {
         body_rx.await.unwrap();
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(Bytes::from_static(
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(
             b"gated upload",
         )))
     });
@@ -114,7 +114,7 @@ async fn h3_streams_ordered_chunks_without_draining_the_producer_first() {
                 return None;
             }
             Some((
-                Ok::<_, aioduct::Error>(hyper::body::Frame::data(Bytes::copy_from_slice(
+                Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::copy_from_slice(
                     &index.to_be_bytes(),
                 ))),
                 (index + 1, acknowledgements),

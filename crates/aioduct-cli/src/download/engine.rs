@@ -107,7 +107,7 @@ impl DownloadEngine {
         url: &str,
         known_size: Option<u64>,
         relative_path: Option<&str>,
-    ) -> Result<DownloadTask, aioduct::Error> {
+    ) -> Result<DownloadTask, aioduct::AioductError> {
         debug!(url, "probing URL");
 
         let (total_size, supports_range, etag, last_modified, name) = if let Some(size) = known_size
@@ -692,7 +692,7 @@ impl DownloadEngine {
         &self,
         task: &DownloadTask,
         progress: &ProgressHandle,
-    ) -> Result<u64, aioduct::Error> {
+    ) -> Result<u64, aioduct::AioductError> {
         let req = self.client.get(&task.url)?;
         let req = self.extra.apply_to(req);
 
@@ -705,24 +705,26 @@ impl DownloadEngine {
         if let Some(parent) = task.output.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .map_err(aioduct::Error::Io)?;
+                .map_err(aioduct::AioductError::Io)?;
         }
 
         let mut file = File::create(&task.output)
             .await
-            .map_err(aioduct::Error::Io)?;
+            .map_err(aioduct::AioductError::Io)?;
 
         let mut stream = resp.into_bytes_stream();
         let mut downloaded: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            file.write_all(&chunk).await.map_err(aioduct::Error::Io)?;
+            file.write_all(&chunk)
+                .await
+                .map_err(aioduct::AioductError::Io)?;
             downloaded += chunk.len() as u64;
             progress.set_downloaded(downloaded);
         }
 
-        file.flush().await.map_err(aioduct::Error::Io)?;
+        file.flush().await.map_err(aioduct::AioductError::Io)?;
         Ok(downloaded)
     }
 
@@ -730,10 +732,10 @@ impl DownloadEngine {
         &self,
         task: &DownloadTask,
         progress: &ProgressHandle,
-    ) -> Result<u64, aioduct::Error> {
-        let total_size = task
-            .total_size
-            .ok_or_else(|| aioduct::Error::Other("server did not report content length".into()))?;
+    ) -> Result<u64, aioduct::AioductError> {
+        let total_size = task.total_size.ok_or_else(|| {
+            aioduct::AioductError::Other("server did not report content length".into())
+        })?;
         progress.set_total(total_size);
         let if_range =
             worker::if_range_header_value(task.etag.as_deref(), task.last_modified.as_deref());
@@ -762,7 +764,7 @@ impl DownloadEngine {
         if storage.all_complete() {
             progress.set_downloaded(total_size);
             validate_output_metadata(&task.output, total_size)
-                .map_err(|e| aioduct::Error::Other(e.into()))?;
+                .map_err(|e| aioduct::AioductError::Other(e.into()))?;
             if self.checksum.is_none() {
                 let _ = std::fs::remove_file(&control_path);
             }
@@ -770,11 +772,12 @@ impl DownloadEngine {
         }
 
         if let Some(parent) = task.output.parent() {
-            std::fs::create_dir_all(parent).map_err(aioduct::Error::Io)?;
+            std::fs::create_dir_all(parent).map_err(aioduct::AioductError::Io)?;
         }
 
         let disk_writer = Arc::new(
-            DiskWriter::open_or_create(&task.output, total_size).map_err(aioduct::Error::Io)?,
+            DiskWriter::open_or_create(&task.output, total_size)
+                .map_err(aioduct::AioductError::Io)?,
         );
 
         let segment_man = Arc::new(SegmentMan::new(storage, split_count as u32));
@@ -877,7 +880,7 @@ impl DownloadEngine {
                 }
                 Err(e) => {
                     if first_error.is_none() {
-                        first_error = Some(aioduct::Error::Other(Box::new(e)));
+                        first_error = Some(aioduct::AioductError::Other(Box::new(e)));
                         cancel.cancel();
                     }
                 }
@@ -903,7 +906,7 @@ impl DownloadEngine {
             return Err(e);
         }
 
-        disk_writer.sync().map_err(aioduct::Error::Io)?;
+        disk_writer.sync().map_err(aioduct::AioductError::Io)?;
         let all_done = segment_man.snapshot_storage(|s| s.all_complete());
         if all_done {
             let _ = std::fs::remove_file(&control_path);
@@ -916,7 +919,7 @@ impl DownloadEngine {
                 &created_at,
                 &control_path,
             );
-            return Err(aioduct::Error::Other("download incomplete".into()));
+            return Err(aioduct::AioductError::Other("download incomplete".into()));
         }
 
         Ok(total_size)

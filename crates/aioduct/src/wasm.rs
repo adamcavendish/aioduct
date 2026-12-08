@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
 
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
 
@@ -106,44 +106,62 @@ impl WasmClient<NoopObserver> {
 
 impl<O: Observer> WasmClient<O> {
     /// Start a GET request.
-    pub fn get(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn get(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::GET, uri))
     }
 
     /// Start a HEAD request.
-    pub fn head(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn head(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::HEAD, uri))
     }
 
     /// Start a POST request.
-    pub fn post(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn post(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::POST, uri))
     }
 
     /// Start a PUT request.
-    pub fn put(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn put(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::PUT, uri))
     }
 
     /// Start a PATCH request.
-    pub fn patch(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn patch(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::PATCH, uri))
     }
 
     /// Start a DELETE request.
-    pub fn delete(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn delete(&self, uri: &str) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, Method::DELETE, uri))
     }
 
     /// Start a request with a custom method.
-    pub fn request(&self, method: Method, uri: &str) -> Result<WasmRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn request(
+        &self,
+        method: Method,
+        uri: &str,
+    ) -> Result<WasmRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasmRequestBuilder::new(self, method, uri))
     }
 }
@@ -219,7 +237,7 @@ impl<O> WasmClientBuilder<O> {
     }
 
     /// Build the WASM client.
-    pub fn build(mut self) -> Result<WasmClient<O>, crate::error::Error>
+    pub fn build(mut self) -> Result<WasmClient<O>, crate::error::AioductError>
     where
         O: Observer,
     {
@@ -502,8 +520,8 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
 
     /// Set the body as JSON.
     #[cfg(feature = "json")]
-    pub fn json<T: serde::Serialize>(mut self, value: &T) -> Result<Self, Error> {
-        let json_bytes = serde_json::to_vec(value).map_err(|e| Error::Other(Box::new(e)))?;
+    pub fn json<T: serde::Serialize>(mut self, value: &T) -> Result<Self, AioductError> {
+        let json_bytes = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.body = Some(Bytes::from(json_bytes));
         self.headers
             .entry(http::header::CONTENT_TYPE)
@@ -512,7 +530,7 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
     }
 
     /// Send the request using the host runtime's Fetch API.
-    pub async fn send(mut self) -> Result<WasmResponse, Error> {
+    pub async fn send(mut self) -> Result<WasmResponse, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -540,25 +558,25 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
     async fn send_inner(
         self,
         observation: &mut Option<HostRequestObservation>,
-    ) -> Result<WasmResponse, Error> {
+    ) -> Result<WasmResponse, AioductError> {
         let url = self.uri.to_string();
 
         let opts = web_sys::RequestInit::new();
         opts.set_method(self.method.as_str());
 
         let headers = web_sys::Headers::new()
-            .map_err(|e| Error::Other(format!("Headers::new failed: {e:?}").into()))?;
+            .map_err(|e| AioductError::Other(format!("Headers::new failed: {e:?}").into()))?;
 
         for (name, value) in &self.client.default_headers {
             if !self.headers.contains_key(name) {
                 let v = value.to_str().map_err(|e| {
-                    Error::InvalidHeader(format!(
+                    AioductError::InvalidHeader(format!(
                         "default header `{}` is not valid fetch text: {e}",
                         name.as_str()
                     ))
                 })?;
                 headers.set(name.as_str(), v).map_err(|e| {
-                    Error::InvalidHeader(format!(
+                    AioductError::InvalidHeader(format!(
                         "failed to set default header `{}`: {e:?}",
                         name.as_str()
                     ))
@@ -567,13 +585,13 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
         }
         for (name, value) in &self.headers {
             let v = value.to_str().map_err(|e| {
-                Error::InvalidHeader(format!(
+                AioductError::InvalidHeader(format!(
                     "request header `{}` is not valid fetch text: {e}",
                     name.as_str()
                 ))
             })?;
             headers.set(name.as_str(), v).map_err(|e| {
-                Error::InvalidHeader(format!(
+                AioductError::InvalidHeader(format!(
                     "failed to set request header `{}`: {e:?}",
                     name.as_str()
                 ))
@@ -589,8 +607,9 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
 
         let timeout = self.timeout.or(self.client.timeout);
         let abort_controller = if timeout.is_some() {
-            let controller = web_sys::AbortController::new()
-                .map_err(|e| Error::Other(format!("AbortController::new failed: {e:?}").into()))?;
+            let controller = web_sys::AbortController::new().map_err(|e| {
+                AioductError::Other(format!("AbortController::new failed: {e:?}").into())
+            })?;
             opts.set_signal(Some(&controller.signal()));
             Some(controller)
         } else {
@@ -598,28 +617,29 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
         };
 
         let request = web_sys::Request::new_with_str_and_init(&url, &opts)
-            .map_err(|e| Error::Other(format!("Request::new failed: {e:?}").into()))?;
+            .map_err(|e| AioductError::Other(format!("Request::new failed: {e:?}").into()))?;
 
         let global: GlobalScope = js_sys::global().unchecked_into();
-        let timeout_registration = if let (Some(duration), Some(controller)) =
-            (timeout, abort_controller.clone())
-        {
-            let milliseconds = duration.as_millis().min(i32::MAX as u128) as i32;
-            let callback = Closure::once(move || controller.abort());
-            let handle = global
-                .set_timeout(callback.as_ref().unchecked_ref(), milliseconds)
-                .map_err(|error| {
-                    Error::Other(format!("setTimeout failed: {}", js_error_message(&error)).into())
-                })?;
-            Some(TimeoutRegistration {
-                global: &global,
-                handle,
-                _callback: callback,
-                active: true,
-            })
-        } else {
-            None
-        };
+        let timeout_registration =
+            if let (Some(duration), Some(controller)) = (timeout, abort_controller.clone()) {
+                let milliseconds = duration.as_millis().min(i32::MAX as u128) as i32;
+                let callback = Closure::once(move || controller.abort());
+                let handle = global
+                    .set_timeout(callback.as_ref().unchecked_ref(), milliseconds)
+                    .map_err(|error| {
+                        AioductError::Other(
+                            format!("setTimeout failed: {}", js_error_message(&error)).into(),
+                        )
+                    })?;
+                Some(TimeoutRegistration {
+                    global: &global,
+                    handle,
+                    _callback: callback,
+                    active: true,
+                })
+            } else {
+                None
+            };
 
         if let Some(observation) = observation.as_ref() {
             observation.attempt_started();
@@ -630,19 +650,23 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
                     .as_ref()
                     .is_some_and(|controller| controller.signal().aborted())
                 {
-                    Error::Timeout
+                    AioductError::Timeout
                 } else {
-                    Error::Other(format!("fetch failed: {}", js_error_message(&error)).into())
+                    AioductError::Other(
+                        format!("fetch failed: {}", js_error_message(&error)).into(),
+                    )
                 }
             }),
-            Err(error) => Err(Error::Other(
+            Err(error) => Err(AioductError::Other(
                 format!("fetch failed: {}", js_error_message(&error)).into(),
             )),
         };
 
         let cleanup_result = if let Some(registration) = timeout_registration {
             registration.clear().map_err(|error| {
-                Error::Other(format!("clearTimeout failed: {}", js_error_message(&error)).into())
+                AioductError::Other(
+                    format!("clearTimeout failed: {}", js_error_message(&error)).into(),
+                )
             })
         } else {
             Ok(())
@@ -656,10 +680,10 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
 
         let resp: web_sys::Response = resp_value
             .dyn_into()
-            .map_err(|_| Error::Other("fetch did not return a Response".into()))?;
+            .map_err(|_| AioductError::Other("fetch did not return a Response".into()))?;
 
         let status = StatusCode::from_u16(resp.status())
-            .map_err(|e| Error::Other(format!("invalid status code: {e}").into()))?;
+            .map_err(|e| AioductError::Other(format!("invalid status code: {e}").into()))?;
 
         if let Some(observation) = observation.as_ref() {
             observation.observe_headers(status);
@@ -668,11 +692,12 @@ impl<'a, O: Observer> WasmRequestBuilder<'a, O> {
         let mut resp_headers = HeaderMap::new();
         let header_entries = resp.headers();
         let iterator = js_sys::try_iter(&header_entries)
-            .map_err(|e| Error::Other(format!("headers iteration failed: {e:?}").into()))?;
+            .map_err(|e| AioductError::Other(format!("headers iteration failed: {e:?}").into()))?;
         if let Some(iter) = iterator {
             for entry in iter {
-                let entry =
-                    entry.map_err(|e| Error::Other(format!("header entry error: {e:?}").into()))?;
+                let entry = entry.map_err(|e| {
+                    AioductError::Other(format!("header entry error: {e:?}").into())
+                })?;
                 let pair = js_sys::Array::from(&entry);
                 if pair.length() == 2 {
                     let key: String = pair.get(0).as_string().unwrap_or_default();
@@ -733,12 +758,12 @@ impl WasmResponse {
     }
 
     /// Consume the response and return the body as bytes.
-    pub async fn bytes(mut self) -> Result<Bytes, Error> {
+    pub async fn bytes(mut self) -> Result<Bytes, AioductError> {
         let observation = self.observation.take();
         let body_promise = match self.inner.array_buffer() {
             Ok(promise) => promise,
             Err(error) => {
-                let error = Error::Other(format!("arrayBuffer() failed: {error:?}").into());
+                let error = AioductError::Other(format!("arrayBuffer() failed: {error:?}").into());
                 if let Some(observation) = observation {
                     observation.body_failed(&error);
                 }
@@ -748,7 +773,7 @@ impl WasmResponse {
         let body_value = match JsFuture::from(body_promise).await {
             Ok(value) => value,
             Err(error) => {
-                let error = Error::Other(format!("body read failed: {error:?}").into());
+                let error = AioductError::Other(format!("body read failed: {error:?}").into());
                 if let Some(observation) = observation {
                     observation.body_failed(&error);
                 }
@@ -764,17 +789,17 @@ impl WasmResponse {
     }
 
     /// Consume the response and return the body as a string.
-    pub async fn text(self) -> Result<String, Error> {
+    pub async fn text(self) -> Result<String, AioductError> {
         let b = self.bytes().await?;
         String::from_utf8(b.to_vec())
-            .map_err(|e| Error::Other(format!("invalid UTF-8 in response body: {e}").into()))
+            .map_err(|e| AioductError::Other(format!("invalid UTF-8 in response body: {e}").into()))
     }
 
     /// Deserialize the response body from JSON.
     #[cfg(feature = "json")]
-    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let b = self.bytes().await?;
-        serde_json::from_slice(&b).map_err(|e| Error::Other(Box::new(e)))
+        serde_json::from_slice(&b).map_err(|e| AioductError::Other(Box::new(e)))
     }
 
     /// Convert the response into a streaming byte reader.
@@ -808,10 +833,10 @@ impl WasmResponse {
     }
 
     /// Return an error if the status code indicates failure (4xx or 5xx).
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self, AioductError> {
         let status = self.status;
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
@@ -874,7 +899,7 @@ impl WasmSseStream {
 }
 
 impl Future for WasmSseNext<'_> {
-    type Output = Option<Result<SseEvent, Error>>;
+    type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let stream = &mut *this.stream;
@@ -955,7 +980,7 @@ impl WasmBodyStream {
         }
     }
 
-    fn observation_failed(&mut self, error: &Error) {
+    fn observation_failed(&mut self, error: &AioductError) {
         if let Some(observation) = self.observation.take() {
             observation.body_failed(error);
         }
@@ -972,7 +997,7 @@ impl WasmBodyStream {
 }
 
 impl Future for WasmBodyNext<'_> {
-    type Output = Option<Result<Bytes, Error>>;
+    type Output = Option<Result<Bytes, AioductError>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -985,7 +1010,7 @@ impl WasmBodyStream {
         &mut self,
         cx: &mut Context<'_>,
         read: &mut Option<JsFuture>,
-    ) -> Poll<Option<Result<Bytes, Error>>> {
+    ) -> Poll<Option<Result<Bytes, AioductError>>> {
         let stream = self;
         if stream.done {
             stream.observation_ended();
@@ -1010,7 +1035,7 @@ impl WasmBodyStream {
             Ok(val) => val,
             Err(e) => {
                 stream.done = true;
-                let error = Error::Other(format!("stream read failed: {e:?}").into());
+                let error = AioductError::Other(format!("stream read failed: {e:?}").into());
                 stream.observation_failed(&error);
                 return Poll::Ready(Some(Err(error)));
             }
@@ -1031,7 +1056,7 @@ impl WasmBodyStream {
             Ok(v) => v,
             Err(e) => {
                 stream.done = true;
-                let error = Error::Other(format!("stream value read failed: {e:?}").into());
+                let error = AioductError::Other(format!("stream value read failed: {e:?}").into());
                 stream.observation_failed(&error);
                 return Poll::Ready(Some(Err(error)));
             }
@@ -1117,7 +1142,7 @@ mod tests {
             .user_agent("bad\x00agent")
             .build()
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidHeader(_)));
+        assert!(matches!(err, AioductError::InvalidHeader(_)));
     }
 
     #[test]

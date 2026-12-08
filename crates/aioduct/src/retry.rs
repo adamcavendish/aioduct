@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use http::{HeaderMap, StatusCode};
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 /// Configuration for automatic request retry with exponential backoff.
 ///
@@ -54,7 +54,7 @@ pub enum RetryOutcome<'a> {
     /// An attempt produced this response status before final selection.
     Status(StatusCode),
     /// Execution failed before a final response was selected.
-    Error(&'a Error),
+    Error(&'a AioductError),
 }
 
 /// Context passed to a custom retry classifier.
@@ -205,7 +205,7 @@ impl RetryConfig {
     /// Evaluate the custom classifier for an error outcome, if one is set.
     pub(crate) fn classify_error(
         &self,
-        error: &Error,
+        error: &AioductError,
         method: &http::Method,
         attempt: u32,
     ) -> RetryDecision {
@@ -230,15 +230,15 @@ impl RetryConfig {
     }
 }
 
-pub(crate) fn is_retryable_error(err: &Error) -> bool {
+pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
     match err {
-        Error::Io(_)
-        | Error::Hyper(_)
-        | Error::Timeout
-        | Error::ConnectTimeout
-        | Error::ReadTimeout => true,
-        Error::RemoteAddr { source, .. } => source
-            .downcast_ref::<Error>()
+        AioductError::Io(_)
+        | AioductError::Hyper(_)
+        | AioductError::Timeout
+        | AioductError::ConnectTimeout
+        | AioductError::ReadTimeout => true,
+        AioductError::RemoteAddr { source, .. } => source
+            .downcast_ref::<AioductError>()
             .is_some_and(is_retryable_error),
         _ => false,
     }
@@ -469,11 +469,11 @@ mod tests {
             }
         });
         assert_eq!(
-            cfg.classify_error(&Error::Timeout, &http::Method::POST, 1),
+            cfg.classify_error(&AioductError::Timeout, &http::Method::POST, 1),
             RetryDecision::DoNotRetry
         );
         assert_eq!(
-            cfg.classify_error(&Error::Other("boom".into()), &http::Method::POST, 1),
+            cfg.classify_error(&AioductError::Other("boom".into()), &http::Method::POST, 1),
             RetryDecision::Retry
         );
     }
@@ -486,7 +486,7 @@ mod tests {
             RetryDecision::UseDefault
         );
         assert_eq!(
-            cfg.classify_error(&Error::Timeout, &http::Method::GET, 0),
+            cfg.classify_error(&AioductError::Timeout, &http::Method::GET, 0),
             RetryDecision::UseDefault
         );
     }
@@ -526,19 +526,19 @@ mod tests {
 
     #[test]
     fn is_retryable_for_io_hyper_timeout() {
-        assert!(is_retryable_error(&Error::Timeout));
-        assert!(is_retryable_error(&Error::Io(std::io::Error::other(
-            "test"
-        ))));
+        assert!(is_retryable_error(&AioductError::Timeout));
+        assert!(is_retryable_error(&AioductError::Io(
+            std::io::Error::other("test")
+        )));
     }
 
     #[test]
     fn not_retryable_for_status_and_invalid_url() {
-        assert!(!is_retryable_error(&Error::Status(
+        assert!(!is_retryable_error(&AioductError::Status(
             http::StatusCode::NOT_FOUND
         )));
-        assert!(!is_retryable_error(&Error::InvalidUrl("bad".into())));
-        assert!(!is_retryable_error(&Error::Other("misc".into())));
+        assert!(!is_retryable_error(&AioductError::InvalidUrl("bad".into())));
+        assert!(!is_retryable_error(&AioductError::Other("misc".into())));
     }
 
     #[test]

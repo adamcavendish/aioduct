@@ -485,14 +485,14 @@ fn response_hook_cannot_change_connect_tunnel_establishment() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, Error::InvalidHeader(message) if message.contains("establishes a tunnel"))
+        matches!(error, AioductError::InvalidHeader(message) if message.contains("establishes a tunnel"))
     );
 
     let error = connect_policy
         .validate_response_hook_status(http::StatusCode::OK, http::StatusCode::BAD_GATEWAY)
         .unwrap_err();
     assert!(
-        matches!(error, Error::InvalidHeader(message) if message.contains("establishes a tunnel"))
+        matches!(error, AioductError::InvalidHeader(message) if message.contains("establishes a tunnel"))
     );
 
     connect_policy
@@ -526,7 +526,7 @@ fn response_hook_cannot_create_or_change_terminal_informational_status() {
             .validate_response_hook_status(upstream, forwarded)
             .unwrap_err();
         assert!(
-            matches!(error, Error::InvalidHeader(message) if message.contains("terminal informational response"))
+            matches!(error, AioductError::InvalidHeader(message) if message.contains("terminal informational response"))
         );
     }
 

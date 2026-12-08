@@ -39,7 +39,7 @@ mod tokio_tests {
 
     use crate::client::connect_handshake::do_connect_handshake;
 
-    async fn handshake_with_response(response: Vec<u8>) -> Result<(), crate::Error> {
+    async fn handshake_with_response(response: Vec<u8>) -> Result<(), crate::AioductError> {
         let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};

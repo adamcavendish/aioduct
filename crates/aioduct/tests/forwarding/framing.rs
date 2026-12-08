@@ -344,7 +344,10 @@ async fn invalid_h2_content_length_is_rejected_before_upstream_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "invalid Content-Length {values:?} reached upstream I/O"
@@ -380,7 +383,10 @@ async fn post_hook_content_length_mismatch_is_rejected_before_h1_request_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert_eq!(counter.requests(), 0);
 }
 
@@ -414,7 +420,10 @@ async fn post_hook_content_length_mismatch_is_rejected_before_h2_request_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert_eq!(counter.requests(), 0);
 }
 
@@ -461,7 +470,7 @@ async fn forwarded_h2_stream_enforces_post_hook_content_length_at_body_end() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::Hyper(_)), "{error}");
+        assert!(matches!(error, aioduct::AioductError::Hyper(_)), "{error}");
         tokio::task::yield_now().await;
         assert!(
             !accepted.load(Ordering::SeqCst),
@@ -591,7 +600,10 @@ async fn h1_request_rejects_non_chunked_transfer_codings_before_io() {
             .send()
             .await
             .unwrap_err();
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "invalid Transfer-Encoding {value:?} reached upstream I/O"
@@ -687,7 +699,7 @@ async fn h1_response_rejects_non_chunked_transfer_codings_before_handoff() {
     assert!(
         matches!(
             error,
-            aioduct::Error::InvalidHeader(_) | aioduct::Error::Hyper(_)
+            aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
         ),
         "{error}"
     );
@@ -864,7 +876,7 @@ async fn forward_h2_rejects_head_and_205_payloads_before_handoff() {
         assert!(
             matches!(
                 error,
-                aioduct::Error::Hyper(_) | aioduct::Error::InvalidHeader(_)
+                aioduct::AioductError::Hyper(_) | aioduct::AioductError::InvalidHeader(_)
             ),
             "unexpected {method} {status} error: {error}"
         );
@@ -1058,7 +1070,7 @@ async fn forward_h2_rejects_forbidden_response_content_lengths_before_handoff() 
         assert!(
             matches!(
                 error,
-                aioduct::Error::InvalidHeader(_) | aioduct::Error::Hyper(_)
+                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
             ),
             "{error}"
         );
@@ -1340,7 +1352,7 @@ async fn forward_h3_rejects_head_and_205_payloads_before_handoff() {
         assert!(
             matches!(
                 error,
-                aioduct::Error::InvalidHeader(ref message)
+                aioduct::AioductError::InvalidHeader(ref message)
                     if message.contains("payload frame for a response that cannot contain a body")
                         || message.contains("exceeds Content-Length 0")
             ),

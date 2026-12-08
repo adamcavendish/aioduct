@@ -16,8 +16,8 @@ use hickory_resolver::{
 };
 
 use crate::{
-    AddressFamily, EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome,
-    EndpointQuery, EndpointScope, EndpointView, Error,
+    AddressFamily, AioductError, EndpointAnswer, EndpointAnswers, EndpointFamilies,
+    EndpointOutcome, EndpointQuery, EndpointScope, EndpointView,
 };
 
 pub(super) struct Discovery {
@@ -116,20 +116,20 @@ impl Discovery {
         Box::pin(stream::once(lookup).flatten())
     }
 
-    fn names(&self, query: &EndpointQuery) -> Result<Vec<Name>, Error> {
+    fn names(&self, query: &EndpointQuery) -> Result<Vec<Name>, AioductError> {
         if let Some(scope) = &query.previous
             && scope.view == self.view
             && let Some(fqdn) = &scope.fqdn
         {
             return Ok(vec![
                 fqdn.parse()
-                    .map_err(|error| Error::Other(Box::new(error)))?,
+                    .map_err(|error| AioductError::Other(Box::new(error)))?,
             ]);
         }
         let name: Name = query
             .host
             .parse()
-            .map_err(|error| Error::Other(Box::new(error)))?;
+            .map_err(|error| AioductError::Other(Box::new(error)))?;
         let mut absolute = name.clone();
         absolute.set_fqdn(true);
         if name.is_fqdn()
@@ -266,7 +266,7 @@ impl DnsQuery {
     async fn positive_addresses(
         &self,
         mut lookup: Lookup,
-    ) -> Result<(Vec<SocketAddr>, Instant), Error> {
+    ) -> Result<(Vec<SocketAddr>, Instant), AioductError> {
         let mut owner = self.name.clone();
         let mut expiry = lookup.valid_until();
 
@@ -294,7 +294,7 @@ impl DnsQuery {
                         .resolver
                         .lookup(owner.clone(), RecordType::CNAME)
                         .await
-                        .map_err(|error| Error::Other(Box::new(error)))?;
+                        .map_err(|error| AioductError::Other(Box::new(error)))?;
                     expiry = expiry.min(alias.valid_until());
                     cname_target(&alias, &owner).ok_or_else(|| {
                         io::Error::new(
@@ -315,7 +315,7 @@ impl DnsQuery {
                     .resolver
                     .lookup(target.clone(), self.record_type)
                     .await
-                    .map_err(|error| Error::Other(Box::new(error)))?;
+                    .map_err(|error| AioductError::Other(Box::new(error)))?;
                 expiry = expiry.min(lookup.valid_until());
             }
             owner = target;
@@ -345,7 +345,7 @@ impl DnsQuery {
                 _ => {}
             }
         }
-        EndpointOutcome::Failed(Error::Other(Box::new(error)))
+        EndpointOutcome::Failed(AioductError::Other(Box::new(error)))
     }
 }
 
@@ -360,7 +360,7 @@ fn cname_target(lookup: &Lookup, owner: &Name) -> Option<Name> {
         })
 }
 
-fn one_error(error: Error) -> EndpointAnswers {
+fn one_error(error: AioductError) -> EndpointAnswers {
     Box::pin(stream::iter([Err(error)]))
 }
 

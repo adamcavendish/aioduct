@@ -296,14 +296,14 @@ impl SelectedBodyFailure {
             .collect()
     }
 
-    fn assert_error(self, error: &aioduct::Error) {
+    fn assert_error(self, error: &aioduct::AioductError) {
         match self {
-            Self::Truncated => assert!(matches!(error, aioduct::Error::Hyper(_))),
-            Self::ReadTimeout => assert!(matches!(error, aioduct::Error::ReadTimeout)),
-            Self::ProcessingTimeout => assert!(matches!(error, aioduct::Error::Timeout)),
+            Self::Truncated => assert!(matches!(error, aioduct::AioductError::Hyper(_))),
+            Self::ReadTimeout => assert!(matches!(error, aioduct::AioductError::ReadTimeout)),
+            Self::ProcessingTimeout => assert!(matches!(error, aioduct::AioductError::Timeout)),
             #[cfg(feature = "gzip")]
             Self::Decode => match error {
-                aioduct::Error::Other(source) => {
+                aioduct::AioductError::Other(source) => {
                     assert!(source.downcast_ref::<std::io::Error>().is_some());
                 }
                 _ => panic!("expected decoder error, got {error:?}"),
@@ -1512,7 +1512,7 @@ async fn sse_buffered_events_and_parser_errors_do_not_reopen_http_lifecycle() {
         .with_max_payload_size(1);
     assert!(matches!(
         sse.next().await.unwrap(),
-        Err(aioduct::Error::SseEventTooLarge { .. })
+        Err(aioduct::AioductError::SseEventTooLarge { .. })
     ));
     drop(sse);
     let finishes = records.finishes.lock().unwrap();
@@ -1680,7 +1680,7 @@ async fn request_timeout_still_covers_internal_cache_preread() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::Error::Timeout));
+    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
     task.abort();
     let finished = records.finishes.lock().unwrap();
     assert_eq!(finished.len(), 1);

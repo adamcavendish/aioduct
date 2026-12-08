@@ -10,7 +10,7 @@ use super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
 use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 use super::{BodyReplayability, FreshConnectionRequired, HttpEngineCore, HttpEngineSend};
 use crate::body::RequestBodySend;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeAction;
 use crate::observer;
 use crate::pool::{
@@ -71,7 +71,7 @@ where
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         HttpEngineCore::<RequestBodySend>::start_observed_attempt(
             &mut request,
             original_uri,
@@ -115,7 +115,7 @@ where
                 if first_byte.is_some() {
                     crate::timeout::race_deadline(dispatch.as_mut(), timer.as_mut())
                         .await
-                        .ok_or(Error::ReadTimeout)??
+                        .ok_or(AioductError::ReadTimeout)??
                 } else {
                     dispatch.await?
                 }
@@ -147,7 +147,7 @@ where
                     request = if first_byte.is_some() {
                         crate::timeout::race_deadline(rebuild.as_mut(), timer.as_mut())
                             .await
-                            .ok_or(Error::ReadTimeout)??
+                            .ok_or(AioductError::ReadTimeout)??
                     } else {
                         rebuild.await?
                     };
@@ -164,7 +164,7 @@ where
         attempt_observer: Option<&observer::SendAttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
-    ) -> Result<http::Request<RequestBodySend>, Error> {
+    ) -> Result<http::Request<RequestBodySend>, AioductError> {
         let mut request = replay_request_send(head, body);
         HttpEngineCore::<RequestBodySend>::start_observed_attempt(
             &mut request,
@@ -220,7 +220,7 @@ where
         body_replayability: BodyReplayability,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
         stale_replay_budget: &mut StaleReplayBudget,
-    ) -> Result<DispatchOutcome<RequestBodySend>, Error> {
+    ) -> Result<DispatchOutcome<RequestBodySend>, AioductError> {
         // Transport recovery re-enters admission with the original deadline.
         let recovery_deadline = || timeouts.recovery_deadline(first_byte_timeout);
         let mut recovery = if stale_replay_budget.reason().is_some()
@@ -296,27 +296,27 @@ where
         if effective_protocol == ProtocolHint::Http3 {
             #[cfg(unix)]
             if self.core.unix_socket.is_some() {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 cannot use a Unix domain stream socket".to_owned(),
                 ));
             }
             if through_proxy {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 through a proxy requires CONNECT-UDP and is not supported".to_owned(),
                 ));
             }
             if !is_https {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 requires an HTTPS origin".to_owned(),
                 ));
             }
             #[cfg(not(all(feature = "http3", feature = "rustls")))]
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/3 support is not enabled".to_owned(),
             ));
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if self.core.h3_endpoint.is_none() {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 requires a client configured with http3(true) or alt_svc_h3(true)"
                         .to_owned(),
                 ));
@@ -503,46 +503,47 @@ where
             }
             resolved
         };
-        let admit = async |key: &PoolKey,
-                           alternate: bool,
-                           reuse: bool,
-                           bounded: bool,
-                           resolved: &mut Option<Result<Vec<std::net::SocketAddr>, Error>>,
-                           deadline: &mut ConnectionDeadline|
-               -> Result<Option<TcpAdmission<RequestBodySend>>, Error> {
-            #[cfg(feature = "rustls")]
-            if reuse && let Some(tls) = alias_tls {
-                let route = crate::pool::AliasRoute {
-                    target: key,
-                    tls,
-                    alternate,
-                    excluded: excluded.as_ref(),
-                };
-                let lookup = resolve_alias(key, *deadline);
-                return alias::acquire::<R>(
-                    &self.core,
-                    route,
-                    bounded,
-                    deadline,
-                    attempt_observer,
-                    lookup,
-                    resolved,
-                )
-                .await;
-            }
-            #[cfg(not(feature = "rustls"))]
-            let _ = (alternate, resolved);
-            if bounded || version_fallback {
-                let lookup = if reuse { tcp_reuse } else { TcpReuse::Fresh };
-                self.core
-                    .pool
-                    .acquire_tcp::<R, _>(key, lookup, deadline, attempt_observer)
-                    .await
-                    .map(Some)
-            } else {
-                Ok(None)
-            }
-        };
+        let admit =
+            async |key: &PoolKey,
+                   alternate: bool,
+                   reuse: bool,
+                   bounded: bool,
+                   resolved: &mut Option<Result<Vec<std::net::SocketAddr>, AioductError>>,
+                   deadline: &mut ConnectionDeadline|
+                   -> Result<Option<TcpAdmission<RequestBodySend>>, AioductError> {
+                #[cfg(feature = "rustls")]
+                if reuse && let Some(tls) = alias_tls {
+                    let route = crate::pool::AliasRoute {
+                        target: key,
+                        tls,
+                        alternate,
+                        excluded: excluded.as_ref(),
+                    };
+                    let lookup = resolve_alias(key, *deadline);
+                    return alias::acquire::<R>(
+                        &self.core,
+                        route,
+                        bounded,
+                        deadline,
+                        attempt_observer,
+                        lookup,
+                        resolved,
+                    )
+                    .await;
+                }
+                #[cfg(not(feature = "rustls"))]
+                let _ = (alternate, resolved);
+                if bounded || version_fallback {
+                    let lookup = if reuse { tcp_reuse } else { TcpReuse::Fresh };
+                    self.core
+                        .pool
+                        .acquire_tcp::<R, _>(key, lookup, deadline, attempt_observer)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            };
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let wait_h3 = h3_dispatch_selected && self.core.pool.has_physical_limit();
@@ -859,7 +860,9 @@ where
                 }
                 let addrs = match resolved {
                     Ok(addrs) => addrs,
-                    Err(error @ (Error::Timeout | Error::ReadTimeout)) => return Err(error),
+                    Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         if opportunistic_h3 {
                             connection_deadline.request.check()?;
@@ -930,7 +933,9 @@ where
                 }
                 let (mut pooled, addr) = match connected {
                     Ok(connected) => connected,
-                    Err(error @ (Error::Timeout | Error::ReadTimeout)) => return Err(error),
+                    Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         if opportunistic_h3 {
                             connection_deadline.request.check()?;
@@ -1219,7 +1224,7 @@ where
         };
 
         let mut active_reservation;
-        let record_admission = |deadline: ConnectionDeadline| -> Result<(), Error> {
+        let record_admission = |deadline: ConnectionDeadline| -> Result<(), AioductError> {
             deadline.check()?;
             if !pool_miss_recorded {
                 self.core.pool.record_checkout_miss();
@@ -1280,7 +1285,7 @@ where
                     #[cfg(not(any(feature = "tokio", feature = "smol")))]
                     {
                         drop((candidate, ticket));
-                        Err(Error::Unsupported(
+                        Err(AioductError::Unsupported(
                             "Unix socket support requires Tokio or smol".into(),
                         ))
                     }
@@ -1315,12 +1320,12 @@ where
                 let connect_fut = async {
                     if effective_protocol == ProtocolHint::AdaptiveH2c {
                         let fallback_plan = proxy_h1_fallback_plan.as_ref().ok_or_else(|| {
-                            Error::Other(
+                            AioductError::Other(
                                 "adaptive proxy probe is missing its H1 fallback plan".into(),
                             )
                         })?;
                         let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                            Error::Other(
+                            AioductError::Other(
                                 "adaptive proxy probe is missing its route identity".into(),
                             )
                         })?;
@@ -1465,12 +1470,12 @@ where
                     if let Some(iface) = interface {
                         tcp_stream
                             .bind_device(iface)
-                            .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                            .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
                     }
                     if let Some(time) = tcp_keepalive {
                         tcp_stream
                             .set_keepalive(time, tcp_keepalive_interval, tcp_keepalive_retries)
-                            .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                            .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
                     }
                     if tcp_fast_open {
                         let _ = tcp_stream.set_fast_open();
@@ -1493,7 +1498,9 @@ where
                         .map_err(|e| e.with_remote_addr(addr))?
                     } else if matches!(effective_protocol, ProtocolHint::AdaptiveH2c) {
                         let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                            Error::Other("adaptive h2c probe is missing its route identity".into())
+                            AioductError::Other(
+                                "adaptive h2c probe is missing its route identity".into(),
+                            )
                         })?;
                         match self
                             .core
@@ -1542,9 +1549,9 @@ where
                                     tls_acquisition.complete();
                                     #[cfg(target_os = "linux")]
                                     if let Some(iface) = interface {
-                                        stream2
-                                            .bind_device(iface)
-                                            .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                                        stream2.bind_device(iface).map_err(|e| {
+                                            AioductError::Io(e).with_remote_addr(addr)
+                                        })?;
                                     }
                                     if let Some(time) = tcp_keepalive {
                                         stream2
@@ -1553,7 +1560,9 @@ where
                                                 tcp_keepalive_interval,
                                                 tcp_keepalive_retries,
                                             )
-                                            .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                                            .map_err(|e| {
+                                                AioductError::Io(e).with_remote_addr(addr)
+                                            })?;
                                     }
                                     if tcp_fast_open {
                                         let _ = stream2.set_fast_open();
@@ -1586,7 +1595,7 @@ where
                         conn.remote_addr = Some(addr);
                     }
                     candidate.attach(&mut conn);
-                    Ok::<_, Error>((conn, pending_h1_probe))
+                    Ok::<_, AioductError>((conn, pending_h1_probe))
                 };
 
                 let result = connection_deadline.run::<R, _, _>(connect_fut).await;
@@ -1731,7 +1740,7 @@ where
             ),
             std::net::SocketAddr,
         ),
-        Error,
+        AioductError,
     > {
         let local = self.core.local_address;
         crate::happy_eyeballs::race::<R, _, _, _, _>(
@@ -1748,7 +1757,7 @@ where
                 let result = if let Some(uri) = direct_uri.filter(|_| addrs.len() == 1) {
                     self.dial_tcp(uri, addr, local, ticket)
                         .await
-                        .map_err(|error| Error::Io(error).with_remote_addr(addr))
+                        .map_err(|error| AioductError::Io(error).with_remote_addr(addr))
                 } else {
                     crate::runtime::transport::connect_send::<R, C>(
                         &self.connector,
@@ -1757,7 +1766,7 @@ where
                         ticket,
                     )
                     .await
-                    .map_err(Error::Io)
+                    .map_err(AioductError::Io)
                 };
                 result.map(|stream| (stream, candidate))
             },
@@ -1795,7 +1804,7 @@ where
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare(request, http_body_util::BodyExt::boxed_unsync),
             None => request,

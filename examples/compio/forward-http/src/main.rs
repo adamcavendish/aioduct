@@ -49,7 +49,7 @@ async fn start_upstream() -> SocketAddr {
     addr
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
 

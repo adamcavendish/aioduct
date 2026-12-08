@@ -185,7 +185,7 @@ impl HttpArgs {
     pub fn to_client(
         &self,
         observer: Option<CliObserver>,
-    ) -> Result<TokioClient<CliObserver>, aioduct::Error> {
+    ) -> Result<TokioClient<CliObserver>, aioduct::AioductError> {
         let mut builder = TokioClient::builder().observer(observer.unwrap_or_default());
 
         if let Some(ref ua) = self.user_agent {

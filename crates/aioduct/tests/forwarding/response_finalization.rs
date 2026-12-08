@@ -9,7 +9,7 @@ use std::time::Duration;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 use aioduct::{
-    CONTENT_DIGEST, Error, HttpEngineSend, MessageSignatureBase, MessageSignatureComponent,
+    AioductError, CONTENT_DIGEST, HttpEngineSend, MessageSignatureBase, MessageSignatureComponent,
     MessageSignatureConfig, MessageSignatureError, sha256_content_digest_value,
 };
 use bytes::Bytes;
@@ -280,7 +280,7 @@ async fn forward_response_content_digest_rejects_body_over_limit() {
         .await;
 
     match result.unwrap_err() {
-        Error::Unsupported(message) => assert!(message.contains("buffer limit")),
+        AioductError::Unsupported(message) => assert!(message.contains("buffer limit")),
         other => panic!("expected unsupported error, got {other:?}"),
     }
 }
@@ -302,7 +302,7 @@ async fn forward_response_content_digest_rejects_connect_before_upstream() {
         .await;
 
     match result.unwrap_err() {
-        Error::Unsupported(message) => assert!(message.contains("CONNECT")),
+        AioductError::Unsupported(message) => assert!(message.contains("CONNECT")),
         other => panic!("expected unsupported error, got {other:?}"),
     }
     assert_eq!(connector.attempts(), 0);
@@ -673,7 +673,7 @@ async fn forward_response_signature_requires_downstream_uri_before_upstream() {
         .await;
 
     match result.unwrap_err() {
-        Error::Unsupported(message) => assert!(message.contains("downstream_target_uri")),
+        AioductError::Unsupported(message) => assert!(message.contains("downstream_target_uri")),
         other => panic!("expected unsupported error, got {other:?}"),
     }
     assert_eq!(connector.attempts(), 0);
@@ -700,7 +700,7 @@ async fn forward_response_signature_rejects_trailers_before_upstream() {
         .await;
 
     match result.unwrap_err() {
-        Error::Unsupported(message) => assert!(message.contains("trailer")),
+        AioductError::Unsupported(message) => assert!(message.contains("trailer")),
         other => panic!("expected unsupported error, got {other:?}"),
     }
     assert_eq!(connector.attempts(), 0);
@@ -813,7 +813,7 @@ async fn forward_response_signature_rechecks_request_after_on_request() {
         .await;
 
     match result.unwrap_err() {
-        Error::Unsupported(message) => assert!(message.contains("CONNECT")),
+        AioductError::Unsupported(message) => assert!(message.contains("CONNECT")),
         other => panic!("expected unsupported error, got {other:?}"),
     }
     assert_eq!(connector.attempts(), 0);
@@ -867,7 +867,7 @@ async fn forward_response_async_signing_is_included_in_timeout() {
         .send()
         .await;
 
-    assert!(matches!(result.unwrap_err(), Error::Timeout));
+    assert!(matches!(result.unwrap_err(), AioductError::Timeout));
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
@@ -912,7 +912,7 @@ async fn forward_response_signing_failure_returns_error() {
         .await;
 
     match result.unwrap_err() {
-        Error::MessageSignature(MessageSignatureError::Signer(message)) => {
+        AioductError::MessageSignature(MessageSignatureError::Signer(message)) => {
             assert_eq!(message, "response failed");
         }
         other => panic!("expected signer error, got {other:?}"),

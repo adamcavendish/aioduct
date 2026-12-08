@@ -56,7 +56,7 @@ impl CacheStore for LoggingCacheStore {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let store = LoggingCacheStore::new();
     let cache = HttpCache::with_store(store);
     let client = TokioClient::builder().cache(cache).build().unwrap();

@@ -483,7 +483,7 @@ async fn error_carries_url_context() {
         "Display should include URL, got: {display}"
     );
 
-    let inner: aioduct::Error = err.into();
+    let inner: aioduct::AioductError = err.into();
     assert!(inner.is_connect());
 }
 

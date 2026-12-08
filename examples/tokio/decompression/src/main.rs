@@ -1,6 +1,6 @@
 use aioduct::TokioClient;
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Enable gzip, brotli, zstd, and deflate decompression
     // The client automatically sends Accept-Encoding and decompresses responses
     let client = TokioClient::builder().build().unwrap();

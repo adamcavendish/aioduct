@@ -9,7 +9,7 @@ use futures_util::{StreamExt, future, stream};
 use super::{
     EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery, Resolve,
 };
-use crate::{AddressFamily, Error};
+use crate::{AddressFamily, AioductError};
 
 /// Chains two resolvers: tries the primary first, falls back to the
 /// secondary when the primary returns an error or an empty address list.
@@ -125,9 +125,9 @@ impl Resolve for FallbackResolver {
 }
 
 async fn try_other_branch(
-    result: Result<EndpointAnswers, Option<Error>>,
-    other: impl Future<Output = Result<EndpointAnswers, Option<Error>>>,
-) -> Result<EndpointAnswers, Option<Error>> {
+    result: Result<EndpointAnswers, Option<AioductError>>,
+    other: impl Future<Output = Result<EndpointAnswers, Option<AioductError>>>,
+) -> Result<EndpointAnswers, Option<AioductError>> {
     match result {
         Ok(answers) => Ok(answers),
         Err(error) => other.await.map_err(|other_error| other_error.or(error)),
@@ -138,7 +138,7 @@ async fn branch_answers(
     resolver: &dyn Resolve,
     mut query: EndpointQuery,
     fallback: bool,
-) -> Result<EndpointAnswers, Option<Error>> {
+) -> Result<EndpointAnswers, Option<AioductError>> {
     let foreign = query
         .previous
         .as_mut()
@@ -220,7 +220,7 @@ async fn branch_answers(
 }
 
 fn with_branch(
-    answers: impl futures_core::Stream<Item = Result<EndpointAnswer, Error>> + Send + 'static,
+    answers: impl futures_core::Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
     fallback: bool,
 ) -> EndpointAnswers {
     Box::pin(answers.map(move |result| {

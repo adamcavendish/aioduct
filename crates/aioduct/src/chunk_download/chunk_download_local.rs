@@ -8,7 +8,7 @@ use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
 
 use super::ChunkDownloadResult;
 use crate::client::HttpEngineLocal;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
 /// Parallel range-request downloader for `!Send` runtimes.
@@ -52,7 +52,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     }
 
     /// Execute the download and return the reassembled data.
-    pub async fn download(self) -> Result<ChunkDownloadResult, Error> {
+    pub async fn download(self) -> Result<ChunkDownloadResult, AioductError> {
         let client = self.client;
         let url = self.url;
 
@@ -62,7 +62,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             .await?;
 
         if !head_resp.status().is_success() {
-            return Err(Error::Other(
+            return Err(AioductError::Other(
                 format!("HEAD request failed: {}", head_resp.status()).into(),
             ));
         }
@@ -96,7 +96,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         let num_chunks = (self.chunks as u64).min(total_size) as usize;
         let chunk_size = total_size / num_chunks as u64;
 
-        let (tx, mut rx) = mpsc::unbounded::<(usize, Result<bytes::Bytes, Error>)>();
+        let (tx, mut rx) = mpsc::unbounded::<(usize, Result<bytes::Bytes, AioductError>)>();
 
         for i in 0..num_chunks {
             let start = i as u64 * chunk_size;
@@ -112,9 +112,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             let tx = tx.clone();
 
             R::spawn_local(async move {
-                let result: Result<bytes::Bytes, Error> = async {
+                let result: Result<bytes::Bytes, AioductError> = async {
                     let range_header = HeaderValue::from_str(&range_value)
-                        .map_err(|e| Error::Other(Box::new(e)))?;
+                        .map_err(|e| AioductError::Other(Box::new(e)))?;
                     let resp = client
                         .get_local(&url)?
                         .header(RANGE, range_header)
@@ -122,7 +122,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                         .await?;
 
                     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
-                        return Err(Error::Other(
+                        return Err(AioductError::Other(
                             format!(
                                 "chunk request failed: expected 206 Partial Content, got {}",
                                 resp.status()
@@ -141,7 +141,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
 
         drop(tx);
 
-        let mut results: Vec<Option<Result<bytes::Bytes, Error>>> =
+        let mut results: Vec<Option<Result<bytes::Bytes, AioductError>>> =
             (0..num_chunks).map(|_| None).collect();
         let mut received = 0;
 
@@ -153,7 +153,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                     received += 1;
                 }
                 None => {
-                    return Err(Error::Other(
+                    return Err(AioductError::Other(
                         format!(
                             "chunk download tasks failed: received {received}/{num_chunks} results"
                         )
@@ -165,7 +165,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
 
         let mut buf = BytesMut::with_capacity(total_size as usize);
         for result in results {
-            let data = result.ok_or_else(|| Error::Other("missing chunk".into()))??;
+            let data = result.ok_or_else(|| AioductError::Other("missing chunk".into()))??;
             buf.put(data);
         }
 

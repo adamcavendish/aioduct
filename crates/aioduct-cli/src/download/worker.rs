@@ -42,7 +42,7 @@ impl WorkerContext {
         &self,
         worker_id: usize,
         progress: &ProgressHandle,
-    ) -> Result<(), aioduct::Error> {
+    ) -> Result<(), aioduct::AioductError> {
         worker_loop(self, worker_id, progress).await
     }
 }
@@ -51,7 +51,7 @@ async fn worker_loop(
     ctx: &WorkerContext,
     worker_id: usize,
     progress: &ProgressHandle,
-) -> Result<(), aioduct::Error> {
+) -> Result<(), aioduct::AioductError> {
     loop {
         if ctx.cancel.is_cancelled() {
             break;
@@ -138,7 +138,7 @@ async fn worker_loop(
                     }
                     ctx.disk_writer
                         .write_at(assignment.offset, &data)
-                        .map_err(aioduct::Error::Io)?;
+                        .map_err(aioduct::AioductError::Io)?;
                     ctx.segment_man.complete_piece(assignment.index);
                     progress.add_downloaded(data.len() as u64);
                     ctx.speed.lock().unwrap().record(data.len() as u64);
@@ -276,7 +276,7 @@ struct PieceDownloadRequest<'a> {
     progress_counter: &'a Arc<std::sync::atomic::AtomicU64>,
 }
 
-async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduct::Error> {
+async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduct::AioductError> {
     let end = checked_range_end(req.offset, req.length)?;
     let range = format!("bytes={}-{}", req.offset, end);
 
@@ -284,7 +284,7 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduc
     http_req = req.extra.apply_to(http_req);
     let range = range
         .parse::<HeaderValue>()
-        .map_err(|e| aioduct::Error::Other(Box::new(e)))?;
+        .map_err(|e| aioduct::AioductError::Other(Box::new(e)))?;
     http_req = http_req.header(http::header::RANGE, range);
     if let Some(if_range) = req.if_range {
         http_req = http_req.header(http::header::IF_RANGE, if_range.clone());
@@ -293,13 +293,13 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduc
     let resp = tokio::select! {
         r = http_req.send() => r?,
         _ = req.cancel.cancelled() => {
-            return Err(aioduct::Error::Other("cancelled".into()));
+            return Err(aioduct::AioductError::Other("cancelled".into()));
         }
     };
 
     let status = resp.status();
     if status != StatusCode::PARTIAL_CONTENT {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!("range request returned {status}; expected 206 Partial Content").into(),
         ));
     }
@@ -331,7 +331,7 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduc
                         if elapsed >= STALL_CHECK_INTERVAL {
                             let bps = stall_check_bytes as f64 / elapsed.as_secs_f64();
                             if (bps as u64) < STALL_THRESHOLD_BYTES_PER_SEC {
-                                return Err(aioduct::Error::Other(
+                                return Err(aioduct::AioductError::Other(
                                     format!("stall detected: {:.0} B/s over {:.0}s", bps, elapsed.as_secs_f64()).into()
                                 ));
                             }
@@ -344,16 +344,16 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, aioduc
                 }
             }
             _ = req.cancel.cancelled() => {
-                return Err(aioduct::Error::Other("cancelled".into()));
+                return Err(aioduct::AioductError::Other("cancelled".into()));
             }
             _ = tokio::time::sleep(READ_TIMEOUT) => {
-                return Err(aioduct::Error::Other("read timeout: no data received for 30s".into()));
+                return Err(aioduct::AioductError::Other("read timeout: no data received for 30s".into()));
             }
         }
     }
 
     if data.len() != req.length as usize {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!(
                 "range response ended early: expected {} bytes, got {}",
                 req.length,
@@ -371,37 +371,37 @@ fn validate_content_range(
     offset: u64,
     length: u64,
     expected_total_size: u64,
-) -> Result<(), aioduct::Error> {
+) -> Result<(), aioduct::AioductError> {
     let expected_end = checked_range_end(offset, length)?;
     let value = headers
         .get(http::header::CONTENT_RANGE)
-        .ok_or_else(|| aioduct::Error::Other("missing Content-Range header".into()))?
+        .ok_or_else(|| aioduct::AioductError::Other("missing Content-Range header".into()))?
         .to_str()
-        .map_err(|e| aioduct::Error::Other(Box::new(e)))?;
+        .map_err(|e| aioduct::AioductError::Other(Box::new(e)))?;
     let Some((start, end, total)) = parse_content_range(value) else {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!("invalid Content-Range header: {value}").into(),
         ));
     };
 
     if start != offset || end != expected_end {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!(
                 "Content-Range mismatch: expected bytes {offset}-{expected_end}, got {start}-{end}"
             )
             .into(),
         ));
     }
-    let total =
-        total.ok_or_else(|| aioduct::Error::Other("Content-Range missing total length".into()))?;
+    let total = total
+        .ok_or_else(|| aioduct::AioductError::Other("Content-Range missing total length".into()))?;
     if total != expected_total_size {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!("Content-Range total mismatch: expected {expected_total_size}, got {total}")
                 .into(),
         ));
     }
     if end >= total {
-        return Err(aioduct::Error::Other(
+        return Err(aioduct::AioductError::Other(
             format!("Content-Range end {end} exceeds total length {total}").into(),
         ));
     }
@@ -409,14 +409,16 @@ fn validate_content_range(
     Ok(())
 }
 
-fn checked_range_end(offset: u64, length: u64) -> Result<u64, aioduct::Error> {
+fn checked_range_end(offset: u64, length: u64) -> Result<u64, aioduct::AioductError> {
     if length == 0 {
-        return Err(aioduct::Error::Other("invalid empty range request".into()));
+        return Err(aioduct::AioductError::Other(
+            "invalid empty range request".into(),
+        ));
     }
     offset
         .checked_add(length)
         .and_then(|n| n.checked_sub(1))
-        .ok_or_else(|| aioduct::Error::Other("invalid range request".into()))
+        .ok_or_else(|| aioduct::AioductError::Other("invalid range request".into()))
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -476,12 +478,15 @@ pub struct PoolWorkerContext {
 }
 
 impl PoolWorkerContext {
-    pub async fn run(&self, worker_id: usize) -> Result<(), aioduct::Error> {
+    pub async fn run(&self, worker_id: usize) -> Result<(), aioduct::AioductError> {
         pool_worker_loop(self, worker_id).await
     }
 }
 
-async fn pool_worker_loop(ctx: &PoolWorkerContext, worker_id: usize) -> Result<(), aioduct::Error> {
+async fn pool_worker_loop(
+    ctx: &PoolWorkerContext,
+    worker_id: usize,
+) -> Result<(), aioduct::AioductError> {
     loop {
         if ctx.cancel.is_cancelled() {
             break;
@@ -550,7 +555,7 @@ async fn pool_worker_loop(ctx: &PoolWorkerContext, worker_id: usize) -> Result<(
                     assignment
                         .disk_writer
                         .write_at(assignment.piece.offset, &data)
-                        .map_err(aioduct::Error::Io)?;
+                        .map_err(aioduct::AioductError::Io)?;
                     ctx.scheduler
                         .complete_piece(assignment.file_id, assignment.piece.index);
 

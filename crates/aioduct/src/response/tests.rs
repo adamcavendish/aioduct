@@ -40,8 +40,8 @@ fn error_for_status_err_on_4xx() {
     let resp = make_response(404);
     let err = resp.error_for_status().unwrap_err();
     match err {
-        Error::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
-        _ => panic!("expected Error::Status"),
+        AioductError::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
+        _ => panic!("expected AioductError::Status"),
     }
 }
 
@@ -555,8 +555,8 @@ mod local_tests {
         let resp = make_local_response(404);
         let err = resp.error_for_status().unwrap_err();
         match err {
-            Error::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
-            _ => panic!("expected Error::Status"),
+            AioductError::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
+            _ => panic!("expected AioductError::Status"),
         }
     }
 

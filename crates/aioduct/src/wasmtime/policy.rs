@@ -288,7 +288,7 @@ impl ExactOriginPolicy {
         }
     }
 
-    pub(crate) fn map_forward_error(&self, error: crate::Error) -> ErrorCode {
+    pub(crate) fn map_forward_error(&self, error: crate::AioductError) -> ErrorCode {
         if self.deadline_expired() && timeout_code_from_aioduct_error(&error).is_some() {
             self.notify_rejection(RejectionReason::Deadline);
         }
@@ -321,7 +321,7 @@ pub enum BuildError {
 
     /// The native transport could not be built.
     #[error(transparent)]
-    Transport(#[from] crate::Error),
+    Transport(#[from] crate::AioductError),
 
     /// The local-runtime host transport worker could not be started.
     #[cfg(feature = "compio")]
@@ -523,7 +523,7 @@ impl RequestTrailerPolicy {
         trailers: &HeaderMap,
         observer: &Option<RejectionObserver>,
         rejected: &mut bool,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), crate::AioductError> {
         for (name, value) in trailers {
             if DEFAULT_FORBIDDEN_HEADERS.contains(name)
                 || self.injected_headers.contains_key(name)
@@ -531,13 +531,13 @@ impl RequestTrailerPolicy {
                     && (is_sensitive_header_name(name) || value.is_sensitive()))
             {
                 notify_rejection_once(observer, rejected, RejectionReason::ProtectedHeader);
-                return Err(crate::Error::Other(Box::new(
+                return Err(crate::AioductError::Other(Box::new(
                     RequestTrailerPolicyError::ProtectedHeader,
                 )));
             }
             if self.is_denied_request_header(name) {
                 notify_rejection_once(observer, rejected, RejectionReason::DeniedHeader);
-                return Err(crate::Error::Other(Box::new(
+                return Err(crate::AioductError::Other(Box::new(
                     RequestTrailerPolicyError::DeniedHeader,
                 )));
             }
@@ -547,7 +547,7 @@ impl RequestTrailerPolicy {
             && header_section_size(trailers) > limit
         {
             notify_rejection_once(observer, rejected, RejectionReason::HeaderLimit);
-            return Err(crate::Error::Other(Box::new(
+            return Err(crate::AioductError::Other(Box::new(
                 RequestTrailerPolicyError::HeaderLimit { limit },
             )));
         }

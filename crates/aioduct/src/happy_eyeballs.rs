@@ -25,7 +25,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimeCompletion;
 
@@ -91,7 +91,7 @@ impl AttemptStart {
 }
 
 enum RaceEvent<T, A> {
-    Completed(usize, Result<T, Error>),
+    Completed(usize, Result<T, AioductError>),
     Admitted(io::Result<A>),
 }
 
@@ -104,11 +104,11 @@ pub(crate) async fn race<R, A, T, Reserve, Dial>(
     observer: Option<&impl ConnectAttemptObserver>,
     reserve: impl Fn() -> Reserve,
     connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
-) -> Result<(T, SocketAddr), Error>
+) -> Result<(T, SocketAddr), AioductError>
 where
     R: RuntimeCompletion,
     Reserve: Future<Output = io::Result<A>>,
-    Dial: Future<Output = Result<T, Error>>,
+    Dial: Future<Output = Result<T, AioductError>>,
 {
     Ok(
         race_while::<R, _, _, _, _>(addrs, kind, observer, reserve, || true, connect)
@@ -126,11 +126,11 @@ pub(crate) async fn race_while<R, A, T, Reserve, Dial>(
     reserve: impl Fn() -> Reserve,
     route_is_current: impl Fn() -> bool,
     connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
-) -> Result<Option<(T, SocketAddr)>, Error>
+) -> Result<Option<(T, SocketAddr)>, AioductError>
 where
     R: RuntimeCompletion,
     Reserve: Future<Output = io::Result<A>>,
-    Dial: Future<Output = Result<T, Error>>,
+    Dial: Future<Output = Result<T, AioductError>>,
 {
     let Some(&first) = addrs.first() else {
         return Err(io::Error::new(
@@ -264,9 +264,9 @@ mod tests {
         std::future::ready(Ok(crate::runtime::transport::DialTicket::new().0))
     }
 
-    fn into_io_error(error: Error) -> io::Error {
+    fn into_io_error(error: AioductError) -> io::Error {
         match error {
-            Error::Io(error) => error,
+            AioductError::Io(error) => error,
             error => io::Error::other(error),
         }
     }
@@ -286,7 +286,7 @@ mod tests {
                 let ticket = ticket.with_start(started);
                 crate::runtime::transport::connect_send::<R, C>(connector, addr, local, ticket)
                     .await
-                    .map_err(Error::Io)
+                    .map_err(AioductError::Io)
             },
         )
         .await
@@ -311,7 +311,7 @@ mod tests {
                 let ticket = ticket.with_start(started);
                 crate::runtime::transport::connect_local::<R, C>(connector, addr, local, ticket)
                     .await
-                    .map_err(Error::Io)
+                    .map_err(AioductError::Io)
             },
         )
         .await
@@ -431,7 +431,7 @@ mod tests {
             self.0.lock().unwrap().push((attempt.sequence, "succeeded"));
         }
 
-        fn connect_attempt_failed(&self, attempt: ConnectAttempt, _error: &Error) {
+        fn connect_attempt_failed(&self, attempt: ConnectAttempt, _error: &AioductError) {
             self.0.lock().unwrap().push((attempt.sequence, "failed"));
         }
 
@@ -508,8 +508,8 @@ mod tests {
         fn connect_attempt_succeeded(&self, _attempt: ConnectAttempt) {}
         fn connect_attempt_cancelled(&self, _attempt: ConnectAttempt) {}
 
-        fn connect_attempt_failed(&self, _attempt: ConnectAttempt, error: &Error) {
-            let Error::Io(error) = error else {
+        fn connect_attempt_failed(&self, _attempt: ConnectAttempt, error: &AioductError) {
+            let AioductError::Io(error) = error else {
                 return;
             };
             if error
@@ -885,7 +885,7 @@ mod tests {
                     &connector, addr, None, ticket,
                 )
                 .await
-                .map_err(Error::Io)
+                .map_err(AioductError::Io)
             },
         )
         .await
@@ -925,7 +925,7 @@ mod tests {
                     &connector, addr, None, ticket,
                 )
                 .await
-                .map_err(Error::Io)
+                .map_err(AioductError::Io)
             },
         )
         .await
@@ -958,7 +958,7 @@ mod tests {
                         ErrorThenSuccessConnector,
                     >(&connector, addr, None, ticket)
                     .await
-                    .map_err(Error::Io)
+                    .map_err(AioductError::Io)
                 },
             )
             .await

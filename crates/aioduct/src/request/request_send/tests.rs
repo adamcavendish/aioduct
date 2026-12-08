@@ -421,7 +421,7 @@ async fn bearer_auth_with_invalid_chars_errors_on_build() {
     // Control characters are invalid in header values
     let rb = rb.bearer_auth("token\x00with\x01control\x02chars");
     let err = rb.build().unwrap_err();
-    assert!(matches!(err, Error::InvalidHeader(_)));
+    assert!(matches!(err, AioductError::InvalidHeader(_)));
 }
 
 #[tokio::test]

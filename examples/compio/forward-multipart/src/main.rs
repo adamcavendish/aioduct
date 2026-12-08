@@ -88,14 +88,14 @@ async fn start_broker(upstream: SocketAddr) -> SocketAddr {
     address
 }
 
-fn bad_gateway(error: aioduct::Error) -> Response<Full<Bytes>> {
+fn bad_gateway(error: aioduct::AioductError) -> Response<Full<Bytes>> {
     Response::builder()
         .status(http::StatusCode::BAD_GATEWAY)
         .body(Full::new(Bytes::from(error.to_string())))
         .unwrap()
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let upstream = start_upstream().await;
         let broker = start_broker(upstream).await;

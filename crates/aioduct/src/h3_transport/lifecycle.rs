@@ -149,8 +149,8 @@ impl std::error::Error for ConnectionFailure {
     }
 }
 
-pub(super) fn connection_error(cause: h3::error::ConnectionError) -> crate::Error {
-    crate::Error::Other(Box::new(ConnectionFailure(cause)))
+pub(super) fn connection_error(cause: h3::error::ConnectionError) -> crate::AioductError {
+    crate::AioductError::Other(Box::new(ConnectionFailure(cause)))
 }
 
 pub(super) fn connection_error_source(

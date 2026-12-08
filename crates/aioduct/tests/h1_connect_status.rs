@@ -76,7 +76,7 @@ async fn exchange<I: Read + Write + Unpin>(mut tunnel: I, greeting: bool) -> io:
 
 async fn check<I: Read + Write + Unpin>(
     statuses: &[u16],
-    open: impl AsyncFn(http::Uri, u16) -> Result<I, aioduct::Error>,
+    open: impl AsyncFn(http::Uri, u16) -> Result<I, aioduct::AioductError>,
 ) {
     let mut failures = Vec::new();
     for &status in statuses {

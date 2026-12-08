@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::Error;
+use crate::AioductError;
 
 type Cause = h3::error::ConnectionError;
 
@@ -167,7 +167,7 @@ impl Sender {
         &self,
         registry: &super::quinn_adapter::RequestStreamRegistry,
         context: super::quinn_adapter::RequestContext,
-    ) -> Result<super::H3SendRequest, Error> {
+    ) -> Result<super::H3SendRequest, AioductError> {
         let state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         match state.owner.as_ref().and_then(|owner| owner.value.as_ref()) {
             Some(sender) => Ok(registry.clone_sender(sender, context)),
@@ -213,7 +213,7 @@ impl<T: Send> Drop for PollGuard<'_, T> {
 }
 
 impl<F: Future + Send> Future for Opening<F> {
-    type Output = Result<Opened<F::Output>, Error>;
+    type Output = Result<Opened<F::Output>, AioductError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let waiter = cx.waker().clone();
@@ -268,7 +268,7 @@ impl<F: Future + Send> Future for Opening<F> {
     }
 }
 
-fn closed_error(cause: Cause) -> Error {
+fn closed_error(cause: Cause) -> AioductError {
     super::request::h3_error(
         super::request::H3Operation::OpenRequest,
         h3::error::StreamError::ConnectionError(cause),

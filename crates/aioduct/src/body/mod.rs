@@ -27,7 +27,7 @@ use std::pin::Pin;
 #[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{BodyNextLocal, BodyStreamLocal};
@@ -52,7 +52,7 @@ pub(crate) trait SendBodyObserver: Send + Sync + 'static {
 
     fn on_response_body(&self, _event: &crate::observer::ResponseBodyEvent<'_>) {}
 
-    fn on_body_error(&self, _error: &Error) {
+    fn on_body_error(&self, _error: &AioductError) {
         self.on_body_end(BodyEnd::Error);
     }
 
@@ -128,7 +128,7 @@ impl SendObservationHandle {
         self.awaiting_handoff = true;
     }
 
-    pub(crate) fn fail(&self, error: &Error) {
+    pub(crate) fn fail(&self, error: &AioductError) {
         if !self.terminal.swap(true, Ordering::AcqRel) {
             self.observer.on_body_error(error);
         }
@@ -156,7 +156,7 @@ impl Drop for SendObservationHandle {
 ///
 /// Used as the body type for `http::Request<RequestBodySend>` throughout the
 /// dispatch pipeline. Based on `UnsyncBoxBody` from `http-body-util`.
-pub type RequestBodySend = http_body_util::combinators::UnsyncBoxBody<Bytes, Error>;
+pub type RequestBodySend = http_body_util::combinators::UnsyncBoxBody<Bytes, AioductError>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pin_project_lite::pin_project! {
@@ -193,7 +193,7 @@ impl ObservedRequestBodySend {
 #[cfg(not(target_arch = "wasm32"))]
 impl http_body::Body for ObservedRequestBodySend {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: std::pin::Pin<&mut Self>,
@@ -252,7 +252,8 @@ pub(crate) fn observe_request_body_send(
 /// (e.g. compio futures). The body is created, polled, and dropped on the
 /// same thread — no cross-thread migration occurs.
 #[cfg(not(target_arch = "wasm32"))]
-pub type RequestBodyLocal = Pin<Box<dyn http_body::Body<Data = Bytes, Error = Error> + 'static>>;
+pub type RequestBodyLocal =
+    Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pin_project_lite::pin_project! {
@@ -287,7 +288,7 @@ impl ObservedRequestBodyLocal {
 #[cfg(not(target_arch = "wasm32"))]
 impl http_body::Body for ObservedRequestBodyLocal {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -361,7 +362,7 @@ pub(crate) trait LocalBodyObserver: 'static {
 
     fn on_response_body(&self, _event: &crate::observer::ResponseBodyEvent<'_>) {}
 
-    fn on_body_error(&self, _error: &Error) {
+    fn on_body_error(&self, _error: &AioductError) {
         self.on_body_end(LocalBodyEnd::Error);
     }
 
@@ -409,7 +410,7 @@ impl LocalBodyObserver for SendObservationHandle {
         self.finish(end);
     }
 
-    fn on_body_error(&self, error: &Error) {
+    fn on_body_error(&self, error: &AioductError) {
         self.fail(error);
     }
 }
@@ -482,7 +483,7 @@ impl LocalObservationHandle {
         self.awaiting_handoff = true;
     }
 
-    pub(crate) fn fail(&self, error: &Error) {
+    pub(crate) fn fail(&self, error: &AioductError) {
         if !self.terminal.replace(true) {
             self.observer.on_body_error(error);
         }
@@ -518,13 +519,13 @@ impl ResponseBodyLocal {
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_inner(
-        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = Error> + 'static>>,
+        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>,
     ) -> Self {
         Self { inner, owner: None }
     }
 
     pub(crate) fn with_owner(
-        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = Error> + 'static>>,
+        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>,
         owner: Option<LocalObservationHandle>,
     ) -> Self {
         Self { inner, owner }
@@ -540,7 +541,7 @@ impl ResponseBodyLocal {
         }
     }
 
-    pub(crate) fn finish_error(&self, error: &Error) {
+    pub(crate) fn finish_error(&self, error: &AioductError) {
         if let Some(owner) = &self.owner {
             owner.fail(error);
         }
@@ -555,7 +556,7 @@ impl ResponseBodyLocal {
 #[cfg(not(target_arch = "wasm32"))]
 impl http_body::Body for ResponseBodyLocal {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,

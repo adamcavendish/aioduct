@@ -7,7 +7,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use crate::body::RequestBodySend;
-use crate::error::{Error, UnsupportedCapability};
+use crate::error::{AioductError, UnsupportedCapability};
 use crate::response::Response;
 use crate::runtime::RuntimePoll;
 
@@ -199,8 +199,8 @@ impl Drop for UploadControlGuard {
 }
 
 enum RequestProgress {
-    Response(Result<http::Response<()>, Error>),
-    Upload(Result<(), Error>),
+    Response(Result<http::Response<()>, AioductError>),
+    Upload(Result<(), AioductError>),
 }
 
 enum UploadCompletion {
@@ -211,11 +211,11 @@ enum UploadCompletion {
 enum UploadInterruption {
     PeerStopped(H3Operation, h3::error::Code),
     Cancelled,
-    Failed(Error),
+    Failed(AioductError),
 }
 
-impl From<Error> for UploadInterruption {
-    fn from(error: Error) -> Self {
+impl From<AioductError> for UploadInterruption {
+    fn from(error: AioductError) -> Self {
         Self::Failed(error)
     }
 }
@@ -227,7 +227,7 @@ pub(crate) fn send_on_h3<R>(
     url: Uri,
     write_timeout: Option<Duration>,
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
-) -> impl std::future::Future<Output = Result<Response, Error>> + Send + use<R>
+) -> impl std::future::Future<Output = Result<Response, AioductError>> + Send + use<R>
 where
     R: RuntimePoll,
 {
@@ -242,7 +242,7 @@ pub(crate) fn send_request<R, F: FnOnce() + Send + 'static>(
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
     return_to: Option<super::ReturnRequest>,
     headers_sent: F,
-) -> impl std::future::Future<Output = Result<Response, Error>> + Send + use<R, F>
+) -> impl std::future::Future<Output = Result<Response, AioductError>> + Send + use<R, F>
 where
     R: RuntimePoll,
 {
@@ -290,7 +290,7 @@ where
         let Some(request_stream) = request_streams.take(stream.id()) else {
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            return Err(Error::Other(
+            return Err(AioductError::Other(
                 "HTTP/3 request stream transport state was unavailable".into(),
             ));
         };
@@ -382,9 +382,11 @@ where
                         // this scheduling gap.
                         return Poll::Pending;
                     }
-                    return Poll::Ready(RequestProgress::Upload(Err(Error::Other(Box::new(
-                        std::io::Error::other("HTTP/3 upload supervision ended without a result"),
-                    )))));
+                    return Poll::Ready(RequestProgress::Upload(Err(AioductError::Other(
+                        Box::new(std::io::Error::other(
+                            "HTTP/3 upload supervision ended without a result",
+                        )),
+                    ))));
                 }
                 Poll::Pending => {}
             }
@@ -413,10 +415,10 @@ where
 /// Consult the persisted transport cause only on the error path. Keep the
 /// operation context, stream-local errors and successful response data intact.
 pub(super) fn prefer_driver_error(
-    mut error: Error,
+    mut error: AioductError,
     lifecycle: &super::lifecycle::Lifecycle,
-) -> Error {
-    if let Error::Other(source) = &mut error
+) -> AioductError {
+    if let AioductError::Other(source) = &mut error
         && let Some(dispatch) = source.downcast_mut::<H3DispatchError>()
         && dispatch.connection_is_unusable()
     {
@@ -439,7 +441,7 @@ async fn supervise_upload<R: RuntimePoll>(
     mut request_stream: super::quinn_adapter::RequestStreamState,
     write_timeout: Option<Duration>,
     control: futures_channel::oneshot::Receiver<UploadControl>,
-    result: futures_channel::oneshot::Sender<Result<(), Error>>,
+    result: futures_channel::oneshot::Sender<Result<(), AioductError>>,
     await_delivery: bool,
 ) -> bool {
     let write_progress = request_stream.write_progress();
@@ -527,7 +529,7 @@ async fn upload_body<R, B>(
 ) -> Result<(), UploadInterruption>
 where
     R: RuntimePoll,
-    B: http_body::Body<Data = Bytes, Error = Error>,
+    B: http_body::Body<Data = Bytes, Error = AioductError>,
 {
     let mut body = std::pin::pin!(body);
     // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
@@ -592,7 +594,7 @@ where
                 sleep = Box::pin(R::sleep(duration));
             }
             if sleep.as_mut().poll(context).is_ready() {
-                return Poll::Ready(Err(Error::WriteTimeout));
+                return Poll::Ready(Err(AioductError::WriteTimeout));
             }
             Poll::Pending
         })
@@ -623,7 +625,7 @@ async fn yield_once() {
     .await;
 }
 
-fn dispatch_error(error: &Error) -> Option<&H3DispatchError> {
+fn dispatch_error(error: &AioductError) -> Option<&H3DispatchError> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
         if let Some(dispatch) = error.downcast_ref::<H3DispatchError>() {
@@ -634,43 +636,43 @@ fn dispatch_error(error: &Error) -> Option<&H3DispatchError> {
     None
 }
 
-pub(crate) fn replay_evidence(error: &Error) -> Option<H3ReplayEvidence> {
+pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> {
     dispatch_error(error).map(H3DispatchError::replay_evidence)
 }
 
-pub(crate) fn is_endpoint_failure(error: &Error) -> bool {
+pub(crate) fn is_endpoint_failure(error: &AioductError) -> bool {
     dispatch_error(error).is_some_and(H3DispatchError::is_endpoint_failure)
 }
 
-pub(crate) fn connection_is_unusable(error: &Error) -> bool {
+pub(crate) fn connection_is_unusable(error: &AioductError) -> bool {
     dispatch_error(error).is_some_and(H3DispatchError::connection_is_unusable)
 }
 
 // A driver can publish a more precise cause after the opening returned its
 // body. Apply the version-fallback and driver-error policy to that final cause.
-pub(crate) fn allows_returned_request(error: &Error) -> bool {
+pub(crate) fn allows_returned_request(error: &AioductError) -> bool {
     dispatch_error(error).is_some_and(|error| {
         matches!(error.operation, H3Operation::OpenRequest)
             && super::request_open::eligible_opening_error(&error.source)
     })
 }
 
-pub(super) fn h3_error(operation: H3Operation, error: h3::error::StreamError) -> Error {
-    Error::Other(Box::new(H3DispatchError {
+pub(super) fn h3_error(operation: H3Operation, error: h3::error::StreamError) -> AioductError {
+    AioductError::Other(Box::new(H3DispatchError {
         operation,
         source: error,
     }))
 }
 
-fn h3_stopped_error(error: quinn::StoppedError) -> Error {
+fn h3_stopped_error(error: quinn::StoppedError) -> AioductError {
     h3_error(
         H3Operation::SendData,
         h3::error::StreamError::Undefined(Box::new(quinn::WriteError::from(error))),
     )
 }
 
-fn upload_frame_error(error: UploadFrameError) -> Error {
-    Error::Other(Box::new(error))
+fn upload_frame_error(error: UploadFrameError) -> AioductError {
+    AioductError::Other(Box::new(error))
 }
 
 #[cfg(test)]
@@ -706,7 +708,7 @@ mod tests {
             H3Operation::ReceiveResponse,
             h3::error::StreamError::RemoteClosing,
         );
-        let Error::Other(source) = error else {
+        let AioductError::Other(source) = error else {
             panic!("h3 errors must retain their concrete source");
         };
         let dispatch = source
@@ -719,7 +721,7 @@ mod tests {
         ));
 
         let error = upload_frame_error(UploadFrameError::UnsupportedFrame);
-        let Error::Other(source) = error else {
+        let AioductError::Other(source) = error else {
             panic!("unsupported frames must retain their concrete source");
         };
         assert_eq!(

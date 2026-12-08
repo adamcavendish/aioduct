@@ -128,7 +128,7 @@ async fn proxy_deadline_reports_failure_and_user_cancellation_reports_cancellati
                 assert!(
                     matches!(
                         send.await.unwrap_err().into_error(),
-                        aioduct::Error::ConnectTimeout
+                        aioduct::AioductError::ConnectTimeout
                     ),
                     "{proxy:?}"
                 );
@@ -182,7 +182,10 @@ async fn local_proxy_deadline_and_user_cancellation_have_distinct_terminals() {
                         drop(send);
                     } else {
                         assert!(
-                            matches!(send.await.unwrap_err(), aioduct::Error::ConnectTimeout),
+                            matches!(
+                                send.await.unwrap_err(),
+                                aioduct::AioductError::ConnectTimeout
+                            ),
                             "{proxy:?}"
                         );
                     }
@@ -263,7 +266,7 @@ async fn adaptive_h2c_probe_timeout_and_cancellation_do_not_publish_a_connection
         } else {
             assert!(matches!(
                 send.await.unwrap_err(),
-                aioduct::Error::ConnectTimeout
+                aioduct::AioductError::ConnectTimeout
             ));
         }
         assert_adaptive_probe_terminal(&records, cancelled);
@@ -305,7 +308,7 @@ async fn local_adaptive_probe_terminal_precedes_any_association() {
                 } else {
                     assert!(matches!(
                         send.await.unwrap_err(),
-                        aioduct::Error::ConnectTimeout
+                        aioduct::AioductError::ConnectTimeout
                     ));
                 }
             });
@@ -491,7 +494,7 @@ async fn origin_tls_timeout_and_cancellation_preserve_the_completed_tcp_phase() 
         } else {
             assert!(matches!(
                 send.await.unwrap_err().into_error(),
-                aioduct::Error::ConnectTimeout
+                aioduct::AioductError::ConnectTimeout
             ));
         }
         assert_acquisition_terminal(
@@ -546,7 +549,7 @@ async fn local_origin_tls_timeout_and_cancellation_have_the_actual_phase() {
                 } else {
                     assert!(matches!(
                         send.await.unwrap_err(),
-                        aioduct::Error::ConnectTimeout
+                        aioduct::AioductError::ConnectTimeout
                     ));
                 }
             });
@@ -589,7 +592,7 @@ async fn quic_timeout_and_user_cancellation_are_observed_before_http3_setup() {
         } else {
             assert!(matches!(
                 send.await.unwrap_err().into_error(),
-                aioduct::Error::ConnectTimeout
+                aioduct::AioductError::ConnectTimeout
             ));
         }
         assert_acquisition_terminal(&records, ConnectionAcquisitionPhase::QuicConnect, cancelled);
@@ -643,7 +646,7 @@ impl RequestObservation for TestObserver {
             } => (
                 *attempt,
                 *phase,
-                AcquisitionFact::Failed(matches!(error, aioduct::Error::ConnectTimeout)),
+                AcquisitionFact::Failed(matches!(error, aioduct::AioductError::ConnectTimeout)),
             ),
             ConnectionAcquisitionEvent::Cancelled { attempt, phase, .. } => {
                 (*attempt, *phase, AcquisitionFact::Cancelled)
@@ -680,7 +683,7 @@ impl ConnectionObservation for TestConnectionObservation {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
         let fact = match event {
             ConnectionObservationEvent::EstablishmentFailed { error, .. } => Some(
-                EstablishmentFact::Failed(matches!(error, aioduct::Error::ConnectTimeout)),
+                EstablishmentFact::Failed(matches!(error, aioduct::AioductError::ConnectTimeout)),
             ),
             ConnectionObservationEvent::EstablishmentCancelled { .. } => {
                 Some(EstablishmentFact::Cancelled)
@@ -761,7 +764,7 @@ async fn establishment_timeout_and_cancellation_are_distinct_terminals() {
         } else {
             assert!(matches!(
                 send.await.unwrap_err().into_error(),
-                aioduct::Error::ConnectTimeout
+                aioduct::AioductError::ConnectTimeout
             ));
         }
         assert_eq!(
@@ -804,7 +807,7 @@ async fn local_establishment_timeout_and_cancellation_are_distinct_terminals() {
                 } else {
                     assert!(matches!(
                         send.await.unwrap_err(),
-                        aioduct::Error::ConnectTimeout
+                        aioduct::AioductError::ConnectTimeout
                     ));
                 }
             });

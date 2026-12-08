@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bytes::{Buf, BytesMut};
 use memchr::memchr2;
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 /// A parsed SSE message event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl SseDecoder {
     ///
     /// Returns `Some(Ok(event))` when a complete event is parsed,
     /// `Some(Err(_))` on payload-too-large, or `None` when more data is needed.
-    pub fn decode(&mut self, buf: &mut BytesMut) -> Option<Result<SseEvent, Error>> {
+    pub fn decode(&mut self, buf: &mut BytesMut) -> Option<Result<SseEvent, AioductError>> {
         self.decode_impl(buf, &mut Unobserved)
     }
 
@@ -110,7 +110,7 @@ impl SseDecoder {
         &mut self,
         buf: &mut BytesMut,
         statistics: &mut crate::observer::SseStatisticsSnapshot,
-    ) -> Option<Result<SseEvent, Error>> {
+    ) -> Option<Result<SseEvent, AioductError>> {
         self.decode_impl(buf, statistics)
     }
 
@@ -118,7 +118,7 @@ impl SseDecoder {
         &mut self,
         buf: &mut BytesMut,
         statistics: &mut S,
-    ) -> Option<Result<SseEvent, Error>> {
+    ) -> Option<Result<SseEvent, AioductError>> {
         self.strip_bom(buf);
 
         if let Some(state) = &mut self.draining {
@@ -145,12 +145,12 @@ impl SseDecoder {
                         buf.advance(consumed);
                         if boundary.is_some() {
                             self.draining = None;
-                            return Some(Err(Error::SseEventTooLarge {
+                            return Some(Err(AioductError::SseEventTooLarge {
                                 limit_bytes: self.max_payload_size,
                             }));
                         }
                         self.draining = Some(state);
-                        return Some(Err(Error::SseEventTooLarge {
+                        return Some(Err(AioductError::SseEventTooLarge {
                             limit_bytes: self.max_payload_size,
                         }));
                     }
@@ -165,7 +165,7 @@ impl SseDecoder {
 
             if self.max_payload_size > 0 && block_end > self.max_payload_size {
                 buf.advance(consume);
-                return Some(Err(Error::SseEventTooLarge {
+                return Some(Err(AioductError::SseEventTooLarge {
                     limit_bytes: self.max_payload_size,
                 }));
             }
@@ -408,7 +408,7 @@ fn next_line_str(s: &str) -> (&str, &str) {
 mod tests {
     use super::*;
 
-    fn decode_all(input: &[u8]) -> Vec<Result<SseEvent, Error>> {
+    fn decode_all(input: &[u8]) -> Vec<Result<SseEvent, AioductError>> {
         let mut buf = BytesMut::from(input);
         let mut decoder = SseDecoder::new();
         let mut events = Vec::new();
@@ -674,7 +674,7 @@ mod tests {
         let e1 = decoder.decode(&mut buf);
         assert!(matches!(
             e1.unwrap(),
-            Err(Error::SseEventTooLarge { limit_bytes: 10 })
+            Err(AioductError::SseEventTooLarge { limit_bytes: 10 })
         ));
 
         let e2 = decoder.decode(&mut buf);
@@ -901,7 +901,7 @@ mod tests {
         let mut buf = BytesMut::from(&b"data: 123456789"[..]);
         assert!(matches!(
             decoder.decode(&mut buf),
-            Some(Err(Error::SseEventTooLarge { limit_bytes: 8 }))
+            Some(Err(AioductError::SseEventTooLarge { limit_bytes: 8 }))
         ));
         assert!(buf.is_empty());
         buf.extend_from_slice(b"\n\ndata: ok\n\n");

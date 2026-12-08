@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use futures_core::Stream;
 
-use crate::{AddressFamily, Error};
+use crate::{AddressFamily, AioductError};
 
 /// Results from a single endpoint discovery query.
 ///
@@ -16,7 +16,7 @@ use crate::{AddressFamily, Error};
 /// answers. Dropping the stream can leave an OS lookup running. Its caller
 /// must track the actual completion separately when limiting outstanding work.
 pub type EndpointAnswers =
-    Pin<Box<dyn Stream<Item = Result<EndpointAnswer, Error>> + Send + 'static>>;
+    Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static>>;
 
 /// The origin and known DNS scope for one endpoint discovery query.
 #[derive(Clone, Debug)]
@@ -133,7 +133,7 @@ pub enum EndpointOutcome {
     /// with other answers for the same name and view before removing addresses.
     NxDomain,
     /// A failed query for the indicated families, with no membership evidence.
-    Failed(Error),
+    Failed(AioductError),
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -143,7 +143,10 @@ pub(super) fn system_endpoint_answers(
     Box::pin(futures_util::stream::once(async move {
         // The OS supplies the available list in one result. Its opaque errors
         // do not provide a DNS TTL, name, or a reliable negative answer.
-        lookup.await.map(complete_endpoints).map_err(Error::from)
+        lookup
+            .await
+            .map(complete_endpoints)
+            .map_err(AioductError::from)
     }))
 }
 

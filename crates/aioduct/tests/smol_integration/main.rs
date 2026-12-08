@@ -32,7 +32,7 @@ fn explicit_h3_without_a_smol_endpoint_returns_unsupported_before_dialing() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            matches!(error.error(), aioduct::AioductError::Unsupported(_)),
             "{error:?}"
         );
     });

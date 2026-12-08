@@ -83,7 +83,7 @@ aioduct = { version = "0.2.6", features = ["tokio"] }
 use aioduct::{TokioClient, StatusCode};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let resp = client.get("http://httpbin.org/get")?
@@ -344,7 +344,7 @@ smol::block_on(async {
         .send()
         .await?;
     println!("{}", resp.text().await?);
-    Ok::<_, aioduct::Error>(())
+    Ok::<_, aioduct::AioductError>(())
 });
 ```
 
@@ -355,7 +355,7 @@ use aioduct::{TokioClient, Protocol};
 use bytes::Bytes;
 use http_body_util::Full;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 // Forward a request to an upstream, stripping a path prefix
@@ -464,7 +464,7 @@ dial fails before it returns a stream. [Connector contract](docs/src/runtime.md#
 pub trait RuntimeCompletion: 'static {
     type Sleep: Future<Output = ()>;
     fn sleep(duration: Duration) -> Self::Sleep;
-    fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::Error>;
+    fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 
 /// Send-capable runtime: spawn Send futures (Tokio and smol).

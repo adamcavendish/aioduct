@@ -4,7 +4,7 @@ use aioduct::TokioClient;
 use bytes::{Buf as _, Bytes};
 use http_body_util::BodyExt as _;
 
-fn h3_client(write_timeout: Duration) -> Result<TokioClient, aioduct::Error> {
+fn h3_client(write_timeout: Duration) -> Result<TokioClient, aioduct::AioductError> {
     TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)?
@@ -13,7 +13,7 @@ fn h3_client(write_timeout: Duration) -> Result<TokioClient, aioduct::Error> {
         .build()
 }
 
-async fn stream_ordered_chunks() -> Result<(), aioduct::Error> {
+async fn stream_ordered_chunks() -> Result<(), aioduct::AioductError> {
     const CHUNKS: u32 = 8;
     let (address, _, _) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
@@ -32,7 +32,7 @@ async fn stream_ordered_chunks() -> Result<(), aioduct::Error> {
         .await;
 
     let frames = futures_util::stream::iter((0..CHUNKS).map(|index| {
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(Bytes::copy_from_slice(
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::copy_from_slice(
             &index.to_be_bytes(),
         )))
     }));
@@ -52,14 +52,14 @@ async fn stream_ordered_chunks() -> Result<(), aioduct::Error> {
     Ok(())
 }
 
-async fn demonstrate_write_timeout() -> Result<(), aioduct::Error> {
+async fn demonstrate_write_timeout() -> Result<(), aioduct::AioductError> {
     let (address, _, _) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
             while stream.recv_data().await.unwrap_or(None).is_some() {}
         })
         .await;
     let frames =
-        futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, aioduct::Error>>();
+        futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>>();
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
     let url = format!("https://127.0.0.1:{}/stalled", address.port());
     let error = h3_client(Duration::from_millis(100))?
@@ -73,7 +73,7 @@ async fn demonstrate_write_timeout() -> Result<(), aioduct::Error> {
     Ok(())
 }
 
-async fn demonstrate_trailer_rejection() -> Result<(), aioduct::Error> {
+async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
     let (address, _, _) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
             while stream.recv_data().await.unwrap_or(None).is_some() {}
@@ -84,7 +84,7 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::Error> {
         "x-upload-checksum",
         http::HeaderValue::from_static("sha256:demo"),
     );
-    let frames = futures_util::stream::iter([Ok::<_, aioduct::Error>(
+    let frames = futures_util::stream::iter([Ok::<_, aioduct::AioductError>(
         hyper::body::Frame::trailers(trailers),
     )]);
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
@@ -95,13 +95,16 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::Error> {
         .send()
         .await
         .expect_err("HTTP/3 request trailers are intentionally unsupported");
-    assert!(matches!(error.error(), aioduct::Error::Unsupported(_)));
+    assert!(matches!(
+        error.error(),
+        aioduct::AioductError::Unsupported(_)
+    ));
     println!("request trailers failed closed: {error}");
     Ok(())
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     stream_ordered_chunks().await?;
     demonstrate_write_timeout().await?;
     demonstrate_trailer_rejection().await?;

@@ -6,7 +6,7 @@ use super::{
     ConnectAttempt, ConnectionAssociation, ConnectionObservation, ConnectionObservationEvent,
     Instant, Interest, Observer,
 };
-use crate::Error;
+use crate::AioductError;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 fn admit_establishment(state: &AtomicU8, event: &ConnectionObservationEvent<'_>) -> bool {
@@ -22,7 +22,7 @@ fn admit_establishment(state: &AtomicU8, event: &ConnectionObservationEvent<'_>)
 }
 
 pub(crate) trait EstablishmentReceiver {
-    fn fail(&self, error: &Error);
+    fn fail(&self, error: &AioductError);
     fn cancel(&self);
 }
 
@@ -31,11 +31,11 @@ pub(crate) trait EstablishmentReceiver {
 pub(crate) struct EstablishmentScope<T: EstablishmentReceiver>(T);
 
 impl<T: EstablishmentReceiver> EstablishmentScope<T> {
-    pub(crate) fn failed(&self, error: &Error) {
+    pub(crate) fn failed(&self, error: &AioductError) {
         self.0.fail(error);
     }
 
-    pub(crate) fn result<U>(&self, result: &Result<U, Error>) {
+    pub(crate) fn result<U>(&self, result: &Result<U, AioductError>) {
         if let Err(error) = result {
             self.0.fail(error);
         }
@@ -51,7 +51,7 @@ impl<T: EstablishmentReceiver> Drop for EstablishmentScope<T> {
 macro_rules! establishment_receiver {
     ($ty:ty) => {
         impl EstablishmentReceiver for $ty {
-            fn fail(&self, error: &Error) {
+            fn fail(&self, error: &AioductError) {
                 self.establishment_failed(error);
             }
 
@@ -86,7 +86,7 @@ pub(crate) trait ConnectAttemptObserver {
     }
     fn connect_attempt_started(&self, attempt: ConnectAttempt);
     fn connect_attempt_succeeded(&self, attempt: ConnectAttempt);
-    fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &Error);
+    fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &AioductError);
     fn connect_attempt_cancelled(&self, attempt: ConnectAttempt);
 
     fn connect_attempt_scope(
@@ -131,7 +131,7 @@ macro_rules! connect_attempt_observer {
                 }
             }
 
-            fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &Error) {
+            fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &AioductError) {
                 if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
                     self.emit(&ConnectionObservationEvent::ConnectAttemptFailed {
                         attempt,
@@ -172,7 +172,7 @@ impl<T: ConnectAttemptObserver> ConnectAttemptScope<'_, T> {
         }
     }
 
-    pub(crate) fn failed(&mut self, error: &Error) {
+    pub(crate) fn failed(&mut self, error: &AioductError) {
         if !self.completed {
             self.completed = true;
             self.observer.connect_attempt_failed(self.attempt, error);
@@ -190,8 +190,13 @@ impl<T: ConnectAttemptObserver> Drop for ConnectAttemptScope<'_, T> {
 }
 
 enum Terminal {
-    Closed { error: Option<Error>, at: Instant },
-    Detached { at: Instant },
+    Closed {
+        error: Option<AioductError>,
+        at: Instant,
+    },
+    Detached {
+        at: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -323,7 +328,7 @@ impl ConnectionObservationOwner {
         drop(lease);
     }
 
-    pub(crate) fn establishment_failed(&self, error: &Error) {
+    pub(crate) fn establishment_failed(&self, error: &AioductError) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::EstablishmentFailed {
                 error,
@@ -332,11 +337,11 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn closed(&self, error: Option<Error>) {
+    pub(crate) fn closed(&self, error: Option<AioductError>) {
         self.closed_at(error, Instant::now());
     }
 
-    pub(crate) fn closed_at(&self, error: Option<Error>, at: Instant) {
+    pub(crate) fn closed_at(&self, error: Option<AioductError>, at: Instant) {
         let Some(state) = &self.0.state else {
             return;
         };
@@ -411,7 +416,7 @@ impl LocalConnectionObservationOwner {
         self.0.interest
     }
 
-    pub(crate) fn closed_at(&self, error: Option<Error>, at: Instant) {
+    pub(crate) fn closed_at(&self, error: Option<AioductError>, at: Instant) {
         self.0.closed_at(error, at);
     }
 
@@ -430,7 +435,7 @@ impl LocalConnectionObservationOwner {
         self.0.emit(event);
     }
 
-    pub(crate) fn establishment_failed(&self, error: &Error) {
+    pub(crate) fn establishment_failed(&self, error: &AioductError) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::EstablishmentFailed {
                 error,
@@ -456,7 +461,7 @@ impl LocalConnectionObservationOwner {
         }
     }
 
-    pub(crate) fn close_registered(connection: ConnectionAssociation, error: Option<Error>) {
+    pub(crate) fn close_registered(connection: ConnectionAssociation, error: Option<AioductError>) {
         let observation = LOCAL_CONNECTION_OBSERVATIONS
             .with(|observations| observations.borrow().get(&connection).cloned());
         if let Some(observation) = observation {
@@ -507,11 +512,11 @@ impl LocalInner {
         drop(lease);
     }
 
-    fn closed(&self, error: Option<Error>) {
+    fn closed(&self, error: Option<AioductError>) {
         self.closed_at(error, Instant::now());
     }
 
-    fn closed_at(&self, error: Option<Error>, at: Instant) {
+    fn closed_at(&self, error: Option<AioductError>, at: Instant) {
         let Some(state) = &self.state else {
             return;
         };

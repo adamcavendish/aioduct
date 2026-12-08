@@ -7,7 +7,7 @@ use http::{Method, StatusCode, Uri};
 use super::HttpEngineCore;
 use crate::body::RequestBody;
 use crate::digest_fields::{self, ContentDigestBody};
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::redirect::RedirectAction;
 use crate::response::Response;
 
@@ -81,7 +81,7 @@ impl<B> HttpEngineCore<B> {
         enabled: bool,
         headers: &mut HeaderMap,
         body: &ContentDigestBody,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         if !enabled || digest_fields::has_content_digest(headers) {
             return Ok(());
         }
@@ -90,12 +90,12 @@ impl<B> HttpEngineCore<B> {
             ContentDigestBody::None => Ok(()),
             ContentDigestBody::Buffered(body) => {
                 digest_fields::insert_sha256_content_digest(headers, body).map_err(|source| {
-                    Error::InvalidHeader(format!(
+                    AioductError::InvalidHeader(format!(
                         "generated Content-Digest header value is invalid: {source}"
                     ))
                 })
             }
-            ContentDigestBody::Unavailable => Err(Error::Unsupported(
+            ContentDigestBody::Unavailable => Err(AioductError::Unsupported(
                 "automatic Content-Digest requires a buffered request body or an explicit Content-Digest header"
                     .to_owned(),
             )),
@@ -106,7 +106,8 @@ impl<B> HttpEngineCore<B> {
         &self,
         target_uri: &Uri,
         request: &mut http::Request<ReqBody>,
-    ) -> Result<Option<crate::message_signatures::PreparedAutomaticMessageSignature>, Error> {
+    ) -> Result<Option<crate::message_signatures::PreparedAutomaticMessageSignature>, AioductError>
+    {
         if let Some(ref message_signature) = self.message_signature {
             let method = request.method().clone();
             let forward_target = request
@@ -276,7 +277,7 @@ impl<B> HttpEngineCore<B> {
         headers: &mut HeaderMap,
         body_for_replay: Option<RequestBody>,
         original_fragment: Option<&str>,
-    ) -> Result<PostExecuteAction, Error> {
+    ) -> Result<PostExecuteAction, AioductError> {
         if let Some(ref cache) = self.cache {
             cache.invalidate(current_method, current_uri);
         }
@@ -316,7 +317,7 @@ impl<B> HttpEngineCore<B> {
         let next_uri = self.maybe_upgrade_hsts(next_uri);
 
         if self.https_only && next_uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
-            return Err(Error::HttpsOnly(
+            return Err(AioductError::HttpsOnly(
                 next_uri.scheme_str().unwrap_or("none").to_owned(),
             ));
         }
@@ -337,14 +338,14 @@ impl<B> HttpEngineCore<B> {
         body_for_replay: Option<RequestBody>,
         headers: &mut HeaderMap,
         original_fragment: Option<&str>,
-    ) -> Result<Option<RedirectResult>, Error> {
+    ) -> Result<Option<RedirectResult>, AioductError> {
         let status = resp.status();
         let location = resp
             .headers()
             .get(LOCATION)
-            .ok_or_else(|| Error::Redirect("missing Location header".into()))?
+            .ok_or_else(|| AioductError::Redirect("missing Location header".into()))?
             .to_str()
-            .map_err(|e| Error::Other(Box::new(e)))?
+            .map_err(|e| AioductError::Other(Box::new(e)))?
             .to_owned();
 
         let (next_uri, effective_fragment) =
@@ -377,13 +378,13 @@ impl<B> HttpEngineCore<B> {
                         (current_method, None)
                     }
                     None => {
-                        return Err(Error::Redirect(
+                        return Err(AioductError::Redirect(
                             "cannot replay streaming body for 307/308 redirect".into(),
                         ));
                     }
                 }
             }
-            _ => return Err(Error::Redirect("unexpected redirect status".into())),
+            _ => return Err(AioductError::Redirect("unexpected redirect status".into())),
         };
 
         if headers.contains_key(HOST)

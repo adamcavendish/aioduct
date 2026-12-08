@@ -96,11 +96,11 @@ conditions: body polling uses the request write timeout, while `send_data` and
 `finish` require transport progress within that budget.
 
 Request trailers are not sent with upstream `h3`. A trailer observed
-before response handoff fails the request with `Error::Unsupported`, including
+before response handoff fails the request with `AioductError::Unsupported`, including
 when the trailer and final response become ready together. A trailer emitted
 after response handoff still fails and cancels the detached upload, but it
 cannot retroactively replace the response already returned by `send()`.
-Response trailers fail with `Error::Unsupported` when the response body reaches
+Response trailers fail with `AioductError::Unsupported` when the response body reaches
 them. Extended CONNECT, 0-RTT, and GOAWAY-based replay also remain fail-closed or
 deferred as described in the
 [HTTP/3 limitations](http3.md#deferred-protocol-capabilities).

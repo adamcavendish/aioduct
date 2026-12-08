@@ -3,7 +3,7 @@ use http::{Method, Uri};
 use super::HttpEngineLocal;
 use super::builder::HttpEngineBuilder;
 use super::resolve_request_url;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone + Default> HttpEngineLocal<R, C> {
@@ -58,7 +58,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone> HttpEngineLocal<R, C> {
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     HttpEngineLocal<R, C, O>
 {
-    fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), Error> {
+    fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), AioductError> {
         resolve_request_url(self.core.base_url.as_deref(), uri)
     }
 
@@ -66,7 +66,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     pub fn get_local(
         &self,
         uri: &str,
-    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, Error> {
+    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(crate::request::RequestBuilderLocal::new(
             self,
@@ -80,7 +80,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     pub fn post_local(
         &self,
         uri: &str,
-    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, Error> {
+    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(crate::request::RequestBuilderLocal::new(
             self,
@@ -95,7 +95,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         &self,
         method: Method,
         uri: &str,
-    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, Error> {
+    ) -> Result<crate::request::RequestBuilderLocal<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(crate::request::RequestBuilderLocal::new(
             self, method, uri, fragment,
@@ -124,7 +124,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         &self,
         host: &str,
         port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         self.core.resolve_all_authority_raw(host, port).await
     }
 

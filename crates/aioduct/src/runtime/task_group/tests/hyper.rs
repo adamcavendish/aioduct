@@ -56,7 +56,7 @@ struct PendingBody {
 
 impl http_body::Body for PendingBody {
     type Data = bytes::Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
     fn poll_frame(
         self: Pin<&mut Self>,
         _: &mut Context<'_>,

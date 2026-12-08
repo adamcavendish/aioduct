@@ -69,7 +69,7 @@ where
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Enable or disable HTTP/3 for all HTTPS requests.
-    pub fn http3(mut self, enable: bool) -> Result<Self, crate::error::Error> {
+    pub fn http3(mut self, enable: bool) -> Result<Self, crate::error::AioductError> {
         if enable {
             self.enable_h3()?;
             self.prefer_h3 = true;
@@ -82,7 +82,7 @@ where
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Enable automatic HTTP/3 upgrade via Alt-Svc headers.
-    pub fn alt_svc_h3(mut self, enable: bool) -> Result<Self, crate::error::Error> {
+    pub fn alt_svc_h3(mut self, enable: bool) -> Result<Self, crate::error::AioductError> {
         if enable {
             self.enable_h3()?;
         } else if !self.prefer_h3 {
@@ -96,7 +96,7 @@ where
     ///
     /// HTTP/3 0-RTT is not currently supported. Setting `enable` to `true`
     /// causes [`build`](Self::build) to return
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported). Aioduct must
+    /// [`AioductError::Unsupported`](crate::error::AioductError::Unsupported). Aioduct must
     /// retain and validate the peer's HTTP/3 settings before it can safely send
     /// early data, and the upstream `h3` API does not currently expose the
     /// required rejection handling.
@@ -106,9 +106,9 @@ where
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn enable_h3(&mut self) -> Result<(), crate::error::Error> {
+    fn enable_h3(&mut self) -> Result<(), crate::error::AioductError> {
         if self.tls.is_none() {
-            return Err(crate::error::Error::Other(
+            return Err(crate::error::AioductError::Other(
                 "HTTP/3 requires a TLS connector — call .tls() before enabling HTTP/3".into(),
             ));
         }
@@ -134,14 +134,14 @@ where
     }
 
     /// Build the configured [`HttpEngineSend`].
-    pub fn build(self) -> Result<HttpEngineSend<R, C, O>, crate::error::Error> {
+    pub fn build(self) -> Result<HttpEngineSend<R, C, O>, crate::error::AioductError> {
         let mut this = self;
         if let Some(error) = this.builder_error.take() {
             return Err(error.into_error());
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if this.h3_zero_rtt {
-            return Err(crate::error::Error::Unsupported(
+            return Err(crate::error::AioductError::Unsupported(
                 "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
                     .to_owned(),
             ));
@@ -264,7 +264,7 @@ where
         let h3_endpoint = if self_.h3_enabled {
             let tls = tls
                 .as_ref()
-                .ok_or_else(|| crate::error::Error::Other("HTTP/3 requires TLS".into()))?;
+                .ok_or_else(|| crate::error::AioductError::Other("HTTP/3 requires TLS".into()))?;
             Some(crate::h3_transport::Endpoints::new(
                 tls.config().clone(),
                 self_.local_address,

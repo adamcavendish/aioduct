@@ -43,7 +43,7 @@ async fn start_sse_upstream() -> SocketAddr {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let upstream_addr = start_sse_upstream().await;
     println!("SSE upstream running on {upstream_addr}");
 

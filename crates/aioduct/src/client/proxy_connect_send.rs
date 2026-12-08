@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use crate::body::RequestBodySend;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
 use crate::observer::ConnectionObservationOwner;
 use crate::pool::PooledConnection;
@@ -35,10 +35,10 @@ where
         probe_key: &H2cProbeKey,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
         deadline: ConnectionDeadline,
-    ) -> Result<(PooledConnection<RequestBodySend>, Option<H2cProbeToken>), Error> {
+    ) -> Result<(PooledConnection<RequestBodySend>, Option<H2cProbeToken>), AioductError> {
         #[cfg(feature = "rustls")]
         if h2_plan.requires_tls() && self.core.tls.is_none() {
-            return Err(Error::Tls("no TLS connector configured".into()));
+            return Err(AioductError::Tls("no TLS connector configured".into()));
         }
         #[cfg(feature = "rustls")]
         if let Some(connector) = self.core.tls.as_deref() {
@@ -47,7 +47,7 @@ where
         }
         #[cfg(not(feature = "rustls"))]
         if h2_plan.requires_tls() || h1_plan.requires_tls() {
-            return Err(Error::Tls(
+            return Err(AioductError::Tls(
                 "HTTPS origins and proxies require the `rustls` TLS backend feature".into(),
             ));
         }
@@ -88,10 +88,10 @@ where
         h2_peer_settings: H2PeerSettingsRequirement,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
         deadline: ConnectionDeadline,
-    ) -> Result<PooledConnection<RequestBodySend>, Error> {
+    ) -> Result<PooledConnection<RequestBodySend>, AioductError> {
         #[cfg(feature = "rustls")]
         if plan.requires_tls() && self.core.tls.is_none() {
-            return Err(Error::Tls("no TLS connector configured".into()));
+            return Err(AioductError::Tls("no TLS connector configured".into()));
         }
         #[cfg(feature = "rustls")]
         if let Some(connector) = self.core.tls.as_deref() {
@@ -99,7 +99,7 @@ where
         }
         #[cfg(not(feature = "rustls"))]
         if plan.requires_tls() {
-            return Err(Error::Tls(
+            return Err(AioductError::Tls(
                 "HTTPS origins and proxies require the `rustls` TLS backend feature".into(),
             ));
         }
@@ -335,11 +335,10 @@ where
             } => {
                 #[cfg(feature = "rustls")]
                 {
-                    let connector = self
-                        .core
-                        .tls
-                        .as_deref()
-                        .ok_or_else(|| Error::Tls("no TLS connector configured".into()))?;
+                    let connector =
+                        self.core.tls.as_deref().ok_or_else(|| {
+                            AioductError::Tls("no TLS connector configured".into())
+                        })?;
                     if let Some(observation) = connection_observation.as_ref()
                         && observation
                             .interest()
@@ -426,7 +425,7 @@ where
             ),
             SocketAddr,
         ),
-        Error,
+        AioductError,
     > {
         if let Some(observation) = observation.as_ref()
             && observation
@@ -526,11 +525,10 @@ where
             } => {
                 #[cfg(feature = "rustls")]
                 {
-                    let connector = self
-                        .core
-                        .tls
-                        .as_deref()
-                        .ok_or_else(|| Error::Tls("no TLS connector configured".into()))?;
+                    let connector =
+                        self.core.tls.as_deref().ok_or_else(|| {
+                            AioductError::Tls("no TLS connector configured".into())
+                        })?;
                     if let Some(observation) = connection_observation.as_ref()
                         && observation
                             .interest()
@@ -759,7 +757,7 @@ where
             '_,
             crate::observer::SendAttemptObserver,
         >,
-    ) -> Result<PooledConnection<RequestBodySend>, Error> {
+    ) -> Result<PooledConnection<RequestBodySend>, AioductError> {
         match ProxyOriginProtocol::for_plan(plan)? {
             ProxyOriginProtocol::Tls {
                 server_name: _server_name,

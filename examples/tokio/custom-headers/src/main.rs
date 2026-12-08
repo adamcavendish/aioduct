@@ -1,6 +1,6 @@
 use aioduct::TokioClient;
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Set default headers on the client
     let mut default_headers = http::HeaderMap::new();
     default_headers.insert("x-custom-global", "from-client".parse().unwrap());

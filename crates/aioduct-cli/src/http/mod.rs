@@ -142,12 +142,12 @@ fn setup_observer(
     (Some(obs), handle)
 }
 
-fn exit_code_for_error(e: &aioduct::Error) -> ExitCode {
+fn exit_code_for_error(e: &aioduct::AioductError) -> ExitCode {
     match e {
-        aioduct::Error::Timeout => ExitCode::from(28),
-        aioduct::Error::Io(_) => ExitCode::from(7),
-        aioduct::Error::Tls(_) => ExitCode::from(60),
-        aioduct::Error::InvalidUrl(_) => ExitCode::from(3),
+        aioduct::AioductError::Timeout => ExitCode::from(28),
+        aioduct::AioductError::Io(_) => ExitCode::from(7),
+        aioduct::AioductError::Tls(_) => ExitCode::from(60),
+        aioduct::AioductError::InvalidUrl(_) => ExitCode::from(3),
         _ => ExitCode::from(1),
     }
 }

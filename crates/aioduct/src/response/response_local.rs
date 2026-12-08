@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::AioductError;
 
 use super::Response;
 
@@ -61,7 +61,7 @@ impl Response<crate::body::ResponseBodyLocal> {
     }
 
     /// Claim the bidirectional stream for a native HTTP upgrade or CONNECT tunnel.
-    pub async fn upgrade(mut self) -> Result<crate::upgrade::UpgradedLocal, Error> {
+    pub async fn upgrade(mut self) -> Result<crate::upgrade::UpgradedLocal, AioductError> {
         let handoff = self.pending_upgrade.take().map(|handoff| *handoff);
         crate::upgrade::on_upgrade_local(&mut self.inner, handoff).await
     }

@@ -21,7 +21,7 @@ impl<F, S, T, E> Future for Timeout<F, S>
 where
     F: Future<Output = Result<T, E>>,
     S: Future<Output = ()>,
-    E: From<crate::error::Error>,
+    E: From<crate::error::AioductError>,
 {
     type Output = Result<T, E>;
 
@@ -33,7 +33,7 @@ where
                     return Poll::Ready(result);
                 }
                 if let Poll::Ready(()) = sleep.poll(cx) {
-                    return Poll::Ready(Err(crate::error::Error::Timeout.into()));
+                    return Poll::Ready(Err(crate::error::AioductError::Timeout.into()));
                 }
                 Poll::Pending
             }
@@ -177,10 +177,10 @@ where
 
 impl<B> Body for BodyCompletion<B>
 where
-    B: Body<Data = Bytes, Error = crate::error::Error>,
+    B: Body<Data = Bytes, Error = crate::error::AioductError>,
 {
     type Data = Bytes;
-    type Error = crate::error::Error;
+    type Error = crate::error::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -217,15 +217,15 @@ where
 
 /// Race a future against an optional connect timeout using the runtime's sleep.
 ///
-/// Maps `Error::Timeout` to `Error::ConnectTimeout` so proxy handshake timeouts
+/// Maps `AioductError::Timeout` to `AioductError::ConnectTimeout` so proxy handshake timeouts
 /// are classified correctly by `is_connect()`.
 pub(crate) async fn connect_timeout<R, F, T>(
     future: F,
     timeout: Option<Duration>,
-) -> Result<T, crate::error::Error>
+) -> Result<T, crate::error::AioductError>
 where
     R: crate::runtime::RuntimeCompletion,
-    F: Future<Output = Result<T, crate::error::Error>>,
+    F: Future<Output = Result<T, crate::error::AioductError>>,
 {
     match timeout {
         Some(duration) => {
@@ -235,7 +235,9 @@ where
             })
             .await
             {
-                Err(crate::error::Error::Timeout) => Err(crate::error::Error::ConnectTimeout),
+                Err(crate::error::AioductError::Timeout) => {
+                    Err(crate::error::AioductError::ConnectTimeout)
+                }
                 other => other,
             }
         }
@@ -269,11 +271,11 @@ impl<B, S: crate::runtime::RuntimeCompletion> ReadTimeoutBody<B, S> {
 
 impl<B, S> http_body::Body for ReadTimeoutBody<B, S>
 where
-    B: http_body::Body<Data = Bytes, Error = crate::error::Error>,
+    B: http_body::Body<Data = Bytes, Error = crate::error::AioductError>,
     S: crate::runtime::RuntimeCompletion,
 {
     type Data = Bytes;
-    type Error = crate::error::Error;
+    type Error = crate::error::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -294,7 +296,7 @@ where
                     && let Poll::Ready(()) = sleep.poll(cx)
                 {
                     this.sleep.set(None);
-                    return Poll::Ready(Some(Err(crate::error::Error::ReadTimeout)));
+                    return Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)));
                 }
                 Poll::Pending
             }
@@ -319,7 +321,7 @@ pin_project! {
     /// When the HTTP engine cannot accept more data (flow-control backpressure),
     /// `poll_frame` returns `Pending` and the sleep timer starts. If the inner
     /// body remains `Pending` beyond the configured duration, an
-    /// [`Error::WriteTimeout`](crate::error::Error::WriteTimeout) is emitted.
+    /// [`AioductError::WriteTimeout`](crate::error::AioductError::WriteTimeout) is emitted.
     pub(crate) struct WriteTimeoutBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,
@@ -341,11 +343,11 @@ impl<B, S: crate::runtime::RuntimeCompletion> WriteTimeoutBody<B, S> {
 
 impl<B, S> http_body::Body for WriteTimeoutBody<B, S>
 where
-    B: http_body::Body<Data = Bytes, Error = crate::error::Error>,
+    B: http_body::Body<Data = Bytes, Error = crate::error::AioductError>,
     S: crate::runtime::RuntimeCompletion,
 {
     type Data = Bytes;
-    type Error = crate::error::Error;
+    type Error = crate::error::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -366,7 +368,7 @@ where
                     && let Poll::Ready(()) = sleep.poll(cx)
                 {
                     this.sleep.set(None);
-                    return Poll::Ready(Some(Err(crate::error::Error::WriteTimeout)));
+                    return Poll::Ready(Some(Err(crate::error::AioductError::WriteTimeout)));
                 }
                 Poll::Pending
             }
@@ -390,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn no_timeout_passes_through() {
         let t: Timeout<_, std::future::Ready<()>> = Timeout::NoTimeout {
-            future: async { Ok::<i32, crate::error::Error>(42) },
+            future: async { Ok::<i32, crate::error::AioductError>(42) },
         };
         let result = t.await;
         assert_eq!(result.unwrap(), 42);
@@ -399,7 +401,7 @@ mod tests {
     #[tokio::test]
     async fn with_timeout_completes_before_deadline() {
         let t = Timeout::WithTimeout {
-            future: async { Ok::<i32, crate::error::Error>(42) },
+            future: async { Ok::<i32, crate::error::AioductError>(42) },
             sleep: tokio::time::sleep(Duration::from_secs(10)),
         };
         let result = t.await;
@@ -411,12 +413,12 @@ mod tests {
         let t = Timeout::WithTimeout {
             future: async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok::<i32, crate::error::Error>(42)
+                Ok::<i32, crate::error::AioductError>(42)
             },
             sleep: tokio::time::sleep(Duration::from_millis(10)),
         };
         let result = t.await;
-        assert!(matches!(result, Err(crate::error::Error::Timeout)));
+        assert!(matches!(result, Err(crate::error::AioductError::Timeout)));
     }
 
     #[tokio::test]
@@ -432,7 +434,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(crate::error::Error::ConnectTimeout)));
+        assert!(matches!(
+            result,
+            Err(crate::error::AioductError::ConnectTimeout)
+        ));
     }
 
     #[tokio::test]
@@ -493,7 +498,7 @@ mod tests {
 
         impl http_body::Body for PendingBody {
             type Data = Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
 
             fn poll_frame(
                 self: Pin<&mut Self>,
@@ -523,7 +528,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Poll::Ready(Some(Err(crate::error::Error::ReadTimeout)))
+                Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
             ),
             "expected ReadTimeout, got {:?}",
             result
@@ -585,7 +590,7 @@ mod tests {
         struct PendingLocalBody;
         impl http_body::Body for PendingLocalBody {
             type Data = Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
             fn poll_frame(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
@@ -613,7 +618,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Poll::Ready(Some(Err(crate::error::Error::ReadTimeout)))
+                Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
             ),
             "expected ReadTimeout on local body, got {:?}",
             result
@@ -652,7 +657,7 @@ mod tests {
 
         impl http_body::Body for PendingBody {
             type Data = Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
 
             fn poll_frame(
                 self: Pin<&mut Self>,
@@ -682,7 +687,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Poll::Ready(Some(Err(crate::error::Error::WriteTimeout)))
+                Poll::Ready(Some(Err(crate::error::AioductError::WriteTimeout)))
             ),
             "expected WriteTimeout, got {:?}",
             result

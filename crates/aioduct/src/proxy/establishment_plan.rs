@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use http::uri::Authority;
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::pool::ProtocolHint;
 
 use super::dispatch_route::ProxyDestination;
@@ -35,7 +35,7 @@ impl ProxyEndpoint {
         }
     }
 
-    fn for_proxy(proxy: &ProxyConfig) -> Result<Self, Error> {
+    fn for_proxy(proxy: &ProxyConfig) -> Result<Self, AioductError> {
         let authority = proxy.authority()?.clone();
         let port = proxy.effective_port()?;
         Ok(Self::new(authority, port))
@@ -61,7 +61,7 @@ pub(crate) struct ProxyHopPlan {
 }
 
 impl ProxyHopPlan {
-    fn new(proxy: ProxyConfig) -> Result<Self, Error> {
+    fn new(proxy: ProxyConfig) -> Result<Self, AioductError> {
         proxy.validate_for_use()?;
         let endpoint = ProxyEndpoint::for_proxy(&proxy)?;
         Ok(Self { proxy, endpoint })
@@ -93,23 +93,23 @@ impl ProxyEstablishmentPlan {
         destination: &ProxyDestination,
         proxies: Vec<ProxyConfig>,
         protocol_hint: ProtocolHint,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, AioductError> {
         match proxies.len() {
-            0 => return Err(Error::Other("empty proxy chain".into())),
+            0 => return Err(AioductError::Other("empty proxy chain".into())),
             1 | 2 => {}
             count => {
-                return Err(Error::Unsupported(format!(
+                return Err(AioductError::Unsupported(format!(
                     "proxy chains longer than 2 hops are not supported (got {count})"
                 )));
             }
         }
         if protocol_hint == ProtocolHint::Http3 {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/3 through a proxy requires CONNECT-UDP and is not supported".to_owned(),
             ));
         }
         if protocol_hint == ProtocolHint::AdaptiveH2c {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "adaptive h2c must be resolved before proxy establishment".to_owned(),
             ));
         }
@@ -129,7 +129,7 @@ impl ProxyEstablishmentPlan {
             if matches!(hop.scheme(), ProxyScheme::Socks4 | ProxyScheme::Socks4a)
                 && matches!(target.host().parse::<IpAddr>(), Ok(IpAddr::V6(_)))
             {
-                return Err(Error::Unsupported(format!(
+                return Err(AioductError::Unsupported(format!(
                     "SOCKS4 cannot connect to IPv6 destination {}",
                     target.connect_target()
                 )));
@@ -175,7 +175,7 @@ impl ProxyEstablishmentPlan {
     pub(crate) fn validate_force_addr(
         &self,
         force_addr: Option<std::net::SocketAddr>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         let final_hop_index = self.hops.len() - 1;
         for (index, hop) in self.hops.iter().enumerate() {
             let target = self
@@ -197,12 +197,12 @@ impl ProxyEstablishmentPlan {
             match force_addr {
                 Some(force_addr) if force_addr.is_ipv4() => {}
                 Some(_) => {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "SOCKS4 cannot connect to an IPv6 force_addr".to_owned(),
                     ));
                 }
                 None if matches!(self.origin.host().parse::<IpAddr>(), Ok(IpAddr::V6(_))) => {
-                    return Err(Error::Unsupported(format!(
+                    return Err(AioductError::Unsupported(format!(
                         "SOCKS4 cannot connect to IPv6 destination {}",
                         self.origin.connect_target()
                     )));
@@ -214,9 +214,9 @@ impl ProxyEstablishmentPlan {
     }
 }
 
-fn validate_socks5_remote_target(target: &ProxyEndpoint) -> Result<(), Error> {
+fn validate_socks5_remote_target(target: &ProxyEndpoint) -> Result<(), AioductError> {
     if target.host().parse::<IpAddr>().is_err() && target.host().len() > u8::MAX as usize {
-        return Err(Error::InvalidUrl(format!(
+        return Err(AioductError::InvalidUrl(format!(
             "SOCKS5 remote target name exceeds 255 bytes: {}",
             target.connect_target()
         )));

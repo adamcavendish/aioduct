@@ -229,7 +229,7 @@ async fn builder_user_agent_invalid_errors_on_build() {
         .user_agent("bad\x00agent")
         .build()
         .unwrap_err();
-    assert!(matches!(err, crate::Error::InvalidHeader(_)));
+    assert!(matches!(err, crate::AioductError::InvalidHeader(_)));
 }
 
 #[cfg(feature = "rustls")]
@@ -517,7 +517,7 @@ async fn execute_rejects_http_when_https_only() {
         .await;
     let err = result.unwrap_err();
     match err {
-        crate::error::Error::HttpsOnly(scheme) => assert_eq!(scheme, "http"),
+        crate::error::AioductError::HttpsOnly(scheme) => assert_eq!(scheme, "http"),
         other => panic!("expected HttpsOnly, got {other:?}"),
     }
 }
@@ -552,7 +552,7 @@ async fn execute_allows_https_when_https_only() {
         .await;
     assert!(matches!(
         result,
-        Err(crate::error::Error::InvalidUrl(message))
+        Err(crate::error::AioductError::InvalidUrl(message))
             if message.contains("cannot resolve example.test:443")
     ));
 }
@@ -742,7 +742,7 @@ async fn is_stale_hyper_canceled() {
 
     let result = sender.send_request(req).await;
     if let Err(hyper_err) = result {
-        let err = crate::error::Error::Hyper(hyper_err);
+        let err = crate::error::AioductError::Hyper(hyper_err);
         assert!(
             HttpEngineCore::<crate::body::RequestBodySend>::is_stale_connection_error_pub(&err),
             "canceled/closed hyper error should be stale"

@@ -9,15 +9,15 @@ use std::{
 };
 
 use super::{ConnectionObservationOwner, Instant, Interest, LocalConnectionObservationOwner};
-use crate::Error;
+use crate::AioductError;
 
 trait Receiver {
-    fn closed(&self, error: Option<Error>, at: Instant);
+    fn closed(&self, error: Option<AioductError>, at: Instant);
     fn detached(&self, at: Instant);
 }
 
 impl Receiver for ConnectionObservationOwner {
-    fn closed(&self, error: Option<Error>, at: Instant) {
+    fn closed(&self, error: Option<AioductError>, at: Instant) {
         self.closed_at(error, at);
     }
 
@@ -27,7 +27,7 @@ impl Receiver for ConnectionObservationOwner {
 }
 
 impl Receiver for LocalConnectionObservationOwner {
-    fn closed(&self, error: Option<Error>, at: Instant) {
+    fn closed(&self, error: Option<AioductError>, at: Instant) {
         self.closed_at(error, at);
     }
 
@@ -43,7 +43,7 @@ impl Receiver for LocalConnectionObservationOwner {
 struct State<R: Receiver> {
     receiver: Option<R>,
     phase: Phase,
-    driver_error: Option<Error>,
+    driver_error: Option<AioductError>,
 }
 
 enum Phase {
@@ -65,7 +65,7 @@ impl<R: Receiver> State<R> {
         self.phase = Phase::Established;
     }
 
-    fn driver_ended(&mut self, error: Option<Error>) {
+    fn driver_ended(&mut self, error: Option<AioductError>) {
         self.phase = Phase::DriverFinished;
         if self.driver_error.is_none() {
             self.driver_error = error;
@@ -102,7 +102,7 @@ impl SendTransportObservation {
         self.0.lock().established();
     }
 
-    pub(crate) fn driver_ended(&self, error: Option<Error>) {
+    pub(crate) fn driver_ended(&self, error: Option<AioductError>) {
         self.0.lock().driver_ended(error);
     }
 }
@@ -121,7 +121,7 @@ impl LocalTransportObservation {
         self.0.borrow_mut().established();
     }
 
-    pub(crate) fn driver_ended(&self, error: Option<Error>) {
+    pub(crate) fn driver_ended(&self, error: Option<AioductError>) {
         self.0.borrow_mut().driver_ended(error);
     }
 }
@@ -185,14 +185,14 @@ impl<T: hyper::rt::Write + Unpin, R: Unpin> hyper::rt::Write for ObservedIo<T, R
 #[cfg(test)]
 mod tests {
     use super::{Instant, ObservedIo, Receiver, State};
-    use crate::Error;
+    use crate::AioductError;
     use std::{cell::RefCell, rc::Rc};
 
     #[derive(Clone)]
     struct TestReceiver(Rc<RefCell<Vec<&'static str>>>);
 
     impl Receiver for TestReceiver {
-        fn closed(&self, _error: Option<Error>, _at: Instant) {
+        fn closed(&self, _error: Option<AioductError>, _at: Instant) {
             self.0.borrow_mut().push("closed");
         }
 
@@ -241,7 +241,7 @@ mod tests {
         let io = ObservedIo::new((), driver.clone());
         driver
             .borrow_mut()
-            .driver_ended(Some(Error::Other("driver failed".into())));
+            .driver_ended(Some(AioductError::Other("driver failed".into())));
         drop(driver);
         assert!(events.borrow().is_empty());
         drop(io);

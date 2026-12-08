@@ -1,4 +1,4 @@
-use aioduct::{CompioClient, Error};
+use aioduct::{AioductError, CompioClient};
 
 fn main() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
@@ -13,10 +13,10 @@ fn main() {
         // Match specific error variants
         match fetch_nonexistent(&client).await {
             Ok(_) => println!("Unexpected success"),
-            Err(Error::Status(status)) => {
+            Err(AioductError::Status(status)) => {
                 println!("Got HTTP error status: {status}");
             }
-            Err(Error::Timeout) => {
+            Err(AioductError::Timeout) => {
                 println!("Request timed out");
             }
             Err(e) => {
@@ -40,7 +40,7 @@ fn main() {
     })
 }
 
-async fn fetch_with_status_check(client: &CompioClient) -> Result<String, Error> {
+async fn fetch_with_status_check(client: &CompioClient) -> Result<String, AioductError> {
     let resp = client
         .get_local("https://httpbin.org/status/404")?
         .send()
@@ -49,7 +49,7 @@ async fn fetch_with_status_check(client: &CompioClient) -> Result<String, Error>
     resp.text().await
 }
 
-async fn fetch_nonexistent(client: &CompioClient) -> Result<String, Error> {
+async fn fetch_nonexistent(client: &CompioClient) -> Result<String, AioductError> {
     client
         .get_local("https://httpbin.org/status/503")?
         .send()

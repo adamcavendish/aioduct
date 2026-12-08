@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::{CompioClient, RateLimiter};
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Rate limit to 5 requests per second
         let client = CompioClient::builder()

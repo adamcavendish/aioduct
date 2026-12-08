@@ -15,7 +15,7 @@ struct TestBody {
 
 impl Body for TestBody {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> FrameResult {
         (self.poll)()
@@ -42,7 +42,7 @@ fn body(poll: impl FnMut() -> FrameResult + Send + 'static) -> (TestBody, Arc<At
     )
 }
 
-fn poll<B: Body<Data = Bytes, Error = Error> + Unpin>(body: &mut B) -> FrameResult {
+fn poll<B: Body<Data = Bytes, Error = AioductError> + Unpin>(body: &mut B) -> FrameResult {
     Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop()))
 }
 
@@ -129,7 +129,7 @@ fn eof_and_error_destroy_owner_before_retained_wrapper_is_dropped() {
     for error in [false, true] {
         let owners = ResponseOwners::default();
         let (test, dropped) =
-            body(move || Poll::Ready(error.then(|| Err(Error::Unsupported("test".into())))));
+            body(move || Poll::Ready(error.then(|| Err(AioductError::Unsupported("test".into())))));
         let mut body = owners.register(test);
         assert!(poll(&mut body).is_ready());
         assert!(dropped.load(Ordering::SeqCst));

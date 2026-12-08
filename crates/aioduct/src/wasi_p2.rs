@@ -15,7 +15,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
 
@@ -67,7 +67,7 @@ impl<O> WasiClientBuilder<O> {
     }
 
     /// Build the client.
-    pub fn build(mut self) -> Result<WasiClient<O>, crate::error::Error>
+    pub fn build(mut self) -> Result<WasiClient<O>, crate::error::AioductError>
     where
         O: Observer,
     {
@@ -105,38 +105,44 @@ impl WasiClient<NoopObserver> {
 
 impl<O: Observer> WasiClient<O> {
     /// Start a GET request.
-    pub fn get(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn get(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::GET, uri)
     }
 
     /// Start a HEAD request.
-    pub fn head(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn head(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::HEAD, uri)
     }
 
     /// Start a POST request.
-    pub fn post(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn post(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::POST, uri)
     }
 
     /// Start a PUT request.
-    pub fn put(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn put(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::PUT, uri)
     }
 
     /// Start a PATCH request.
-    pub fn patch(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn patch(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::PATCH, uri)
     }
 
     /// Start a DELETE request.
-    pub fn delete(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
+    pub fn delete(&self, uri: &str) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
         self.request(Method::DELETE, uri)
     }
 
     /// Start a request with a custom method.
-    pub fn request(&self, method: Method, uri: &str) -> Result<WasiRequestBuilder<'_, O>, Error> {
-        let uri: Uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    pub fn request(
+        &self,
+        method: Method,
+        uri: &str,
+    ) -> Result<WasiRequestBuilder<'_, O>, AioductError> {
+        let uri: Uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(WasiRequestBuilder {
             client: WasiClientRef::Borrowed(self),
             method,
@@ -273,9 +279,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
 
     /// Set a JSON request body.
     #[cfg(feature = "json")]
-    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, Error> {
-        let data =
-            serde_json::to_vec(value).map_err(|e| Error::Other(format!("json: {e}").into()))?;
+    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let data = serde_json::to_vec(value)
+            .map_err(|e| AioductError::Other(format!("json: {e}").into()))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -422,7 +428,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     }
 
     /// Send the request and return the response.
-    pub fn send(mut self) -> Result<WasiResponse, Error> {
+    pub fn send(mut self) -> Result<WasiResponse, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -449,7 +455,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     fn send_inner(
         self,
         observation: &mut Option<HostRequestObservation>,
-    ) -> Result<WasiResponse, Error> {
+    ) -> Result<WasiResponse, AioductError> {
         use wasi::http::outgoing_handler;
         use wasi::http::types::{Fields, OutgoingBody, OutgoingRequest, RequestOptions, Scheme};
 
@@ -459,13 +465,13 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         for (name, value) in &self.client.default_headers {
             if !self.headers.contains_key(name) {
                 let v = value.to_str().map_err(|e| {
-                    Error::InvalidHeader(format!(
+                    AioductError::InvalidHeader(format!(
                         "default header `{}` is not valid WASI HTTP text: {e}",
                         name.as_str()
                     ))
                 })?;
                 fields.append(name.as_str(), v.as_bytes()).map_err(|e| {
-                    Error::InvalidHeader(format!(
+                    AioductError::InvalidHeader(format!(
                         "failed to append default header `{}`: {e:?}",
                         name.as_str(),
                     ))
@@ -474,13 +480,13 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         }
         for (name, value) in &self.headers {
             let v = value.to_str().map_err(|e| {
-                Error::InvalidHeader(format!(
+                AioductError::InvalidHeader(format!(
                     "request header `{}` is not valid WASI HTTP text: {e}",
                     name.as_str()
                 ))
             })?;
             fields.append(name.as_str(), v.as_bytes()).map_err(|e| {
-                Error::InvalidHeader(format!(
+                AioductError::InvalidHeader(format!(
                     "failed to append request header `{}`: {e:?}",
                     name.as_str(),
                 ))
@@ -500,7 +506,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         };
         request
             .set_method(&method)
-            .map_err(|()| Error::Other("failed to set method".into()))?;
+            .map_err(|()| AioductError::Other("failed to set method".into()))?;
 
         let scheme = match self.uri.scheme_str() {
             Some("https") => Some(Scheme::Https),
@@ -511,13 +517,13 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         if let Some(ref s) = scheme {
             request
                 .set_scheme(Some(s))
-                .map_err(|()| Error::Other("failed to set scheme".into()))?;
+                .map_err(|()| AioductError::Other("failed to set scheme".into()))?;
         }
 
         if let Some(authority) = self.uri.authority() {
             request
                 .set_authority(Some(authority.as_str()))
-                .map_err(|()| Error::Other("failed to set authority".into()))?;
+                .map_err(|()| AioductError::Other("failed to set authority".into()))?;
         }
 
         let path_and_query = self
@@ -527,61 +533,65 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             .unwrap_or_else(|| "/".to_string());
         request
             .set_path_with_query(Some(&path_and_query))
-            .map_err(|()| Error::Other("failed to set path".into()))?;
+            .map_err(|()| AioductError::Other("failed to set path".into()))?;
 
         let outgoing_body = request
             .body()
-            .map_err(|_| Error::Other("failed to get outgoing body".into()))?;
+            .map_err(|_| AioductError::Other("failed to get outgoing body".into()))?;
         if let Some(body_bytes) = &self.body {
             let stream = outgoing_body
                 .write()
-                .map_err(|_| Error::Other("failed to get body write stream".into()))?;
+                .map_err(|_| AioductError::Other("failed to get body write stream".into()))?;
             stream
                 .blocking_write_and_flush(body_bytes)
-                .map_err(|e| Error::Io(std::io::Error::other(format!("{e:?}"))))?;
+                .map_err(|e| AioductError::Io(std::io::Error::other(format!("{e:?}"))))?;
             drop(stream);
         }
         OutgoingBody::finish(outgoing_body, None)
-            .map_err(|_| Error::Other("failed to finish outgoing body".into()))?;
+            .map_err(|_| AioductError::Other("failed to finish outgoing body".into()))?;
 
         let options = RequestOptions::new();
         if let Some(t) = self.timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
             options
                 .set_connect_timeout(Some(nanos))
-                .map_err(|()| Error::Other("failed to set WASI connect timeout".into()))?;
-            options
-                .set_first_byte_timeout(Some(nanos))
-                .map_err(|()| Error::Other("failed to set WASI first-byte timeout".into()))?;
+                .map_err(|()| AioductError::Other("failed to set WASI connect timeout".into()))?;
+            options.set_first_byte_timeout(Some(nanos)).map_err(|()| {
+                AioductError::Other("failed to set WASI first-byte timeout".into())
+            })?;
             options
                 .set_between_bytes_timeout(Some(nanos))
-                .map_err(|()| Error::Other("failed to set WASI between-bytes timeout".into()))?;
+                .map_err(|()| {
+                    AioductError::Other("failed to set WASI between-bytes timeout".into())
+                })?;
         }
         if let Some(t) = self.connect_timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
             options
                 .set_connect_timeout(Some(nanos))
-                .map_err(|()| Error::Other("failed to set WASI connect timeout".into()))?;
+                .map_err(|()| AioductError::Other("failed to set WASI connect timeout".into()))?;
         }
         if let Some(t) = self.read_timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
             options
                 .set_between_bytes_timeout(Some(nanos))
-                .map_err(|()| Error::Other("failed to set WASI between-bytes timeout".into()))?;
+                .map_err(|()| {
+                    AioductError::Other("failed to set WASI between-bytes timeout".into())
+                })?;
         }
 
         if let Some(observation) = observation.as_ref() {
             observation.attempt_started();
         }
         let future_resp = outgoing_handler::handle(request, Some(options))
-            .map_err(|e| Error::Other(format!("outgoing-handler: {e:?}").into()))?;
+            .map_err(|e| AioductError::Other(format!("outgoing-handler: {e:?}").into()))?;
 
         let incoming_resp = loop {
             match future_resp.get() {
                 Some(result) => {
                     break result
-                        .map_err(|()| Error::Other("response already taken".into()))?
-                        .map_err(|e| Error::Other(format!("http error: {e:?}").into()))?;
+                        .map_err(|()| AioductError::Other("response already taken".into()))?
+                        .map_err(|e| AioductError::Other(format!("http error: {e:?}").into()))?;
                 }
                 None => {
                     future_resp.subscribe().block();
@@ -590,7 +600,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         };
 
         let status = StatusCode::from_u16(incoming_resp.status())
-            .map_err(|e| Error::Other(format!("invalid status code: {e}").into()))?;
+            .map_err(|e| AioductError::Other(format!("invalid status code: {e}").into()))?;
 
         if let Some(observation) = observation.as_ref() {
             observation.observe_headers(status);
@@ -609,10 +619,10 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
 
         let incoming_body = incoming_resp
             .consume()
-            .map_err(|()| Error::Other("failed to consume response body".into()))?;
+            .map_err(|()| AioductError::Other("failed to consume response body".into()))?;
         let body_stream = incoming_body
             .stream()
-            .map_err(|()| Error::Other("failed to get body stream".into()))?;
+            .map_err(|()| AioductError::Other("failed to get body stream".into()))?;
 
         Ok(WasiResponse {
             status,
@@ -687,7 +697,7 @@ impl WasiResponse {
     }
 
     /// Consume the response and return the body bytes.
-    pub fn bytes(mut self) -> Result<Bytes, Error> {
+    pub fn bytes(mut self) -> Result<Bytes, AioductError> {
         let observation = self.observation.take();
         let result = match std::mem::replace(&mut self.body, WasiBody::Consumed) {
             WasiBody::Stream {
@@ -701,7 +711,7 @@ impl WasiResponse {
                         Ok(chunk) => buf.extend_from_slice(&chunk),
                         Err(wasi::io::streams::StreamError::Closed) => break,
                         Err(e) => {
-                            read_error = Some(Error::Io(std::io::Error::other(format!(
+                            read_error = Some(AioductError::Io(std::io::Error::other(format!(
                                 "body read: {e:?}"
                             ))));
                             break;
@@ -727,16 +737,16 @@ impl WasiResponse {
     }
 
     /// Consume the response and return the body as UTF-8 text.
-    pub fn text(self) -> Result<String, Error> {
+    pub fn text(self) -> Result<String, AioductError> {
         let b = self.bytes()?;
-        String::from_utf8(b.to_vec()).map_err(|e| Error::Other(format!("utf-8: {e}").into()))
+        String::from_utf8(b.to_vec()).map_err(|e| AioductError::Other(format!("utf-8: {e}").into()))
     }
 
     /// Deserialize the response body as JSON.
     #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let b = self.bytes()?;
-        serde_json::from_slice(&b).map_err(|e| Error::Other(format!("json: {e}").into()))
+        serde_json::from_slice(&b).map_err(|e| AioductError::Other(format!("json: {e}").into()))
     }
 
     /// Convert the response into a streaming byte reader.
@@ -778,10 +788,10 @@ impl WasiResponse {
     }
 
     /// Returns an error if the status code is 4xx or 5xx.
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self, AioductError> {
         let status = self.status;
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
@@ -819,7 +829,7 @@ impl<'a> WasiSseNext<'a> {
 }
 
 impl Future for WasiSseNext<'_> {
-    type Output = Option<Result<SseEvent, Error>>;
+    type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Ready(self.get_mut().stream.next())
     }
@@ -840,7 +850,7 @@ impl WasiSseStream {
 
     /// Returns the next SSE event, or `None` when the stream ends.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<Result<SseEvent, Error>> {
+    pub fn next(&mut self) -> Option<Result<SseEvent, AioductError>> {
         loop {
             if let Some(event) = self.decoder.decode(&mut self.buf) {
                 if let Some(observation) = self.observation.as_ref() {
@@ -930,7 +940,7 @@ impl<'a> WasiBodyNext<'a> {
 }
 
 impl Future for WasiBodyNext<'_> {
-    type Output = Option<Result<Bytes, Error>>;
+    type Output = Option<Result<Bytes, AioductError>>;
 
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Ready(self.get_mut().stream.next())
@@ -948,7 +958,7 @@ impl WasiBodyStream {
         }
     }
 
-    fn observation_failed(&mut self, error: &Error) {
+    fn observation_failed(&mut self, error: &AioductError) {
         if let Some(observation) = self.observation.take() {
             observation.body_failed(error);
         }
@@ -956,7 +966,7 @@ impl WasiBodyStream {
 
     /// Returns the next chunk of body data, or `None` when complete.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<Result<Bytes, Error>> {
+    pub fn next(&mut self) -> Option<Result<Bytes, AioductError>> {
         if self.done {
             self.observation_ended();
             return None;
@@ -991,7 +1001,7 @@ impl WasiBodyStream {
             Err(e) => {
                 self.done = true;
                 self.finish();
-                let error = Error::Io(std::io::Error::other(format!("body read: {e:?}")));
+                let error = AioductError::Io(std::io::Error::other(format!("body read: {e:?}")));
                 self.observation_failed(&error);
                 Some(Err(error))
             }
@@ -1061,7 +1071,7 @@ mod tests {
             .user_agent("bad\x00agent")
             .build()
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidHeader(_)));
+        assert!(matches!(err, AioductError::InvalidHeader(_)));
     }
 
     #[test]

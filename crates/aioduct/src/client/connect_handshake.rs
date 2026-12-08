@@ -1,6 +1,6 @@
 use std::pin::Pin;
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::proxy::ProxyConfig;
 
 const MAX_CONNECT_RESPONSE_HEAD: usize = 8192;
@@ -19,7 +19,7 @@ pub(crate) async fn do_connect_handshake<S>(
     mut stream: S,
     proxy: &ProxyConfig,
     target: &str,
-) -> Result<S, Error>
+) -> Result<S, AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
@@ -29,7 +29,7 @@ where
     }
     for (name, value) in &proxy.connect_headers {
         let value_str = value.to_str().map_err(|e| {
-            Error::InvalidHeader(format!(
+            AioductError::InvalidHeader(format!(
                 "proxy CONNECT header `{}` is not valid HTTP/1 text: {e}",
                 name.as_str()
             ))
@@ -43,9 +43,9 @@ where
     while written < buf.len() {
         let n = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &buf[written..]))
             .await
-            .map_err(Error::Io)?;
+            .map_err(AioductError::Io)?;
         if n == 0 {
-            return Err(Error::Io(std::io::Error::new(
+            return Err(AioductError::Io(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "proxy closed connection during CONNECT handshake",
             )));
@@ -58,7 +58,7 @@ where
     // start reading the CONNECT response.
     std::future::poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
         .await
-        .map_err(Error::Io)?;
+        .map_err(AioductError::Io)?;
 
     let mut informational_responses = 0;
     loop {
@@ -68,10 +68,10 @@ where
             let mut read_buf = hyper::rt::ReadBuf::new(&mut one);
             std::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, read_buf.unfilled()))
                 .await
-                .map_err(Error::Io)?;
+                .map_err(AioductError::Io)?;
 
             if read_buf.filled().is_empty() {
-                return Err(Error::Io(std::io::Error::new(
+                return Err(AioductError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "proxy closed connection during CONNECT handshake",
                 )));
@@ -79,7 +79,7 @@ where
             resp_buf.push(one[0]);
 
             if resp_buf.len() > MAX_CONNECT_RESPONSE_HEAD {
-                return Err(Error::Other("CONNECT response too large".into()));
+                return Err(AioductError::Other("CONNECT response too large".into()));
             }
 
             if resp_buf.len() >= 4 && resp_buf[resp_buf.len() - 4..] == *b"\r\n\r\n" {
@@ -89,7 +89,7 @@ where
 
         let status_code = parse_connect_response(&resp_buf)?;
         if status_code == 101 {
-            return Err(Error::Other(
+            return Err(AioductError::Other(
                 "CONNECT proxy switched protocols with status 101 before establishing a tunnel"
                     .into(),
             ));
@@ -97,14 +97,14 @@ where
         if (100..=199).contains(&status_code) {
             informational_responses += 1;
             if informational_responses > MAX_CONNECT_INFORMATIONAL_RESPONSES {
-                return Err(Error::Other(
+                return Err(AioductError::Other(
                     "too many informational CONNECT responses".into(),
                 ));
             }
             continue;
         }
         if !(200..=299).contains(&status_code) {
-            return Err(Error::Other(
+            return Err(AioductError::Other(
                 format!("CONNECT tunnel failed with status {status_code}").into(),
             ));
         }
@@ -112,43 +112,43 @@ where
     }
 }
 
-pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Error> {
+pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, AioductError> {
     if !response_head.ends_with(b"\r\n\r\n")
         || response_head.iter().enumerate().any(|(index, byte)| {
             (*byte == b'\n' && (index == 0 || response_head[index - 1] != b'\r'))
                 || (*byte == b'\r' && response_head.get(index + 1).copied() != Some(b'\n'))
         })
     {
-        return Err(Error::Other(
+        return Err(AioductError::Other(
             "malformed CONNECT response: lines must use CRLF framing".into(),
         ));
     }
 
     let mut headers = [httparse::EMPTY_HEADER; MAX_CONNECT_RESPONSE_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
-    let parsed = response
-        .parse(response_head)
-        .map_err(|error| Error::Other(format!("malformed CONNECT response: {error}").into()))?;
+    let parsed = response.parse(response_head).map_err(|error| {
+        AioductError::Other(format!("malformed CONNECT response: {error}").into())
+    })?;
 
     match parsed {
         httparse::Status::Complete(length) if length == response_head.len() => {}
         httparse::Status::Complete(_) => {
-            return Err(Error::Other(
+            return Err(AioductError::Other(
                 "malformed CONNECT response: bytes follow the header section".into(),
             ));
         }
         httparse::Status::Partial => {
-            return Err(Error::Other("incomplete CONNECT response".into()));
+            return Err(AioductError::Other("incomplete CONNECT response".into()));
         }
     }
 
     if !matches!(response.version, Some(0 | 1)) {
-        return Err(Error::Other(
+        return Err(AioductError::Other(
             "CONNECT proxy must respond with HTTP/1.0 or HTTP/1.1".into(),
         ));
     }
 
     response
         .code
-        .ok_or_else(|| Error::Other("CONNECT response is missing a status code".into()))
+        .ok_or_else(|| AioductError::Other("CONNECT response is missing a status code".into()))
 }

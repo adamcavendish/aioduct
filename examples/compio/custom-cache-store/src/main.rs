@@ -55,7 +55,7 @@ impl CacheStore for LoggingCacheStore {
     }
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let store = LoggingCacheStore::new();
         let cache = HttpCache::with_store(store);

@@ -30,8 +30,8 @@ impl RuntimeCompletion for CompioRuntime {
         CompioSleep::new(async_io::Timer::after(duration))
     }
 
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::Error> {
-        let rt = compio_runtime::Runtime::new().map_err(crate::error::Error::Io)?;
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {
+        let rt = compio_runtime::Runtime::new().map_err(crate::error::AioductError::Io)?;
         Ok(rt.block_on(future))
     }
 }
@@ -39,8 +39,8 @@ impl RuntimeCompletion for CompioRuntime {
 impl BlockingRuntime for CompioRuntime {
     type Session = CompioBlockingSession;
 
-    fn new_session() -> Result<Self::Session, crate::error::Error> {
-        let runtime = compio_runtime::Runtime::new().map_err(crate::error::Error::Io)?;
+    fn new_session() -> Result<Self::Session, crate::error::AioductError> {
+        let runtime = compio_runtime::Runtime::new().map_err(crate::error::AioductError::Io)?;
         Ok(CompioBlockingSession(std::rc::Rc::new((
             runtime,
             std::cell::RefCell::new(()),
@@ -50,7 +50,7 @@ impl BlockingRuntime for CompioRuntime {
     fn block_on_session<F: Future>(
         session: &Self::Session,
         future: F,
-    ) -> Result<F::Output, crate::error::Error> {
+    ) -> Result<F::Output, crate::error::AioductError> {
         let _guard = session
             .0
             .1
@@ -760,7 +760,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(crate::error::Error::BlockingRuntime(
+            Err(crate::error::AioductError::BlockingRuntime(
                 crate::error::BlockingRuntimeError::NestedSession
             ))
         ));

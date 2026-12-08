@@ -1,6 +1,6 @@
 use aioduct::TokioClient;
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder().build().unwrap();
 
     let resp = client.get("https://www.rust-lang.org/")?.send().await?;

@@ -178,9 +178,9 @@ fn upload() -> (crate::body::RequestBodySend, std::sync::Weak<[u8]>) {
     (body.boxed_unsync(), owner)
 }
 
-fn assert_request_timeout(error: impl Into<crate::Error>) {
+fn assert_request_timeout(error: impl Into<crate::AioductError>) {
     let error = error.into();
-    assert!(matches!(error, crate::Error::Timeout), "{error:?}");
+    assert!(matches!(error, crate::AioductError::Timeout), "{error:?}");
 }
 
 async fn late_goaway<R, B, T, E>(
@@ -188,12 +188,12 @@ async fn late_goaway<R, B, T, E>(
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> crate::Response<T>,
     post: impl AsyncFn(&str, oneshot::Sender<()>) -> Result<crate::Response<T>, E>,
-    expiring_post: impl AsyncFn(oneshot::Sender<()>) -> Result<crate::Response<T>, crate::Error>,
+    expiring_post: impl AsyncFn(oneshot::Sender<()>) -> Result<crate::Response<T>, crate::AioductError>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
-    E: Into<crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
+    E: Into<crate::AioductError>,
 {
     let a = get("/events").await;
     let (_, mut first_sse) = peer.events.recv().await.unwrap();
@@ -251,7 +251,7 @@ async fn late_goaway<R, B, T, E>(
     };
     let before = assignments();
     assert_eq!(before.len(), 4);
-    let error: crate::Error = late
+    let error: crate::AioductError = late
         .await
         .expect_err("one-shot body was not returned")
         .into();
@@ -267,12 +267,18 @@ async fn late_goaway<R, B, T, E>(
     let response = assigned.await;
     assert_eq!(response.headers()["x-test-connection"], "2");
     response.bytes().await.unwrap();
-    let returned = queued.await.map_err(Into::<crate::Error>::into).unwrap();
+    let returned = queued
+        .await
+        .map_err(Into::<crate::AioductError>::into)
+        .unwrap();
     assert_eq!(returned.headers()["x-test-connection"], "2");
     assert_eq!(returned.headers()["x-test-stream"], "5");
     assert_eq!(returned.bytes().await.unwrap(), "one-shot upload");
     let error = expiring.await.expect_err("first-byte deadline expired");
-    assert!(matches!(error, crate::Error::ReadTimeout), "{error:?}");
+    assert!(
+        matches!(error, crate::AioductError::ReadTimeout),
+        "{error:?}"
+    );
     drop(parked);
     let stats = pool.snapshot();
     assert_eq!(

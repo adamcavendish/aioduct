@@ -189,7 +189,7 @@ async fn forward_h2c_rejects_invalid_te_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)));
+    assert!(matches!(error, aioduct::AioductError::InvalidHeader(_)));
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,

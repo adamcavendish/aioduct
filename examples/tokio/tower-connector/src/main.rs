@@ -52,7 +52,7 @@ where
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Tower connector layer wraps the underlying TCP/TLS connector.
     // This is useful for adding logging, metrics, or custom
     // logic at the connection establishment level.

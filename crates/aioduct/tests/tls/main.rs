@@ -275,8 +275,8 @@ async fn unknown_selected_alpn_is_rejected_before_http_bytes() {
     let mut unsupported_unknown_alpn = false;
     while let Some(current) = cause {
         unsupported_unknown_alpn |= matches!(
-            current.downcast_ref::<aioduct::Error>(),
-            Some(aioduct::Error::Unsupported(message)) if message.contains("custom-proto")
+            current.downcast_ref::<aioduct::AioductError>(),
+            Some(aioduct::AioductError::Unsupported(message)) if message.contains("custom-proto")
         );
         cause = current.source();
     }

@@ -1,7 +1,7 @@
 use super::*;
 
 use super::settings::env_proxy;
-use crate::error::Error;
+use crate::error::AioductError;
 use http::Uri;
 use std::sync::{Arc, Mutex};
 
@@ -205,7 +205,7 @@ fn proxy_config_http_valid() {
 
 #[test]
 fn proxy_constructors_canonicalize_mixed_case_schemes() {
-    type Constructor = fn(&str) -> Result<ProxyConfig, Error>;
+    type Constructor = fn(&str) -> Result<ProxyConfig, AioductError>;
     let cases: [(&str, &str, ProxyScheme, Constructor); 6] = [
         ("HTTP", "http", ProxyScheme::Http, ProxyConfig::http),
         ("HtTpS", "https", ProxyScheme::Https, ProxyConfig::https),
@@ -239,7 +239,7 @@ fn proxy_constructors_canonicalize_mixed_case_schemes() {
 
 #[test]
 fn every_proxy_constructor_rejects_invalid_explicit_ports() {
-    type Constructor = fn(&str) -> Result<ProxyConfig, Error>;
+    type Constructor = fn(&str) -> Result<ProxyConfig, AioductError>;
     let constructors: [(&str, Constructor); 6] = [
         ("http", ProxyConfig::http),
         ("https", ProxyConfig::https),
@@ -264,7 +264,7 @@ fn every_proxy_constructor_rejects_invalid_explicit_ports() {
             let value = format!("{scheme}://{authority}");
             let error = constructor(&value).unwrap_err();
             assert!(
-                matches!(error, Error::InvalidUrl(ref message) if message.contains("invalid proxy endpoint port")),
+                matches!(error, AioductError::InvalidUrl(ref message) if message.contains("invalid proxy endpoint port")),
                 "unexpected error for {value}: {error}"
             );
             assert!(
@@ -287,7 +287,7 @@ fn malformed_proxy_endpoint_cannot_alias_default_port_route_identity() {
 
     assert!(matches!(
         malformed.validate_for_use(),
-        Err(Error::InvalidUrl(_))
+        Err(AioductError::InvalidUrl(_))
     ));
     assert_ne!(malformed.route_identity(), valid.route_identity());
 }
@@ -1142,7 +1142,10 @@ fn http_connect_rejects_reserved_custom_headers() {
             http::HeaderValue::from_static("injected"),
         );
         assert!(
-            matches!(config.validate_for_use(), Err(Error::InvalidHeader(_))),
+            matches!(
+                config.validate_for_use(),
+                Err(AioductError::InvalidHeader(_))
+            ),
             "accepted reserved CONNECT header {name}"
         );
     }
@@ -1166,13 +1169,13 @@ fn http_connect_accepts_one_custom_proxy_authorization_source() {
     let conflicting = custom.clone().header(name, value);
     assert!(matches!(
         conflicting.validate_for_use(),
-        Err(Error::InvalidHeader(_))
+        Err(AioductError::InvalidHeader(_))
     ));
 
     let generated_and_custom = custom.basic_auth("user", "password");
     assert!(matches!(
         generated_and_custom.validate_for_use(),
-        Err(Error::InvalidHeader(_))
+        Err(AioductError::InvalidHeader(_))
     ));
 }
 
@@ -1205,7 +1208,10 @@ fn route_identity_ignores_headers_for_socks() {
         http::HeaderValue::from_static("v"),
     );
     assert_eq!(s1.route_identity(), s2.route_identity());
-    assert!(matches!(s2.validate_for_use(), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        s2.validate_for_use(),
+        Err(AioductError::Unsupported(_))
+    ));
 }
 
 #[test]

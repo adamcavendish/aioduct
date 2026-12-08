@@ -658,7 +658,7 @@ async fn quic_connect(
     endpoint: &ClientEndpoint,
     addr: SocketAddr,
     server_name: &str,
-) -> Result<ObservedConnection, crate::Error> {
+) -> Result<ObservedConnection, crate::AioductError> {
     crate::h3_transport::finish_connect(endpoint.connect(addr, server_name)?).await
 }
 
@@ -669,7 +669,7 @@ impl RuntimeCompletion for PausedH3Runtime {
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
     }
 }

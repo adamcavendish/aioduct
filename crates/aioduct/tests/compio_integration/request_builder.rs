@@ -180,7 +180,10 @@ fn explicit_h3_on_local_returns_unsupported_before_dialing() {
             .send()
             .await
             .unwrap_err();
-        assert!(matches!(error, aioduct::Error::Unsupported(_)), "{error:?}");
+        assert!(
+            matches!(error, aioduct::AioductError::Unsupported(_)),
+            "{error:?}"
+        );
     });
     assert_eq!(
         listener.accept().unwrap_err().kind(),

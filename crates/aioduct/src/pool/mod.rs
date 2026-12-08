@@ -56,13 +56,16 @@ pub(crate) enum ProtocolHint {
 
 impl ProtocolHint {
     /// An explicit HTTP/3 head requires QUIC even with an automatic pool key.
-    pub(crate) fn for_request_version(self, version: http::Version) -> Result<Self, crate::Error> {
+    pub(crate) fn for_request_version(
+        self,
+        version: http::Version,
+    ) -> Result<Self, crate::AioductError> {
         if version != http::Version::HTTP_3 {
             return Ok(self);
         }
         match self {
             Self::Auto | Self::Http3 => Ok(Self::Http3),
-            _ => Err(crate::Error::Unsupported(
+            _ => Err(crate::AioductError::Unsupported(
                 "an explicit HTTP/3 request cannot also require HTTP/1 or HTTP/2".to_owned(),
             )),
         }
@@ -774,7 +777,8 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn reserve_tcp(
         &self,
         key: &PoolKey,
-    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), crate::Error> {
+    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), crate::AioductError>
+    {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         // begin_tcp only reserves metadata. Dialing and retirement effects
         // run after releasing the idle-queue lock.

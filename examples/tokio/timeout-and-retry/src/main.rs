@@ -18,7 +18,7 @@ fn observed_retries(attempts: Arc<AtomicU32>) -> RetryConfig {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         // Connection timeout: max time to establish TCP + TLS
         .connect_timeout(Duration::from_secs(5))

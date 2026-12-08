@@ -10,7 +10,7 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineLocal, ReplayReason,
     RequestReplayPolicy,
 };
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::pool::ProtocolHint;
 use crate::response::Response;
 use crate::retry::RetryConfig;
@@ -143,12 +143,12 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     }
 
     /// Add a header from string values.
-    pub fn header_str(mut self, name: &str, value: &str) -> Result<Self, Error> {
+    pub fn header_str(mut self, name: &str, value: &str) -> Result<Self, AioductError> {
         let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|e| Error::InvalidHeader(format!("invalid header name: {e}")))?;
+            .map_err(|e| AioductError::InvalidHeader(format!("invalid header name: {e}")))?;
         let value: HeaderValue = value
             .parse()
-            .map_err(|e| Error::InvalidHeader(format!("invalid header value: {e}")))?;
+            .map_err(|e| AioductError::InvalidHeader(format!("invalid header value: {e}")))?;
         self.headers.insert(name, value);
         Ok(self)
     }
@@ -225,15 +225,15 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
 
     #[cfg(feature = "json")]
     /// Append query parameters from a serializable value.
-    pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, Error> {
+    pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, AioductError> {
         let query_string =
-            serde_urlencoded::to_string(params).map_err(|e| Error::Other(Box::new(e)))?;
+            serde_urlencoded::to_string(params).map_err(|e| AioductError::Other(Box::new(e)))?;
         if !query_string.is_empty() {
             let mut uri_str = self.uri.to_string();
             let sep = if self.uri.query().is_some() { '&' } else { '?' };
             let _ = write!(uri_str, "{sep}{query_string}");
             let new_uri = uri_str.parse().map_err(|e| {
-                Error::InvalidUrl(format!("failed to append query parameters: {e}"))
+                AioductError::InvalidUrl(format!("failed to append query parameters: {e}"))
             })?;
             self.uri = new_uri;
         }
@@ -274,8 +274,8 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     ///
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
-    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, Error> {
-        let bytes = serde_json::to_vec(value).map_err(|e| Error::Other(Box::new(e)))?;
+    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -323,8 +323,9 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     ///
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
-    pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, Error> {
-        let encoded = serde_urlencoded::to_string(value).map_err(|e| Error::Other(Box::new(e)))?;
+    pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let encoded =
+            serde_urlencoded::to_string(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
@@ -389,7 +390,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     /// This overrides the client's default read timeout for this request only.
     /// It applies to response body reads, not to waiting for response headers.
     /// If no body data arrives within this duration the request fails with
-    /// [`Error::ReadTimeout`](crate::Error::ReadTimeout).
+    /// [`AioductError::ReadTimeout`](crate::AioductError::ReadTimeout).
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -492,7 +493,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     /// Build the request without sending it.
     ///
     /// Returns the configured `http::Request` for inspection or manual sending.
-    pub fn build(mut self) -> Result<http::Request<RequestBody>, Error> {
+    pub fn build(mut self) -> Result<http::Request<RequestBody>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -507,7 +508,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
-        let mut req = builder.body(body).map_err(Error::Http)?;
+        let mut req = builder.body(body).map_err(AioductError::Http)?;
         if self.protocol_hint != ProtocolHint::Auto {
             req.extensions_mut().insert(self.protocol_hint);
         }
@@ -547,7 +548,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     }
 
     /// Send the request and return the response.
-    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, Error> {
+    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -639,7 +640,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         self,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse, Error> {
+    ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {
@@ -698,7 +699,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         config: RetryConfig,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse, Error> {
+    ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {

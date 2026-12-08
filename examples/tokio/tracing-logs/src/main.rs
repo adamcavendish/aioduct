@@ -1,7 +1,7 @@
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Initialize tracing subscriber
     tracing_subscriber::fmt()
         .with_env_filter("aioduct=trace,example_tracing_logs=debug")

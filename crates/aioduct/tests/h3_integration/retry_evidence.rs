@@ -201,7 +201,7 @@ async fn h3_request_rejected_does_not_replay_a_one_shot_body() {
         })
         .await;
     let frames = futures_util::stream::once(async {
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(Bytes::from_static(b"one shot")))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(b"one shot")))
     });
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
 

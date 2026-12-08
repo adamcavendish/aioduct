@@ -123,7 +123,7 @@ impl Multipart {
     pub fn with_boundary(
         mut self,
         boundary: impl Into<String>,
-    ) -> Result<Self, crate::error::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
         let boundary = boundary.into();
         validate_boundary(&boundary)?;
         self.boundary = boundary;
@@ -134,7 +134,10 @@ impl Multipart {
     ///
     /// Defaults to `form-data`. Use e.g. `mixed` or `related` for other
     /// multipart kinds. The subtype must be a non-empty RFC 7230 token.
-    pub fn subtype(mut self, subtype: impl Into<String>) -> Result<Self, crate::error::Error> {
+    pub fn subtype(
+        mut self,
+        subtype: impl Into<String>,
+    ) -> Result<Self, crate::error::AioductError> {
         let subtype = subtype.into();
         validate_token(&subtype)?;
         self.subtype = subtype;
@@ -260,7 +263,7 @@ impl Multipart {
             current_body: None,
         };
         let body = StreamBody::new(stream);
-        body.map_err(|e| crate::error::Error::Other(Box::new(e)))
+        body.map_err(|e| crate::error::AioductError::Other(Box::new(e)))
             .boxed_unsync()
     }
 }
@@ -418,9 +421,9 @@ fn generate_boundary() -> String {
 /// `bcharsnospace = DIGIT / ALPHA / "'" / "(" / ")" / "+" / "_" / "," /
 /// "-" / "." / "/" / ":" / "=" / "?"`. A boundary is 1–70 of these
 /// characters (we reject the trailing-space form, which is not useful here).
-fn validate_boundary(boundary: &str) -> Result<(), crate::error::Error> {
+fn validate_boundary(boundary: &str) -> Result<(), crate::error::AioductError> {
     if boundary.is_empty() || boundary.len() > 70 {
-        return Err(crate::error::Error::InvalidHeader(format!(
+        return Err(crate::error::AioductError::InvalidHeader(format!(
             "multipart boundary must be 1-70 characters, got {}",
             boundary.len()
         )));
@@ -432,7 +435,7 @@ fn validate_boundary(boundary: &str) -> Result<(), crate::error::Error> {
                 '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '=' | '?'
             );
         if !ok {
-            return Err(crate::error::Error::InvalidHeader(format!(
+            return Err(crate::error::AioductError::InvalidHeader(format!(
                 "invalid character {c:?} in multipart boundary"
             )));
         }
@@ -441,9 +444,9 @@ fn validate_boundary(boundary: &str) -> Result<(), crate::error::Error> {
 }
 
 /// Validate an RFC 7230 token (used for the multipart subtype).
-fn validate_token(token: &str) -> Result<(), crate::error::Error> {
+fn validate_token(token: &str) -> Result<(), crate::error::AioductError> {
     if token.is_empty() {
-        return Err(crate::error::Error::InvalidHeader(
+        return Err(crate::error::AioductError::InvalidHeader(
             "multipart subtype must not be empty".into(),
         ));
     }
@@ -467,7 +470,7 @@ fn validate_token(token: &str) -> Result<(), crate::error::Error> {
                     | '~'
             );
         if !ok {
-            return Err(crate::error::Error::InvalidHeader(format!(
+            return Err(crate::error::AioductError::InvalidHeader(format!(
                 "invalid character {c:?} in multipart subtype"
             )));
         }
@@ -1078,7 +1081,7 @@ mod streaming_tests {
 
         impl http_body::Body for TrailerThenDataBody {
             type Data = bytes::Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
 
             fn poll_frame(
                 mut self: Pin<&mut Self>,
@@ -1125,13 +1128,15 @@ mod streaming_tests {
         struct ErrorBody;
         impl http_body::Body for ErrorBody {
             type Data = bytes::Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
 
             fn poll_frame(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(crate::error::Error::Other("test error".into()))))
+                Poll::Ready(Some(Err(crate::error::AioductError::Other(
+                    "test error".into(),
+                ))))
             }
         }
 

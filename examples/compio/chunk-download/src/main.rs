@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::CompioClient;
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::builder()
             .timeout(Duration::from_secs(30))

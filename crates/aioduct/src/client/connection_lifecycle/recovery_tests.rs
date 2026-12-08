@@ -161,7 +161,7 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         matches!(result, Err(PooledSendError::Failed(_))),
         "the peer accepted the POST"
     );
-    let error = Error::Hyper(driver.await.unwrap().expect_err("remote GOAWAY"));
+    let error = AioductError::Hyper(driver.await.unwrap().expect_err("remote GOAWAY"));
     assert!(
         remote_h2_error(&error).is_some_and(h2::Error::is_go_away),
         "{error:?}"
@@ -267,7 +267,7 @@ impl<D: 'static> RequestObservation for DropDispatchOnHit<D> {
 async fn h1_closed_after_checkout<B>()
 -> (PooledConnection<B>, DropDispatchOnHit<impl std::any::Any>)
 where
-    B: http_body::Body<Data = bytes::Bytes, Error = crate::Error> + 'static,
+    B: http_body::Body<Data = bytes::Bytes, Error = crate::AioductError> + 'static,
 {
     // Make the sender ready at checkout, then drop its connection driver from
     // the checkout observer to force the readiness-to-dispatch race.
@@ -323,7 +323,7 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
     for connection in connections {
         engine.core.pool.checkin(key.clone(), connection);
     }
-    let error: Error = engine
+    let error: AioductError = engine
         .post(&url)
         .unwrap()
         .h2c_prior_knowledge()
@@ -334,7 +334,7 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
         .unwrap_err()
         .into();
     assert!(
-        matches!(error, Error::Hyper(ref cause) if cause.is_canceled()),
+        matches!(error, AioductError::Hyper(ref cause) if cause.is_canceled()),
         "{error:?}"
     );
     let stats = engine.pool_stats();
@@ -392,9 +392,9 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     );
     engine.core.pool.checkin(pool_key, pooled);
 
-    let stream = futures_util::stream::iter([Ok::<_, crate::Error>(hyper::body::Frame::data(
-        bytes::Bytes::from_static(b"one-shot-upload"),
-    ))]);
+    let stream = futures_util::stream::iter([Ok::<_, crate::AioductError>(
+        hyper::body::Frame::data(bytes::Bytes::from_static(b"one-shot-upload")),
+    )]);
     let body: RequestBodySend = http_body_util::StreamBody::new(stream).boxed_unsync();
     let request = http::Request::post("/upload")
         .header(http::header::HOST, addr.to_string())

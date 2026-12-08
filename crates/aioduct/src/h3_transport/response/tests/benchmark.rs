@@ -9,7 +9,7 @@ struct Frames(usize);
 
 impl Body for Frames {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> FrameResult {
         if self.0 == 0 {

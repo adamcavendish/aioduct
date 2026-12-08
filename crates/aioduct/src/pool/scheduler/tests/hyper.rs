@@ -104,7 +104,7 @@ async fn connect_send<R, C>(
     address: SocketAddr,
     ticket: DialTicket,
     group: TaskGroup,
-) -> Result<PooledConnection<crate::body::RequestBodySend>, crate::Error>
+) -> Result<PooledConnection<crate::body::RequestBodySend>, crate::AioductError>
 where
     R: crate::runtime::RuntimePoll,
     C: crate::runtime::ConnectorSend + Default,
@@ -173,7 +173,7 @@ async fn connect_local<R, C>(
     address: SocketAddr,
     ticket: DialTicket,
     group: TaskGroup,
-) -> Result<PooledConnection<crate::body::RequestBodyLocal>, crate::Error>
+) -> Result<PooledConnection<crate::body::RequestBodyLocal>, crate::AioductError>
 where
     R: crate::runtime::RuntimeLocal,
     C: crate::runtime::ConnectorLocal + Clone + Default,

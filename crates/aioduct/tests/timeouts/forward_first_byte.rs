@@ -23,7 +23,7 @@ struct UploadGate {
 impl UploadGate {
     async fn check<R: RuntimeCompletion, T: std::fmt::Debug>(
         self,
-        post: impl Future<Output = Result<T, aioduct::Error>>,
+        post: impl Future<Output = Result<T, aioduct::AioductError>>,
     ) {
         let mut post = std::pin::pin!(post);
         tokio::select! {
@@ -51,7 +51,10 @@ impl UploadGate {
             self.release.send(()).unwrap();
             post.await.unwrap_err()
         };
-        assert!(matches!(error, aioduct::Error::ReadTimeout), "{error:?}");
+        assert!(
+            matches!(error, aioduct::AioductError::ReadTimeout),
+            "{error:?}"
+        );
     }
 }
 

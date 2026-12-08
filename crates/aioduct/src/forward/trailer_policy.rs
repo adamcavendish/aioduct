@@ -1,6 +1,6 @@
 use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, TRAILER};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
     FieldDirection, FieldProtocol, H2H3FieldPolicy, is_forbidden_trailer_field,
 };
@@ -174,17 +174,17 @@ impl TrailerPolicy {
     pub(crate) fn sanitize_frame<D>(
         &self,
         frame: http_body::Frame<D>,
-    ) -> Result<Option<http_body::Frame<D>>, Error> {
+    ) -> Result<Option<http_body::Frame<D>>, AioductError> {
         match frame.into_trailers() {
             Ok(mut trailers) => {
                 if self.native_source == Some(FieldProtocol::Http3)
                     || self.mode() == UNSUPPORTED_H3_TRAILERS
                 {
                     return Err(match self.direction {
-                        FieldDirection::Request => Error::Unsupported(
+                        FieldDirection::Request => AioductError::Unsupported(
                             "HTTP/3 request trailers are not supported by aioduct".to_owned(),
                         ),
-                        FieldDirection::Response => Error::Unsupported(
+                        FieldDirection::Response => AioductError::Unsupported(
                             "HTTP/3 response trailers are not supported by aioduct".to_owned(),
                         ),
                     });
@@ -240,7 +240,7 @@ impl TrailerPolicy {
         &self,
         source: FieldProtocol,
         trailers: &HeaderMap,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         H2H3FieldPolicy::new(source, self.direction)
             .validate_trailers(self.response_status, trailers)?;
 
@@ -249,7 +249,7 @@ impl TrailerPolicy {
             self.connection_names.contains(name) || frame_connection_names.contains(name)
         });
         if let Some(name) = connection_specific {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{} {} trailers contain connection-specific field `{name}`",
                 source.name(),
                 match self.direction {
@@ -411,11 +411,11 @@ mod tests {
                     .unwrap_err();
                 match version {
                     http::Version::HTTP_2 => assert!(
-                        matches!(error, Error::InvalidHeader(_)),
+                        matches!(error, AioductError::InvalidHeader(_)),
                         "accepted native {version:?} trailer field {name}"
                     ),
                     http::Version::HTTP_3 => assert!(
-                        matches!(error, Error::Unsupported(_)),
+                        matches!(error, AioductError::Unsupported(_)),
                         "did not fail closed for native {version:?} trailer field {name}"
                     ),
                     _ => unreachable!(),
@@ -458,11 +458,11 @@ mod tests {
                         .unwrap_err();
                     match version {
                         http::Version::HTTP_2 => assert!(
-                            matches!(error, Error::InvalidHeader(_)),
+                            matches!(error, AioductError::InvalidHeader(_)),
                             "accepted native {version:?} {direction:?} trailer field {name}"
                         ),
                         http::Version::HTTP_3 => assert!(
-                            matches!(error, Error::Unsupported(_)),
+                            matches!(error, AioductError::Unsupported(_)),
                             "did not fail closed for native {version:?} {direction:?} trailer field {name}"
                         ),
                         _ => unreachable!(),
@@ -609,7 +609,7 @@ mod tests {
                     .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
                     .unwrap_err();
                 if version == http::Version::HTTP_3 {
-                    assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
+                    assert!(matches!(error, AioductError::Unsupported(_)), "{error:?}");
                 } else {
                     assert!(
                         error.to_string().contains("must not contain trailers"),
@@ -690,7 +690,7 @@ mod tests {
                 .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
                 .unwrap_err();
             assert!(
-                matches!(error, Error::Unsupported(_)),
+                matches!(error, AioductError::Unsupported(_)),
                 "{context}: {error:?}"
             );
             assert!(error.to_string().contains("HTTP/3 request trailers"));

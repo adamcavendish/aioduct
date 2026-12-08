@@ -29,14 +29,14 @@ impl RuntimeCompletion for TokioRuntime {
         }
     }
 
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(crate::error::BlockingRuntimeError::InAsyncRuntime.into());
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(crate::error::Error::Io)?;
+            .map_err(crate::error::AioductError::Io)?;
         Ok(rt.block_on(future))
     }
 }
@@ -44,11 +44,11 @@ impl RuntimeCompletion for TokioRuntime {
 impl BlockingRuntime for TokioRuntime {
     type Session = TokioBlockingSession;
 
-    fn new_session() -> Result<Self::Session, crate::error::Error> {
+    fn new_session() -> Result<Self::Session, crate::error::AioductError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(crate::error::Error::Io)?;
+            .map_err(crate::error::AioductError::Io)?;
         Ok(TokioBlockingSession(std::sync::Arc::new((
             runtime,
             std::sync::Mutex::new(()),
@@ -58,7 +58,7 @@ impl BlockingRuntime for TokioRuntime {
     fn block_on_session<F: Future>(
         session: &Self::Session,
         future: F,
-    ) -> Result<F::Output, crate::error::Error> {
+    ) -> Result<F::Output, crate::error::AioductError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(crate::error::BlockingRuntimeError::InAsyncRuntime.into());
         }
@@ -555,7 +555,7 @@ mod tests {
         let result = TokioRuntime::block_on(async { 42 });
         assert!(matches!(
             result,
-            Err(crate::error::Error::BlockingRuntime(
+            Err(crate::error::AioductError::BlockingRuntime(
                 crate::error::BlockingRuntimeError::InAsyncRuntime
             ))
         ));
@@ -575,7 +575,7 @@ mod tests {
         let result = TokioRuntime::block_on_session(&session, async { 42 });
         assert!(matches!(
             result,
-            Err(crate::error::Error::BlockingRuntime(
+            Err(crate::error::AioductError::BlockingRuntime(
                 crate::error::BlockingRuntimeError::SessionPoisoned
             ))
         ));

@@ -1,5 +1,5 @@
 use aioduct::CompioClient;
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Set default headers on the client
         let mut default_headers = http::HeaderMap::new();

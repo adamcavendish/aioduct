@@ -15,7 +15,7 @@ use aioduct::TokioClient;
 use bytes::Bytes;
 use http_body_util::Full;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 // Incoming request from your framework (axum, actix, hyper, etc.)
@@ -92,7 +92,7 @@ interpretation fields such as `Content-Length`, `Host`, `Authorization`,
 metadata such as `X-Upload-Checksum` remains eligible.
 
 Actual HTTP/3 request and response trailer frames currently fail closed with
-`Error::Unsupported`, even when their fields would otherwise be eligible.
+`AioductError::Unsupported`, even when their fields would otherwise be eligible.
 
 ## WebSocket / HTTP Upgrade Forwarding
 
@@ -111,7 +111,7 @@ use aioduct::TokioClient;
 use bytes::Bytes;
 use http_body_util::Full;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 let ws_req = http::Request::builder()
@@ -155,7 +155,7 @@ use aioduct::{TokioClient, Protocol};
 use bytes::Bytes;
 use http_body_util::Full;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::builder()
     .build()?;
 
@@ -195,7 +195,7 @@ Use `on_request` and `on_response` for transformations not covered by other buil
 # use aioduct::TokioClient;
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 # let incoming_req = http::Request::builder().uri("/test").header("host", "proxy.example").body(Full::new(Bytes::new())).unwrap();
 let resp = client
@@ -225,7 +225,7 @@ mutations from the hook are covered, but `Connection`-listed fields are not.
 # use aioduct::{MessageSignatureComponent, MessageSignatureConfig, TokioClient};
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 let incoming_req = http::Request::builder()
     .method("GET")
@@ -265,7 +265,7 @@ downstream URI explicitly:
 # use aioduct::{MessageSignatureComponent, MessageSignatureConfig, TokioClient};
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 let incoming_req = http::Request::builder()
     .method("GET")
@@ -299,7 +299,7 @@ downstream response body digest before response signing:
 # use aioduct::{MessageSignatureComponent, MessageSignatureConfig, TokioClient};
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 let incoming_req = http::Request::builder()
     .method("GET")
@@ -349,7 +349,7 @@ policy to every request made by the client:
 # use aioduct::TokioClient;
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 let grpc_req = http::Request::builder()
@@ -383,7 +383,7 @@ forced addresses is therefore probed independently:
 # use aioduct::TokioClient;
 # use bytes::Bytes;
 # use http_body_util::Full;
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 let req = http::Request::builder()

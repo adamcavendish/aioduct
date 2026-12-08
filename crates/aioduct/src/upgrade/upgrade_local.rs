@@ -3,7 +3,7 @@ use std::task::Poll;
 use super::PendingUpgrade;
 
 use super::observation::{Handoff, HandoffMetadata, LocalChannel, io_error};
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::ChannelIoOperation;
 
 // ── UpgradedLocal — !Send upgrade path for compio ──────────────────────────────
@@ -152,7 +152,7 @@ impl std::fmt::Debug for UpgradedLocal {
 pub(crate) async fn on_upgrade_local(
     response: &mut http::Response<crate::body::ResponseBodyLocal>,
     pending: Option<PendingUpgrade>,
-) -> Result<UpgradedLocal, Error> {
+) -> Result<UpgradedLocal, AioductError> {
     let mut handoff = response
         .extensions_mut()
         .remove::<HandoffMetadata>()
@@ -175,7 +175,7 @@ pub(crate) async fn on_upgrade_local(
                 tunnel._active_stream_permit = permit;
                 tunnel
             })
-            .map_err(|error| Error::Other(Box::new(error))),
+            .map_err(|error| AioductError::Other(Box::new(error))),
         None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()
@@ -184,9 +184,9 @@ pub(crate) async fn on_upgrade_local(
             hyper::upgrade::on(&mut *response)
                 .await
                 .map(|io| UpgradedLocal::new(io, bytes::Bytes::new()))
-                .map_err(|error| Error::Other(Box::new(error)))
+                .map_err(|error| AioductError::Other(Box::new(error)))
         }
-        None => Err(Error::Other("no upgrade handle available".into())),
+        None => Err(AioductError::Other("no upgrade handle available".into())),
     };
     let mut upgraded = match result {
         Ok(upgraded) => upgraded,

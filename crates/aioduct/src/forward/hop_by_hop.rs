@@ -3,7 +3,7 @@ use http::header::{
     CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderValue, TE, TRANSFER_ENCODING, UPGRADE,
 };
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2_h3_field_policy::{FieldDirection, H2H3FieldPolicy};
 
 use super::trailer_policy::{TrailerPolicy, connection_options};
@@ -50,13 +50,13 @@ impl ResponseBodyPolicy {
     pub(crate) fn sanitize_frame<D>(
         &mut self,
         frame: http_body::Frame<D>,
-    ) -> Result<Option<http_body::Frame<D>>, Error>
+    ) -> Result<Option<http_body::Frame<D>>, AioductError>
     where
         D: bytes::Buf,
     {
         if !self.allow_body {
             return match frame.into_data() {
-                Ok(_) => Err(Error::InvalidHeader(
+                Ok(_) => Err(AioductError::InvalidHeader(
                     "upstream sent a payload frame for a response that cannot contain a body"
                         .to_owned(),
                 )),
@@ -66,7 +66,7 @@ impl ResponseBodyPolicy {
                         self.trailers
                             .sanitize_frame(http_body::Frame::trailers(trailers))
                     }
-                    Err(_) => Err(Error::InvalidHeader(
+                    Err(_) => Err(AioductError::InvalidHeader(
                         "upstream sent an unsupported frame for a response that cannot contain a body"
                             .to_owned(),
                     )),
@@ -82,7 +82,7 @@ impl ResponseBodyPolicy {
         self.trailers.sanitize_frame(frame)
     }
 
-    pub(crate) fn finish(&mut self) -> Result<(), Error> {
+    pub(crate) fn finish(&mut self) -> Result<(), AioductError> {
         self.body_length.finish("forwarded response")
     }
 
@@ -134,10 +134,13 @@ impl H1UpgradeOffer {
         self.protocols.is_empty()
     }
 
-    pub(crate) fn constrain_request_headers(&self, headers: &mut HeaderMap) -> Result<(), Error> {
+    pub(crate) fn constrain_request_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), AioductError> {
         let protocols = self.protocols.join(", ");
         let value = HeaderValue::from_bytes(protocols.as_bytes()).map_err(|_| {
-            Error::InvalidHeader(
+            AioductError::InvalidHeader(
                 "shared downstream and upstream Upgrade protocols are invalid".to_owned(),
             )
         })?;
@@ -175,7 +178,7 @@ impl ResponseHeaderPolicy {
         status: http::StatusCode,
         headers: &mut HeaderMap,
         source_version: Option<http::Version>,
-    ) -> Result<ResponseBodyPolicy, Error> {
+    ) -> Result<ResponseBodyPolicy, AioductError> {
         let source_is_h2_or_h3 = source_version
             .is_none_or(|version| matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3));
         if matches!(self.protocol, HeaderProtocol::Http2 | HeaderProtocol::Http3)
@@ -274,13 +277,13 @@ impl ResponseHeaderPolicy {
         &self,
         status: http::StatusCode,
         headers: &HeaderMap,
-    ) -> Result<Option<H1UpgradeSelection>, Error> {
+    ) -> Result<Option<H1UpgradeSelection>, AioductError> {
         if status != http::StatusCode::SWITCHING_PROTOCOLS {
             return Ok(None);
         }
         self.validate_switching_protocols(headers)?;
         let values = collect_upgrade_values(headers).ok_or_else(|| {
-            Error::InvalidHeader(
+            AioductError::InvalidHeader(
                 "101 Switching Protocols requires a valid non-empty Upgrade field".to_owned(),
             )
         })?;
@@ -294,10 +297,10 @@ impl ResponseHeaderPolicy {
         status: http::StatusCode,
         headers: &HeaderMap,
         expected: Option<&H1UpgradeSelection>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         let actual = self.upgrade_selection(status, headers)?;
         if actual.as_ref() != expected {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "response hook changed the upstream-selected upgrade protocol".to_owned(),
             ));
         }
@@ -308,12 +311,12 @@ impl ResponseHeaderPolicy {
         &self,
         upstream_status: http::StatusCode,
         forwarded_status: http::StatusCode,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         if forwarded_status.is_informational()
             && (upstream_status != http::StatusCode::SWITCHING_PROTOCOLS
                 || forwarded_status != http::StatusCode::SWITCHING_PROTOCOLS)
         {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "response hook cannot create or change a terminal informational response"
                     .to_owned(),
             ));
@@ -321,7 +324,7 @@ impl ResponseHeaderPolicy {
         if self.request_method == http::Method::CONNECT
             && upstream_status.is_success() != forwarded_status.is_success()
         {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "response hook cannot change whether a CONNECT response establishes a tunnel"
                     .to_owned(),
             ));
@@ -329,32 +332,32 @@ impl ResponseHeaderPolicy {
         Ok(())
     }
 
-    fn validate_switching_protocols(&self, headers: &HeaderMap) -> Result<(), Error> {
+    fn validate_switching_protocols(&self, headers: &HeaderMap) -> Result<(), AioductError> {
         if self.protocol != HeaderProtocol::Http11 {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "101 Switching Protocols is valid only on an HTTP/1.1 downstream connection"
                     .to_owned(),
             ));
         }
         let Some(offer) = self.h1_upgrade_offer.as_ref() else {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "upstream sent an unsolicited 101 Switching Protocols response".to_owned(),
             ));
         };
         if !connection_options(headers).contains(&UPGRADE) {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "101 Switching Protocols requires `Connection: upgrade`".to_owned(),
             ));
         }
         let values = collect_upgrade_values(headers).ok_or_else(|| {
-            Error::InvalidHeader(
+            AioductError::InvalidHeader(
                 "101 Switching Protocols requires a valid non-empty Upgrade field".to_owned(),
             )
         })?;
         let selected = normalized_upgrade_protocols(&values);
         for selected in selected {
             if !offer.protocols.iter().any(|offered| offered == &selected) {
-                return Err(Error::InvalidHeader(format!(
+                return Err(AioductError::InvalidHeader(format!(
                     "upstream selected unoffered upgrade protocol `{selected}`"
                 )));
             }
@@ -432,7 +435,7 @@ pub(crate) fn sanitize_request(
     protocol: HeaderProtocol,
     h1_upgrade_request: bool,
     downstream_accepts_trailers: bool,
-) -> Result<TrailerPolicy, Error> {
+) -> Result<TrailerPolicy, AioductError> {
     if matches!(protocol, HeaderProtocol::Http2 | HeaderProtocol::Http3) {
         validate_h2_h3_header_block(header_protocol_version(protocol), headers, true)?;
     }
@@ -456,17 +459,17 @@ pub(crate) fn sanitize_request(
         && validate_te_trailers(&te_values).is_ok();
     let upgrade_values = if h1_upgrade_request {
         if protocol != HeaderProtocol::Http11 {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/1.1 upgrade fields require HTTP/1.1 egress".to_owned(),
             ));
         }
         if !connection_options(headers).contains(&UPGRADE) {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "HTTP/1.1 upgrade requires `Connection: upgrade`".to_owned(),
             ));
         }
         Some(collect_upgrade_values(headers).ok_or_else(|| {
-            Error::InvalidHeader(
+            AioductError::InvalidHeader(
                 "HTTP/1.1 upgrade requires a valid non-empty Upgrade field".to_owned(),
             )
         })?)
@@ -498,7 +501,7 @@ pub(crate) fn sanitize_request(
 pub(crate) fn validate_inbound_request_headers(
     version: http::Version,
     headers: &mut HeaderMap,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) {
         validate_h2_h3_header_block(version, headers, true)?;
     } else if matches!(version, http::Version::HTTP_10 | http::Version::HTTP_11) {
@@ -511,7 +514,7 @@ pub(crate) fn validate_inbound_request_headers(
 pub(crate) fn validate_final_request_headers(
     version: http::Version,
     headers: &mut HeaderMap,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<u64>, AioductError> {
     if matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) {
         validate_h2_h3_header_block(version, headers, true)?;
     } else if matches!(version, http::Version::HTTP_10 | http::Version::HTTP_11) {
@@ -525,7 +528,7 @@ pub(crate) fn validate_inbound_response_headers(
     request_method: &http::Method,
     status: http::StatusCode,
     headers: &mut HeaderMap,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) {
         validate_h2_h3_header_block(version, headers, false)?;
     } else if matches!(version, http::Version::HTTP_10 | http::Version::HTTP_11)
@@ -546,14 +549,14 @@ fn validate_h2_h3_header_block(
     version: http::Version,
     headers: &HeaderMap,
     request: bool,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     let direction = if request {
         FieldDirection::Request
     } else {
         FieldDirection::Response
     };
     let Some(policy) = H2H3FieldPolicy::for_version(version, direction) else {
-        return Err(Error::Unsupported(format!(
+        return Err(AioductError::Unsupported(format!(
             "field policy is unavailable for {version:?}"
         )));
     };
@@ -572,7 +575,7 @@ fn validate_h1_transfer_encoding(
     version: http::Version,
     headers: &HeaderMap,
     section: &str,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     let values = headers
         .get_all(TRANSFER_ENCODING)
         .iter()
@@ -586,7 +589,7 @@ fn validate_h1_transfer_encoding(
         || values.len() != 1
         || !values[0].eq_ignore_ascii_case(b"chunked")
     {
-        return Err(Error::InvalidHeader(format!(
+        return Err(AioductError::InvalidHeader(format!(
             "HTTP/1 {section} Transfer-Encoding must contain exactly one `chunked` coding"
         )));
     }
@@ -672,31 +675,31 @@ fn normalized_upgrade_protocols(values: &[HeaderValue]) -> Vec<String> {
         .collect()
 }
 
-fn collect_h2c_settings(headers: &HeaderMap) -> Result<HeaderValue, Error> {
+fn collect_h2c_settings(headers: &HeaderMap) -> Result<HeaderValue, AioductError> {
     if !connection_options(headers)
         .iter()
         .any(|name| name == HTTP2_SETTINGS)
     {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "h2c upgrade requires `Connection: http2-settings`".to_owned(),
         ));
     }
 
     let values: Vec<HeaderValue> = headers.get_all(HTTP2_SETTINGS).iter().cloned().collect();
     let [value] = values.as_slice() else {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "h2c upgrade requires exactly one HTTP2-Settings field".to_owned(),
         ));
     };
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value.as_bytes())
         .map_err(|_| {
-            Error::InvalidHeader(
+            AioductError::InvalidHeader(
                 "HTTP2-Settings must be unpadded base64url-encoded SETTINGS data".to_owned(),
             )
         })?;
     if decoded.len() % 6 != 0 {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "HTTP2-Settings payload must contain complete six-byte settings parameters".to_owned(),
         ));
     }
@@ -729,7 +732,7 @@ pub(crate) fn valid_token(value: &[u8]) -> bool {
         })
 }
 
-fn validate_te_trailers(values: &[HeaderValue]) -> Result<(), Error> {
+fn validate_te_trailers(values: &[HeaderValue]) -> Result<(), AioductError> {
     let valid = values.iter().all(|value| {
         value.to_str().ok().is_some_and(|value| {
             let mut tokens = value.split(',').map(str::trim).peekable();
@@ -740,7 +743,7 @@ fn validate_te_trailers(values: &[HeaderValue]) -> Result<(), Error> {
     if valid {
         Ok(())
     } else {
-        Err(Error::InvalidHeader(
+        Err(AioductError::InvalidHeader(
             "HTTP/2 and HTTP/3 TE fields may contain only `trailers`".to_owned(),
         ))
     }

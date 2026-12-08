@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(6, "failed upload · body error before response selection");
         let request_body = StreamBody::new(stream::iter(vec![Err::<Frame<Bytes>, _>(
-            aioduct::Error::Io(std::io::Error::new(
+            aioduct::AioductError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "intentional upload fixture failure",
             )),

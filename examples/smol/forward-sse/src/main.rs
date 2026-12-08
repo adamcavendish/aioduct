@@ -44,7 +44,7 @@ async fn start_sse_upstream() -> SocketAddr {
     addr
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     // SAFETY: main has not started any other threads.
     unsafe { smol_threads::configure() };
     // Tokio runtime for test server infrastructure

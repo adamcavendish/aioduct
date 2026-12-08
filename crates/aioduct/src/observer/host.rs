@@ -10,7 +10,7 @@ use super::{
     RequestObservation, RequestStart, ResponseBodyEvent, ResponseHeaders, ResponseInfo,
     ResponseSource, ResponseSseEvent, SseStatisticsSnapshot,
 };
-use crate::error::Error;
+use crate::error::AioductError;
 use http::{Method, StatusCode, Uri};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -110,7 +110,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn execution_failed(&self, error: &Error) {
+    pub(crate) fn execution_failed(&self, error: &AioductError) {
         if self.inner.response.get().is_some() {
             self.body_failed(error);
         } else {
@@ -130,7 +130,7 @@ impl HostRequestObservation {
         self.finish(RequestFinishReason::Ended);
     }
 
-    pub(crate) fn body_failed(&self, error: &Error) {
+    pub(crate) fn body_failed(&self, error: &AioductError) {
         if self.inner.body_finished.replace(true) {
             return;
         }
@@ -168,7 +168,7 @@ impl HostRequestObservation {
         });
     }
 
-    pub(crate) fn sse_error(&self, error: &Error) {
+    pub(crate) fn sse_error(&self, error: &AioductError) {
         if !self.inner.sse_started.get() || self.inner.sse_finished.get() {
             return;
         }
@@ -183,7 +183,7 @@ impl HostRequestObservation {
         }
     }
 
-    pub(crate) fn sse_failed(&self, error: &Error) {
+    pub(crate) fn sse_failed(&self, error: &AioductError) {
         self.sse_error(error);
         self.inner.sse_finished.set(true);
         self.body_failed(error);
@@ -455,7 +455,7 @@ mod tests {
         let uri: Uri = "https://example.com/".parse().unwrap();
         let observation = HostRequestObservation::begin(&provider, &method, &uri, None).unwrap();
         observation.observe_headers(StatusCode::OK);
-        let error = Error::Timeout;
+        let error = AioductError::Timeout;
         observation.execution_failed(&error);
         assert_eq!(records.body_failed.get(), 1);
         assert_eq!(records.abandoned.get(), 0);

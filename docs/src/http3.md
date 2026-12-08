@@ -115,7 +115,7 @@ Aioduct watches its driver receipt during QUIC/H3 handshakes,
 request opening and established H3 operation. Driver loss initiates local H3
 cleanup even when ordinary stream/close waiters would not wake. Incomplete
 responses preserve the original typed driver or Endpoint cause through
-`Error::source()`. Buffered complete responses remain successful. A later Quinn
+`AioductError::source()`. Buffered complete responses remain successful. A later Quinn
 failure during closing remains in its separate receipt and does not rewrite
 an already committed H3 outcome. No healthy shared Endpoint is closed merely
 to clean up one failed connection.
@@ -213,7 +213,7 @@ before any of its body is sent.
 
 Tokio and smol Send clients configured with a Unix socket use that socket
 across same-origin redirects, including when HTTP/3 discovery or preference
-is enabled. A Local client with this option returns `Error::Unsupported`
+is enabled. A Local client with this option returns `AioductError::Unsupported`
 from `build_local()`.
 
 An established connection offered to the waiting request can still serve
@@ -308,12 +308,12 @@ a matching certificate first appears after the request has queued.
 When HTTP/3 is enabled (either mode):
 
 1. **HTTPS requests** selected for HTTP/3 use QUIC. The client opens a QUIC connection, performs the TLS 1.3 handshake, and sends the request via the h3 protocol.
-2. **Plain HTTP** uses TCP for automatic requests. Requiring HTTP/3 for a plain HTTP URI returns `Error::Unsupported`.
+2. **Plain HTTP** uses TCP for automatic requests. Requiring HTTP/3 for a plain HTTP URI returns `AioductError::Unsupported`.
 3. **Connection pooling** first looks for an exact match on the origin, protocol and route, including any forced address and the selected HTTP/3 endpoint. For cross-origin reuse, the client verifies the peer certificate chain for the target origin and checks that the target resolves to the same IP and UDP port. Direct connections can serve other direct origins. An Alt-Svc connection can serve another origin that selected the same effective service hostname and port. Two different service names that resolve to the same socket address remain distinct. A coalesced 421 excludes only the rejected origin on that QUIC connection. [Connection coalescing](connection_pool.md#connection-coalescing) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
 
 The default native client uses TCP and negotiates HTTP/1.1 or HTTP/2 via ALPN
 for HTTPS. An explicit HTTP/3 request requires a configured QUIC endpoint.
-An unsupported transport or route returns `Error::Unsupported` before dialing.
+An unsupported transport or route returns `AioductError::Unsupported` before dialing.
 
 At `build()`, an uncapped client binds one shared UDP socket for each
 available IP family, up to two sockets on a dual-stack host. IPv4 traffic
@@ -387,7 +387,7 @@ during the request.
 
 Aioduct does not currently send HTTP/3 requests as 0-RTT early data. The
 `h3_zero_rtt` setter remains available for compatibility, but enabling it fails
-client construction with `Error::Unsupported`:
+client construction with `AioductError::Unsupported`:
 
 ```rust,no_run
 use aioduct::TokioClient;
@@ -398,8 +398,8 @@ let result = TokioClient::builder()
     .h3_zero_rtt(true)
     .build();
 
-assert!(matches!(result, Err(aioduct::Error::Unsupported(_))));
-# Ok::<(), aioduct::Error>(())
+assert!(matches!(result, Err(aioduct::AioductError::Unsupported(_))));
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 This fails closed because a correct implementation must validate remembered
@@ -435,17 +435,17 @@ reading the body. [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#sectio
 · [§8](https://www.rfc-editor.org/rfc/rfc9114#section-8)
 
 If `write_timeout` expires before response handoff, `send()` returns
-`Error::WriteTimeout`. After response handoff, the response remains available;
+`AioductError::WriteTimeout`. After response handoff, the response remains available;
 the timeout cancels the detached request send direction but cannot be surfaced
 through the already-completed `send()` future. Dropping the response before its
 body completes also cancels an unfinished upload.
 
 Request trailers are not supported. If a trailer is observed before response
-handoff, `send()` returns `Error::Unsupported` even when a final response became
+handoff, `send()` returns `AioductError::Unsupported` even when a final response became
 ready on the same poll. If the body emits a trailer only after response handoff,
 the detached upload is failed and its send direction is canceled, but the
 already-completed `send()` future cannot be changed retroactively. Response
-trailers similarly produce `Error::Unsupported` when response-body consumption
+trailers similarly produce `AioductError::Unsupported` when response-body consumption
 reaches them.
 
 ### Recovery during request opening
@@ -464,7 +464,7 @@ completion for the logical request. For a forwarded request, the first-byte
 timeout starts when the transport consumes the end of the upload source.
 An empty upload starts it at the first send. Time spent waiting for the caller
 to resume counts toward that deadline. If it expires first during exact recovery,
-the caller receives `Error::ReadTimeout` and recovery stops before it can
+the caller receives `AioductError::ReadTimeout` and recovery stops before it can
 open another stream or start another QUIC handshake. The pool removes the
 expired ticket and releases any unclaimed dial reservation even if the
 forwarder has stopped polling.
@@ -475,7 +475,7 @@ stream credit. During replacement DNS and dialing, aioduct checks the
 earliest of the total, running first-byte and connect deadlines before each
 poll. For example, if a required HTTP/3 dial exceeds its connect deadline
 first, a caller that resumes after all three deadlines receives
-`Error::ConnectTimeout`. A late poll stops before Happy Eyeballs can try
+`AioductError::ConnectTimeout`. A late poll stops before Happy Eyeballs can try
 another address. A final response already available on a submitted request
 can still be delivered.
 
@@ -526,14 +526,14 @@ be enabled safely:
   aioduct does not yet provide the required end-to-end forwarding, validation,
   timeout, and cancellation guarantees. Request trailers observed before
   response handoff and response trailers reached while consuming the body
-  return `Error::Unsupported`. A request trailer emitted by a detached upload
+  return `AioductError::Unsupported`. A request trailer emitted by a detached upload
   after response handoff cannot be surfaced through the already-completed
   `send()` future; aioduct fails the upload and cancels its send direction
   instead.
 - **Extended CONNECT** — HTTP/3 CONNECT and forwarded HTTP/3 extended CONNECT
   metadata are rejected before opening a request stream.
 - **0-RTT** — `h3_zero_rtt(true)` is retained for API compatibility, but
-  building that client returns `Error::Unsupported`. Validating remembered peer
+  building that client returns `AioductError::Unsupported`. Validating remembered peer
   SETTINGS is required before this can be safe.
 
 These boundaries avoid promising behavior that would require maintaining a

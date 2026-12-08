@@ -3,7 +3,7 @@
 use aioduct::{TokioClient, CookieJar};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let jar = CookieJar::new();
     let client = TokioClient::builder()
         .cookie_jar(jar.clone())

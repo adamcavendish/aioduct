@@ -33,7 +33,7 @@ impl RuntimeCompletion for SmolRuntime {
         }
     }
 
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {
         Ok(smol::block_on(future))
     }
 }
@@ -41,14 +41,14 @@ impl RuntimeCompletion for SmolRuntime {
 impl BlockingRuntime for SmolRuntime {
     type Session = SmolBlockingSession;
 
-    fn new_session() -> Result<Self::Session, crate::error::Error> {
+    fn new_session() -> Result<Self::Session, crate::error::AioductError> {
         Ok(SmolBlockingSession::default())
     }
 
     fn block_on_session<F: Future>(
         session: &Self::Session,
         future: F,
-    ) -> Result<F::Output, crate::error::Error> {
+    ) -> Result<F::Output, crate::error::AioductError> {
         if BLOCKING_DEPTH.with(std::cell::Cell::get) {
             return Err(crate::error::BlockingRuntimeError::NestedSession.into());
         }
@@ -489,7 +489,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(crate::error::Error::BlockingRuntime(
+            Err(crate::error::AioductError::BlockingRuntime(
                 crate::error::BlockingRuntimeError::NestedSession
             ))
         ));
@@ -509,7 +509,7 @@ mod tests {
         let result = SmolRuntime::block_on_session(&session, async { 42 });
         assert!(matches!(
             result,
-            Err(crate::error::Error::BlockingRuntime(
+            Err(crate::error::AioductError::BlockingRuntime(
                 crate::error::BlockingRuntimeError::SessionPoisoned
             ))
         ));

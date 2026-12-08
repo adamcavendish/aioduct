@@ -356,7 +356,7 @@ async fn maybe_decompress_body_with_trailers_frame() {
 
     impl http_body::Body for TrailersBody {
         type Data = Bytes;
-        type Error = crate::error::Error;
+        type Error = crate::error::AioductError;
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
@@ -415,7 +415,7 @@ async fn maybe_decompress_upstream_body_error() {
 
     impl http_body::Body for ErrorBody {
         type Data = Bytes;
-        type Error = crate::error::Error;
+        type Error = crate::error::AioductError;
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
@@ -423,10 +423,9 @@ async fn maybe_decompress_upstream_body_error() {
         ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
             if !self.errored {
                 self.errored = true;
-                Poll::Ready(Some(Err(crate::error::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "simulated upstream error",
-                )))))
+                Poll::Ready(Some(Err(crate::error::AioductError::Io(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated upstream error"),
+                ))))
             } else {
                 Poll::Ready(None)
             }
@@ -602,7 +601,7 @@ async fn no_spurious_pending_on_buffered_decode() {
     let wake_count2 = Arc::clone(&wake_count);
 
     let body = futures_util::stream::poll_fn(
-        move |_cx| -> Poll<Option<Result<hyper::body::Frame<Bytes>, crate::error::Error>>> {
+        move |_cx| -> Poll<Option<Result<hyper::body::Frame<Bytes>, crate::error::AioductError>>> {
             match chunks_iter.lock().unwrap().next() {
                 Some(chunk) => Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
                 None => Poll::Ready(None),

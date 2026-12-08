@@ -4,7 +4,7 @@ use std::sync::Arc;
 use http::Uri;
 use http::header::PROXY_AUTHORIZATION;
 
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::proxy_credential::CredentialResolver;
 
 use super::{NoProxy, ProxyAuth, ProxyConfig};
@@ -145,7 +145,7 @@ impl ProxySettings {
         Some(proxy)
     }
 
-    pub(crate) fn validate_for_uri(&self, uri: &Uri) -> Result<(), Error> {
+    pub(crate) fn validate_for_uri(&self, uri: &Uri) -> Result<(), AioductError> {
         if self.custom.is_some() || self.bypasses_proxy(uri) {
             return Ok(());
         }
@@ -254,7 +254,7 @@ pub(super) fn env_proxy(upper: &str, lower: &str) -> Result<Option<ProxyConfig>,
         .map(Some)
         .map_err(|error| {
             let detail = match error {
-                Error::InvalidUrl(message) => message,
+                AioductError::InvalidUrl(message) => message,
                 error => error.to_string(),
             };
             BuilderError::invalid_url(format!(

@@ -86,8 +86,8 @@ async fn burst<R, B, T, E>(
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
-    E: Into<crate::Error> + std::fmt::Debug,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
+    E: Into<crate::AioductError> + std::fmt::Debug,
 {
     sample("baseline");
     let held = join_all((0..HOSTS).map(|host| send(host))).await;
@@ -121,7 +121,7 @@ async fn burst<R, B, T, E>(
             .all(|h| (h.connections, h.in_flight_requests, h.waiters) == (1, 1, 1))
     );
     sample("saturated");
-    let full: crate::Error = send(0).await.unwrap_err().into();
+    let full: crate::AioductError = send(0).await.unwrap_err().into();
     let limit = full.pool_limit().unwrap();
     assert_eq!(limit.kind(), crate::PoolLimitKind::MaxWaiters);
     assert_eq!(limit.limit(), Some(HOSTS));

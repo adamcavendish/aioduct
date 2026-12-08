@@ -9,7 +9,7 @@ struct SearchParams {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder().build().unwrap();
 
     // Simple query parameters via tuples

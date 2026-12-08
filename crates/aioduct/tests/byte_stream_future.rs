@@ -3,7 +3,7 @@
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 
-use aioduct::{Error, traits::ByteStreamExt};
+use aioduct::{AioductError, traits::ByteStreamExt};
 use aioduct_test_server::h1::spawn_h1_server_with;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -20,7 +20,7 @@ fn server_url() -> String {
     format!("http://{addr}/")
 }
 
-async fn read<S: ByteStreamExt>(mut stream: S) -> Result<Vec<u8>, Error> {
+async fn read<S: ByteStreamExt>(mut stream: S) -> Result<Vec<u8>, AioductError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = ByteStreamExt::next(&mut stream).await {
         bytes.extend_from_slice(&chunk?);
@@ -28,7 +28,7 @@ async fn read<S: ByteStreamExt>(mut stream: S) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 #[cfg(any(feature = "tokio", feature = "smol"))]
-fn read_send<S>(stream: S) -> impl Future<Output = Result<Vec<u8>, Error>> + Send
+fn read_send<S>(stream: S) -> impl Future<Output = Result<Vec<u8>, AioductError>> + Send
 where
     S: ByteStreamExt + Send,
     for<'a> S::Next<'a>: Send,

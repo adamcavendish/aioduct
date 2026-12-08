@@ -4,12 +4,12 @@ use std::env;
 
 use aioduct::{EnvCredentialResolver, NoProxy, ProxyConfig, ProxySettings, SmolClient};
 
-fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::Error> {
+fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::AioductError> {
     ProxyConfig::detect_from_url(value)
-        .ok_or_else(|| aioduct::Error::InvalidUrl("invalid proxy URL".into()))
+        .ok_or_else(|| aioduct::AioductError::InvalidUrl("invalid proxy URL".into()))
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     // SAFETY: main has not started any other threads.
     unsafe { smol_threads::configure() };
     smol::block_on(async {

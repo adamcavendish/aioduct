@@ -9,8 +9,8 @@ pub(crate) enum UnsupportedCapability {
 
 #[cfg(feature = "http3")]
 impl UnsupportedCapability {
-    pub(crate) fn into_error(self) -> Error {
-        Error::Unsupported(self.message().to_owned())
+    pub(crate) fn into_error(self) -> AioductError {
+        AioductError::Unsupported(self.message().to_owned())
     }
 
     fn message(self) -> &'static str {
@@ -43,7 +43,7 @@ pub enum BlockingRuntimeError {
 /// Errors that can occur during HTTP operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum Error {
+pub enum AioductError {
     /// An error from the `http` crate (e.g., invalid headers or status).
     #[error("HTTP error: {0}")]
     Http(#[from] http::Error),
@@ -163,19 +163,19 @@ impl BuilderError {
         }
     }
 
-    pub(crate) fn into_error(self) -> Error {
+    pub(crate) fn into_error(self) -> AioductError {
         match self {
-            Self::InvalidHeader(message) => Error::InvalidHeader(message),
-            Self::InvalidUrl(message) => Error::InvalidUrl(message),
+            Self::InvalidHeader(message) => AioductError::InvalidHeader(message),
+            Self::InvalidUrl(message) => AioductError::InvalidUrl(message),
             #[cfg(any(feature = "wasm", feature = "wasi-p2"))]
-            Self::Unsupported(message) => Error::Unsupported(message),
+            Self::Unsupported(message) => AioductError::Unsupported(message),
         }
     }
 }
 
 /// Errors originating from the connection pool.
 ///
-/// This type is exposed through [`Error::Pool`]. It is `#[non_exhaustive]` so
+/// This type is exposed through [`AioductError::Pool`]. It is `#[non_exhaustive]` so
 /// new pool failure modes (for example acquire timeouts or pool shutdown) can
 /// be added without a breaking change. Match with a wildcard arm.
 #[derive(Debug, thiserror::Error)]
@@ -193,7 +193,7 @@ pub enum PoolError {
 ///
 /// This is client-side backpressure, not a network failure: it does not
 /// classify as a connect failure or a timeout. Callers can detect it with
-/// [`Error::is_pool_limit`] and respond by queuing, retrying later, or lowering
+/// [`AioductError::is_pool_limit`] and respond by queuing, retrying later, or lowering
 /// concurrency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolLimitError {
@@ -246,9 +246,9 @@ pub enum PoolLimitKind {
     MaxWaiters,
 }
 
-impl From<PoolLimitError> for Error {
+impl From<PoolLimitError> for AioductError {
     fn from(error: PoolLimitError) -> Self {
-        Error::Pool(PoolError::Limit(error))
+        AioductError::Pool(PoolError::Limit(error))
     }
 }
 
@@ -258,7 +258,7 @@ impl From<PoolLimitError> for Error {
 /// to provide context about which URL caused the failure.
 #[derive(Debug)]
 pub struct SendError {
-    error: Error,
+    error: AioductError,
     url: Uri,
 }
 
@@ -285,7 +285,7 @@ impl std::error::Error for SendError {
 }
 
 impl SendError {
-    pub(crate) fn new(error: Error, url: Uri) -> Self {
+    pub(crate) fn new(error: AioductError, url: Uri) -> Self {
         Self { error, url }
     }
 
@@ -295,12 +295,12 @@ impl SendError {
     }
 
     /// Returns a reference to the underlying error.
-    pub fn error(&self) -> &Error {
+    pub fn error(&self) -> &AioductError {
         &self.error
     }
 
-    /// Consumes this error and returns the underlying [`Error`].
-    pub fn into_error(self) -> Error {
+    /// Consumes this error and returns the underlying [`AioductError`].
+    pub fn into_error(self) -> AioductError {
         self.error
     }
 
@@ -370,17 +370,17 @@ impl SendError {
     }
 }
 
-impl From<SendError> for Error {
+impl From<SendError> for AioductError {
     fn from(e: SendError) -> Self {
         e.error
     }
 }
 
-impl Error {
+impl AioductError {
     pub(crate) fn with_remote_addr(self, remote_addr: SocketAddr) -> Self {
         match self {
-            Error::RemoteAddr { .. } => self,
-            source => Error::RemoteAddr {
+            AioductError::RemoteAddr { .. } => self,
+            source => AioductError::RemoteAddr {
                 remote_addr,
                 source: Box::new(source),
             },
@@ -399,16 +399,16 @@ impl Error {
     /// Returns `true` if the error is a network-level failure (I/O, TLS, timeout).
     pub fn is_connect(&self) -> bool {
         match self {
-            Error::Io(_) | Error::Tls(_) | Error::ConnectTimeout => true,
-            Error::RemoteAddr { source, .. } => {
+            AioductError::Io(_) | AioductError::Tls(_) | AioductError::ConnectTimeout => true,
+            AioductError::RemoteAddr { source, .. } => {
                 source
-                    .downcast_ref::<Error>()
-                    .is_some_and(Error::is_connect)
+                    .downcast_ref::<AioductError>()
+                    .is_some_and(AioductError::is_connect)
                     || source
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(is_connect_io_error)
             }
-            Error::Hyper(e) => {
+            AioductError::Hyper(e) => {
                 // A hyper error is a "connect" failure when it wraps an I/O
                 // error that indicates the connection was refused, reset, or
                 // otherwise could not be established.
@@ -428,15 +428,15 @@ impl Error {
     /// Returns `true` if the error is a timeout.
     pub fn is_timeout(&self) -> bool {
         match self {
-            Error::Timeout
-            | Error::ConnectTimeout
-            | Error::ReadTimeout
-            | Error::WriteTimeout
-            | Error::Pool(PoolError::WaitTimeout) => true,
-            Error::RemoteAddr { source, .. } => {
+            AioductError::Timeout
+            | AioductError::ConnectTimeout
+            | AioductError::ReadTimeout
+            | AioductError::WriteTimeout
+            | AioductError::Pool(PoolError::WaitTimeout) => true,
+            AioductError::RemoteAddr { source, .. } => {
                 source
-                    .downcast_ref::<Error>()
-                    .is_some_and(Error::is_timeout)
+                    .downcast_ref::<AioductError>()
+                    .is_some_and(AioductError::is_timeout)
                     || source
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
@@ -448,36 +448,39 @@ impl Error {
     /// Returns the remote address associated with this transport error, if known.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
         match self {
-            Error::RemoteAddr { remote_addr, .. } => Some(*remote_addr),
+            AioductError::RemoteAddr { remote_addr, .. } => Some(*remote_addr),
             _ => None,
         }
     }
 
     /// Returns `true` if the error is an HTTP status error.
     pub fn is_status(&self) -> bool {
-        matches!(self, Error::Status(_))
+        matches!(self, AioductError::Status(_))
     }
 
-    /// Returns the status code if this is a [`Error::Status`] variant.
+    /// Returns the status code if this is a [`AioductError::Status`] variant.
     pub fn status(&self) -> Option<http::StatusCode> {
         match self {
-            Error::Status(code) => Some(*code),
+            AioductError::Status(code) => Some(*code),
             _ => None,
         }
     }
 
     /// Returns `true` if the error is a redirect error.
     pub fn is_redirect(&self) -> bool {
-        matches!(self, Error::Redirect(_) | Error::TooManyRedirects(_))
+        matches!(
+            self,
+            AioductError::Redirect(_) | AioductError::TooManyRedirects(_)
+        )
     }
 
     /// Returns `true` if the error was caused by a DNS resolution failure.
     pub fn is_dns(&self) -> bool {
         match self {
-            Error::RemoteAddr { source, .. } => {
-                source.downcast_ref::<Error>().is_some_and(Error::is_dns)
-            }
-            Error::Io(e) => {
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_dns),
+            AioductError::Io(e) => {
                 // OS DNS errors on Linux (glibc): "Name or service not known"
                 // OS DNS errors on macOS: "nodename nor servname provided"
                 let msg = e.to_string();
@@ -487,7 +490,7 @@ impl Error {
                     || msg.contains("nodename nor servname")
                     || msg.contains("no DNS resolver")
             }
-            Error::Hyper(e) => {
+            AioductError::Hyper(e) => {
                 // Walk the Hyper source chain for I/O DNS errors
                 let mut source = std::error::Error::source(e);
                 while let Some(err) = source {
@@ -502,7 +505,7 @@ impl Error {
                 }
                 false
             }
-            Error::InvalidUrl(msg) => {
+            AioductError::InvalidUrl(msg) => {
                 msg.contains("no DNS resolver") || msg.contains("cannot resolve")
             }
             _ => false,
@@ -517,10 +520,10 @@ impl Error {
     pub fn is_closed(&self) -> bool {
         use std::error::Error as _;
         match self {
-            Error::RemoteAddr { source, .. } => {
-                source.downcast_ref::<Error>().is_some_and(Error::is_closed)
-            }
-            Error::Hyper(e) => {
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_closed),
+            AioductError::Hyper(e) => {
                 if e.is_canceled() || e.is_closed() || e.is_incomplete_message() {
                     return true;
                 }
@@ -534,7 +537,7 @@ impl Error {
                 }
                 false
             }
-            Error::Io(e) => matches!(
+            AioductError::Io(e) => matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::BrokenPipe
@@ -547,10 +550,10 @@ impl Error {
     /// Returns `true` if the error is a write timeout during body upload.
     pub fn is_write_timeout(&self) -> bool {
         match self {
-            Error::WriteTimeout => true,
-            Error::RemoteAddr { source, .. } => source
-                .downcast_ref::<Error>()
-                .is_some_and(Error::is_write_timeout),
+            AioductError::WriteTimeout => true,
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_write_timeout),
             _ => false,
         }
     }
@@ -558,10 +561,10 @@ impl Error {
     /// Returns `true` if the error originates from the connection pool.
     pub fn is_pool(&self) -> bool {
         match self {
-            Error::Pool(_) => true,
-            Error::RemoteAddr { source, .. } => {
-                source.downcast_ref::<Error>().is_some_and(Error::is_pool)
-            }
+            AioductError::Pool(_) => true,
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_pool),
             _ => false,
         }
     }
@@ -572,25 +575,25 @@ impl Error {
     /// This is not a network failure: it does not satisfy [`is_connect`] or
     /// [`is_timeout`]. Use it to queue, retry later, or reduce concurrency.
     ///
-    /// [`is_connect`]: Error::is_connect
-    /// [`is_timeout`]: Error::is_timeout
+    /// [`is_connect`]: AioductError::is_connect
+    /// [`is_timeout`]: AioductError::is_timeout
     pub fn is_pool_limit(&self) -> bool {
         match self {
-            Error::Pool(PoolError::Limit(_)) => true,
-            Error::RemoteAddr { source, .. } => source
-                .downcast_ref::<Error>()
-                .is_some_and(Error::is_pool_limit),
+            AioductError::Pool(PoolError::Limit(_)) => true,
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_pool_limit),
             _ => false,
         }
     }
 
-    /// Returns the [`PoolError`] if this is a [`Error::Pool`] variant.
+    /// Returns the [`PoolError`] if this is a [`AioductError::Pool`] variant.
     pub fn pool_error(&self) -> Option<&PoolError> {
         match self {
-            Error::Pool(e) => Some(e),
-            Error::RemoteAddr { source, .. } => {
-                source.downcast_ref::<Error>().and_then(Error::pool_error)
-            }
+            AioductError::Pool(e) => Some(e),
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .and_then(AioductError::pool_error),
             _ => None,
         }
     }
@@ -598,10 +601,10 @@ impl Error {
     /// Returns the [`PoolLimitError`] if this error is a pool limit failure.
     pub fn pool_limit(&self) -> Option<&PoolLimitError> {
         match self {
-            Error::Pool(PoolError::Limit(e)) => Some(e),
-            Error::RemoteAddr { source, .. } => {
-                source.downcast_ref::<Error>().and_then(Error::pool_limit)
-            }
+            AioductError::Pool(PoolError::Limit(e)) => Some(e),
+            AioductError::RemoteAddr { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .and_then(AioductError::pool_limit),
             _ => None,
         }
     }
@@ -674,7 +677,7 @@ mod tests {
 
     #[test]
     fn is_connect_for_io() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
         ));
@@ -702,68 +705,68 @@ mod tests {
         ];
 
         for (source, message) in cases {
-            let error: Error = source.into();
+            let error: AioductError = source.into();
             assert_eq!(error.to_string(), message);
-            assert!(matches!(error, Error::BlockingRuntime(_)));
+            assert!(matches!(error, AioductError::BlockingRuntime(_)));
         }
     }
 
     #[test]
     fn is_connect_for_tls() {
-        let err = Error::Tls("bad cert".into());
+        let err = AioductError::Tls("bad cert".into());
         assert!(err.is_connect());
     }
 
     #[test]
     fn is_connect_for_connect_timeout() {
-        let err = Error::ConnectTimeout;
+        let err = AioductError::ConnectTimeout;
         assert!(err.is_connect());
         assert!(err.is_timeout());
     }
 
     #[test]
     fn read_timeout_not_connect() {
-        let err = Error::ReadTimeout;
+        let err = AioductError::ReadTimeout;
         assert!(!err.is_connect());
         assert!(err.is_timeout());
     }
 
     #[test]
     fn generic_timeout_not_connect() {
-        let err = Error::Timeout;
+        let err = AioductError::Timeout;
         assert!(!err.is_connect());
         assert!(err.is_timeout());
     }
 
     #[test]
     fn is_status_and_status_accessor() {
-        let err = Error::Status(http::StatusCode::NOT_FOUND);
+        let err = AioductError::Status(http::StatusCode::NOT_FOUND);
         assert!(err.is_status());
         assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
     }
 
     #[test]
     fn status_returns_none_for_non_status() {
-        let err = Error::Timeout;
+        let err = AioductError::Timeout;
         assert_eq!(err.status(), None);
     }
 
     #[test]
     fn is_redirect_for_redirect() {
-        let err = Error::Redirect("missing Location".into());
+        let err = AioductError::Redirect("missing Location".into());
         assert!(err.is_redirect());
     }
 
     #[test]
     fn is_redirect_for_too_many() {
-        let err = Error::TooManyRedirects(10);
+        let err = AioductError::TooManyRedirects(10);
         assert!(err.is_redirect());
     }
 
     #[test]
     fn pool_limit_error_classification_and_details() {
         let limit = PoolLimitError::new(PoolLimitKind::MaxConnectionsPerKey, Some(1));
-        let err = Error::from(PoolError::from(limit.clone()));
+        let err = AioductError::from(PoolError::from(limit.clone()));
 
         assert!(err.is_pool());
         assert!(err.is_pool_limit());
@@ -788,7 +791,7 @@ mod tests {
     fn send_error_pool_limit_delegates_to_inner_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let err = SendError::new(
-            Error::from(PoolError::from(PoolLimitError::new(
+            AioductError::from(PoolError::from(PoolLimitError::new(
                 PoolLimitKind::MaxConnectionsPerKey,
                 Some(2),
             ))),
@@ -806,27 +809,35 @@ mod tests {
 
     #[test]
     fn non_connect_errors() {
-        assert!(!Error::Timeout.is_connect());
-        assert!(!Error::ReadTimeout.is_connect());
-        assert!(!Error::Status(http::StatusCode::OK).is_connect());
-        assert!(!Error::InvalidUrl("bad".into()).is_connect());
-        assert!(!Error::Redirect("nope".into()).is_connect());
-        assert!(!Error::TooManyRedirects(5).is_connect());
-        assert!(!Error::HttpsOnly("http".into()).is_connect());
-        assert!(!Error::InvalidHeader("bad".into()).is_connect());
-        assert!(!Error::Other("misc".into()).is_connect());
+        assert!(!AioductError::Timeout.is_connect());
+        assert!(!AioductError::ReadTimeout.is_connect());
+        assert!(!AioductError::Status(http::StatusCode::OK).is_connect());
+        assert!(!AioductError::InvalidUrl("bad".into()).is_connect());
+        assert!(!AioductError::Redirect("nope".into()).is_connect());
+        assert!(!AioductError::TooManyRedirects(5).is_connect());
+        assert!(!AioductError::HttpsOnly("http".into()).is_connect());
+        assert!(!AioductError::InvalidHeader("bad".into()).is_connect());
+        assert!(!AioductError::Other("misc".into()).is_connect());
     }
 
     #[test]
     fn display_formats() {
-        assert_eq!(Error::Timeout.to_string(), "request timeout");
-        assert!(Error::TooManyRedirects(10).to_string().contains("10"));
-        assert!(Error::HttpsOnly("http".into()).to_string().contains("http"));
+        assert_eq!(AioductError::Timeout.to_string(), "request timeout");
+        assert!(
+            AioductError::TooManyRedirects(10)
+                .to_string()
+                .contains("10")
+        );
+        assert!(
+            AioductError::HttpsOnly("http".into())
+                .to_string()
+                .contains("http")
+        );
     }
 
     #[test]
     fn is_closed_for_io_connection_reset() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,
             "reset",
         ));
@@ -835,7 +846,7 @@ mod tests {
 
     #[test]
     fn is_closed_for_io_broken_pipe() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "broken",
         ));
@@ -844,7 +855,7 @@ mod tests {
 
     #[test]
     fn is_closed_for_io_connection_aborted() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
             "aborted",
         ));
@@ -853,7 +864,7 @@ mod tests {
 
     #[test]
     fn is_closed_false_for_other_io() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "timed out",
         ));
@@ -862,23 +873,23 @@ mod tests {
 
     #[test]
     fn is_closed_false_for_non_io_errors() {
-        assert!(!Error::Timeout.is_closed());
-        assert!(!Error::ConnectTimeout.is_closed());
-        assert!(!Error::ReadTimeout.is_closed());
-        assert!(!Error::Status(http::StatusCode::OK).is_closed());
-        assert!(!Error::InvalidUrl("bad".into()).is_closed());
-        assert!(!Error::Redirect("nope".into()).is_closed());
-        assert!(!Error::TooManyRedirects(5).is_closed());
-        assert!(!Error::HttpsOnly("http".into()).is_closed());
-        assert!(!Error::InvalidHeader("bad".into()).is_closed());
-        assert!(!Error::Other("misc".into()).is_closed());
-        assert!(!Error::Tls("bad cert".into()).is_closed());
+        assert!(!AioductError::Timeout.is_closed());
+        assert!(!AioductError::ConnectTimeout.is_closed());
+        assert!(!AioductError::ReadTimeout.is_closed());
+        assert!(!AioductError::Status(http::StatusCode::OK).is_closed());
+        assert!(!AioductError::InvalidUrl("bad".into()).is_closed());
+        assert!(!AioductError::Redirect("nope".into()).is_closed());
+        assert!(!AioductError::TooManyRedirects(5).is_closed());
+        assert!(!AioductError::HttpsOnly("http".into()).is_closed());
+        assert!(!AioductError::InvalidHeader("bad".into()).is_closed());
+        assert!(!AioductError::Other("misc".into()).is_closed());
+        assert!(!AioductError::Tls("bad cert".into()).is_closed());
     }
 
     #[test]
     fn send_error_accessors() {
         let uri: Uri = "http://example.com/path".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri.clone());
+        let err = SendError::new(AioductError::Timeout, uri.clone());
         assert_eq!(*err.url(), uri);
         assert!(err.is_timeout());
         assert!(!err.is_connect());
@@ -890,7 +901,7 @@ mod tests {
     #[test]
     fn send_error_status_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Status(http::StatusCode::NOT_FOUND), uri);
+        let err = SendError::new(AioductError::Status(http::StatusCode::NOT_FOUND), uri);
         assert!(err.is_status());
         assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
         assert!(!err.is_timeout());
@@ -899,7 +910,7 @@ mod tests {
     #[test]
     fn send_error_connect_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::ConnectTimeout, uri);
+        let err = SendError::new(AioductError::ConnectTimeout, uri);
         assert!(err.is_connect());
         assert!(err.is_timeout());
     }
@@ -907,7 +918,7 @@ mod tests {
     #[test]
     fn remote_addr_error_preserves_inner_classification() {
         let remote_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
         ))
@@ -923,7 +934,10 @@ mod tests {
     fn send_error_remote_addr_delegates_to_inner_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let remote_addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let err = SendError::new(Error::ConnectTimeout.with_remote_addr(remote_addr), uri);
+        let err = SendError::new(
+            AioductError::ConnectTimeout.with_remote_addr(remote_addr),
+            uri,
+        );
 
         assert_eq!(err.remote_addr(), Some(remote_addr));
         assert!(err.is_connect());
@@ -933,14 +947,14 @@ mod tests {
     #[test]
     fn send_error_redirect_variant() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Redirect("no location".into()), uri);
+        let err = SendError::new(AioductError::Redirect("no location".into()), uri);
         assert!(err.is_redirect());
     }
 
     #[test]
     fn send_error_display() {
         let uri: Uri = "http://example.com/path".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri);
+        let err = SendError::new(AioductError::Timeout, uri);
         let msg = err.to_string();
         assert!(msg.contains("request timeout"));
         assert!(msg.contains("example.com"));
@@ -950,21 +964,21 @@ mod tests {
     fn send_error_source() {
         use std::error::Error as StdError;
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri);
+        let err = SendError::new(AioductError::Timeout, uri);
         assert!(err.source().is_some());
     }
 
     #[test]
     fn send_error_error_ref() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri);
+        let err = SendError::new(AioductError::Timeout, uri);
         assert!(err.error().is_timeout());
     }
 
     #[test]
     fn send_error_into_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri);
+        let err = SendError::new(AioductError::Timeout, uri);
         let inner = err.into_error();
         assert!(inner.is_timeout());
     }
@@ -972,16 +986,16 @@ mod tests {
     #[test]
     fn send_error_into_from() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let send_err = SendError::new(Error::ReadTimeout, uri);
-        let err: Error = send_err.into();
-        assert!(matches!(err, Error::ReadTimeout));
+        let send_err = SendError::new(AioductError::ReadTimeout, uri);
+        let err: AioductError = send_err.into();
+        assert!(matches!(err, AioductError::ReadTimeout));
     }
 
     #[test]
     fn boxed_tls_error_exposes_source_chain() {
         use std::error::Error as StdError;
 
-        let err = Error::Tls(Box::new(OuterLayer { source: InnerLayer }));
+        let err = AioductError::Tls(Box::new(OuterLayer { source: InnerLayer }));
         let source = err.source().expect("TLS should expose boxed source");
 
         assert_eq!(source.to_string(), "outer layer");
@@ -992,7 +1006,7 @@ mod tests {
     fn boxed_other_error_exposes_source_chain() {
         use std::error::Error as StdError;
 
-        let err = Error::Other(Box::new(OuterLayer { source: InnerLayer }));
+        let err = AioductError::Other(Box::new(OuterLayer { source: InnerLayer }));
         let source = err.source().expect("Other should expose boxed source");
 
         assert_eq!(source.to_string(), "outer layer");
@@ -1003,7 +1017,7 @@ mod tests {
     fn send_error_root_cause_forwards_to_underlying_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let err = SendError::new(
-            Error::Other(Box::new(OuterLayer { source: InnerLayer })),
+            AioductError::Other(Box::new(OuterLayer { source: InnerLayer })),
             uri,
         );
 
@@ -1013,7 +1027,10 @@ mod tests {
     #[test]
     fn send_error_display_includes_hidden_root_cause_and_redacts_url() {
         let uri: Uri = "http://user:password@example.com/path".parse().unwrap();
-        let err = SendError::new(Error::Tls(Box::new(OuterLayer { source: InnerLayer })), uri);
+        let err = SendError::new(
+            AioductError::Tls(Box::new(OuterLayer { source: InnerLayer })),
+            uri,
+        );
 
         let display = err.to_string();
         assert!(display.contains("TLS error: outer layer: inner cause"));
@@ -1028,33 +1045,49 @@ mod tests {
             .header("bad\nheader", "value")
             .body(());
         let http_err = err.unwrap_err();
-        let err: Error = Error::Http(http_err);
+        let err: AioductError = AioductError::Http(http_err);
         assert!(!err.is_closed());
     }
 
     #[test]
     fn display_all_variants() {
         assert!(
-            Error::ConnectTimeout
+            AioductError::ConnectTimeout
                 .to_string()
                 .contains("connect timeout")
         );
-        assert!(Error::ReadTimeout.to_string().contains("read timeout"));
-        assert!(Error::InvalidUrl("bad".into()).to_string().contains("bad"));
         assert!(
-            Error::InvalidHeader("hdr".into())
+            AioductError::ReadTimeout
+                .to_string()
+                .contains("read timeout")
+        );
+        assert!(
+            AioductError::InvalidUrl("bad".into())
+                .to_string()
+                .contains("bad")
+        );
+        assert!(
+            AioductError::InvalidHeader("hdr".into())
                 .to_string()
                 .contains("hdr")
         );
-        assert!(Error::Tls("tls err".into()).to_string().contains("tls"));
-        assert!(Error::Other("other".into()).to_string().contains("other"));
+        assert!(
+            AioductError::Tls("tls err".into())
+                .to_string()
+                .contains("tls")
+        );
+        assert!(
+            AioductError::Other("other".into())
+                .to_string()
+                .contains("other")
+        );
         let io_err = std::io::Error::other("io");
-        assert!(Error::Io(io_err).to_string().contains("io"));
+        assert!(AioductError::Io(io_err).to_string().contains("io"));
     }
 
     #[test]
     fn error_debug_format() {
-        let err = Error::Timeout;
+        let err = AioductError::Timeout;
         let dbg = format!("{:?}", err);
         assert!(dbg.contains("Timeout"));
     }
@@ -1093,10 +1126,10 @@ mod tests {
             "expected canceled/closed/incomplete, got: {hyper_err:?}"
         );
 
-        let err = Error::Hyper(hyper_err);
+        let err = AioductError::Hyper(hyper_err);
         assert!(
             err.is_closed(),
-            "Error::Hyper with canceled/closed should return true from is_closed()"
+            "AioductError::Hyper with canceled/closed should return true from is_closed()"
         );
     }
 
@@ -1133,7 +1166,7 @@ mod tests {
                 && !hyper_err.is_closed()
                 && !hyper_err.is_incomplete_message()
             {
-                let err = Error::Hyper(hyper_err);
+                let err = AioductError::Hyper(hyper_err);
                 // Check that the io source path returns false for non-matching io errors
                 assert!(
                     !err.is_closed(),
@@ -1147,7 +1180,7 @@ mod tests {
     fn is_dns_false_for_addr_not_available() {
         // AddrNotAvailable is a local address binding error (EADDRNOTAVAIL),
         // not a DNS resolution failure.
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "address not available",
         ));
@@ -1156,31 +1189,31 @@ mod tests {
 
     #[test]
     fn is_dns_for_message_containing_dns() {
-        let err = Error::Io(std::io::Error::other("dns error"));
+        let err = AioductError::Io(std::io::Error::other("dns error"));
         assert!(err.is_dns());
     }
 
     #[test]
     fn is_dns_for_message_containing_resolve() {
-        let err = Error::Io(std::io::Error::other("failed to resolve host"));
+        let err = AioductError::Io(std::io::Error::other("failed to resolve host"));
         assert!(err.is_dns());
     }
 
     #[test]
     fn is_dns_for_no_dns_resolver() {
-        let err = Error::InvalidUrl("no DNS resolver configured".into());
+        let err = AioductError::InvalidUrl("no DNS resolver configured".into());
         assert!(err.is_dns());
     }
 
     #[test]
     fn is_dns_false_for_non_io_errors() {
-        assert!(!Error::Timeout.is_dns());
-        assert!(!Error::ConnectTimeout.is_dns());
-        assert!(!Error::ReadTimeout.is_dns());
-        assert!(!Error::Status(http::StatusCode::OK).is_dns());
-        assert!(!Error::Tls("bad".into()).is_dns());
-        assert!(!Error::Redirect("nope".into()).is_dns());
-        assert!(!Error::TooManyRedirects(5).is_dns());
+        assert!(!AioductError::Timeout.is_dns());
+        assert!(!AioductError::ConnectTimeout.is_dns());
+        assert!(!AioductError::ReadTimeout.is_dns());
+        assert!(!AioductError::Status(http::StatusCode::OK).is_dns());
+        assert!(!AioductError::Tls("bad".into()).is_dns());
+        assert!(!AioductError::Redirect("nope".into()).is_dns());
+        assert!(!AioductError::TooManyRedirects(5).is_dns());
     }
 
     #[test]
@@ -1188,7 +1221,7 @@ mod tests {
         let uri: Uri = "http://example.com/".parse().unwrap();
         // Linux glibc getaddrinfo failure message
         let err = SendError::new(
-            Error::Io(std::io::Error::other(
+            AioductError::Io(std::io::Error::other(
                 "failed to lookup address information: Name or service not known",
             )),
             uri,
@@ -1199,13 +1232,13 @@ mod tests {
     #[test]
     fn send_error_is_dns_false() {
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let err = SendError::new(Error::Timeout, uri);
+        let err = SendError::new(AioductError::Timeout, uri);
         assert!(!err.is_dns());
     }
 
     #[test]
     fn is_dns_false_for_connection_refused() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
         ));
@@ -1214,7 +1247,7 @@ mod tests {
 
     #[test]
     fn is_closed_for_connection_refused() {
-        let err = Error::Io(std::io::Error::new(
+        let err = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
         ));
@@ -1290,10 +1323,10 @@ mod tests {
         let result = sender.send_request(req).await;
         match result {
             Err(hyper_err) => {
-                let err = Error::Hyper(hyper_err);
+                let err = AioductError::Hyper(hyper_err);
                 assert!(
                     err.is_connect(),
-                    "Error::Hyper wrapping a connection error should return true from is_connect()"
+                    "AioductError::Hyper wrapping a connection error should return true from is_connect()"
                 );
             }
             Ok(_) => panic!("expected send_request to fail on failing IO"),
@@ -1302,28 +1335,28 @@ mod tests {
 
     #[test]
     fn is_dns_for_invalid_url_cannot_resolve() {
-        let err = Error::InvalidUrl("cannot resolve host.invalid:80: dns error".into());
+        let err = AioductError::InvalidUrl("cannot resolve host.invalid:80: dns error".into());
         assert!(
             err.is_dns(),
-            "Error::InvalidUrl with 'cannot resolve' should match is_dns()"
+            "AioductError::InvalidUrl with 'cannot resolve' should match is_dns()"
         );
     }
 
     #[test]
     fn is_dns_for_invalid_url_no_dns_resolver() {
-        let err = Error::InvalidUrl("no DNS resolver configured for host:80".into());
+        let err = AioductError::InvalidUrl("no DNS resolver configured for host:80".into());
         assert!(
             err.is_dns(),
-            "Error::InvalidUrl with 'no DNS resolver' should match is_dns()"
+            "AioductError::InvalidUrl with 'no DNS resolver' should match is_dns()"
         );
     }
 
     #[test]
     fn is_dns_for_invalid_url_unrelated() {
-        let err = Error::InvalidUrl("bad url format".into());
+        let err = AioductError::InvalidUrl("bad url format".into());
         assert!(
             !err.is_dns(),
-            "Error::InvalidUrl without DNS keywords should not match is_dns()"
+            "AioductError::InvalidUrl without DNS keywords should not match is_dns()"
         );
     }
 }

@@ -3,7 +3,7 @@
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
         .dns_over_https("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?

@@ -23,12 +23,12 @@ struct PendingBody(Arc<AtomicBool>);
 
 impl http_body::Body for PendingBody {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         _: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::AioductError>>> {
         Poll::Pending
     }
 }
@@ -230,7 +230,7 @@ impl RuntimeCompletion for DiscardUploadRuntime {
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
     }
 }
@@ -294,7 +294,7 @@ impl RuntimeCompletion for CapturedRuntime {
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
     }
 }
@@ -384,7 +384,7 @@ impl RuntimeCompletion for DiscardTasks {
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::Error> {
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
     }
 }

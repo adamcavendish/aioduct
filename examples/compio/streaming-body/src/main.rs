@@ -1,5 +1,5 @@
 use aioduct::CompioClient;
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::builder().build_local().unwrap();
 

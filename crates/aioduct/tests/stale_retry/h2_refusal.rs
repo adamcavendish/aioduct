@@ -530,7 +530,7 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
         release.send(()).unwrap();
         let error = post.await.unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::Timeout),
+            matches!(error.error(), aioduct::AioductError::Timeout),
             "{error:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -592,9 +592,9 @@ fn blocking_client_reuses_a_live_connection() {
     peer.assert_trace(&[(1, 1, "/events"), (1, 3, "/retry"), (1, 5, "/retry")]);
 }
 
-fn assert_request_timeout(error: impl Into<aioduct::Error>) {
+fn assert_request_timeout(error: impl Into<aioduct::AioductError>) {
     let error = error.into();
-    assert!(matches!(error, aioduct::Error::Timeout), "{error:?}");
+    assert!(matches!(error, aioduct::AioductError::Timeout), "{error:?}");
 }
 
 #[derive(Clone, Default)]
@@ -819,7 +819,10 @@ async fn cold_goaway_first_byte_timeout_wakes_a_parked_replay_signer() {
         .await
         .expect("parked signer was never woken by the first-byte deadline")
         .unwrap_err();
-    assert!(matches!(error, aioduct::Error::ReadTimeout), "{error:?}");
+    assert!(
+        matches!(error, aioduct::AioductError::ReadTimeout),
+        "{error:?}"
+    );
     assert_eq!(signed.load(Ordering::SeqCst), 2);
     peer.assert_trace(&[(1, 1, "/late-goaway")]);
 }

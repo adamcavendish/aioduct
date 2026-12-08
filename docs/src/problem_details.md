@@ -11,7 +11,7 @@ Use `Response::problem_details()` to check and parse a Problem Details response:
 ```rust,no_run
 use aioduct::{TokioClient, ProblemDetails};
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 let resp = client.get("https://api.example.com/resource")?
     .send()

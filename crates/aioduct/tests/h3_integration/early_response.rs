@@ -17,7 +17,7 @@ struct PendingBody {
 
 impl http_body::Body for PendingBody {
     type Data = Bytes;
-    type Error = aioduct::Error;
+    type Error = aioduct::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -108,7 +108,7 @@ async fn h3_no_reuse_returns_early_response_and_continues_upload() {
     .await;
     let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
         let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(data))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
     }))
     .boxed_unsync();
 
@@ -170,7 +170,7 @@ async fn h3_completed_upload_keeps_pending_response_read_alive() {
     .await;
     let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
         let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(data))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
     }))
     .boxed_unsync();
     let request = tokio::spawn(async move {
@@ -311,7 +311,7 @@ async fn early_response_after_stop(code: h3::error::Code) {
         .await;
     let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
         let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(data))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
     }))
     .boxed_unsync();
 
@@ -502,5 +502,8 @@ async fn informational_h3_heads_leave_the_first_byte_deadline_armed() {
     let error = forward.send().await.unwrap_err();
     release.notify_one();
     assert!(sent.load(Ordering::Acquire));
-    assert!(matches!(error, aioduct::Error::ReadTimeout), "{error:?}");
+    assert!(
+        matches!(error, aioduct::AioductError::ReadTimeout),
+        "{error:?}"
+    );
 }

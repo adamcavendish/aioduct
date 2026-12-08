@@ -278,7 +278,7 @@ pub(crate) enum UnixTransport {
 pub(crate) async fn connect_unix<R: super::RuntimePoll>(
     ticket: DialTicket,
     path: std::path::PathBuf,
-) -> Result<UnixTransport, crate::Error> {
+) -> Result<UnixTransport, crate::AioductError> {
     async fn connect<S>(
         mut lifetime: TransportLifetime,
         dial: impl Future<Output = io::Result<S>>,
@@ -322,7 +322,7 @@ pub(crate) async fn connect_unix<R: super::RuntimePoll>(
     wait.await.map_err(|error| {
         #[cfg(not(feature = "smol"))]
         if error.kind() == io::ErrorKind::Unsupported && error.raw_os_error().is_none() {
-            return crate::Error::Unsupported(
+            return crate::AioductError::Unsupported(
                 "Unix socket support requires a Tokio runtime or the smol feature".into(),
             );
         }

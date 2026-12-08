@@ -45,7 +45,7 @@ fn h1_host_rejects_malformed_explicit_dns_and_ipv6_ports() {
         let error = InboundRequestTarget::capture(&origin_parts(http::Version::HTTP_11, authority))
             .unwrap_err();
         assert!(
-            matches!(error, Error::InvalidHeader(ref message) if message.contains("invalid explicit port")),
+            matches!(error, AioductError::InvalidHeader(ref message) if message.contains("invalid explicit port")),
             "unexpected error for {authority}: {error}"
         );
     }
@@ -72,7 +72,7 @@ fn h2_and_h3_reject_malformed_uri_and_host_authority_ports() {
             let uri_error =
                 InboundRequestTarget::capture(&absolute_parts(version, authority)).unwrap_err();
             assert!(
-                matches!(uri_error, Error::InvalidHeader(ref message) if message.contains("invalid explicit port")),
+                matches!(uri_error, AioductError::InvalidHeader(ref message) if message.contains("invalid explicit port")),
                 "unexpected URI authority error for {version:?} {authority}: {uri_error}"
             );
 
@@ -82,7 +82,7 @@ fn h2_and_h3_reject_malformed_uri_and_host_authority_ports() {
                 .insert(HOST, http::HeaderValue::from_str(authority).unwrap());
             let host_error = InboundRequestTarget::capture(&host_parts).unwrap_err();
             assert!(
-                matches!(host_error, Error::InvalidHeader(ref message) if message.contains("invalid explicit port")),
+                matches!(host_error, AioductError::InvalidHeader(ref message) if message.contains("invalid explicit port")),
                 "unexpected Host authority error for {version:?} {authority}: {host_error}"
             );
         }

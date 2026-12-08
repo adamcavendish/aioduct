@@ -7,7 +7,7 @@ aioduct supports HTTP/1.1 protocol upgrades (101 Switching Protocols) and HTTP/2
 ```rust,no_run
 use aioduct::TokioClient;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 let resp = client

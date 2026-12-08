@@ -2,7 +2,7 @@
 //! and dial admission for this route.
 use super::{ConnectionDeadline, HttpEngineCore};
 use crate::body::RequestBodySend;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::SendAttemptObserver;
 use crate::pool::{AliasAdmission, AliasResolution, AliasRoute, TcpAdmission};
 use crate::runtime::RuntimePoll;
@@ -16,9 +16,9 @@ pub(super) async fn acquire<R: RuntimePoll>(
     bounded: bool,
     deadline: &mut ConnectionDeadline,
     observer: Option<&SendAttemptObserver>,
-    lookup: impl Future<Output = Result<Vec<SocketAddr>, Error>>,
-    resolved: &mut Option<Result<Vec<SocketAddr>, Error>>,
-) -> Result<Option<TcpAdmission<RequestBodySend>>, Error> {
+    lookup: impl Future<Output = Result<Vec<SocketAddr>, AioductError>>,
+    resolved: &mut Option<Result<Vec<SocketAddr>, AioductError>>,
+) -> Result<Option<TcpAdmission<RequestBodySend>>, AioductError> {
     let pool = &core.pool;
     let mut lookup = std::pin::pin!(lookup);
     let checkout = |addrs: &[SocketAddr]| {

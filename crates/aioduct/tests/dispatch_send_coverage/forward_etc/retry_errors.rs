@@ -78,6 +78,6 @@ async fn non_retryable_error_is_returned() {
         .await;
     assert!(matches!(
         result.unwrap_err().error(),
-        aioduct::Error::HttpsOnly(_)
+        aioduct::AioductError::HttpsOnly(_)
     ));
 }

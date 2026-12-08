@@ -60,7 +60,7 @@ async fn check_retained_timeout<R: RuntimeCompletion, B: 'static>(
     assert_eq!(&body.next().await.unwrap().unwrap()[..], b"x");
     assert!(matches!(
         body.next().await,
-        Some(Err(crate::Error::ReadTimeout))
+        Some(Err(crate::AioductError::ReadTimeout))
     ));
     assert!(
         group.is_closing(),

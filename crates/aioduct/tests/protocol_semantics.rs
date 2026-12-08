@@ -992,9 +992,9 @@ mod h3_edge_case_tests {
     ///
     /// NOTE: QUIC (UDP) connection attempts to closed ports do not produce a
     /// TCP-style "connection refused" error. Instead, the QUIC handshake
-    /// times out. The resulting error is `Error::Timeout`, which does NOT
-    /// satisfy `is_connect()` — that method requires `Error::Io(ConnectionRefused)`,
-    /// `Error::Tls`, or `Error::ConnectTimeout`. The `Error::Timeout` variant
+    /// times out. The resulting error is `AioductError::Timeout`, which does NOT
+    /// satisfy `is_connect()` — that method requires `AioductError::Io(ConnectionRefused)`,
+    /// `AioductError::Tls`, or `AioductError::ConnectTimeout`. The `AioductError::Timeout` variant
     /// does satisfy `is_timeout()`.
     ///
     /// This test verifies that the H3 client does not panic or hang when the
@@ -1018,7 +1018,7 @@ mod h3_edge_case_tests {
         let err = result.unwrap_err();
         // QUIC to a closed port times out rather than producing a
         // connection-refused error (unlike TCP). The timeout is
-        // Error::Timeout, which satisfies is_timeout() but not is_connect().
+        // AioductError::Timeout, which satisfies is_timeout() but not is_connect().
         assert!(
             err.is_timeout(),
             "H3 to closed port should time out, got: {err}"

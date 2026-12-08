@@ -45,7 +45,7 @@ impl<F: FnOnce(bool)> Drop for H1Body<F> {
 
 impl<F: FnOnce(bool) + Unpin> Body for H1Body<F> {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,

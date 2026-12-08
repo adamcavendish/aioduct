@@ -67,7 +67,7 @@ async fn test_read_timeout_applies_to_body() {
     );
     let err = body_result.unwrap_err();
     assert!(
-        matches!(err, aioduct::Error::ReadTimeout),
+        matches!(err, aioduct::AioductError::ReadTimeout),
         "slow body chunk should be classified as ReadTimeout, got: {err:?}"
     );
 }
@@ -96,7 +96,7 @@ async fn read_timeout_waits_until_slow_upload_finishes() {
         } else {
             tokio::time::sleep(Duration::from_millis(75)).await;
             let frame = hyper::body::Frame::data(chunks[idx].clone());
-            Some((Ok::<_, aioduct::Error>(frame), (idx + 1, chunks)))
+            Some((Ok::<_, aioduct::AioductError>(frame), (idx + 1, chunks)))
         }
     });
 
@@ -174,7 +174,7 @@ async fn compressed_body_read_timeout_is_not_reported_as_decode_error() {
 
     let err = resp.bytes().await.unwrap_err();
     assert!(
-        matches!(err, aioduct::Error::ReadTimeout),
+        matches!(err, aioduct::AioductError::ReadTimeout),
         "stalled compressed body should be ReadTimeout, not a decode error: {err:?}"
     );
 }

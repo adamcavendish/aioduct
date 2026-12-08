@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::{CompioClient, RedirectAction, RedirectPolicy};
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Default: follow up to 10 redirects
         let client = CompioClient::builder()

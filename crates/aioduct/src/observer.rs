@@ -242,7 +242,7 @@ pub enum RequestFinishReason<'a> {
     /// A real aioduct error ended the request.
     Failed {
         /// The original aioduct error; it is borrowed and not cloned.
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
     },
     /// A returned but not reliably completed body was released.
     ConsumerAbandoned,
@@ -339,7 +339,7 @@ pub enum ConnectionObservationEvent<'a> {
         /// The candidate facts.
         attempt: ConnectAttempt,
         /// The original aioduct error for this candidate.
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         /// The monotonic time at which the candidate failed.
         at: Instant,
     },
@@ -371,7 +371,7 @@ pub enum ConnectionObservationEvent<'a> {
     /// The connection could not become usable.
     EstablishmentFailed {
         /// The original aioduct error.
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         /// The monotonic time at which establishment failed.
         at: Instant,
     },
@@ -401,7 +401,7 @@ pub enum ConnectionObservationEvent<'a> {
     /// The managed connection ended with an optional original error.
     Closed {
         /// The original aioduct error, when closure was error-driven.
-        error: Option<&'a crate::error::Error>,
+        error: Option<&'a crate::error::AioductError>,
         /// The monotonic time at which the connection closed.
         at: Instant,
     },
@@ -499,7 +499,7 @@ pub enum ResponseSseEvent<'a> {
     /// An original error was returned; this does not terminate the SSE stream.
     Error {
         /// The same aioduct error that is returned to the caller, without cloning.
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         /// Selected statistics, or None when statistics were not collected.
         statistics: Option<&'a SseStatisticsSnapshot>,
     },
@@ -533,7 +533,9 @@ pub enum ResponseDisposition {
 #[allow(missing_docs)]
 pub enum RetryReason<'a> {
     ResponseStatus(StatusCode),
-    Error { error: &'a crate::error::Error },
+    Error {
+        error: &'a crate::error::AioductError,
+    },
     StaleConnection,
     Policy,
 }
@@ -573,7 +575,7 @@ pub enum CleanupState<'a> {
     /// Internal reading failed, independently of the disposition decision.
     Failed {
         /// The original error, borrowed for the callback only.
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
     },
 }
 
@@ -602,7 +604,7 @@ pub enum AttemptEvent<'a> {
     },
     Failed {
         attempt: u64,
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         at: Instant,
     },
     RetryScheduled {
@@ -704,7 +706,7 @@ pub enum ConnectionAcquisitionEvent<'a> {
         /// The owning HTTP execution attempt, not a physical address candidate.
         attempt: u64,
         phase: ConnectionAcquisitionPhase,
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         at: Instant,
     },
     Cancelled {
@@ -748,7 +750,7 @@ pub enum RequestBodyEvent<'a> {
     Failed {
         /// The logical-request attempt whose source returned the error.
         attempt: u64,
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         at: Instant,
     },
 }
@@ -762,7 +764,7 @@ pub enum ResponseBodyEvent<'a> {
         at: Instant,
     },
     Failed {
-        error: &'a crate::error::Error,
+        error: &'a crate::error::AioductError,
         at: Instant,
     },
     Abandoned {

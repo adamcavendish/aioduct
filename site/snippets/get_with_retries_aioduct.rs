@@ -3,7 +3,7 @@
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .retry(aioduct::RetryConfig::default().max_retries(3))
         .build()?;

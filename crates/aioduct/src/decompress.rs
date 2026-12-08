@@ -160,7 +160,7 @@ mod imp {
     use http_body_util::BodyExt;
 
     use crate::body::RequestBodySend;
-    use crate::error::Error;
+    use crate::error::AioductError;
 
     use super::AcceptEncoding;
 
@@ -176,20 +176,24 @@ mod imp {
     }
 
     impl StreamDecoder {
-        fn write_chunk(&mut self, data: &[u8]) -> Result<(), Error> {
+        fn write_chunk(&mut self, data: &[u8]) -> Result<(), AioductError> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => d.write_all(data).map_err(|e| Error::Other(Box::new(e))),
+                StreamDecoder::Gzip(d) => d
+                    .write_all(data)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => {
-                    d.write_all(data).map_err(|e| Error::Other(Box::new(e)))
-                }
+                StreamDecoder::Deflate(d) => d
+                    .write_all(data)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "brotli")]
-                StreamDecoder::Brotli(d) => {
-                    d.write_all(data).map_err(|e| Error::Other(Box::new(e)))
-                }
+                StreamDecoder::Brotli(d) => d
+                    .write_all(data)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "zstd")]
-                StreamDecoder::Zstd(d) => d.write_all(data).map_err(|e| Error::Other(Box::new(e))),
+                StreamDecoder::Zstd(d) => d
+                    .write_all(data)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
             }
         }
 
@@ -206,20 +210,22 @@ mod imp {
             }
         }
 
-        fn finish(self) -> Result<Vec<u8>, Error> {
+        fn finish(self) -> Result<Vec<u8>, AioductError> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => d.finish().map_err(|e| Error::Other(Box::new(e))),
+                StreamDecoder::Gzip(d) => d.finish().map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => d.finish().map_err(|e| Error::Other(Box::new(e))),
+                StreamDecoder::Deflate(d) => {
+                    d.finish().map_err(|e| AioductError::Other(Box::new(e)))
+                }
                 #[cfg(feature = "brotli")]
                 StreamDecoder::Brotli(mut d) => {
-                    d.flush().map_err(|e| Error::Other(Box::new(e)))?;
+                    d.flush().map_err(|e| AioductError::Other(Box::new(e)))?;
                     Ok(std::mem::take(d.get_mut()))
                 }
                 #[cfg(feature = "zstd")]
                 StreamDecoder::Zstd(mut d) => {
-                    d.flush().map_err(|e| Error::Other(Box::new(e)))?;
+                    d.flush().map_err(|e| AioductError::Other(Box::new(e)))?;
                     Ok(std::mem::take(d.get_mut()))
                 }
             }
@@ -241,10 +247,10 @@ mod imp {
         }
 
         #[cfg(feature = "zstd")]
-        fn new_zstd() -> Result<Self, Error> {
+        fn new_zstd() -> Result<Self, AioductError> {
             Ok(StreamDecoder::Zstd(
                 zstd::stream::write::Decoder::new(Vec::new())
-                    .map_err(|e| Error::Other(Box::new(e)))?,
+                    .map_err(|e| AioductError::Other(Box::new(e)))?,
             ))
         }
     }
@@ -260,12 +266,12 @@ mod imp {
 
     impl http_body::Body for DecompressBody {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Error>>> {
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, AioductError>>> {
             if self.finished {
                 return Poll::Ready(None);
             }
@@ -294,7 +300,7 @@ mod imp {
                                         && self.total_decoded > max
                                     {
                                         self.finished = true;
-                                        return Poll::Ready(Some(Err(Error::Other(
+                                        return Poll::Ready(Some(Err(AioductError::Other(
                                             format!(
                                                 "decompressed body exceeds max size of {max} bytes"
                                             )
@@ -328,7 +334,7 @@ mod imp {
                                         if let Some(max) = self.max_decoded_size
                                             && self.total_decoded > max
                                         {
-                                            return Poll::Ready(Some(Err(Error::Other(
+                                            return Poll::Ready(Some(Err(AioductError::Other(
                                                 format!(
                                                     "decompressed body exceeds max size of {max} bytes"
                                                 )
@@ -357,7 +363,7 @@ mod imp {
     fn make_decoder(
         encoding: &str,
         accept: &AcceptEncoding,
-    ) -> Option<Result<StreamDecoder, Error>> {
+    ) -> Option<Result<StreamDecoder, AioductError>> {
         #[cfg(feature = "gzip")]
         if (encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip"))
             && accept.gzip

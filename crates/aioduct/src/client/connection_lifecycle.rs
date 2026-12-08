@@ -1,6 +1,6 @@
 use http::Uri;
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::pool::{HttpConnection, PoolKey, PooledConnection};
 use crate::response::Response;
 
@@ -20,16 +20,16 @@ pub(super) enum DispatchOutcome<B> {
 /// Re-enter admission after releasing the original H2 connection and exchange handles.
 pub(super) struct H2Recovery {
     reason: ReplayReason,
-    error: Error,
+    error: AioductError,
     head: Box<ReplayableRequestHead>,
 }
 
 impl H2Recovery {
     pub(super) fn dispatch<B>(
-        error: Error,
+        error: AioductError,
         head: Option<ReplayableRequestHead>,
         reason: ReplayReason,
-    ) -> Result<DispatchOutcome<B>, Error> {
+    ) -> Result<DispatchOutcome<B>, AioductError> {
         let Some(head) = head else { return Err(error) };
         Ok(DispatchOutcome::RecoverH2(Self {
             reason,
@@ -45,8 +45,8 @@ impl H2Recovery {
         body: super::BodyReplayability,
         timeouts: super::AttemptTimeouts,
         first_byte: Option<&crate::timeout::FirstByte>,
-        on_retry: impl FnOnce(&Error, crate::observer::RetryReason<'_>),
-    ) -> Result<(ReplayableRequestHead, super::DispatchDeadline), Error> {
+        on_retry: impl FnOnce(&AioductError, crate::observer::RetryReason<'_>),
+    ) -> Result<(ReplayableRequestHead, super::DispatchDeadline), AioductError> {
         let policy = super::replay::RequestReplayPolicy::new(self.head.method(), body);
         if !budget.claim(policy, self.reason) {
             return Err(self.error);
@@ -95,22 +95,22 @@ impl<B: 'static> Drop for H2ConnectGuard<'_, B> {
 
 pub(super) enum PooledSendError<B> {
     Recovered {
-        error: Error,
+        error: AioductError,
         request: Box<http::Request<B>>,
     },
-    Failed(Error),
+    Failed(AioductError),
 }
 
 impl<B> PooledSendError<B> {
-    pub(super) fn into_error(self) -> Error {
+    pub(super) fn into_error(self) -> AioductError {
         match self {
             Self::Recovered { error, .. } | Self::Failed(error) => error,
         }
     }
 }
 
-impl<B> From<Error> for PooledSendError<B> {
-    fn from(error: Error) -> Self {
+impl<B> From<AioductError> for PooledSendError<B> {
+    fn from(error: AioductError) -> Self {
         Self::Failed(error)
     }
 }
@@ -181,7 +181,7 @@ impl<B: 'static> HttpEngineCore<B> {
         key: &PoolKey,
         deadline: super::connection_deadline::ConnectionDeadline,
         observer: Option<&O>,
-    ) -> Result<Option<PooledConnection<B>>, Error> {
+    ) -> Result<Option<PooledConnection<B>>, AioductError> {
         let mut phase = observer.and_then(|o| {
             o.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::PoolWait)
         });
@@ -254,7 +254,7 @@ impl<B: 'static> HttpEngineCore<B> {
     pub(super) fn finalize_deferred_request_headers<ReqBody>(
         request: &mut http::Request<ReqBody>,
         connection: &PooledConnection<B>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         if let Some(target) = request
             .extensions()
             .get::<crate::forward::dispatch_plan::DeferredForwardTarget>()
@@ -278,7 +278,7 @@ impl<B: 'static> HttpEngineCore<B> {
                             .insert(http::header::TE, http::HeaderValue::from_static("trailers"));
                     }
                     crate::forward::dispatch_plan::DeferredTe::InvalidForH2OrH3 => {
-                        return Err(Error::InvalidHeader(
+                        return Err(AioductError::InvalidHeader(
                             "HTTP/2 and HTTP/3 TE fields may contain only `trailers`".to_owned(),
                         ));
                     }
@@ -287,7 +287,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 if deferred_te == crate::forward::dispatch_plan::DeferredTe::TrailersForH2OrH3
                     && request.headers().contains_key("signature-input")
                 {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "a negotiated HTTP/1.1 forward cannot retain a signature generated over an HTTP/2-only TE field"
                             .to_owned(),
                     ));
@@ -321,7 +321,7 @@ impl<B: 'static> HttpEngineCore<B> {
         request: &mut http::Request<ReqBody>,
         connection: &PooledConnection<B>,
         full_uri: &Uri,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         prepare_automatic_host(request, full_uri, connection.is_h1())?;
         match &connection.conn {
             HttpConnection::H1(_) => prepare_h1_request_target(request),
@@ -430,7 +430,11 @@ impl<B: 'static> HttpEngineCore<B> {
         self.pool.checkin(key, conn);
     }
 
-    pub(super) fn withdraw_rejected_sender(conn: &PooledConnection<B>, _uri: &Uri, _error: &Error) {
+    pub(super) fn withdraw_rejected_sender(
+        conn: &PooledConnection<B>,
+        _uri: &Uri,
+        _error: &AioductError,
+    ) {
         #[cfg(feature = "tracing")]
         tracing::debug!(
             host = _uri.host().unwrap_or(""),
@@ -441,9 +445,9 @@ impl<B: 'static> HttpEngineCore<B> {
         conn.retire_multiplex_transport();
     }
 
-    pub(super) fn is_stale_connection_error(err: &Error) -> bool {
+    pub(super) fn is_stale_connection_error(err: &AioductError) -> bool {
         match err {
-            Error::Hyper(e) => {
+            AioductError::Hyper(e) => {
                 if e.is_canceled() || e.is_closed() || e.is_incomplete_message() {
                     return true;
                 }
@@ -459,7 +463,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 }
                 false
             }
-            Error::Io(e) => matches!(
+            AioductError::Io(e) => matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::BrokenPipe
@@ -471,7 +475,7 @@ impl<B: 'static> HttpEngineCore<B> {
 
     pub(super) fn stale_replay_reason(
         conn: &PooledConnection<B>,
-        err: &Error,
+        err: &AioductError,
     ) -> Option<ReplayReason> {
         // Hyper can also return a connection-wide GOAWAY after submitting the
         // request. Its public error does not carry the stream cutoff (RFC 9113 §6.8).
@@ -495,8 +499,8 @@ impl<B: 'static> HttpEngineCore<B> {
         Self::is_stale_connection_error(err).then_some(ReplayReason::AmbiguousTransportFailure)
     }
 
-    pub(super) fn is_h2_goaway(conn: &PooledConnection<B>, error: &Error) -> bool {
-        let (HttpConnection::H2(sender), Error::Hyper(hyper)) = (&conn.conn, error) else {
+    pub(super) fn is_h2_goaway(conn: &PooledConnection<B>, error: &AioductError) -> bool {
+        let (HttpConnection::H2(sender), AioductError::Hyper(hyper)) = (&conn.conn, error) else {
             return false;
         };
         remote_h2_error(error).is_some_and(h2::Error::is_go_away)
@@ -508,13 +512,16 @@ impl<B: 'static> HttpEngineCore<B> {
                     .is_some_and(|exit| exit.remote_goaway()))
     }
 
-    pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &Error) -> bool {
+    pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &AioductError) -> bool {
         matches!(conn.conn, HttpConnection::H2(_))
             && remote_h2_error(error)
                 .is_some_and(|e| e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM))
     }
 
-    pub(super) fn should_evict_after_send_failure(conn: &PooledConnection<B>, err: &Error) -> bool {
+    pub(super) fn should_evict_after_send_failure(
+        conn: &PooledConnection<B>,
+        err: &AioductError,
+    ) -> bool {
         if !conn.is_h2_or_h3() {
             return false;
         }
@@ -526,7 +533,7 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_stale_connection_error_pub(err: &Error) -> bool {
+    pub(crate) fn is_stale_connection_error_pub(err: &AioductError) -> bool {
         Self::is_stale_connection_error(err)
     }
 
@@ -535,9 +542,9 @@ impl<B: 'static> HttpEngineCore<B> {
         mut request: http::Request<B>,
         url: Uri,
         attempt_observer: A,
-    ) -> Result<Response, Error>
+    ) -> Result<Response, AioductError>
     where
-        B: http_body::Body<Data = bytes::Bytes, Error = crate::error::Error>,
+        B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
         // Hyper can return even a fresh sender's request intact. Keep that
         // evidence for reserved 421 retries; box only this uncommon path.
@@ -606,7 +613,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         ) {
                             exit.wait().await;
                         }
-                        return Err(Error::Hyper(error));
+                        return Err(AioductError::Hyper(error));
                     }
                 };
                 if let Err(error) = validate_h2_connect_tunnel_response(&request_method, &resp) {
@@ -618,7 +625,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 }
             }
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            HttpConnection::H3(_) => Err(Error::Unsupported(
+            HttpConnection::H3(_) => Err(AioductError::Unsupported(
                 "HTTP/3 dispatch requires a Send runtime".to_owned(),
             )),
         };
@@ -656,7 +663,7 @@ impl<B: 'static> HttpEngineCore<B> {
         attempt_observer: A,
     ) -> Result<Response, PooledSendError<B>>
     where
-        B: http_body::Body<Data = bytes::Bytes, Error = crate::error::Error>,
+        B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
         Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendError::Failed)?;
@@ -665,7 +672,7 @@ impl<B: 'static> HttpEngineCore<B> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(&conn.conn, HttpConnection::H3(_)) {
-            return Err(PooledSendError::Failed(Error::Unsupported(
+            return Err(PooledSendError::Failed(AioductError::Unsupported(
                 "HTTP/3 dispatch requires a Send runtime".to_owned(),
             )));
         }
@@ -694,7 +701,7 @@ impl<B: 'static> HttpEngineCore<B> {
                     Ok(response) => Ok(response),
                     Err(mut error) => {
                         let request = error.take_message();
-                        let error = Error::Hyper(error.into_error());
+                        let error = AioductError::Hyper(error.into_error());
                         match request {
                             Some(request) => Err(PooledSendError::Recovered {
                                 error,
@@ -734,7 +741,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         {
                             exit.wait().await;
                         }
-                        let error = Error::Hyper(error);
+                        let error = AioductError::Hyper(error);
                         match request {
                             Some(request) => {
                                 if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
@@ -790,7 +797,7 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
         request: http::Request<crate::body::RequestBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
-    ) -> Result<Response, Error>
+    ) -> Result<Response, AioductError>
     where
         R: crate::runtime::RuntimePoll,
     {
@@ -812,7 +819,7 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
         url: Uri,
         write_timeout: Option<std::time::Duration>,
         return_to: Option<crate::h3_transport::ReturnRequest>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         Self::finalize_deferred_request_headers(&mut request, conn)?;
         Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
 
@@ -821,17 +828,17 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
         let mut hosts = request.headers().get_all(http::header::HOST).iter();
         match (request.uri().authority(), hosts.next()) {
             (None, None) => {
-                return Err(Error::InvalidHeader(
+                return Err(AioductError::InvalidHeader(
                     "HTTP/3 request requires an authority or Host field".to_owned(),
                 ));
             }
             (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-                return Err(Error::InvalidHeader(
+                return Err(AioductError::InvalidHeader(
                     "HTTP/3 Host must be a single nonempty field".to_owned(),
                 ));
             }
             (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-                return Err(Error::InvalidHeader(
+                return Err(AioductError::InvalidHeader(
                     "HTTP/3 authority and Host field disagree".to_owned(),
                 ));
             }
@@ -931,12 +938,12 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
 fn validate_h2_connect_tunnel_response<B>(
     method: &http::Method,
     response: &http::Response<B>,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if *method == http::Method::CONNECT
         && response.status().is_success()
         && response.status() != http::StatusCode::OK
     {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "HTTP/2 CONNECT tunnel handoff requires status 200 because the HTTP/2 transport does not expose an upgrade stream for other successful statuses"
                 .to_owned(),
         ));
@@ -948,7 +955,7 @@ fn prepare_automatic_host<B>(
     request: &mut http::Request<B>,
     full_uri: &Uri,
     is_h1: bool,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if let Some(AutomaticHost(previous)) = request.extensions_mut().remove::<AutomaticHost>()
         && request.headers().get(http::header::HOST) == Some(&previous)
         && request.headers().get_all(http::header::HOST).iter().count() == 1
@@ -965,8 +972,9 @@ fn prepare_automatic_host<B>(
             .is_none()
         && let Some(authority) = full_uri.authority()
     {
-        let host = http::HeaderValue::from_str(authority.as_str())
-            .map_err(|error| Error::InvalidHeader(format!("invalid Host authority: {error}")))?;
+        let host = http::HeaderValue::from_str(authority.as_str()).map_err(|error| {
+            AioductError::InvalidHeader(format!("invalid Host authority: {error}"))
+        })?;
         request
             .headers_mut()
             .insert(http::header::HOST, host.clone());
@@ -975,7 +983,7 @@ fn prepare_automatic_host<B>(
     Ok(())
 }
 
-fn prepare_h1_request_target<B>(request: &mut http::Request<B>) -> Result<(), Error> {
+fn prepare_h1_request_target<B>(request: &mut http::Request<B>) -> Result<(), AioductError> {
     if request.method() != http::Method::CONNECT && request.uri().scheme().is_some() {
         let target = request
             .uri()
@@ -984,7 +992,7 @@ fn prepare_h1_request_target<B>(request: &mut http::Request<B>) -> Result<(), Er
             .unwrap_or("/")
             .parse::<Uri>()
             .map_err(|error| {
-                Error::InvalidUrl(format!("invalid HTTP/1 request target: {error}"))
+                AioductError::InvalidUrl(format!("invalid HTTP/1 request target: {error}"))
             })?;
         *request.uri_mut() = target;
     }
@@ -995,7 +1003,7 @@ fn prepare_h2_or_h3_request_target<B>(
     request: &mut http::Request<B>,
     full_uri: &Uri,
     version: http::Version,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if request.method() == http::Method::CONNECT {
         // Extended CONNECT retains :scheme and :path (RFC 8441 §4).
         if request.extensions().get::<hyper::ext::Protocol>().is_some() {
@@ -1010,11 +1018,15 @@ fn prepare_h2_or_h3_request_target<B>(
             .uri()
             .authority()
             .or_else(|| full_uri.authority())
-            .ok_or_else(|| Error::InvalidUrl("CONNECT request is missing authority".to_owned()))?;
+            .ok_or_else(|| {
+                AioductError::InvalidUrl("CONNECT request is missing authority".to_owned())
+            })?;
         *request.uri_mut() = Uri::builder()
             .authority(authority.as_str())
             .build()
-            .map_err(|error| Error::InvalidUrl(format!("invalid CONNECT authority: {error}")))?;
+            .map_err(|error| {
+                AioductError::InvalidUrl(format!("invalid CONNECT authority: {error}"))
+            })?;
         return Ok(());
     }
     if request.uri().scheme().is_some() {
@@ -1026,7 +1038,7 @@ fn prepare_h2_or_h3_request_target<B>(
             && request.version() == http::Version::HTTP_11
         {
             if full_uri.scheme() != Some(&http::uri::Scheme::HTTP) {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "authority-omitted OPTIONS * requires an HTTP scheme for HTTP/2 translation"
                         .to_owned(),
                 ));
@@ -1035,7 +1047,7 @@ fn prepare_h2_or_h3_request_target<B>(
             // preserving `:path = *` and omitting `:authority`.
             return Ok(());
         }
-        return Err(Error::Unsupported(format!(
+        return Err(AioductError::Unsupported(format!(
             "OPTIONS * cannot be represented with complete pseudo-headers by the {version:?} transport"
         )));
     }
@@ -1043,7 +1055,7 @@ fn prepare_h2_or_h3_request_target<B>(
     let mut parts = full_uri.clone().into_parts();
     parts.path_and_query = request.uri().path_and_query().cloned();
     *request.uri_mut() = Uri::from_parts(parts).map_err(|error| {
-        Error::InvalidUrl(format!("invalid {version:?} request target: {error}"))
+        AioductError::InvalidUrl(format!("invalid {version:?} request target: {error}"))
     })?;
     Ok(())
 }
@@ -1053,7 +1065,10 @@ fn h2_disconnect(error: &hyper::Error, closed: bool) -> bool {
     if error.is_user() {
         // Hyper's dropped dispatch callback is a user error with an opaque
         // cause. An upload error carries our typed Body::Error instead.
-        return closed && error.source().is_some_and(|cause| !cause.is::<Error>());
+        return closed
+            && error
+                .source()
+                .is_some_and(|cause| !cause.is::<AioductError>());
     }
     (closed && (error.is_closed() || error.is_canceled() || error.is_incomplete_message()))
         || error
@@ -1084,7 +1099,7 @@ fn h2_disconnect_driver(
 pub(super) fn observe_h2_closed(
     exit: crate::runtime::task_group::H2DriverGuard,
     metrics: &crate::pool::connection::ConnectionMetrics,
-    error: Option<Error>,
+    error: Option<AioductError>,
 ) {
     exit.finish(
         error
@@ -1095,8 +1110,8 @@ pub(super) fn observe_h2_closed(
     metrics.observe_closed(error);
 }
 
-fn remote_h2_error(err: &Error) -> Option<&h2::Error> {
-    let Error::Hyper(error) = err else {
+fn remote_h2_error(err: &AioductError) -> Option<&h2::Error> {
+    let AioductError::Hyper(error) = err else {
         return None;
     };
     if error.is_user() {

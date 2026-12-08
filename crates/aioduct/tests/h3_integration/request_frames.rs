@@ -30,7 +30,7 @@ async fn h3_request_trailers_fail_closed() {
     let mut trailers = HeaderMap::new();
     trailers.insert("x-upload-checksum", "complete".parse().unwrap());
     let frames = futures_util::stream::iter([
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
         Ok(hyper::body::Frame::trailers(trailers)),
     ]);
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
@@ -44,7 +44,7 @@ async fn h3_request_trailers_fail_closed() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::Error::Unsupported(message) if message.contains("request trailers")),
+        matches!(error.error(), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
         "{error:?}"
     );
 }
@@ -72,7 +72,7 @@ async fn h3_request_trailers_fail_closed_when_an_early_response_races_them() {
     trailers.insert("x-upload-checksum", "complete".parse().unwrap());
     let frames = futures_util::stream::once(async move {
         trailer_released.await.unwrap();
-        Ok::<_, aioduct::Error>(hyper::body::Frame::trailers(trailers))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::trailers(trailers))
     });
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
 
@@ -88,7 +88,7 @@ async fn h3_request_trailers_fail_closed_when_an_early_response_races_them() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::Error::Unsupported(message) if message.contains("request trailers")),
+        matches!(error.error(), aioduct::AioductError::Unsupported(message) if message.contains("request trailers")),
         "{error:?}"
     );
 }
@@ -138,7 +138,7 @@ async fn h3_request_trailer_after_response_handoff_resets_upload_and_retires_con
     trailers.insert("x-upload-checksum", "complete".parse().unwrap());
     let frames = futures_util::stream::once(async move {
         release_rx.await.unwrap();
-        Ok::<_, aioduct::Error>(hyper::body::Frame::trailers(trailers))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::trailers(trailers))
     });
     let body = http_body_util::StreamBody::new(frames).boxed_unsync();
     let client = h3_client();
@@ -209,7 +209,7 @@ async fn h3_response_trailers_fail_closed() {
     let error = response.bytes().await.unwrap_err();
 
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("response trailers")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("response trailers")),
         "{error:?}"
     );
 

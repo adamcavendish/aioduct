@@ -187,7 +187,7 @@ async fn request_timeout_before_max_streams_hands_the_slot_to_the_oldest_waiter(
 
     let error = opening.await.unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::Error::Timeout),
+        matches!(error.error(), aioduct::AioductError::Timeout),
         "{error:?}"
     );
     // Only the oldest waiter is being driven. It must claim the refunded

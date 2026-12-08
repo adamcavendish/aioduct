@@ -133,7 +133,7 @@ impl<'a, T: AttemptDiagnostics> AcquisitionPhases<'a, T> {
         }
     }
 
-    pub(crate) fn finish(&mut self, error: Option<&crate::Error>) {
+    pub(crate) fn finish(&mut self, error: Option<&crate::AioductError>) {
         if let Some(mut scope) = self.active.take() {
             if let Some(error) = error {
                 scope.failed(error);
@@ -164,14 +164,14 @@ impl<T: AttemptDiagnostics> AcquisitionPhaseScope<'_, T> {
         }
     }
 
-    pub(crate) fn result<U>(&mut self, result: &Result<U, crate::Error>) {
+    pub(crate) fn result<U>(&mut self, result: &Result<U, crate::AioductError>) {
         match result {
             Ok(_) => self.complete(),
             Err(error) => self.failed(error),
         }
     }
 
-    pub(crate) fn failed(&mut self, error: &crate::Error) {
+    pub(crate) fn failed(&mut self, error: &crate::AioductError) {
         if !self.completed {
             self.completed = true;
             self.observer
@@ -279,7 +279,7 @@ impl<T: AttemptDiagnostics> AttemptCleanup<'_, T> {
         });
     }
 
-    pub(crate) fn drained(self, result: &Result<bytes::Bytes, crate::error::Error>) {
+    pub(crate) fn drained(self, result: &Result<bytes::Bytes, crate::error::AioductError>) {
         match result {
             Ok(bytes) => self.finish(super::CleanupState::Drained, Some(bytes.len() as u64)),
             Err(error) => self.finish(super::CleanupState::Failed { error }, None),
@@ -321,7 +321,11 @@ macro_rules! attempt_diagnostics {
         }
 
         impl $ty {
-            pub(crate) fn transport_retry(&self, error: &crate::Error, reason: RetryReason<'_>) {
+            pub(crate) fn transport_retry(
+                &self,
+                error: &crate::AioductError,
+                reason: RetryReason<'_>,
+            ) {
                 if self.0.interest.contains(Interest::ATTEMPT) {
                     let attempt = self.current_attempt();
                     self.failed(attempt, error);
@@ -455,7 +459,7 @@ impl SendAttemptObserver {
         });
     }
 
-    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::Error) {
+    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
         if !self.0.interest.contains(Interest::ATTEMPT)
             || attempt == 0
             || self.0.failed_attempt.fetch_max(attempt, Ordering::Relaxed) >= attempt
@@ -481,7 +485,7 @@ impl SendAttemptObserver {
         }
     }
 
-    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::Error) {
+    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::AioductError) {
         if self.0.interest.contains(Interest::REQUEST_BODY) {
             self.0
                 .observation
@@ -638,7 +642,7 @@ impl LocalAttemptObserver {
         });
     }
 
-    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::Error) {
+    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
         if !self.0.interest.contains(Interest::ATTEMPT)
             || attempt == 0
             || self.0.failed_attempt.fetch_max(attempt, Ordering::Relaxed) >= attempt
@@ -664,7 +668,7 @@ impl LocalAttemptObserver {
         }
     }
 
-    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::Error) {
+    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::AioductError) {
         if self.0.interest.contains(Interest::REQUEST_BODY) {
             self.0
                 .observation
@@ -895,7 +899,7 @@ impl crate::body::SendBodyObserver for SendObservationInner {
         }
     }
 
-    fn on_body_error(&self, error: &crate::error::Error) {
+    fn on_body_error(&self, error: &crate::error::AioductError) {
         if !self.has_response() || !self.claim_finish() {
             return;
         }
@@ -1005,7 +1009,7 @@ impl SendRequestObservationHandle {
         })
     }
 
-    pub(crate) fn finish_failed(&mut self, error: &crate::error::Error) {
+    pub(crate) fn finish_failed(&mut self, error: &crate::error::AioductError) {
         if self.inner.has_response() {
             if let Some(owner) = self.owner.take() {
                 owner.fail(error);
@@ -1180,7 +1184,7 @@ impl crate::body::LocalBodyObserver for LocalObservationInner {
         }
     }
 
-    fn on_body_error(&self, error: &crate::error::Error) {
+    fn on_body_error(&self, error: &crate::error::AioductError) {
         if !self.has_response() || !self.claim_finish() {
             return;
         }
@@ -1284,7 +1288,7 @@ impl LocalRequestObservationHandle {
         })
     }
 
-    pub(crate) fn finish_failed(&mut self, error: &crate::error::Error) {
+    pub(crate) fn finish_failed(&mut self, error: &crate::error::AioductError) {
         if self.inner.has_response() {
             if let Some(owner) = self.owner.take() {
                 owner.fail(error);
@@ -1340,7 +1344,7 @@ impl Drop for LocalRequestObservationHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
+    use crate::error::AioductError;
     use crate::observer::NoopConnectionObservation;
     use bytes::Bytes;
     use http_body_util::BodyExt;
@@ -1454,8 +1458,8 @@ mod tests {
         }
     }
 
-    fn assert_original(error: &Error, source: &Arc<()>) {
-        let Error::Other(error) = error else {
+    fn assert_original(error: &AioductError, source: &Arc<()>) {
+        let AioductError::Other(error) = error else {
             panic!("original Error variant was lost");
         };
         assert!(Arc::ptr_eq(
@@ -1464,21 +1468,22 @@ mod tests {
         ));
     }
 
-    struct ErrorBody(Option<Error>);
+    struct ErrorBody(Option<AioductError>);
     impl http_body::Body for ErrorBody {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: std::pin::Pin<&mut Self>,
             _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Error>>> {
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
             std::task::Poll::Ready(self.0.take().map(Err))
         }
     }
 
     fn setup() -> (Recorder, crate::response::Response) {
         let source = Arc::new(());
-        let body = ErrorBody(Some(Error::Other(Box::new(Marker(source.clone()))))).boxed_unsync();
+        let body =
+            ErrorBody(Some(AioductError::Other(Box::new(Marker(source.clone()))))).boxed_unsync();
         let response = crate::response::Response::from_boxed(
             http::Response::new(body),
             "http://localhost/".parse().unwrap(),
@@ -1492,7 +1497,9 @@ mod tests {
         )
     }
 
-    fn poll_error<B: http_body::Body<Data = Bytes, Error = Error> + Unpin>(body: &mut B) -> Error {
+    fn poll_error<B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin>(
+        body: &mut B,
+    ) -> AioductError {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match std::pin::Pin::new(body).poll_frame(&mut cx) {
             std::task::Poll::Ready(Some(Err(error))) => error,

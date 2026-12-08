@@ -117,8 +117,8 @@ At expiry the pool removes the ticket, returns any unclaimed slot and wakes
 the next eligible waiter, including one queued under another origin. This
 also works while the expired caller stays unpolled and no new requests arrive.
 That future can still own its unsent upload body. Total request expiry yields
-`Error::Timeout`, first-byte expiry yields `Error::ReadTimeout`, connection
-expiry yields `Error::ConnectTimeout`, and pool wait expiry yields
+`AioductError::Timeout`, first-byte expiry yields `AioductError::ReadTimeout`, connection
+expiry yields `AioductError::ConnectTimeout`, and pool wait expiry yields
 `PoolError::WaitTimeout`. All four satisfy `is_timeout()`.
 Claiming a dial slot ends the pool wait. Replacement DNS, dialing and proxy
 negotiation still count toward the applicable request, connect and first-byte
@@ -262,7 +262,7 @@ With the default unlimited physical capacity, HTTP/3 counts each QUIC dial candi
 ```rust,no_run
 use aioduct::TokioClient;
 
-# async fn example() -> Result<(), aioduct::Error> {
+# async fn example() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::new();
 
 client.get("https://example.com/")?.send().await?;

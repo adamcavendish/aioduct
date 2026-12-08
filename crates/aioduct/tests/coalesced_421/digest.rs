@@ -230,7 +230,7 @@ async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
         resume.notify_one();
         assert!(matches!(
             send.await.unwrap_err().into_error(),
-            aioduct::Error::Timeout
+            aioduct::AioductError::Timeout
         ));
         assert_eq!(
             calls.load(Ordering::SeqCst),

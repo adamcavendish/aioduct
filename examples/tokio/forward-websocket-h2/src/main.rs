@@ -75,7 +75,7 @@ async fn start_h2_ws_upstream() -> SocketAddr {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let upstream_addr = start_h2_ws_upstream().await;
     println!("H2 WebSocket upstream running on {upstream_addr}");
 

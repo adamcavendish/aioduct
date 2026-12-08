@@ -822,7 +822,7 @@ fn response_summary_text(response: ResponseInfo) -> String {
     response.status.as_u16().to_string()
 }
 
-fn error_text(error: &aioduct::Error) -> String {
+fn error_text(error: &aioduct::AioductError) -> String {
     compact_display(error)
 }
 
@@ -1028,7 +1028,7 @@ fn text_preview(bytes: &[u8]) -> String {
     format!("{text:?}")
 }
 
-fn print_sse_application_event(event: &Result<aioduct::SseEvent, aioduct::Error>) {
+fn print_sse_application_event(event: &Result<aioduct::SseEvent, aioduct::AioductError>) {
     match event {
         Ok(aioduct::SseEvent::Message(message)) => application_line(
             "SSE",
@@ -1263,7 +1263,7 @@ async fn run_requests(
     client: &TokioClient<CompleteObserver>,
     address: SocketAddr,
     body_error_address: SocketAddr,
-) -> Result<(), aioduct::Error> {
+) -> Result<(), aioduct::AioductError> {
     section(1, "ordinary GET · start, headers, body, finish");
     let body = client
         .get(&url(address, "/ok"))?
@@ -1316,7 +1316,7 @@ async fn run_requests(
 
     section(6, "failed upload · body error before response selection");
     let request_body = StreamBody::new(stream::iter(vec![Err::<Frame<Bytes>, _>(
-        aioduct::Error::Io(std::io::Error::new(
+        aioduct::AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "intentional upload fixture failure",
         )),

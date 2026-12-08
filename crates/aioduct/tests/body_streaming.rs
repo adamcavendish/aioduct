@@ -371,7 +371,7 @@ async fn test_streaming_body_upload() {
     })
     .await;
 
-    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::Error>> = vec![
+    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>> = vec![
         Ok(hyper::body::Frame::data(Bytes::from("hello "))),
         Ok(hyper::body::Frame::data(Bytes::from("streaming "))),
         Ok(hyper::body::Frame::data(Bytes::from("world"))),

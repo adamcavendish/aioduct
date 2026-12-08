@@ -15,14 +15,14 @@ fn version_string(v: http::Version) -> &'static str {
     }
 }
 
-pub(crate) async fn stream_body_to_stdout(resp: Response) -> Result<(), aioduct::Error> {
+pub(crate) async fn stream_body_to_stdout(resp: Response) -> Result<(), aioduct::AioductError> {
     let mut stream = resp.into_bytes_stream();
     let mut last_byte = 0u8;
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
         let mut out = std::io::stdout().lock();
-        out.write_all(&data).map_err(aioduct::Error::Io)?;
-        out.flush().map_err(aioduct::Error::Io)?;
+        out.write_all(&data).map_err(aioduct::AioductError::Io)?;
+        out.flush().map_err(aioduct::AioductError::Io)?;
         drop(out);
         if !data.is_empty() {
             last_byte = data[data.len() - 1];
@@ -35,13 +35,16 @@ pub(crate) async fn stream_body_to_stdout(resp: Response) -> Result<(), aioduct:
     Ok(())
 }
 
-pub(crate) async fn stream_body_to_file(resp: Response, path: &Path) -> Result<(), aioduct::Error> {
+pub(crate) async fn stream_body_to_file(
+    resp: Response,
+    path: &Path,
+) -> Result<(), aioduct::AioductError> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path).map_err(aioduct::Error::Io)?;
+    let mut file = std::fs::File::create(path).map_err(aioduct::AioductError::Io)?;
     let mut stream = resp.into_bytes_stream();
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
-        file.write_all(&data).map_err(aioduct::Error::Io)?;
+        file.write_all(&data).map_err(aioduct::AioductError::Io)?;
     }
     Ok(())
 }
@@ -51,13 +54,14 @@ pub fn dump_headers_file(
     status: StatusCode,
     headers: &[(String, String)],
     path: &Path,
-) -> Result<(), aioduct::Error> {
-    let mut out = std::fs::File::create(path).map_err(aioduct::Error::Io)?;
-    writeln!(out, "HTTP/{} {}", version_string(version), status).map_err(aioduct::Error::Io)?;
+) -> Result<(), aioduct::AioductError> {
+    let mut out = std::fs::File::create(path).map_err(aioduct::AioductError::Io)?;
+    writeln!(out, "HTTP/{} {}", version_string(version), status)
+        .map_err(aioduct::AioductError::Io)?;
     for (name, value) in headers {
-        writeln!(out, "{}: {}", name, value).map_err(aioduct::Error::Io)?;
+        writeln!(out, "{}: {}", name, value).map_err(aioduct::AioductError::Io)?;
     }
-    writeln!(out).map_err(aioduct::Error::Io)?;
+    writeln!(out).map_err(aioduct::AioductError::Io)?;
     Ok(())
 }
 

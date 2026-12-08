@@ -8,7 +8,7 @@ aioduct supports parallel chunk download for large files by splitting the downlo
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let result = client

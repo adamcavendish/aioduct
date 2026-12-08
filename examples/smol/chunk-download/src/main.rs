@@ -3,7 +3,7 @@ use aioduct_example_support::smol_threads;
 use std::time::Duration;
 
 use aioduct::SmolClient;
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     // SAFETY: main has not started any other threads.
     unsafe { smol_threads::configure() };
     smol::block_on(async {

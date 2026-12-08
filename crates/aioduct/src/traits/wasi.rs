@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{
     ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt,
 };
-use crate::error::{Error, SendError};
+use crate::error::{AioductError, SendError};
 use crate::wasi_p2::{WasiBodyStream, WasiClient, WasiResponse};
 
 impl SseResponseExt for WasiResponse {
@@ -41,8 +41,10 @@ where
 {
     type RequestBuilder = OwnedWasiRequestBuilder<O>;
 
-    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, Error> {
-        let uri = uri.parse().map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
+        let uri = uri
+            .parse()
+            .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
         Ok(OwnedWasiRequestBuilder {
             inner: crate::wasi_p2::WasiRequestBuilder::new_owned(self.clone(), method, uri),
         })
@@ -149,16 +151,16 @@ impl ResponseExt for WasiResponse {
         self.headers()
     }
 
-    async fn bytes(self) -> Result<Bytes, Error> {
+    async fn bytes(self) -> Result<Bytes, AioductError> {
         self.bytes()
     }
 
-    async fn text(self) -> Result<String, Error> {
+    async fn text(self) -> Result<String, AioductError> {
         self.text()
     }
 
     #[cfg(feature = "json")]
-    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         self.json()
     }
 
