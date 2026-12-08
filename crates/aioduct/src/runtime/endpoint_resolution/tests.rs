@@ -40,7 +40,7 @@ fn legacy_closure_remains_object_safe_and_reports_unsupported_discovery() {
             .await
             .unwrap()
             .unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)));
+        assert!(matches!(error, AioductError::Unsupported(_)));
     });
 }
 
@@ -94,7 +94,7 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
             .await
             .unwrap()
             .unwrap_err();
-        assert!(matches!(error, Error::InvalidUrl(_)));
+        assert!(matches!(error, AioductError::InvalidUrl(_)));
         assert!(error.is_dns());
     });
 }
@@ -106,7 +106,7 @@ fn system_resolver_returns_the_original_io_error() {
         let source = io::Error::other("test OS lookup failure");
         let mut answers = system_endpoint_answers(std::future::ready(Err(source)));
         let error = answers.next().await.unwrap().unwrap_err();
-        assert!(matches!(error, Error::Io(source)
+        assert!(matches!(error, AioductError::Io(source)
             if source.kind() == io::ErrorKind::Other && source.to_string() == "test OS lookup failure"));
         assert!(answers.next().await.is_none());
     });
@@ -239,7 +239,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
             .unwrap()
             .unwrap_err();
         assert!(
-            matches!(error, Error::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable)
+            matches!(error, AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable)
         );
         assert_eq!(primary.lock().unwrap().len(), 1);
 
@@ -309,7 +309,7 @@ fn fallback_forwards_selected_scoped_failures_in_either_arrival_order() {
         for failure_first in [true, false] {
             let mut failure = complete_endpoints(Vec::new());
             failure.families = EndpointFamilies::Ipv4;
-            failure.outcome = EndpointOutcome::Failed(Error::Timeout);
+            failure.outcome = EndpointOutcome::Failed(AioductError::Timeout);
             let mut positive = complete_endpoints(vec!["[::1]:80".parse().unwrap()]);
             positive.families = EndpointFamilies::Ipv6;
             let answers = if failure_first {
@@ -336,7 +336,7 @@ fn fallback_forwards_selected_scoped_failures_in_either_arrival_order() {
             assert_eq!(failure.families, EndpointFamilies::Ipv4);
             assert!(matches!(
                 &failure.outcome,
-                EndpointOutcome::Failed(Error::Timeout)
+                EndpointOutcome::Failed(AioductError::Timeout)
             ));
             assert_eq!(positive.families, EndpointFamilies::Ipv6);
             assert!(
@@ -351,7 +351,7 @@ fn fallback_preserves_lookup_error_when_no_branch_provides_evidence() {
     smol::block_on(async {
         let mut failure = complete_endpoints(Vec::new());
         failure.families = EndpointFamilies::Ipv4;
-        failure.outcome = EndpointOutcome::Failed(Error::Timeout);
+        failure.outcome = EndpointOutcome::Failed(AioductError::Timeout);
         let resolver = FallbackResolver::new(
             StaticResolver::new(None),
             ScriptedResolver::new(Arc::new(Mutex::new(vec![failure]))),
@@ -362,7 +362,7 @@ fn fallback_preserves_lookup_error_when_no_branch_provides_evidence() {
             .await
             .unwrap()
             .unwrap_err();
-        assert!(matches!(error, Error::Timeout));
+        assert!(matches!(error, AioductError::Timeout));
     });
 }
 

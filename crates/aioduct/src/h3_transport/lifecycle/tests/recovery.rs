@@ -551,7 +551,10 @@ async fn pooled_goaway(action: AfterGoaway) {
         ) {
             let error = b.as_mut().await.unwrap_err();
             if action == AfterGoaway::FirstByteTimeout {
-                assert!(matches!(error, crate::Error::ReadTimeout), "{error:?}");
+                assert!(
+                    matches!(error, crate::AioductError::ReadTimeout),
+                    "{error:?}"
+                );
             } else {
                 assert!(error.is_timeout());
                 assert!(error.pool_error().is_none(), "{error:?}");

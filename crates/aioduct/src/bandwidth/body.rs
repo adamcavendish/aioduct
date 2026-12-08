@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use pin_project_lite::pin_project;
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 use super::BandwidthLimiter;
 
@@ -37,11 +37,11 @@ impl<B, S: crate::runtime::RuntimeCompletion> BandwidthBody<B, S> {
 
 impl<B, S> Body for BandwidthBody<B, S>
 where
-    B: Body<Data = Bytes, Error = Error>,
+    B: Body<Data = Bytes, Error = AioductError>,
     S: crate::runtime::RuntimeCompletion,
 {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -122,7 +122,7 @@ mod tests {
 
     impl Body for OneChunkBody {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -242,7 +242,7 @@ mod tests {
 
         impl Body for TrailerBody {
             type Data = Bytes;
-            type Error = Error;
+            type Error = AioductError;
             fn poll_frame(
                 mut self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
@@ -290,12 +290,12 @@ mod tests {
 
         impl Body for ErrorBody {
             type Data = Bytes;
-            type Error = Error;
+            type Error = AioductError;
             fn poll_frame(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(Error::Other("test error".into()))))
+                Poll::Ready(Some(Err(AioductError::Other("test error".into()))))
             }
         }
 
@@ -314,7 +314,7 @@ mod tests {
 
         impl Body for PendingBody {
             type Data = Bytes;
-            type Error = Error;
+            type Error = AioductError;
             fn poll_frame(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,

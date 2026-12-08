@@ -10,7 +10,7 @@ Convert a response into a `BodyStream` that yields `Bytes` chunks:
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let resp = client
@@ -37,7 +37,7 @@ captured from the response:
 ```rust,no_run
 # use aioduct::TokioClient;
 # #[tokio::main]
-# async fn main() -> Result<(), aioduct::Error> {
+# async fn main() -> Result<(), aioduct::AioductError> {
 # let client = TokioClient::new();
 # let resp = client.get("http://example.com/with-trailers")?.send().await?;
 let mut stream = resp.into_bytes_stream();

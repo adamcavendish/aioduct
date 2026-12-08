@@ -15,7 +15,7 @@ pub async fn enumerate(
     base_url: &str,
     extra: &ExtraRequestConfig,
     max_depth: Option<u32>,
-) -> Result<Vec<RemoteFile>, aioduct::Error> {
+) -> Result<Vec<RemoteFile>, aioduct::AioductError> {
     let mut results = Vec::new();
     let mut queue: Vec<(String, u32)> = vec![(base_url.to_string(), 0)];
 
@@ -64,7 +64,7 @@ async fn propfind(
     client: &TokioClient,
     url: &str,
     extra: &ExtraRequestConfig,
-) -> Result<Vec<DavEntry>, aioduct::Error> {
+) -> Result<Vec<DavEntry>, aioduct::AioductError> {
     let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
   <D:allprop/>
@@ -86,14 +86,14 @@ async fn propfind(
     let status = resp.status().as_u16();
 
     if status != 207 && !resp.status().is_success() {
-        return Err(aioduct::Error::Status(resp.status()));
+        return Err(aioduct::AioductError::Status(resp.status()));
     }
 
     let xml = resp.text().await?;
     parse_multistatus(&xml, url)
 }
 
-fn parse_multistatus(xml: &str, base_url: &str) -> Result<Vec<DavEntry>, aioduct::Error> {
+fn parse_multistatus(xml: &str, base_url: &str) -> Result<Vec<DavEntry>, aioduct::AioductError> {
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
 

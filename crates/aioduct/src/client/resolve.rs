@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::AioductError;
 
 use super::HttpEngineCore;
 
@@ -8,7 +8,7 @@ impl<B> HttpEngineCore<B> {
         &self,
         authority: &http::uri::Authority,
         default_port: u16,
-    ) -> Result<std::net::SocketAddr, Error> {
+    ) -> Result<std::net::SocketAddr, AioductError> {
         let host = authority.host();
         let port = authority.port_u16().unwrap_or(default_port);
         self.resolve_authority_raw(host, port).await
@@ -19,7 +19,7 @@ impl<B> HttpEngineCore<B> {
         &self,
         host: &str,
         port: u16,
-    ) -> Result<std::net::SocketAddr, Error> {
+    ) -> Result<std::net::SocketAddr, AioductError> {
         self.resolve_all_authority_raw(host, port)
             .await
             .map(|addrs| addrs[0])
@@ -34,7 +34,7 @@ impl<B> HttpEngineCore<B> {
         &self,
         host: &str,
         port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
@@ -47,7 +47,7 @@ impl<B> HttpEngineCore<B> {
         &self,
         host: &str,
         port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         if let Some(ip) = parse_ip_literal(host) {
             // Certificate verification still uses the original IP literal.
             return Ok(vec![std::net::SocketAddr::new(ip.to_canonical(), port)]);
@@ -66,7 +66,7 @@ impl<B> HttpEngineCore<B> {
         host: &str,
         port: u16,
         apply_family: impl FnOnce(Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr>,
-    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, port = port, "dns.resolve.start");
 
@@ -74,9 +74,9 @@ impl<B> HttpEngineCore<B> {
             resolver
                 .resolve_all(host, port)
                 .await
-                .map_err(|e| Error::InvalidUrl(format!("cannot resolve {host}:{port}: {e}")))
+                .map_err(|e| AioductError::InvalidUrl(format!("cannot resolve {host}:{port}: {e}")))
         } else {
-            Err(Error::InvalidUrl(format!(
+            Err(AioductError::InvalidUrl(format!(
                 "no DNS resolver configured for {host}:{port} — use .resolver() on the builder"
             )))
         };
@@ -85,7 +85,7 @@ impl<B> HttpEngineCore<B> {
         let result = result.and_then(|addrs| {
             let filtered = apply_family(addrs);
             if filtered.is_empty() {
-                Err(Error::InvalidUrl(format!(
+                Err(AioductError::InvalidUrl(format!(
                     "no {:?} addresses for {host}:{port}",
                     self.address_family
                 )))

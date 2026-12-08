@@ -200,7 +200,7 @@ async fn forward_send_on_response_cannot_promote_failed_connect_to_success() {
         .unwrap_err();
 
     assert!(
-        matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+        matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
         "{error}"
     );
     assert_eq!(counter.requests(), 2);
@@ -245,7 +245,7 @@ async fn forward_send_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
     .expect("CONNECT response hook timed out")
     .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+        matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
         "{error}"
     );
     tokio::time::timeout(CLEANUP_TIMEOUT, closed)
@@ -315,7 +315,7 @@ async fn forward_send_on_response_cannot_demote_h2_connect_or_interrupt_a_siblin
     .expect("H2 CONNECT response hook timed out")
     .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+        matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
         "{error}"
     );
     tokio::time::timeout(CLEANUP_TIMEOUT, reset)
@@ -374,7 +374,7 @@ async fn forward_h2_connect_rejects_success_statuses_without_upgrade_support() {
         .unwrap_err();
 
         assert!(
-            matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
+            matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
             "unexpected error for {status}: {error}"
         );
     }
@@ -534,7 +534,7 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
     .expect("concurrent H2 requests timed out");
     let error = connect.unwrap_err();
     assert!(
-        matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
+        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
         "{error}"
     );
     let unrelated = unrelated.unwrap();
@@ -595,7 +595,7 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
     .unwrap_err();
 
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("ordinary CONNECT")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("ordinary CONNECT")),
         "{error:?}"
     );
     let mut packet = [0u8; 1];

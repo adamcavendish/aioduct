@@ -4,7 +4,7 @@ use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
 
-use aioduct::{Error, wasm::WasmClient};
+use aioduct::{AioductError, wasm::WasmClient};
 
 const BASE: &str = "http://127.0.0.1:9877";
 
@@ -232,8 +232,8 @@ async fn builder_timeout_aborts() {
         .send()
         .await;
     assert!(
-        matches!(result, Err(Error::Timeout)),
-        "request should return Error::Timeout, got {result:?}"
+        matches!(result, Err(AioductError::Timeout)),
+        "request should return AioductError::Timeout, got {result:?}"
     );
 }
 
@@ -247,8 +247,8 @@ async fn per_request_timeout_aborts() {
         .send()
         .await;
     assert!(
-        matches!(result, Err(Error::Timeout)),
-        "request should return Error::Timeout, got {result:?}"
+        matches!(result, Err(AioductError::Timeout)),
+        "request should return AioductError::Timeout, got {result:?}"
     );
 }
 

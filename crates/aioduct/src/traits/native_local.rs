@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt};
 use crate::body::{BodyStreamLocal, ResponseBodyLocal};
 use crate::client::HttpEngineLocal;
-use crate::error::{Error, SendError};
+use crate::error::{AioductError, SendError};
 use crate::response::Response;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
@@ -44,7 +44,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> H
 {
     type RequestBuilder = OwnedRequestBuilderLocal<R, C, O>;
 
-    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, Error> {
+    fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         let (uri, fragment) =
             crate::client::resolve_request_url(self.core.base_url.as_deref(), uri)?;
         Ok(OwnedRequestBuilderLocal {
@@ -140,16 +140,16 @@ impl ResponseExt for Response<ResponseBodyLocal> {
         self.headers()
     }
 
-    async fn bytes(self) -> Result<Bytes, Error> {
+    async fn bytes(self) -> Result<Bytes, AioductError> {
         self.bytes().await
     }
 
-    async fn text(self) -> Result<String, Error> {
+    async fn text(self) -> Result<String, AioductError> {
         self.text().await
     }
 
     #[cfg(feature = "json")]
-    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         self.json().await
     }
 

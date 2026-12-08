@@ -791,7 +791,7 @@ async fn forward_request_trailers_to_h3_fail_closed() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("request trailers")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
         "{error:?}"
     );
 }
@@ -826,7 +826,7 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
     trailers.insert("x-upload-checksum", "complete".parse().unwrap());
     let body = StreamBody::new(stream::once(async move {
         release_rx.await.unwrap();
-        Ok::<_, aioduct::Error>(Frame::trailers(trailers))
+        Ok::<_, aioduct::AioductError>(Frame::trailers(trailers))
     }));
     let request = Request::builder()
         .method(http::Method::POST)
@@ -847,7 +847,7 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("request trailers")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
         "{error:?}"
     );
 }
@@ -885,7 +885,7 @@ async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_saniti
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("request trailers")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
         "{error:?}"
     );
 }

@@ -195,7 +195,7 @@ async fn exercise(action: BeforeClaim) {
             assert_eq!(Arc::strong_count(&c_polls), 2);
             assert!(matches!(
                 c.await.unwrap_err().error(),
-                crate::Error::Timeout
+                crate::AioductError::Timeout
             ));
         }
         assert_eq!(Arc::strong_count(&c_polls), 1);
@@ -226,7 +226,10 @@ async fn exercise(action: BeforeClaim) {
         assert_eq!((stats.checkout_hits, stats.stale_reuse_retries), (1, 0));
         if action == BeforeClaim::GoawayThenTimeout {
             let error = c.await.unwrap_err();
-            assert!(matches!(error.error(), crate::Error::Timeout), "{error:?}");
+            assert!(
+                matches!(error.error(), crate::AioductError::Timeout),
+                "{error:?}"
+            );
             assert_eq!(tickets(), [younger]);
         } else {
             survivor = Some(c);
@@ -318,7 +321,7 @@ async fn exercise(action: BeforeClaim) {
             assert_eq!(Arc::strong_count(&c_polls), 2);
             assert!(matches!(
                 expired.await.unwrap_err().error(),
-                crate::Error::Timeout
+                crate::AioductError::Timeout
             ));
         }
         assert_eq!(Arc::strong_count(&c_polls), 1);

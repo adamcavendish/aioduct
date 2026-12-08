@@ -46,7 +46,7 @@ fn request_trailers_body(headers: HeaderMap) -> HyperOutgoingBody {
 
 fn native_trailers_body(headers: HeaderMap) -> crate::body::RequestBodySend {
     StreamBody::new(futures_util::stream::once(async move {
-        Ok::<Frame<Bytes>, crate::Error>(Frame::trailers(headers))
+        Ok::<Frame<Bytes>, crate::AioductError>(Frame::trailers(headers))
     }))
     .boxed_unsync()
 }
@@ -67,7 +67,7 @@ fn pending_incoming_body() -> HyperIncomingBody {
 }
 
 fn pending_native_body() -> crate::body::RequestBodySend {
-    PendingBody::<crate::Error>(PhantomData).boxed_unsync()
+    PendingBody::<crate::AioductError>(PhantomData).boxed_unsync()
 }
 
 struct PendingBody<E>(PhantomData<fn() -> E>);
@@ -98,7 +98,7 @@ impl WasiHostTransport for PendingResponseTransport {
         &self,
         _request: http::Request<crate::body::RequestBodySend>,
         _options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         Box::pin(async {
             Ok(HostResponse::new(
                 http::Response::builder()
@@ -120,7 +120,7 @@ impl WasiHostTransport for CollectingTransport {
         &self,
         request: http::Request<crate::body::RequestBodySend>,
         _options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         Box::pin(async move {
             request.into_body().collect().await?;
             Ok(HostResponse::new(
@@ -147,7 +147,7 @@ impl WasiHostTransport for PanickingTransport {
         &self,
         _request: http::Request<crate::body::RequestBodySend>,
         _options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         panic!("denied request must not reach transport")
     }
 }
@@ -164,7 +164,7 @@ impl WasiHostTransport for TrailerResponseTransport {
         &self,
         _request: http::Request<crate::body::RequestBodySend>,
         _options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let trailers = self.trailers.clone();
         Box::pin(async move {
             Ok(HostResponse::new(

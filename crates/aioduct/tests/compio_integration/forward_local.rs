@@ -354,7 +354,7 @@ fn test_compio_forward_local_https_options_uses_h1_and_rejects_exact_h2() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
+            matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
             "{error}"
         );
     });
@@ -515,7 +515,7 @@ fn test_compio_forward_rejects_exact_http3_before_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::Unsupported(_)));
+        assert!(matches!(error, aioduct::AioductError::Unsupported(_)));
     });
 
     assert_eq!(
@@ -544,7 +544,10 @@ fn test_compio_forward_local_rejects_connect_host_without_port_before_io() {
             .send()
             .await
             .unwrap_err();
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
     });
 
     assert_eq!(
@@ -901,7 +904,7 @@ fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
             .unwrap_err();
 
         assert!(
-            matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+            matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
             "{error}"
         );
     });
@@ -1161,7 +1164,10 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
         let result = compio_runtime::time::timeout(Duration::from_secs(5), send)
             .await
             .expect("the forwarding deadline did not interrupt the pending signer");
-        assert!(matches!(result, Err(aioduct::Error::Timeout)), "{result:?}");
+        assert!(
+            matches!(result, Err(aioduct::AioductError::Timeout)),
+            "{result:?}"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1563,7 +1569,7 @@ fn test_compio_forward_local_rejects_invalid_te_after_h2_negotiation() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)));
+        assert!(matches!(error, aioduct::AioductError::InvalidHeader(_)));
         assert_eq!(counter.requests(), 0);
     });
 }
@@ -1598,7 +1604,10 @@ fn test_compio_forward_local_rejects_invalid_header_value_after_h2_negotiation()
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert_eq!(counter.requests(), 0);
     });
 }
@@ -1633,7 +1642,10 @@ fn test_compio_forward_local_rejects_post_hook_content_length_mismatch() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert_eq!(counter.requests(), 0);
     });
 }
@@ -1732,7 +1744,7 @@ fn test_compio_forward_local_rejects_h2_head_and_205_payloads_before_handoff() {
             assert!(
                 matches!(
                     error,
-                    aioduct::Error::Hyper(_) | aioduct::Error::InvalidHeader(_)
+                    aioduct::AioductError::Hyper(_) | aioduct::AioductError::InvalidHeader(_)
                 ),
                 "unexpected Local {method} {status} error: {error}"
             );

@@ -8,7 +8,7 @@ aioduct has built-in support for consuming [Server-Sent Events](https://develope
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let resp = client
@@ -76,7 +76,7 @@ data: actual event
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::with_rustls();
 
     let resp = client

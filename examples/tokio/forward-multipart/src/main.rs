@@ -79,7 +79,7 @@ async fn start_broker(upstream: SocketAddr) -> SocketAddr {
     address
 }
 
-fn bad_gateway(error: aioduct::Error) -> Response<Full<Bytes>> {
+fn bad_gateway(error: aioduct::AioductError) -> Response<Full<Bytes>> {
     Response::builder()
         .status(http::StatusCode::BAD_GATEWAY)
         .body(Full::new(Bytes::from(error.to_string())))
@@ -87,7 +87,7 @@ fn bad_gateway(error: aioduct::Error) -> Response<Full<Bytes>> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let upstream = start_upstream().await;
     let broker = start_broker(upstream).await;
     let multipart = Multipart::new().text("model", "ocr-model").part(

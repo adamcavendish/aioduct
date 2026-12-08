@@ -384,7 +384,7 @@ async fn redirect_308_streaming_body_errors() {
 
     // Use a streaming body (non-clonable) with a POST + 308 redirect
     use http_body_util::BodyExt as _;
-    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::Error>> =
+    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>> =
         vec![Ok(hyper::body::Frame::data(Bytes::from("stream")))];
     let stream = futures_util::stream::iter(chunks);
     let streaming_body: aioduct::body::RequestBodySend =

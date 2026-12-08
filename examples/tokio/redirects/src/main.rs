@@ -3,7 +3,7 @@ use std::time::Duration;
 use aioduct::{RedirectAction, RedirectPolicy, TokioClient};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Default: follow up to 10 redirects
     let client = TokioClient::builder()
         .timeout(Duration::from_secs(10))

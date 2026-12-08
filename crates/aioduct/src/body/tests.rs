@@ -186,7 +186,7 @@ fn send_observation_handoff_is_terminal() {
 }
 
 fn observed_local_body(
-    body: impl http_body::Body<Data = Bytes, Error = crate::error::Error> + 'static,
+    body: impl http_body::Body<Data = Bytes, Error = crate::error::AioductError> + 'static,
     ends: Rc<RefCell<Vec<LocalBodyEnd>>>,
 ) -> ResponseBodyLocal {
     ResponseBodyLocal::with_owner(
@@ -226,13 +226,13 @@ struct LocalErrorBody;
 
 impl http_body::Body for LocalErrorBody {
     type Data = Bytes;
-    type Error = crate::error::Error;
+    type Error = crate::error::AioductError;
 
     fn poll_frame(
         self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        std::task::Poll::Ready(Some(Err(crate::error::Error::Other(
+        std::task::Poll::Ready(Some(Err(crate::error::AioductError::Other(
             "local body error".into(),
         ))))
     }
@@ -437,14 +437,14 @@ async fn body_stream_error_propagates_and_marks_done() {
 
     impl http_body::Body for ErrorAfterFirst {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
             if !self.sent {
                 self.sent = true;
-                Poll::Ready(Some(Err(Error::Other("deliberate error".into()))))
+                Poll::Ready(Some(Err(AioductError::Other("deliberate error".into()))))
             } else {
                 Poll::Ready(None)
             }
@@ -474,7 +474,7 @@ async fn body_stream_skips_non_data_frames() {
 
     impl http_body::Body for TrailerThenData {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -521,7 +521,7 @@ async fn body_stream_exposes_trailers_after_drain() {
 
     impl http_body::Body for DataThenTrailer {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -579,7 +579,7 @@ async fn body_stream_skips_empty_data_frames() {
 
     impl http_body::Body for EmptyThenData {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -632,7 +632,7 @@ async fn body_stream_empty_with_only_trailers() {
 
     impl http_body::Body for TrailersOnlyBody {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -667,7 +667,7 @@ fn body_stream_local_skips_trailers() {
 
     impl http_body::Body for TrailerThenData {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -715,7 +715,7 @@ fn body_stream_local_skips_empty_data_frames() {
 
     impl http_body::Body for EmptyThenData {
         type Data = Bytes;
-        type Error = Error;
+        type Error = AioductError;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,

@@ -22,7 +22,7 @@ impl<T> Scheduler<T> {
     pub(crate) fn begin_tcp(
         &self,
         key: &super::super::PoolKey,
-    ) -> Result<DialCandidates<T>, crate::Error> {
+    ) -> Result<DialCandidates<T>, crate::AioductError> {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.closed {
             return Err(std::io::Error::other("connection pool is closed").into());

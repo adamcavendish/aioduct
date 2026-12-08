@@ -15,13 +15,13 @@ use super::policy::{
     RequestTrailerPolicyError, header_section_size, limit_to_u32, notify_rejection_once,
 };
 
-pub(crate) fn map_wasi_body_error(code: ErrorCode) -> crate::Error {
-    crate::Error::Other(Box::new(WasiOutgoingBodyError {
+pub(crate) fn map_wasi_body_error(code: ErrorCode) -> crate::AioductError {
+    crate::AioductError::Other(Box::new(WasiOutgoingBodyError {
         code: Mutex::new(Some(code)),
     }))
 }
 
-pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
+pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
     if let Some(code) = timeout_code_from_aioduct_error(&error) {
         return code;
     }
@@ -30,10 +30,10 @@ pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
     }
 
     match error {
-        crate::Error::InvalidUrl(_) => ErrorCode::HttpRequestUriInvalid,
-        crate::Error::HttpsOnly(_) => ErrorCode::HttpRequestDenied,
-        crate::Error::Tls(_) => ErrorCode::TlsProtocolError,
-        crate::Error::Hyper(error) => {
+        crate::AioductError::InvalidUrl(_) => ErrorCode::HttpRequestUriInvalid,
+        crate::AioductError::HttpsOnly(_) => ErrorCode::HttpRequestDenied,
+        crate::AioductError::Tls(_) => ErrorCode::TlsProtocolError,
+        crate::AioductError::Hyper(error) => {
             if let Some(code) = request_trailer_policy_error_code_from_error(&error) {
                 code
             } else if let Some(limit) = request_body_limit_from_error(&error) {
@@ -44,9 +44,9 @@ pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
                 ErrorCode::HttpProtocolError
             }
         }
-        crate::Error::Pool(_) => ErrorCode::ConnectionLimitReached,
-        crate::Error::Io(error) => io_error_code(&error),
-        crate::Error::Other(source) => {
+        crate::AioductError::Pool(_) => ErrorCode::ConnectionLimitReached,
+        crate::AioductError::Io(error) => io_error_code(&error),
+        crate::AioductError::Other(source) => {
             if let Some(code) = request_trailer_policy_error_code_from_error(source.as_ref()) {
                 code
             } else if let Some(limit) = request_body_limit_from_error(source.as_ref()) {
@@ -57,7 +57,7 @@ pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
                 ErrorCode::InternalError(Some("transport".into()))
             }
         }
-        crate::Error::RemoteAddr { source, .. } => {
+        crate::AioductError::RemoteAddr { source, .. } => {
             if let Some(error) = source.downcast_ref::<std::io::Error>() {
                 io_error_code(error)
             } else {
@@ -68,17 +68,18 @@ pub(crate) fn map_aioduct_error(error: crate::Error) -> ErrorCode {
     }
 }
 
-pub(crate) fn timeout_code_from_aioduct_error(error: &crate::Error) -> Option<ErrorCode> {
+pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Option<ErrorCode> {
     match error {
-        crate::Error::Timeout => Some(ErrorCode::HttpResponseTimeout),
-        crate::Error::ConnectTimeout | crate::Error::Pool(crate::error::PoolError::WaitTimeout) => {
+        crate::AioductError::Timeout => Some(ErrorCode::HttpResponseTimeout),
+        crate::AioductError::ConnectTimeout
+        | crate::AioductError::Pool(crate::error::PoolError::WaitTimeout) => {
             Some(ErrorCode::ConnectionTimeout)
         }
-        crate::Error::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
-        crate::Error::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
-        crate::Error::Hyper(error) => timeout_code_from_error(error),
-        crate::Error::Other(source) => timeout_code_from_error(source.as_ref()),
-        crate::Error::RemoteAddr { source, .. } => timeout_code_from_error(source.as_ref()),
+        crate::AioductError::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
+        crate::AioductError::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
+        crate::AioductError::Hyper(error) => timeout_code_from_error(error),
+        crate::AioductError::Other(source) => timeout_code_from_error(source.as_ref()),
+        crate::AioductError::RemoteAddr { source, .. } => timeout_code_from_error(source.as_ref()),
         _ => None,
     }
 }
@@ -86,7 +87,7 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::Error) -> Option<Er
 fn timeout_code_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorCode> {
     let mut current = Some(error);
     while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<crate::Error>()
+        if let Some(error) = error.downcast_ref::<crate::AioductError>()
             && let Some(code) = timeout_code_from_aioduct_error(error)
         {
             return Some(code);
@@ -119,7 +120,8 @@ pub(crate) fn request_body_limit_from_error(error: &(dyn StdError + 'static)) ->
         if let Some(limit) = error.downcast_ref::<RequestBodyLimitExceeded>() {
             return Some(limit.limit);
         }
-        if let Some(crate::Error::Other(source)) = error.downcast_ref::<crate::Error>()
+        if let Some(crate::AioductError::Other(source)) =
+            error.downcast_ref::<crate::AioductError>()
             && let Some(limit) = source.downcast_ref::<RequestBodyLimitExceeded>()
         {
             return Some(limit.limit);
@@ -137,7 +139,8 @@ fn request_trailer_policy_error_code_from_error(
         if let Some(error) = error.downcast_ref::<RequestTrailerPolicyError>() {
             return Some(error.to_error_code());
         }
-        if let Some(crate::Error::Other(source)) = error.downcast_ref::<crate::Error>()
+        if let Some(crate::AioductError::Other(source)) =
+            error.downcast_ref::<crate::AioductError>()
             && let Some(error) = source.downcast_ref::<RequestTrailerPolicyError>()
         {
             return Some(error.to_error_code());
@@ -153,7 +156,8 @@ fn wasi_body_error_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorC
         if let Some(error) = error.downcast_ref::<WasiOutgoingBodyError>() {
             return error.take_code();
         }
-        if let Some(crate::Error::Other(source)) = error.downcast_ref::<crate::Error>()
+        if let Some(crate::AioductError::Other(source)) =
+            error.downcast_ref::<crate::AioductError>()
             && let Some(error) = source.downcast_ref::<WasiOutgoingBodyError>()
         {
             return error.take_code();
@@ -232,10 +236,10 @@ impl<B> RequestLimitBody<B> {
 
 impl<B> Body for RequestLimitBody<B>
 where
-    B: Body<Data = Bytes, Error = crate::Error>,
+    B: Body<Data = Bytes, Error = crate::AioductError>,
 {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -254,7 +258,7 @@ where
                             this.rejected,
                             RejectionReason::BodyLimit,
                         );
-                        return Poll::Ready(Some(Err(crate::Error::Other(Box::new(
+                        return Poll::Ready(Some(Err(crate::AioductError::Other(Box::new(
                             RequestBodyLimitExceeded { limit: *limit },
                         )))));
                     }

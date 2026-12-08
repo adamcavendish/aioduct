@@ -547,7 +547,7 @@ async fn per_request_read_timeout_overrides_client_default() {
 
     let err = resp.bytes().await.unwrap_err();
     assert!(
-        matches!(err, aioduct::Error::ReadTimeout),
+        matches!(err, aioduct::AioductError::ReadTimeout),
         "per-request read_timeout should fire, got: {err:?}"
     );
     assert!(
@@ -578,7 +578,7 @@ async fn per_request_read_timeout_inherits_client_default() {
 
     let err = resp.bytes().await.unwrap_err();
     assert!(
-        matches!(err, aioduct::Error::ReadTimeout),
+        matches!(err, aioduct::AioductError::ReadTimeout),
         "client default read_timeout should still apply when no per-request override is set, got: {err:?}"
     );
 }
@@ -654,7 +654,7 @@ async fn read_timeout_bounds_stalled_text_read() {
     let start = tokio::time::Instant::now();
     let err = resp.text().await.unwrap_err();
     assert!(
-        matches!(err, aioduct::Error::ReadTimeout),
+        matches!(err, aioduct::AioductError::ReadTimeout),
         "stalled text() read should be bounded by read_timeout, got: {err:?}"
     );
     assert!(

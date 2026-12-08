@@ -32,17 +32,17 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     ///
     /// Returns an error if the base URL cannot be parsed, is not `http`/`https`,
     /// or has no authority (host).
-    pub fn base_url(mut self, base: &str) -> Result<Self, crate::error::Error> {
-        let parsed =
-            url::Url::parse(base).map_err(|e| crate::error::Error::InvalidUrl(format!("{e}")))?;
+    pub fn base_url(mut self, base: &str) -> Result<Self, crate::error::AioductError> {
+        let parsed = url::Url::parse(base)
+            .map_err(|e| crate::error::AioductError::InvalidUrl(format!("{e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(crate::error::Error::InvalidUrl(format!(
+            return Err(crate::error::AioductError::InvalidUrl(format!(
                 "base_url scheme must be http or https, got `{}`",
                 parsed.scheme()
             )));
         }
         if parsed.host_str().is_none_or(|h| h.is_empty()) {
-            return Err(crate::error::Error::InvalidUrl(
+            return Err(crate::error::AioductError::InvalidUrl(
                 "base_url must include a host".into(),
             ));
         }
@@ -142,7 +142,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     ///
     /// This applies **only to response body reads**, not to waiting for
     /// response headers. If no body data arrives within this duration the
-    /// request fails with [`Error::ReadTimeout`](crate::Error::ReadTimeout).
+    /// request fails with [`AioductError::ReadTimeout`](crate::AioductError::ReadTimeout).
     ///
     /// This is the client default and can be overridden per request with
     /// [`RequestBuilderSend::read_timeout`](crate::request::RequestBuilderSend::read_timeout).
@@ -161,7 +161,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// response headers or reading the response body. If the HTTP engine
     /// cannot accept more body data within this duration (e.g., flow-control
     /// backpressure from a slow server), the request fails with
-    /// [`Error::WriteTimeout`](crate::Error::WriteTimeout).
+    /// [`AioductError::WriteTimeout`](crate::AioductError::WriteTimeout).
     ///
     /// Use [`timeout()`](Self::timeout) to bound one request attempt until
     /// `send()` returns, or [`read_timeout()`](Self::read_timeout) for the
@@ -399,12 +399,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         self,
         server_ip: std::net::IpAddr,
         server_name: &str,
-    ) -> Result<Self, crate::error::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
         use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
         let ns = NameServerConfig::https(server_ip, std::sync::Arc::from(server_name), None);
         let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
         let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())
-            .map_err(crate::error::Error::Io)?;
+            .map_err(crate::error::AioductError::Io)?;
         Ok(self.resolver(resolver))
     }
 
@@ -427,12 +427,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         self,
         server_ip: std::net::IpAddr,
         server_name: &str,
-    ) -> Result<Self, crate::error::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
         use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
         let ns = NameServerConfig::tls(server_ip, std::sync::Arc::from(server_name));
         let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
         let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())
-            .map_err(crate::error::Error::Io)?;
+            .map_err(crate::error::AioductError::Io)?;
         Ok(self.resolver(resolver))
     }
 

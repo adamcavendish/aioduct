@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::body::RequestBodyLocal;
 use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngineLocal};
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureLocalAsyncSigner,
     MessageSignatureSigner,
@@ -315,7 +315,7 @@ where
     }
 
     /// Execute the forwarded request.
-    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, Error> {
+    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -347,7 +347,7 @@ where
 
         let upstream = self
             .upstream
-            .ok_or_else(|| Error::InvalidUrl("forward: no upstream configured".into()))?;
+            .ok_or_else(|| AioductError::InvalidUrl("forward: no upstream configured".into()))?;
         let rewritten = rewrite_for_upstream(
             &mut parts,
             ForwardRewrite {
@@ -480,7 +480,7 @@ where
                 Some(clock) => {
                     crate::timeout::race_deadline(dispatch.as_mut(), clock.expired::<R>())
                         .await
-                        .unwrap_or(Err(Error::ReadTimeout))
+                        .unwrap_or(Err(AioductError::ReadTimeout))
                 }
                 None => dispatch.await,
             };
@@ -508,7 +508,7 @@ where
 
             if response_processing_enabled && resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
             {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "automatic forward response finalization does not support HTTP/1.1 switching protocols responses"
                         .to_owned(),
                 ));
@@ -779,7 +779,7 @@ mod tests {
             let result = ForwardBuilderLocal::new(&client, req).send().await;
             assert!(result.is_err());
             match result.unwrap_err() {
-                crate::error::Error::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
+                crate::error::AioductError::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
                 other => panic!("expected InvalidUrl, got: {other:?}"),
             }
         });
@@ -795,7 +795,7 @@ mod tests {
                 .send()
                 .await;
             match result.unwrap_err() {
-                crate::error::Error::InvalidUrl(msg) => {
+                crate::error::AioductError::InvalidUrl(msg) => {
                     assert!(msg.contains("upstream has no authority"));
                 }
                 other => panic!("expected InvalidUrl, got: {other:?}"),
@@ -813,7 +813,7 @@ mod tests {
                 .send()
                 .await;
             match result.unwrap_err() {
-                crate::error::Error::InvalidUrl(msg) => {
+                crate::error::AioductError::InvalidUrl(msg) => {
                     assert!(msg.contains("invalid forward upstream"));
                 }
                 other => panic!("expected InvalidUrl, got: {other:?}"),

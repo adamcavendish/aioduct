@@ -1,7 +1,7 @@
 use http::Uri;
 use http::uri::{Authority, Scheme};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::pool::{ProtocolHint, ProxyRoute};
 
 use super::{ProxyChain, ProxyConfig, ProxyEstablishmentPlan, ProxySettings};
@@ -14,17 +14,17 @@ pub(crate) struct ProxyDestination {
 }
 
 impl ProxyDestination {
-    pub(super) fn from_uri(uri: &Uri) -> Result<Self, Error> {
+    pub(super) fn from_uri(uri: &Uri) -> Result<Self, AioductError> {
         let parsed_scheme = uri
             .scheme()
             .cloned()
-            .ok_or_else(|| Error::InvalidUrl("missing scheme".into()))?;
+            .ok_or_else(|| AioductError::InvalidUrl("missing scheme".into()))?;
         let authority = uri
             .authority()
             .cloned()
-            .ok_or_else(|| Error::InvalidUrl("missing authority".into()))?;
+            .ok_or_else(|| AioductError::InvalidUrl("missing authority".into()))?;
         if authority.as_str().contains('@') {
-            return Err(Error::InvalidUrl(
+            return Err(AioductError::InvalidUrl(
                 "destination authority must not contain userinfo".into(),
             ));
         }
@@ -32,7 +32,7 @@ impl ProxyDestination {
             value if value.eq_ignore_ascii_case("http") => (Scheme::HTTP, 80),
             value if value.eq_ignore_ascii_case("https") => (Scheme::HTTPS, 443),
             other => {
-                return Err(Error::Unsupported(format!(
+                return Err(AioductError::Unsupported(format!(
                     "proxy routing does not support URI scheme `{other}`"
                 )));
             }
@@ -40,7 +40,7 @@ impl ProxyDestination {
         let effective_port = match authority.port_u16() {
             Some(port) => port,
             None if authority.as_str() != authority.host() => {
-                return Err(Error::InvalidUrl(format!(
+                return Err(AioductError::InvalidUrl(format!(
                     "invalid port in authority `{authority}`"
                 )));
             }
@@ -99,7 +99,7 @@ impl ProxyDispatchRoute {
         settings: Option<&ProxySettings>,
         requested_protocol: ProtocolHint,
         cached_h2c: Option<bool>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, AioductError> {
         let destination = ProxyDestination::from_uri(uri)?;
         let selection = if let Some(chain) = chain {
             let mut chain = chain.clone();
@@ -159,14 +159,16 @@ impl ProxyDispatchRoute {
     }
 
     #[cfg(test)]
-    pub(crate) fn establishment_plan(&self) -> Result<Option<ProxyEstablishmentPlan>, Error> {
+    pub(crate) fn establishment_plan(
+        &self,
+    ) -> Result<Option<ProxyEstablishmentPlan>, AioductError> {
         self.establishment_plan_with_protocol(self.protocol_hint)
     }
 
     pub(crate) fn establishment_plan_with_protocol(
         &self,
         protocol_hint: ProtocolHint,
-    ) -> Result<Option<ProxyEstablishmentPlan>, Error> {
+    ) -> Result<Option<ProxyEstablishmentPlan>, AioductError> {
         let proxies = match &self.selection {
             ProxySelection::Direct => return Ok(None),
             ProxySelection::Single(proxy) => vec![proxy.clone()],
@@ -230,7 +232,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("http::Uri rejected {value}: {error}"));
             let error = ProxyDestination::from_uri(&uri).unwrap_err();
             assert!(
-                matches!(error, Error::InvalidUrl(ref message) if message.contains("invalid port")),
+                matches!(error, AioductError::InvalidUrl(ref message) if message.contains("invalid port")),
                 "unexpected validation error for {value}: {error}"
             );
         }
@@ -298,7 +300,7 @@ mod tests {
                 ProxyDispatchRoute::resolve(&uri, None, Some(&settings), ProtocolHint::Auto, None)
                     .unwrap_err();
             assert!(
-                matches!(&error, Error::InvalidUrl(message) if message.contains("TEST_ROUTE_PROXY_UPPER")),
+                matches!(&error, AioductError::InvalidUrl(message) if message.contains("TEST_ROUTE_PROXY_UPPER")),
                 "unexpected route error for {value}: {error}"
             );
         }

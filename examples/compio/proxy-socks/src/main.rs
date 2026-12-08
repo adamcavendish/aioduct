@@ -1,6 +1,6 @@
 use aioduct::{CompioClient, NoProxy, ProxyConfig, ProxySettings};
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // HTTP proxy
         println!("=== Proxy Configuration Examples ===\n");

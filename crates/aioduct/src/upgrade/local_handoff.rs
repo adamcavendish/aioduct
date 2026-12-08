@@ -123,7 +123,10 @@ impl Drop for Waiting {
 }
 
 impl LocalUpgrade {
-    pub(super) async fn claim(self, close: CloseOnDrop) -> Result<UpgradedLocal, crate::Error> {
+    pub(super) async fn claim(
+        self,
+        close: CloseOnDrop,
+    ) -> Result<UpgradedLocal, crate::AioductError> {
         let waiting = Waiting::new();
         let (ready, received) = oneshot::channel();
         self.0

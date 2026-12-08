@@ -387,12 +387,12 @@ impl Drop for H2Response {
 
 impl http_body::Body for H2Response {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::AioductError>>> {
         let this = self.get_mut();
         let Some((body, _)) = &mut this.inner else {
             return Poll::Ready(None);

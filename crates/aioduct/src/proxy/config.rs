@@ -4,7 +4,7 @@ use http::uri::{Authority, Scheme};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum ProxyScheme {
@@ -209,9 +209,11 @@ impl ProxyConfig {
         Self::try_detect_from_url(url).ok()
     }
 
-    pub(crate) fn try_detect_from_url(url: &str) -> Result<Self, Error> {
+    pub(crate) fn try_detect_from_url(url: &str) -> Result<Self, AioductError> {
         if url.is_empty() {
-            return Err(Error::InvalidUrl("proxy URL must not be empty".into()));
+            return Err(AioductError::InvalidUrl(
+                "proxy URL must not be empty".into(),
+            ));
         }
         let Some((scheme, _)) = url.split_once("://") else {
             let with_scheme = format!("http://{url}");
@@ -228,14 +230,14 @@ impl ProxyConfig {
         } else if scheme.eq_ignore_ascii_case("socks5h") {
             Self::socks5h(url)
         } else {
-            Err(Error::InvalidUrl(format!(
+            Err(AioductError::InvalidUrl(format!(
                 "unsupported proxy URL scheme `{scheme}`"
             )))
         }
     }
 
     /// Create a proxy config from an `http://` URI.
-    pub fn http(uri: &str) -> Result<Self, Error> {
+    pub fn http(uri: &str) -> Result<Self, AioductError> {
         Self::parse(
             uri,
             &[("http", ProxyScheme::Http)],
@@ -244,7 +246,7 @@ impl ProxyConfig {
     }
 
     /// Create a proxy config from a `socks5://` URI.
-    pub fn socks5(uri: &str) -> Result<Self, Error> {
+    pub fn socks5(uri: &str) -> Result<Self, AioductError> {
         Self::parse(
             uri,
             &[("socks5", ProxyScheme::Socks5)],
@@ -253,7 +255,7 @@ impl ProxyConfig {
     }
 
     /// Create a proxy config from a `socks4://` or `socks4a://` URI.
-    pub fn socks4(uri: &str) -> Result<Self, Error> {
+    pub fn socks4(uri: &str) -> Result<Self, AioductError> {
         Self::parse(
             uri,
             &[
@@ -265,7 +267,7 @@ impl ProxyConfig {
     }
 
     /// Create a proxy config from a `socks5h://` URI (proxy resolves DNS).
-    pub fn socks5h(uri: &str) -> Result<Self, Error> {
+    pub fn socks5h(uri: &str) -> Result<Self, AioductError> {
         Self::parse(
             uri,
             &[("socks5h", ProxyScheme::Socks5h)],
@@ -274,7 +276,7 @@ impl ProxyConfig {
     }
 
     /// Create a proxy config from an `https://` URI (TLS connection to proxy).
-    pub fn https(uri: &str) -> Result<Self, Error> {
+    pub fn https(uri: &str) -> Result<Self, AioductError> {
         Self::parse(
             uri,
             &[("https", ProxyScheme::Https)],
@@ -286,18 +288,18 @@ impl ProxyConfig {
         value: &str,
         accepted_schemes: &[(&str, ProxyScheme)],
         wrong_scheme: &str,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, AioductError> {
         let uri: Uri = value
             .parse::<Uri>()
-            .map_err(|error| Error::InvalidUrl(error.to_string()))?;
+            .map_err(|error| AioductError::InvalidUrl(error.to_string()))?;
         let raw_scheme = uri
             .scheme_str()
-            .ok_or_else(|| Error::InvalidUrl(wrong_scheme.to_owned()))?;
+            .ok_or_else(|| AioductError::InvalidUrl(wrong_scheme.to_owned()))?;
         let (canonical_scheme, scheme) = accepted_schemes
             .iter()
             .copied()
             .find(|(candidate, _)| raw_scheme.eq_ignore_ascii_case(candidate))
-            .ok_or_else(|| Error::InvalidUrl(wrong_scheme.to_owned()))?;
+            .ok_or_else(|| AioductError::InvalidUrl(wrong_scheme.to_owned()))?;
         validate_proxy_authority(&uri)?;
         let uri = canonicalize_scheme(uri, canonical_scheme)?;
         let auth = extract_uri_auth(&uri);
@@ -329,10 +331,10 @@ impl ProxyConfig {
         self
     }
 
-    pub(crate) fn authority(&self) -> Result<&http::uri::Authority, Error> {
+    pub(crate) fn authority(&self) -> Result<&http::uri::Authority, AioductError> {
         self.uri
             .authority()
-            .ok_or_else(|| Error::InvalidUrl("proxy URI missing authority".into()))
+            .ok_or_else(|| AioductError::InvalidUrl("proxy URI missing authority".into()))
     }
 
     pub(crate) fn default_port(&self) -> u16 {
@@ -345,17 +347,17 @@ impl ProxyConfig {
         }
     }
 
-    pub(crate) fn effective_port(&self) -> Result<u16, Error> {
+    pub(crate) fn effective_port(&self) -> Result<u16, AioductError> {
         let authority = self.authority()?;
         Ok(explicit_proxy_port(authority)?.unwrap_or_else(|| self.default_port()))
     }
 
-    pub(crate) fn validate_for_use(&self) -> Result<(), Error> {
+    pub(crate) fn validate_for_use(&self) -> Result<(), AioductError> {
         self.effective_port()?;
         if !self.connect_headers.is_empty()
             && !matches!(self.scheme, ProxyScheme::Http | ProxyScheme::Https)
         {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "CONNECT headers are only supported by HTTP and HTTPS proxies".into(),
             ));
         }
@@ -364,18 +366,18 @@ impl ProxyConfig {
             let mut custom_proxy_authorization = false;
             for (name, value) in &self.connect_headers {
                 if value.to_str().is_err() {
-                    return Err(Error::InvalidHeader(
+                    return Err(AioductError::InvalidHeader(
                         "HTTP CONNECT headers must contain textual field values".into(),
                     ));
                 }
                 if is_reserved_connect_header(name) {
-                    return Err(Error::InvalidHeader(format!(
+                    return Err(AioductError::InvalidHeader(format!(
                         "HTTP CONNECT header `{name}` is controlled by aioduct"
                     )));
                 }
                 if name == http::header::PROXY_AUTHORIZATION {
                     if self.auth.is_some() || custom_proxy_authorization {
-                        return Err(Error::InvalidHeader(
+                        return Err(AioductError::InvalidHeader(
                             "HTTP CONNECT must have only one Proxy-Authorization source".into(),
                         ));
                     }
@@ -389,7 +391,7 @@ impl ProxyConfig {
                 ProxyScheme::Socks4 | ProxyScheme::Socks4a
                     if auth.username.as_bytes().contains(&0) =>
                 {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "SOCKS4 user IDs cannot contain NUL bytes".into(),
                     ));
                 }
@@ -397,7 +399,7 @@ impl ProxyConfig {
                     if auth.username.len() > u8::MAX as usize
                         || auth.password.len() > u8::MAX as usize =>
                 {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "SOCKS5 usernames and passwords must not exceed 255 bytes".into(),
                     ));
                 }
@@ -417,7 +419,7 @@ impl ProxyConfig {
     }
 }
 
-fn canonicalize_scheme(uri: Uri, canonical_scheme: &str) -> Result<Uri, Error> {
+fn canonicalize_scheme(uri: Uri, canonical_scheme: &str) -> Result<Uri, AioductError> {
     if uri.scheme_str() == Some(canonical_scheme) {
         return Ok(uri);
     }
@@ -425,19 +427,19 @@ fn canonicalize_scheme(uri: Uri, canonical_scheme: &str) -> Result<Uri, Error> {
     parts.scheme = Some(
         canonical_scheme
             .parse::<Scheme>()
-            .map_err(|error| Error::InvalidUrl(error.to_string()))?,
+            .map_err(|error| AioductError::InvalidUrl(error.to_string()))?,
     );
-    Uri::from_parts(parts).map_err(|error| Error::InvalidUrl(error.to_string()))
+    Uri::from_parts(parts).map_err(|error| AioductError::InvalidUrl(error.to_string()))
 }
 
-fn validate_proxy_authority(uri: &Uri) -> Result<(), Error> {
+fn validate_proxy_authority(uri: &Uri) -> Result<(), AioductError> {
     let authority = uri
         .authority()
-        .ok_or_else(|| Error::InvalidUrl("proxy URI missing authority".into()))?;
+        .ok_or_else(|| AioductError::InvalidUrl("proxy URI missing authority".into()))?;
     explicit_proxy_port(authority).map(|_| ())
 }
 
-pub(super) fn explicit_proxy_port(authority: &Authority) -> Result<Option<u16>, Error> {
+pub(super) fn explicit_proxy_port(authority: &Authority) -> Result<Option<u16>, AioductError> {
     let endpoint = endpoint_without_userinfo(authority);
     let raw_port = if let Some(bracketed) = endpoint.strip_prefix('[') {
         let closing = bracketed
@@ -484,8 +486,8 @@ fn endpoint_without_userinfo(authority: &Authority) -> &str {
         .map_or_else(|| authority.as_str(), |(_, endpoint)| endpoint)
 }
 
-fn invalid_proxy_port(endpoint: &str) -> Error {
-    Error::InvalidUrl(format!(
+fn invalid_proxy_port(endpoint: &str) -> AioductError {
+    AioductError::InvalidUrl(format!(
         "invalid proxy endpoint port in authority `{endpoint}`"
     ))
 }

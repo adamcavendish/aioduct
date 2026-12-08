@@ -1,5 +1,5 @@
 use aioduct::CompioClient;
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Enable gzip, brotli, zstd, and deflate decompression
         // The client automatically sends Accept-Encoding and decompresses responses

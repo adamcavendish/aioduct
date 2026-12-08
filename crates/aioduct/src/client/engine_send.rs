@@ -3,7 +3,7 @@ use http::{Method, Uri};
 use super::HttpEngineSend;
 use super::builder::HttpEngineBuilder;
 use super::resolve_request_url;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::request::RequestBuilderSend;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
@@ -38,13 +38,13 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> HttpEngineSend<R, C> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client configured for HTTP/3 with rustls.
-    pub fn with_http3() -> Result<Self, Error> {
+    pub fn with_http3() -> Result<Self, AioductError> {
         Self::with_http3_connector(C::default())
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery.
-    pub fn with_alt_svc_h3() -> Result<Self, Error> {
+    pub fn with_alt_svc_h3() -> Result<Self, AioductError> {
         Self::with_alt_svc_h3_connector(C::default())
     }
 }
@@ -85,7 +85,7 @@ impl<R: RuntimePoll, C: ConnectorSend> HttpEngineSend<R, C> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client configured for HTTP/3 with rustls and a specific connector.
-    pub fn with_http3_connector(connector: C) -> Result<Self, Error> {
+    pub fn with_http3_connector(connector: C) -> Result<Self, AioductError> {
         Self::builder_with_connector(connector)
             .tls(crate::tls::RustlsConnector::with_webpki_roots())
             .http3(true)?
@@ -94,7 +94,7 @@ impl<R: RuntimePoll, C: ConnectorSend> HttpEngineSend<R, C> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery with a specific connector.
-    pub fn with_alt_svc_h3_connector(connector: C) -> Result<Self, Error> {
+    pub fn with_alt_svc_h3_connector(connector: C) -> Result<Self, AioductError> {
         Self::builder_with_connector(connector)
             .tls(crate::tls::RustlsConnector::with_webpki_roots())
             .alt_svc_h3(true)?
@@ -109,42 +109,42 @@ where
     O::Observation: Send + Sync,
     O::ConnectionObservation: Send + Sync,
 {
-    fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), Error> {
+    fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), AioductError> {
         resolve_request_url(self.core.base_url.as_deref(), uri)
     }
 
     /// Start a GET request to the given URL.
-    pub fn get(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn get(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::GET, uri, fragment))
     }
 
     /// Start a HEAD request to the given URL.
-    pub fn head(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn head(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::HEAD, uri, fragment))
     }
 
     /// Start a POST request to the given URL.
-    pub fn post(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn post(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::POST, uri, fragment))
     }
 
     /// Start a PUT request to the given URL.
-    pub fn put(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn put(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::PUT, uri, fragment))
     }
 
     /// Start a PATCH request to the given URL.
-    pub fn patch(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn patch(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::PATCH, uri, fragment))
     }
 
     /// Start a DELETE request to the given URL.
-    pub fn delete(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    pub fn delete(&self, uri: &str) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, Method::DELETE, uri, fragment))
     }
@@ -154,7 +154,7 @@ where
         &self,
         method: Method,
         uri: &str,
-    ) -> Result<RequestBuilderSend<'_, R, C, O>, Error> {
+    ) -> Result<RequestBuilderSend<'_, R, C, O>, AioductError> {
         let (uri, fragment) = self.resolve_url(uri)?;
         Ok(RequestBuilderSend::new(self, method, uri, fragment))
     }
@@ -178,7 +178,7 @@ where
         &self,
         host: &str,
         port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         self.core.resolve_all_authority_raw(host, port).await
     }
 

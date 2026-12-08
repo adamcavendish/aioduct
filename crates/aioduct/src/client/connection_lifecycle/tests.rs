@@ -5,7 +5,7 @@ type Core = HttpEngineCore<RequestBodySend>;
 
 #[test]
 fn is_stale_io_connection_reset() {
-    let err = Error::Io(std::io::Error::new(
+    let err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "reset by peer",
     ));
@@ -14,7 +14,7 @@ fn is_stale_io_connection_reset() {
 
 #[test]
 fn is_stale_io_broken_pipe() {
-    let err = Error::Io(std::io::Error::new(
+    let err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
         "broken pipe",
     ));
@@ -23,7 +23,7 @@ fn is_stale_io_broken_pipe() {
 
 #[test]
 fn is_stale_io_connection_aborted() {
-    let err = Error::Io(std::io::Error::new(
+    let err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
         "connection aborted",
     ));
@@ -32,7 +32,7 @@ fn is_stale_io_connection_aborted() {
 
 #[test]
 fn is_stale_io_other_kind_not_stale() {
-    let err = Error::Io(std::io::Error::new(
+    let err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "timed out",
     ));
@@ -41,7 +41,7 @@ fn is_stale_io_other_kind_not_stale() {
 
 #[test]
 fn is_stale_io_permission_denied_not_stale() {
-    let err = Error::Io(std::io::Error::new(
+    let err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
         "permission denied",
     ));
@@ -50,49 +50,49 @@ fn is_stale_io_permission_denied_not_stale() {
 
 #[test]
 fn is_stale_timeout_not_stale() {
-    let err = Error::Timeout;
+    let err = AioductError::Timeout;
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_connect_timeout_not_stale() {
-    let err = Error::ConnectTimeout;
+    let err = AioductError::ConnectTimeout;
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_status_not_stale() {
-    let err = Error::Status(http::StatusCode::NOT_FOUND);
+    let err = AioductError::Status(http::StatusCode::NOT_FOUND);
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_invalid_url_not_stale() {
-    let err = Error::InvalidUrl("bad url".into());
+    let err = AioductError::InvalidUrl("bad url".into());
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_redirect_not_stale() {
-    let err = Error::Redirect("missing location".into());
+    let err = AioductError::Redirect("missing location".into());
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_too_many_redirects_not_stale() {
-    let err = Error::TooManyRedirects(10);
+    let err = AioductError::TooManyRedirects(10);
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_tls_not_stale() {
-    let err = Error::Tls("bad cert".into());
+    let err = AioductError::Tls("bad cert".into());
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
 #[test]
 fn is_stale_other_not_stale() {
-    let err = Error::Other("misc error".into());
+    let err = AioductError::Other("misc error".into());
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
@@ -127,7 +127,7 @@ async fn is_stale_hyper_parse_error_not_stale() {
 
     let result = sender.send_request(req).await;
     if let Err(hyper_err) = result {
-        let err = Error::Hyper(hyper_err);
+        let err = AioductError::Hyper(hyper_err);
         // Parse errors should NOT be treated as stale connection errors
         assert!(
             !Core::is_stale_connection_error_pub(&err),
@@ -325,7 +325,7 @@ async fn is_stale_hyper_with_io_source_connection_reset() {
 
     let result = sender.send_request(req).await;
     if let Err(hyper_err) = result {
-        let err = Error::Hyper(hyper_err);
+        let err = AioductError::Hyper(hyper_err);
         // Check that the error IS stale (connection reset wrapped in hyper)
         // OR the hyper error manifests as canceled/closed (implementation detail).
         // Either way, it should be detected as stale.
@@ -368,7 +368,7 @@ async fn bytes_sent_uses_content_length_header_for_streaming_body() {
 
     let mut pooled = PooledConnection::new_h1(sender);
 
-    let stream_body = futures_util::stream::iter(vec![Ok::<_, crate::error::Error>(
+    let stream_body = futures_util::stream::iter(vec![Ok::<_, crate::error::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from("hello streaming world")),
     )]);
     let body: RequestBodySend = http_body_util::StreamBody::new(stream_body).boxed_unsync();

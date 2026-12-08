@@ -128,7 +128,7 @@ fn endpoint_query(host: &str) -> EndpointQuery {
 
 fn poll_answers(
     mut answers: EndpointAnswers,
-) -> mpsc::UnboundedReceiver<Result<EndpointAnswer, Error>> {
+) -> mpsc::UnboundedReceiver<Result<EndpointAnswer, AioductError>> {
     let (send, recv) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(item) = answers.next().await {
@@ -141,7 +141,7 @@ fn poll_answers(
 }
 
 async fn next(
-    answers: &mut mpsc::UnboundedReceiver<Result<EndpointAnswer, Error>>,
+    answers: &mut mpsc::UnboundedReceiver<Result<EndpointAnswer, AioductError>>,
 ) -> EndpointAnswer {
     timeout(Duration::from_secs(3), answers.recv())
         .await
@@ -394,7 +394,7 @@ async fn endpoint_resolution_keeps_search_candidate_errors_out_of_selected_scope
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, Error::Other(_)));
+    assert!(matches!(error, AioductError::Other(_)));
 }
 
 #[tokio::test]
@@ -412,7 +412,7 @@ async fn endpoint_resolution_preserves_family_errors_in_sequential_queries() {
     assert_eq!(failed.families, EndpointFamilies::Ipv6);
     assert!(matches!(
         failed.outcome,
-        EndpointOutcome::Failed(Error::Other(source)) if source.is::<NetError>()
+        EndpointOutcome::Failed(AioductError::Other(source)) if source.is::<NetError>()
     ));
 
     let second = dns.receive("infer.first.test.").await;
@@ -436,7 +436,9 @@ async fn endpoint_resolution_rejects_invalid_names_and_incompatible_families() {
         .await
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, Error::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable));
+    assert!(
+        matches!(error, AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable)
+    );
 
     let query = endpoint_query(&"x".repeat(64));
     let error = dns
@@ -446,7 +448,7 @@ async fn endpoint_resolution_rejects_invalid_names_and_incompatible_families() {
         .await
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, Error::Other(_)));
+    assert!(matches!(error, AioductError::Other(_)));
 }
 
 #[tokio::test]
@@ -467,5 +469,7 @@ async fn endpoint_resolution_tries_absolute_name_first_with_lower_ndots() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, Error::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable));
+    assert!(
+        matches!(error, AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable)
+    );
 }

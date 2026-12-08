@@ -15,7 +15,7 @@ use http::{StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
 use crate::body::RequestBodySend;
-use crate::error::Error;
+use crate::error::AioductError;
 
 struct BufferedBody {
     data: Option<Bytes>,
@@ -33,7 +33,7 @@ impl BufferedBody {
 
 impl http_body::Body for BufferedBody {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -79,7 +79,7 @@ pin_project_lite::pin_project! {
     enum SendBodyInner {
         Incoming {
             #[pin]
-            body: http_body_util::combinators::MapErr<hyper::body::Incoming, fn(hyper::Error) -> Error>,
+            body: http_body_util::combinators::MapErr<hyper::body::Incoming, fn(hyper::Error) -> AioductError>,
         },
         Boxed {
             #[pin]
@@ -100,7 +100,7 @@ impl ResponseBodySend {
     pub(crate) fn from_incoming(incoming: hyper::body::Incoming) -> Self {
         Self {
             inner: SendBodyInner::Incoming {
-                body: incoming.map_err(Error::Hyper as fn(hyper::Error) -> Error),
+                body: incoming.map_err(AioductError::Hyper as fn(hyper::Error) -> AioductError),
             },
             owner: None,
         }
@@ -135,7 +135,7 @@ impl ResponseBodySend {
         }
     }
 
-    pub(crate) fn finish_error(&self, error: &Error) {
+    pub(crate) fn finish_error(&self, error: &AioductError) {
         if let Some(owner) = &self.owner {
             owner.fail(error);
         }
@@ -149,7 +149,7 @@ impl ResponseBodySend {
 
 impl http_body::Body for ResponseBodySend {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -202,11 +202,11 @@ impl http_body::Body for ResponseBodySend {
 
 impl http_body::Body for SendBodyInner {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Error>>> {
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
         match self.project() {
             SendBodyInnerProj::Incoming { body } => body.poll_frame(cx),
             SendBodyInnerProj::Boxed { body } => body.poll_frame(cx),
@@ -389,20 +389,20 @@ impl<B> Response<B> {
     }
 
     /// Returns an error if the response status is a client (4xx) or server (5xx) error.
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self, AioductError> {
         let status = self.inner.status();
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
     }
 
     /// Returns an error reference if the status is 4xx or 5xx, without consuming the response.
-    pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
+    pub fn error_for_status_ref(&self) -> Result<&Self, AioductError> {
         let status = self.inner.status();
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
@@ -443,8 +443,8 @@ impl<B> Response<B> {
 
 // ── Body consumption methods available for all body types ───────────────────
 
-impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
-    pub(crate) async fn into_drained_body(self) -> Result<Response, Error> {
+impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
+    pub(crate) async fn into_drained_body(self) -> Result<Response, AioductError> {
         let (parts, body) = self.inner.into_parts();
         body.collect().await?;
         let empty = http_body_util::Empty::<Bytes>::new()
@@ -464,7 +464,7 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
         self,
         max_bytes: usize,
         operation: &str,
-    ) -> Result<(Response, Bytes), Error> {
+    ) -> Result<(Response, Bytes), AioductError> {
         let (parts, body) = self.inner.into_parts();
         let mut body = std::pin::pin!(body);
         let mut buf = BytesMut::new();
@@ -475,12 +475,12 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(data) => {
                         let new_len = buf.len().checked_add(data.len()).ok_or_else(|| {
-                            Error::Unsupported(format!(
+                            AioductError::Unsupported(format!(
                                 "{operation} response body exceeds the configured buffer limit of {max_bytes} bytes"
                             ))
                         })?;
                         if new_len > max_bytes {
-                            return Err(Error::Unsupported(format!(
+                            return Err(AioductError::Unsupported(format!(
                                 "{operation} response body exceeds the configured buffer limit of {max_bytes} bytes"
                             )));
                         }
@@ -520,7 +520,7 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
     }
 
     /// Consume the response body and return it as bytes.
-    pub async fn bytes(self) -> Result<Bytes, Error> {
+    pub async fn bytes(self) -> Result<Bytes, AioductError> {
         use http_body_util::BodyExt;
 
         let mut body = std::pin::pin!(self.inner.into_body());
@@ -540,7 +540,7 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
     }
 
     /// Consume the response body and return it as a UTF-8 string.
-    pub async fn text(self) -> Result<String, Error> {
+    pub async fn text(self) -> Result<String, AioductError> {
         #[cfg(feature = "charset")]
         {
             self.text_with_charset("utf-8").await
@@ -548,14 +548,14 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
         #[cfg(not(feature = "charset"))]
         {
             let bytes = self.bytes().await?;
-            String::from_utf8(bytes.to_vec()).map_err(|e| Error::Other(Box::new(e)))
+            String::from_utf8(bytes.to_vec()).map_err(|e| AioductError::Other(Box::new(e)))
         }
     }
 
     #[cfg(feature = "charset")]
     /// Consume the response body and decode it using the charset from Content-Type,
     /// falling back to the given default encoding.
-    pub async fn text_with_charset(self, default_encoding: &str) -> Result<String, Error> {
+    pub async fn text_with_charset(self, default_encoding: &str) -> Result<String, AioductError> {
         let content_type = self
             .headers()
             .get(http::header::CONTENT_TYPE)
@@ -575,9 +575,9 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
 
     /// Consume the response body and deserialize it as JSON.
     #[cfg(feature = "json")]
-    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let bytes = self.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(|e| Error::Other(Box::new(e)))
+        serde_json::from_slice(&bytes).map_err(|e| AioductError::Other(Box::new(e)))
     }
 
     /// Consume the response body and deserialize it as RFC 9457 Problem Details.
@@ -585,7 +585,9 @@ impl<B: http_body::Body<Data = Bytes, Error = Error>> Response<B> {
     /// Checks that the `Content-Type` is `application/problem+json` before
     /// attempting to parse. Returns `None` if the content type does not match.
     #[cfg(feature = "json")]
-    pub async fn problem_details(self) -> Option<Result<crate::problem::ProblemDetails, Error>> {
+    pub async fn problem_details(
+        self,
+    ) -> Option<Result<crate::problem::ProblemDetails, AioductError>> {
         let is_problem = self
             .inner
             .headers()

@@ -12,7 +12,7 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineSend, ReplayReason,
     RequestReplayPolicy,
 };
-use crate::error::{BuilderError, Error, SendError};
+use crate::error::{AioductError, BuilderError, SendError};
 use crate::pool::ProtocolHint;
 use crate::response::Response;
 use crate::retry::RetryConfig;
@@ -24,7 +24,7 @@ use super::EngineRef;
 // Consume only immediately available wire frames when discarding a coalesced
 // 421. Reaching EOF preserves reuse of the healthy multiplexed connection.
 // A streaming error response must neither delay recovery nor monopolize a poll.
-fn discard_ready_frames(response: &mut Response) -> (Result<bool, Error>, u64) {
+fn discard_ready_frames(response: &mut Response) -> (Result<bool, AioductError>, u64) {
     use http_body::Body;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
@@ -188,13 +188,15 @@ where
     }
 
     /// Add a header from string name and value.
-    pub fn header_str(mut self, name: &str, value: &str) -> Result<Self, Error> {
-        let name: HeaderName = name
-            .parse()
-            .map_err(|e: http::header::InvalidHeaderName| Error::InvalidHeader(e.to_string()))?;
+    pub fn header_str(mut self, name: &str, value: &str) -> Result<Self, AioductError> {
+        let name: HeaderName = name.parse().map_err(|e: http::header::InvalidHeaderName| {
+            AioductError::InvalidHeader(e.to_string())
+        })?;
         let value: HeaderValue = value
             .parse()
-            .map_err(|e: http::header::InvalidHeaderValue| Error::InvalidHeader(e.to_string()))?;
+            .map_err(|e: http::header::InvalidHeaderValue| {
+                AioductError::InvalidHeader(e.to_string())
+            })?;
         self.headers.insert(name, value);
         Ok(self)
     }
@@ -271,15 +273,15 @@ where
 
     #[cfg(feature = "json")]
     /// Append URL query parameters from a serializable value.
-    pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, Error> {
+    pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, AioductError> {
         let query_string =
-            serde_urlencoded::to_string(params).map_err(|e| Error::Other(Box::new(e)))?;
+            serde_urlencoded::to_string(params).map_err(|e| AioductError::Other(Box::new(e)))?;
         if !query_string.is_empty() {
             let mut uri_str = self.uri.to_string();
             let sep = if self.uri.query().is_some() { '&' } else { '?' };
             let _ = write!(uri_str, "{sep}{query_string}");
             let new_uri = uri_str.parse().map_err(|e| {
-                Error::InvalidUrl(format!("failed to append query parameters: {e}"))
+                AioductError::InvalidUrl(format!("failed to append query parameters: {e}"))
             })?;
             self.uri = new_uri;
         }
@@ -320,8 +322,8 @@ where
     ///
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
-    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, Error> {
-        let bytes = serde_json::to_vec(value).map_err(|e| Error::Other(Box::new(e)))?;
+    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -369,8 +371,9 @@ where
     ///
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
-    pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, Error> {
-        let encoded = serde_urlencoded::to_string(value).map_err(|e| Error::Other(Box::new(e)))?;
+    pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let encoded =
+            serde_urlencoded::to_string(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
@@ -465,7 +468,7 @@ where
     /// This overrides the client's default read timeout for this request only.
     /// It applies to response body reads, not to waiting for response headers.
     /// If no body data arrives within this duration the request fails with
-    /// [`Error::ReadTimeout`](crate::Error::ReadTimeout).
+    /// [`AioductError::ReadTimeout`](crate::AioductError::ReadTimeout).
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -557,7 +560,7 @@ where
     /// Build the request without sending it.
     ///
     /// Returns the configured `http::Request` for inspection or manual sending.
-    pub fn build(mut self) -> Result<http::Request<RequestBody>, Error> {
+    pub fn build(mut self) -> Result<http::Request<RequestBody>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -572,7 +575,7 @@ where
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
-        let mut req = builder.body(body).map_err(Error::Http)?;
+        let mut req = builder.body(body).map_err(AioductError::Http)?;
         if self.protocol_hint != ProtocolHint::Auto {
             req.extensions_mut().insert(self.protocol_hint);
         }
@@ -733,7 +736,7 @@ where
         self,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::SendAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse, Error> {
+    ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {
@@ -798,7 +801,7 @@ where
         config: RetryConfig,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::SendAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse, Error> {
+    ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {
@@ -843,7 +846,7 @@ where
                     && delay >= remaining
                 {
                     R::sleep(remaining).await;
-                    return Err(Error::Timeout);
+                    return Err(AioductError::Timeout);
                 }
                 R::sleep(delay).await;
                 if let Some(backoff) = backoff {
@@ -863,7 +866,7 @@ where
             });
             let attempt_timeout = timeouts.request_remaining();
             if recovering && attempt_timeout == Some(Duration::ZERO) {
-                return Err(Error::Timeout);
+                return Err(AioductError::Timeout);
             }
             let execute_fut = self.client.execute_send(
                 self.method.clone(),
@@ -887,7 +890,7 @@ where
             let result = match attempt_timeout {
                 Some(duration) => crate::timeout::race_deadline(execute_fut, R::sleep(duration))
                     .await
-                    .unwrap_or(Err(Error::Timeout)),
+                    .unwrap_or(Err(AioductError::Timeout)),
                 None => execute_fut.await,
             };
             // The inherited deadline ends a 421 recovery even when the queue
@@ -902,10 +905,10 @@ where
                         counter
                             .as_ref()
                             .map_or(0, crate::observer::RequestAttemptCounter::current),
-                        &Error::Timeout,
+                        &AioductError::Timeout,
                     );
                 }
-                return Err(Error::Timeout);
+                return Err(AioductError::Timeout);
             }
             let (wire_method, replay_policy, has_replay_snapshot, current_attempt, recovered_421) = {
                 let finalized_request = finalized_request

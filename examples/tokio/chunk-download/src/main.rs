@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::TokioClient;
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .max_download_speed(5_000_000) // 5 MB/s shared across all parallel chunks
         .max_requests_per_sec(20) // rate-limit HEAD + Range requests

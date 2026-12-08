@@ -12,7 +12,7 @@ pub trait RuntimeCompletion: 'static {
     type Sleep: Future<Output = ()>;
 
     fn sleep(duration: Duration) -> Self::Sleep;
-    fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::Error>;
+    fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 
 pub trait RuntimePoll: RuntimeCompletion<Sleep: Send> + Send + Sync {
@@ -168,7 +168,7 @@ compio_runtime::Runtime::new().unwrap().block_on(async {
     let client = CompioClient::new();
     let resp = client.get("http://httpbin.org/get")?.send().await?;
     println!("status: {}", resp.status());
-    Ok::<_, aioduct::Error>(())
+    Ok::<_, aioduct::AioductError>(())
 });
 ```
 

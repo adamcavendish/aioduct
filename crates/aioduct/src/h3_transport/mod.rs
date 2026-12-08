@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::body::RequestBodySend;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::{ConnectionObservationOwner, TransportKind};
 use crate::pool::PooledConnection;
 use crate::runtime::RuntimePoll;
@@ -77,7 +77,7 @@ impl Clone for H3Connection {
 pub(crate) fn connect_h3<R: RuntimePoll>(
     quinn_conn: endpoint::Connection,
     observation: Option<crate::observer::ConnectionObservationOwner>,
-) -> impl std::future::Future<Output = Result<PooledConnection<RequestBodySend>, Error>> {
+) -> impl std::future::Future<Output = Result<PooledConnection<RequestBodySend>, AioductError>> {
     connect_h3_with_group::<R>(
         lifecycle::HandshakeGuard::new(quinn_conn),
         observation,
@@ -89,7 +89,7 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     handshake: lifecycle::HandshakeGuard,
     observation: Option<ConnectionObservationOwner>,
     tasks: TaskGroup,
-) -> Result<PooledConnection<RequestBodySend>, Error> {
+) -> Result<PooledConnection<RequestBodySend>, AioductError> {
     let lifecycle = Arc::new(lifecycle::Lifecycle::new(
         handshake.connection.driver.clone(),
         tasks,
@@ -159,7 +159,7 @@ impl Endpoints {
         tls: Arc<rustls::ClientConfig>,
         local: Option<IpAddr>,
         finite: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, AioductError> {
         let client = quinn_client_config(tls)?;
         let local = local.map(|ip| ip.to_canonical());
         let runtime = quinn::default_runtime()
@@ -193,7 +193,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     retain_peer_chain: bool,
     observation: Option<crate::observer::ConnectionObservationOwner>,
     on_quic_complete: impl FnOnce(),
-) -> Result<Option<(PooledConnection<RequestBodySend>, SocketAddr)>, Error> {
+) -> Result<Option<(PooledConnection<RequestBodySend>, SocketAddr)>, AioductError> {
     let route_is_current = target.is_current;
     let addrs = match h3_candidate_addrs(endpoints, target.addrs) {
         Ok(addrs) => addrs,
@@ -303,7 +303,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
 fn h3_candidate_addrs(
     endpoints: &Endpoints,
     addrs: &[SocketAddr],
-) -> Result<Vec<SocketAddr>, Error> {
+) -> Result<Vec<SocketAddr>, AioductError> {
     let (ipv4, ipv6) = match endpoints {
         Endpoints::Shared(shared) => (shared.ipv4.is_some(), shared.ipv6.is_some()),
         Endpoints::Exclusive(config) => (
@@ -313,7 +313,7 @@ fn h3_candidate_addrs(
     };
     let filtered = filter_h3_addrs(addrs, ipv4, ipv6);
     if filtered.is_empty() {
-        return Err(Error::InvalidUrl(
+        return Err(AioductError::InvalidUrl(
             "no compatible HTTP/3 addresses found".into(),
         ));
     }
@@ -339,16 +339,18 @@ fn filter_h3_addrs(addrs: &[SocketAddr], ipv4: bool, ipv6: bool) -> Vec<SocketAd
         .collect()
 }
 
-async fn finish_connect(connecting: endpoint::Connecting) -> Result<endpoint::Connection, Error> {
+async fn finish_connect(
+    connecting: endpoint::Connecting,
+) -> Result<endpoint::Connection, AioductError> {
     let driver = connecting.driver.clone();
     match lifecycle::until_quinn_ends(&driver, connecting).await {
         Ok(result) => result.map_err(|error| match driver.outcome() {
             Some(outcome) if !matches!(*outcome, driver::DriverExit::Finished(_)) => {
-                Error::Other(Box::new(outcome))
+                AioductError::Other(Box::new(outcome))
             }
-            _ => Error::Other(Box::new(error)),
+            _ => AioductError::Other(Box::new(error)),
         }),
-        Err(outcome) => Err(Error::Other(Box::new(outcome))),
+        Err(outcome) => Err(AioductError::Other(Box::new(outcome))),
     }
 }
 
@@ -363,13 +365,13 @@ fn ensure_h3_alpn(config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig
 
 fn quinn_client_config(
     tls_config: Arc<rustls::ClientConfig>,
-) -> Result<quinn::ClientConfig, Error> {
+) -> Result<quinn::ClientConfig, AioductError> {
     let mut transport_config = quinn::TransportConfig::default();
     transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
 
     let tls_config = ensure_h3_alpn(tls_config);
     let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| Error::Tls(Box::new(e)))?;
+        .map_err(|e| AioductError::Tls(Box::new(e)))?;
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
     client_config.transport_config(Arc::new(transport_config));

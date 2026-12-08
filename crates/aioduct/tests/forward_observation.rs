@@ -54,7 +54,7 @@ impl RequestObservation for Observation {
                 .unwrap()
                 .push((*attempt, *bytes));
         } else if let aioduct::RequestBodyEvent::Failed { attempt, error, .. } = event
-            && matches!(error, aioduct::Error::WriteTimeout)
+            && matches!(error, aioduct::AioductError::WriteTimeout)
         {
             self.0.request_body_failures.lock().unwrap().push(*attempt);
         }
@@ -193,7 +193,7 @@ async fn forward_processing_failure_keeps_headers_and_finishes_failed() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error, aioduct::Error::Unsupported(_)));
+    assert!(matches!(error, aioduct::AioductError::Unsupported(_)));
     assert_eq!(*records.events.lock().unwrap(), vec!["headers", "failed"]);
 }
 
@@ -309,7 +309,7 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
     struct PendingBody;
     impl http_body::Body for PendingBody {
         type Data = Bytes;
-        type Error = aioduct::Error;
+        type Error = aioduct::AioductError;
 
         fn poll_frame(
             self: std::pin::Pin<&mut Self>,
@@ -342,6 +342,6 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error.error(), aioduct::Error::Hyper(_)));
+    assert!(matches!(error.error(), aioduct::AioductError::Hyper(_)));
     assert_eq!(*records.request_body_failures.lock().unwrap(), vec![1]);
 }

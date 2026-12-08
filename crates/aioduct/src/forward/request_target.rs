@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use http::header::{HOST, HeaderMap};
 use http::uri::{Authority, Scheme};
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InboundRequestTarget {
@@ -39,7 +39,7 @@ impl HostField {
 }
 
 impl InboundRequestTarget {
-    pub(crate) fn capture(parts: &http::request::Parts) -> Result<Self, Error> {
+    pub(crate) fn capture(parts: &http::request::Parts) -> Result<Self, AioductError> {
         let uri = &parts.uri;
         let is_h1 = matches!(
             parts.version,
@@ -47,25 +47,25 @@ impl InboundRequestTarget {
         );
         let host = single_host_field(&parts.headers)?;
         if parts.version == http::Version::HTTP_11 && host == HostField::Missing {
-            return Err(Error::InvalidHeader(
+            return Err(AioductError::InvalidHeader(
                 "HTTP/1.1 forwarding requires a Host field".to_owned(),
             ));
         }
         if uri.path() == "*" {
             if uri.path_and_query().map(|value| value.as_str()) != Some("*") {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "the asterisk request target must not include a query".to_owned(),
                 ));
             }
             if parts.method != http::Method::OPTIONS {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "the asterisk request target is only valid for OPTIONS".to_owned(),
                 ));
             }
             match (is_h1, uri.scheme(), uri.authority()) {
                 (true, None, None) => {}
                 (true, _, _) | (false, None, Some(_)) => {
-                    return Err(Error::InvalidUrl(
+                    return Err(AioductError::InvalidUrl(
                         "invalid asterisk-form request target control data".to_owned(),
                     ));
                 }
@@ -94,12 +94,12 @@ impl InboundRequestTarget {
             && let Some(authority) = uri.authority()
         {
             if uri.path_and_query().is_some() {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "authority-form request targets must not include a path or query".to_owned(),
                 ));
             }
             if parts.method != http::Method::CONNECT {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "authority-form request targets are valid only for CONNECT".to_owned(),
                 ));
             }
@@ -110,7 +110,7 @@ impl InboundRequestTarget {
                     HostField::Authority(host)
                         if h1_connect_authorities_match(authority, host)? => {}
                     HostField::Authority(_) | HostField::Empty => {
-                        return Err(Error::InvalidHeader(
+                        return Err(AioductError::InvalidHeader(
                             "inbound CONNECT authority and Host field disagree".to_owned(),
                         ));
                     }
@@ -133,7 +133,7 @@ impl InboundRequestTarget {
         if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority()) {
             validate_authority(authority)?;
             if !uri.path().is_empty() && !uri.path().starts_with('/') {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "absolute request targets must use an absolute path".to_owned(),
                 ));
             }
@@ -155,13 +155,13 @@ impl InboundRequestTarget {
         }
 
         if uri.scheme().is_some() {
-            return Err(Error::InvalidUrl(
+            return Err(AioductError::InvalidUrl(
                 "absolute request targets require an authority".to_owned(),
             ));
         }
 
         if !uri.path().starts_with('/') {
-            return Err(Error::InvalidUrl(format!(
+            return Err(AioductError::InvalidUrl(format!(
                 "invalid origin-form request target `{uri}`"
             )));
         }
@@ -205,32 +205,32 @@ impl InboundRequestTarget {
     }
 }
 
-pub(crate) fn single_host_field(headers: &HeaderMap) -> Result<HostField, Error> {
+pub(crate) fn single_host_field(headers: &HeaderMap) -> Result<HostField, AioductError> {
     let mut hosts = headers.get_all(HOST).iter();
     let Some(host) = hosts.next() else {
         return Ok(HostField::Missing);
     };
     if hosts.next().is_some() {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "forwarding requires at most one Host field".to_owned(),
         ));
     }
-    let host = host
-        .to_str()
-        .map_err(|error| Error::InvalidHeader(format!("invalid forwarded Host field: {error}")))?;
+    let host = host.to_str().map_err(|error| {
+        AioductError::InvalidHeader(format!("invalid forwarded Host field: {error}"))
+    })?;
     if host.is_empty() {
         return Ok(HostField::Empty);
     }
-    let authority: Authority = host
-        .parse()
-        .map_err(|error| Error::InvalidHeader(format!("invalid forwarded Host field: {error}")))?;
+    let authority: Authority = host.parse().map_err(|error| {
+        AioductError::InvalidHeader(format!("invalid forwarded Host field: {error}"))
+    })?;
     validate_authority(&authority)?;
     Ok(HostField::Authority(authority))
 }
 
-pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, Error> {
+pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, AioductError> {
     if authority.as_str().contains('@') {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "forwarded authority must not contain userinfo".to_owned(),
         ));
     }
@@ -243,7 +243,7 @@ fn validate_uri_host_match(
     host: &HostField,
     scheme: Option<&Scheme>,
     message: &str,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     let matches = match host {
         HostField::Missing => true,
         HostField::Empty => false,
@@ -255,11 +255,14 @@ fn validate_uri_host_match(
     if matches {
         Ok(())
     } else {
-        Err(Error::InvalidHeader(message.to_owned()))
+        Err(AioductError::InvalidHeader(message.to_owned()))
     }
 }
 
-fn h1_connect_authorities_match(target: &Authority, host: &Authority) -> Result<bool, Error> {
+fn h1_connect_authorities_match(
+    target: &Authority,
+    host: &Authority,
+) -> Result<bool, AioductError> {
     if normalized_host(target.host()) != normalized_host(host.host()) {
         return Ok(false);
     }
@@ -275,9 +278,9 @@ fn h1_connect_authorities_match(target: &Authority, host: &Authority) -> Result<
     Ok(target_port == host_port)
 }
 
-pub(crate) fn validate_connect_authority(authority: &Authority) -> Result<(), Error> {
+pub(crate) fn validate_connect_authority(authority: &Authority) -> Result<(), AioductError> {
     if validate_authority(authority)?.is_none() {
-        return Err(Error::InvalidUrl(
+        return Err(AioductError::InvalidUrl(
             "ordinary CONNECT authority-form targets require an explicit port".to_owned(),
         ));
     }
@@ -288,7 +291,7 @@ fn authorities_equivalent(
     left: &Authority,
     right: &Authority,
     scheme: Option<&Scheme>,
-) -> Result<bool, Error> {
+) -> Result<bool, AioductError> {
     Ok(
         normalized_host(left.host()) == normalized_host(right.host())
             && effective_port(left, scheme)? == effective_port(right, scheme)?,
@@ -312,11 +315,14 @@ enum NormalizedHost {
     Name(String),
 }
 
-fn effective_port(authority: &Authority, scheme: Option<&Scheme>) -> Result<Option<u16>, Error> {
+fn effective_port(
+    authority: &Authority,
+    scheme: Option<&Scheme>,
+) -> Result<Option<u16>, AioductError> {
     Ok(explicit_authority_port(authority)?.or_else(|| super::scheme::default_port(scheme)))
 }
 
-fn explicit_authority_port(authority: &Authority) -> Result<Option<u16>, Error> {
+fn explicit_authority_port(authority: &Authority) -> Result<Option<u16>, AioductError> {
     let endpoint = authority.as_str();
     let raw_port = if let Some(bracketed) = endpoint.strip_prefix('[') {
         let closing = bracketed
@@ -359,8 +365,8 @@ fn explicit_authority_port(authority: &Authority) -> Result<Option<u16>, Error> 
     Ok(Some(port))
 }
 
-fn invalid_authority_port(endpoint: &str) -> Error {
-    Error::InvalidHeader(format!(
+fn invalid_authority_port(endpoint: &str) -> AioductError {
+    AioductError::InvalidHeader(format!(
         "invalid explicit port in forwarded authority `{endpoint}`"
     ))
 }
@@ -481,7 +487,7 @@ mod tests {
             let error = InboundRequestTarget::capture(&parts).unwrap_err();
 
             assert!(
-                matches!(error, Error::InvalidHeader(ref message) if message.contains("CONNECT authority and Host field disagree")),
+                matches!(error, AioductError::InvalidHeader(ref message) if message.contains("CONNECT authority and Host field disagree")),
                 "unexpected error for authority {authority} and Host {host}: {error}"
             );
         }
@@ -495,7 +501,7 @@ mod tests {
         let error = InboundRequestTarget::capture(&parts).unwrap_err();
 
         assert!(
-            matches!(error, Error::InvalidHeader(ref message) if message.contains("HTTP/1.1 forwarding requires a Host field")),
+            matches!(error, AioductError::InvalidHeader(ref message) if message.contains("HTTP/1.1 forwarding requires a Host field")),
             "unexpected missing Host error: {error}"
         );
     }

@@ -24,7 +24,7 @@ async fn mapped_dns_result_uses_ipv4_preference_and_original_tls_name() {
         } else {
             assert!(matches!(
                 result.unwrap_err().error(),
-                aioduct::Error::InvalidUrl(_)
+                aioduct::AioductError::InvalidUrl(_)
             ));
             assert!(client.pool_stats().hosts.is_empty());
         }
@@ -46,7 +46,7 @@ async fn unavailable_explicit_local_address_fails_at_build() {
         .unwrap()
         .local_address(local)
         .build();
-    assert!(matches!(result, Err(aioduct::Error::Io(e)) if e.kind() == expected.kind()));
+    assert!(matches!(result, Err(aioduct::AioductError::Io(e)) if e.kind() == expected.kind()));
 }
 
 #[tokio::test]

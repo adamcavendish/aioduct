@@ -17,7 +17,7 @@ fn observed_retries(attempts: Arc<AtomicU32>) -> RetryConfig {
         })
 }
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::builder()
             // Connection timeout: max time to establish TCP + TLS

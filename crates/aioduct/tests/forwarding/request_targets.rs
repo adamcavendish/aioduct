@@ -184,7 +184,10 @@ async fn forward_http11_connect_rejects_host_without_target_port_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
@@ -263,7 +266,10 @@ async fn forward_http2_connect_rejects_mismatched_host_before_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "mismatched HTTP/2 CONNECT Host {host:?} reached upstream I/O"
@@ -701,7 +707,7 @@ async fn forward_exact_h2_rejects_authority_omitted_https_options_before_io() {
         .unwrap_err();
 
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
         "{error}"
     );
     assert_eq!(counter.connections(), 0);
@@ -758,7 +764,7 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("authority-free OPTIONS *")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("authority-free OPTIONS *")),
         "{error:?}"
     );
     assert_eq!(counter.connections(), 0);
@@ -837,7 +843,7 @@ async fn forward_http3_authority_free_options_fails_before_signing() {
         .unwrap_err();
 
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("authority-free OPTIONS *")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("authority-free OPTIONS *")),
         "{error:?}"
     );
     assert!(bases.lock().unwrap().is_empty());
@@ -940,7 +946,7 @@ async fn on_request_rejects_head_and_connect_semantic_class_rewrites_before_io()
             .unwrap_err();
 
         assert!(
-            matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("HEAD or CONNECT")),
+            matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("HEAD or CONNECT")),
             "{downstream} rewrite returned {error}"
         );
         assert!(
@@ -1019,7 +1025,10 @@ async fn ordinary_connect_hook_rejects_ambiguous_absolute_target_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidUrl(_)),
+        "{error}"
+    );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "invalid CONNECT target must be rejected before TCP I/O"
@@ -1045,7 +1054,10 @@ async fn ordinary_connect_hook_rejects_portless_authority_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidUrl(_)),
+        "{error}"
+    );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "hook-retargeted portless CONNECT must be rejected before TCP I/O"
@@ -1073,7 +1085,10 @@ async fn malformed_inbound_request_targets_are_rejected_before_upstream_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidUrl(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "malformed target {target:?} reached upstream I/O"
@@ -1104,7 +1119,10 @@ async fn malformed_on_request_targets_are_rejected_before_upstream_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidUrl(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "malformed hook target {target:?} reached upstream I/O"
@@ -1132,7 +1150,10 @@ async fn http11_missing_host_is_rejected_before_upstream_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "missing HTTP/1.1 Host must be rejected before TCP I/O"
@@ -1197,7 +1218,10 @@ async fn http11_duplicate_or_invalid_host_is_rejected_before_upstream_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "invalid HTTP/1.1 Host reached upstream I/O"
@@ -1257,7 +1281,10 @@ async fn non_connect_authority_form_is_rejected_before_upstream_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidUrl(_)),
+        "{error}"
+    );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "invalid authority-form GET must be rejected before TCP I/O"
@@ -1286,7 +1313,10 @@ async fn ordinary_connect_requires_an_explicit_port_before_upstream_io() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidUrl(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidUrl(_)),
+            "{error}"
+        );
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "portless CONNECT authority must be rejected before TCP I/O"

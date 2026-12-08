@@ -389,7 +389,7 @@ normally.
 use aioduct::{TokioClient, ProxyConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .proxy(
             ProxyConfig::http("http://corporate-proxy:3128")

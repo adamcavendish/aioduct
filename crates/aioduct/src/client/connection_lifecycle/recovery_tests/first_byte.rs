@@ -128,7 +128,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert!(response.text().await.unwrap().contains("path=/successor\n"));
     assert_eq!((tcp.connections(), tcp.requests()), (1, 1));
-    assert!(matches!(first.await, Err(crate::Error::ReadTimeout)));
+    assert!(matches!(first.await, Err(crate::AioductError::ReadTimeout)));
     assert_eq!(engine.pool_stats().waiters, 0);
 }
 
@@ -189,7 +189,7 @@ fn stalled_origin_dns(
 }
 
 async fn check_parked_first_byte<R: crate::runtime::RuntimeCompletion, T: std::fmt::Debug>(
-    get: impl Future<Output = Result<T, crate::Error>>,
+    get: impl Future<Output = Result<T, crate::AioductError>>,
     started: Arc<tokio::sync::Notify>,
     release: tokio::sync::oneshot::Sender<()>,
     listener: &tokio::net::TcpListener,
@@ -203,7 +203,10 @@ async fn check_parked_first_byte<R: crate::runtime::RuntimeCompletion, T: std::f
     R::sleep(STALE_CONNECT).await;
     release.send(()).unwrap();
     let error = get.await.unwrap_err();
-    assert!(matches!(error, crate::Error::ReadTimeout), "{error:?}");
+    assert!(
+        matches!(error, crate::AioductError::ReadTimeout),
+        "{error:?}"
+    );
     assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
 }
 
@@ -340,7 +343,7 @@ async fn exact_h1_recovery_stops_a_parked_proxy_handshake_at_the_first_byte_dead
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
     assert!(
-        matches!(error, crate::Error::ReadTimeout) && command.is_empty(),
+        matches!(error, crate::AioductError::ReadTimeout) && command.is_empty(),
         "expected first-byte expiry before SOCKS CONNECT, got {error:?} and {command:?}"
     );
     assert_eq!(engine.pool_stats().stale_reuse_retries, 1);

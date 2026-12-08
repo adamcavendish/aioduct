@@ -69,7 +69,7 @@ async fn start_ws_upstream() -> SocketAddr {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let upstream_addr = start_ws_upstream().await;
     println!("WebSocket upstream running on {upstream_addr}");
 

@@ -2,7 +2,7 @@
 // runtime: smol
 use aioduct::SmolClient;
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     smol::block_on(async {
         let client = SmolClient::builder().build()?;
 

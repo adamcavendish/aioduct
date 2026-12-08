@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aioduct::runtime::ConnectorSend;
 use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime, TcpConnector};
-use aioduct::{Error, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
@@ -16,7 +16,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn assert_connect_timeout(error: &aioduct::SendError) {
     assert!(
-        matches!(error.error(), Error::ConnectTimeout),
+        matches!(error.error(), AioductError::ConnectTimeout),
         "expected ConnectTimeout, got: {error:?}"
     );
 }

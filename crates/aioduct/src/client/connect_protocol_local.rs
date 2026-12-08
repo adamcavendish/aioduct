@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::body::RequestBodyLocal;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::LocalConnectionObservationOwner;
 use crate::pool::{PooledConnection, ProtocolHint};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
@@ -25,7 +25,7 @@ where
         &self,
         stream: S,
         force_h2c: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PooledConnection<RequestBodyLocal>, Error>> + '_>>
+    ) -> Pin<Box<dyn Future<Output = Result<PooledConnection<RequestBodyLocal>, AioductError>> + '_>>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -43,7 +43,7 @@ where
         force_h2c: bool,
         observation: Option<LocalConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Pin<Box<dyn Future<Output = Result<PooledConnection<RequestBodyLocal>, Error>> + '_>>
+    ) -> Pin<Box<dyn Future<Output = Result<PooledConnection<RequestBodyLocal>, AioductError>> + '_>>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -63,7 +63,7 @@ where
     pub(crate) async fn connect_h1_local<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -80,7 +80,7 @@ where
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -103,7 +103,7 @@ where
         observation: Option<LocalConnectionObservationOwner>,
         transport: Option<crate::observer::transport::LocalTransportObservation>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -113,7 +113,7 @@ where
             Err(error) => {
                 group.close();
                 group.drained().await;
-                let error = crate::error::Error::from(error);
+                let error = crate::error::AioductError::from(error);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
                 }
@@ -145,7 +145,7 @@ where
                 }
                 Err(error) => {
                     if let Some(transport) = transport {
-                        transport.driver_ended(Some(crate::error::Error::from(error)));
+                        transport.driver_ended(Some(crate::error::AioductError::from(error)));
                     }
                 }
             }
@@ -164,7 +164,7 @@ where
     pub(crate) async fn connect_h2_prior_knowledge_local<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -181,7 +181,7 @@ where
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -195,7 +195,7 @@ where
         observation: Option<LocalConnectionObservationOwner>,
         confirmation: Option<super::h2_peer_settings::H2PeerSettingsConfirmation>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -211,7 +211,7 @@ where
             Err(error) => {
                 group.close();
                 group.drained().await;
-                let error = crate::error::Error::from(error);
+                let error = crate::error::AioductError::from(error);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
                 }
@@ -244,7 +244,10 @@ where
         let metrics = std::sync::Arc::clone(&pooled.metrics);
         let exit = group.register_h2_driver();
         let driver = group.track(async move {
-            let error = (&mut conn).await.err().map(crate::error::Error::from);
+            let error = (&mut conn)
+                .await
+                .err()
+                .map(crate::error::AioductError::from);
             super::connection_lifecycle::observe_h2_closed(exit, &metrics, error);
         });
         if let Some(driver) = driver {
@@ -260,7 +263,7 @@ where
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -284,7 +287,7 @@ where
         &self,
         tcp_stream: S,
         host: &str,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -299,7 +302,7 @@ where
         tcp_stream: S,
         host: &str,
         protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -314,7 +317,7 @@ where
         host: &str,
         protocol_hint: ProtocolHint,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
         F: FnOnce(&crate::tls::TlsStream<S>, std::time::Duration),
@@ -339,7 +342,7 @@ where
         observation: Option<LocalConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
         F: FnOnce(&crate::tls::TlsStream<S>, std::time::Duration),
@@ -365,7 +368,7 @@ where
             .tls
             .as_deref()
             .ok_or_else(|| {
-                let error = Error::Tls("no TLS connector configured".into());
+                let error = AioductError::Tls("no TLS connector configured".into());
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
                 }
@@ -389,7 +392,7 @@ where
         )
         .await
         .map_err(|e| {
-            let error = Error::Tls(Box::new(e));
+            let error = AioductError::Tls(Box::new(e));
             if let Some(observation) = observation.as_ref() {
                 observation.establishment_failed(&error);
             }
@@ -402,7 +405,7 @@ where
         let alpn =
             crate::tls::RustlsConnector::negotiated_http_protocol(tls_stream.tls_connection())
                 .map_err(|protocol| {
-                    let error = Error::Unsupported(format!(
+                    let error = AioductError::Unsupported(format!(
                         "upstream negotiated unsupported ALPN protocol `{}`",
                         String::from_utf8_lossy(protocol)
                     ));
@@ -416,8 +419,9 @@ where
         if matches!(protocol_hint, ProtocolHint::Http2 | ProtocolHint::H2c)
             && alpn != Some(crate::tls::AlpnProtocol::H2)
         {
-            let error =
-                Error::Unsupported("upstream did not negotiate required HTTP/2 ALPN".to_owned());
+            let error = AioductError::Unsupported(
+                "upstream did not negotiate required HTTP/2 ALPN".to_owned(),
+            );
             if let Some(observation) = observation.as_ref() {
                 observation.establishment_failed(&error);
             }
@@ -464,7 +468,7 @@ where
         _tcp_stream: S,
         _host: &str,
         _protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -488,12 +492,12 @@ where
         observation: Option<LocalConnectionObservationOwner>,
         _group: crate::runtime::task_group::TaskGroup,
         _on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
         F: FnOnce(&(), std::time::Duration),
     {
-        let error = Error::Tls("TLS with !Send streams requires the compio feature".into());
+        let error = AioductError::Tls("TLS with !Send streams requires the compio feature".into());
         if let Some(observation) = observation.as_ref() {
             observation.establishment_failed(&error);
         }
@@ -507,7 +511,7 @@ where
         _tcp_stream: S,
         _host: &str,
         _protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
@@ -531,12 +535,12 @@ where
         observation: Option<LocalConnectionObservationOwner>,
         _group: crate::runtime::task_group::TaskGroup,
         _on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodyLocal>, Error>
+    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
         F: FnOnce(&(), std::time::Duration),
     {
-        let error = Error::Tls("HTTPS requires the `rustls` TLS backend feature".into());
+        let error = AioductError::Tls("HTTPS requires the `rustls` TLS backend feature".into());
         if let Some(observation) = observation.as_ref() {
             observation.establishment_failed(&error);
         }

@@ -1,7 +1,7 @@
 use http::header::TE;
 use http::{HeaderMap, HeaderName, StatusCode, Version};
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 const CONNECTION_SPECIFIC_FIELDS: &[&str] = &[
     "connection",
@@ -131,10 +131,10 @@ impl H2H3FieldPolicy {
         FieldProtocol::from_version(version).map(|protocol| Self::new(protocol, direction))
     }
 
-    pub(crate) fn validate_headers(self, headers: &HeaderMap) -> Result<(), Error> {
+    pub(crate) fn validate_headers(self, headers: &HeaderMap) -> Result<(), AioductError> {
         self.validate_field_values(headers, "header")?;
         if let Some(name) = connection_specific_field(headers) {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{} {} header contains connection-specific field `{name}`",
                 self.protocol.name(),
                 self.direction.name(),
@@ -157,27 +157,27 @@ impl H2H3FieldPolicy {
         } else {
             format!("{} responses must not contain `TE`", self.protocol.name())
         };
-        Err(Error::InvalidHeader(message))
+        Err(AioductError::InvalidHeader(message))
     }
 
     pub(crate) fn validate_trailers(
         self,
         status: Option<StatusCode>,
         trailers: &HeaderMap,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         self.validate_field_values(trailers, "trailer")?;
         if self.direction == FieldDirection::Response
             && let Some(status) = status
             && matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
         {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{} {} responses must not contain trailers",
                 self.protocol.name(),
                 status
             )));
         }
         if let Some(name) = connection_specific_field(trailers) {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{} {} trailers contain connection-specific field `{name}`",
                 self.protocol.name(),
                 self.direction.name(),
@@ -187,7 +187,7 @@ impl H2H3FieldPolicy {
             .keys()
             .find(|name| is_forbidden_trailer_field(self.direction, name))
         {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{} {} trailers contain forbidden field `{name}`",
                 self.protocol.name(),
                 self.direction.name(),
@@ -200,12 +200,12 @@ impl H2H3FieldPolicy {
         self,
         headers: &HeaderMap,
         section: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         for (name, value) in headers {
             if matches!(value.as_bytes().first(), Some(b' ' | b'\t'))
                 || matches!(value.as_bytes().last(), Some(b' ' | b'\t'))
             {
-                return Err(Error::InvalidHeader(format!(
+                return Err(AioductError::InvalidHeader(format!(
                     "{} {} {section} field `{name}` has leading or trailing whitespace",
                     self.protocol.name(),
                     self.direction.name(),

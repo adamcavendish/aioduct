@@ -13,7 +13,7 @@ use super::verbose_tui::VerboseTui;
 #[async_trait]
 pub(crate) trait ResponseOutput {
     /// Consume the response body.
-    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::Error>;
+    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::AioductError>;
 
     /// Finalize output on success: flush stdout, print write-out, wait for TUI, return exit code.
     async fn finish(&mut self) -> ExitCode;
@@ -72,7 +72,7 @@ impl TuiOutput {
 
 #[async_trait]
 impl ResponseOutput for TuiOutput {
-    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::Error> {
+    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::AioductError> {
         if self.head {
             return Ok(());
         }
@@ -135,7 +135,7 @@ impl ResponseOutput for TuiOutput {
                 if !self.silent || self.show_error {
                     eprintln!("aioduct http: failed to write {filename}: {e}");
                 }
-                aioduct::Error::Io(e)
+                aioduct::AioductError::Io(e)
             })?;
             if !self.silent {
                 eprintln!("Saved to {filename}");
@@ -145,7 +145,7 @@ impl ResponseOutput for TuiOutput {
                 if !self.silent || self.show_error {
                     eprintln!("aioduct http: failed to write {}: {e}", path.display());
                 }
-                aioduct::Error::Io(e)
+                aioduct::AioductError::Io(e)
             })?;
         }
 
@@ -222,7 +222,7 @@ impl PlainOutput {
 
 #[async_trait]
 impl ResponseOutput for PlainOutput {
-    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::Error> {
+    async fn consume_body(&mut self, resp: Response) -> Result<(), aioduct::AioductError> {
         if let Some(ref path) = self.dump_header {
             output::dump_headers_file(self.version, self.status, &self.headers, path)?;
         }

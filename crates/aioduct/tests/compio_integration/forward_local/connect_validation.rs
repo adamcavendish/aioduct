@@ -241,7 +241,7 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
         .expect("Local CONNECT response hook timed out")
         .unwrap_err();
         assert!(
-            matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+            matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
             "{error}"
         );
         wait_for_cleanup(&closed, "Local CONNECT tunnel").await;
@@ -304,7 +304,7 @@ fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
         .expect("Local H2 CONNECT response hook timed out")
         .unwrap_err();
         assert!(
-            matches!(error, aioduct::Error::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+            matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
             "{error}"
         );
         wait_for_cleanup(&reset, "Local H2 CONNECT stream").await;

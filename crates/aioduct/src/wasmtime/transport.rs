@@ -106,7 +106,7 @@ pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
         &self,
         request: http::Request<crate::body::RequestBodySend>,
         options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>>;
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
 }
 
 impl<R, C, O> WasiHostTransport for crate::HttpEngineSend<R, C, O>
@@ -122,7 +122,7 @@ where
         &self,
         request: http::Request<crate::body::RequestBodySend>,
         options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let transport = self.clone();
         Box::pin(async move {
             let mut forward = transport
@@ -156,7 +156,7 @@ const LOCAL_WORKER_QUEUE: usize = 64;
 const BODY_CHANNEL_CAPACITY: usize = 16;
 
 #[cfg(feature = "compio")]
-type BodyFrame = Result<Frame<Bytes>, crate::Error>;
+type BodyFrame = Result<Frame<Bytes>, crate::AioductError>;
 #[cfg(feature = "compio")]
 type BodyFrameSender = mpsc::Sender<BodyFrame>;
 #[cfg(feature = "compio")]
@@ -201,7 +201,7 @@ impl WasiHostTransport for CompioHostTransport {
         &self,
         request: http::Request<crate::body::RequestBodySend>,
         options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let request_sender = match self.requests.lock() {
             Ok(sender) => sender.clone(),
             Err(_) => {
@@ -251,7 +251,7 @@ impl WasiHostTransport for CompioHostTransport {
 struct LocalForwardRequest {
     request: http::Request<ChannelBody>,
     options: HostForwardOptions,
-    response_sender: oneshot::Sender<Result<HostResponse, crate::Error>>,
+    response_sender: oneshot::Sender<Result<HostResponse, crate::AioductError>>,
 }
 
 #[cfg(feature = "compio")]
@@ -305,7 +305,7 @@ async fn forward_compio_request<O>(
     transport: crate::CompioClient<O>,
     request: http::Request<ChannelBody>,
     options: HostForwardOptions,
-) -> Result<HostResponse, crate::Error>
+) -> Result<HostResponse, crate::AioductError>
 where
     O: crate::observer::Observer,
 {
@@ -391,7 +391,7 @@ impl ChannelBody {
 #[cfg(feature = "compio")]
 impl Body for ChannelBody {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -413,6 +413,6 @@ impl Body for ChannelBody {
 }
 
 #[cfg(feature = "compio")]
-fn local_worker_closed_error() -> crate::Error {
-    crate::Error::Other("WASI HTTP local transport worker closed".into())
+fn local_worker_closed_error() -> crate::AioductError {
+    crate::AioductError::Other("WASI HTTP local transport worker closed".into())
 }

@@ -129,6 +129,6 @@ The rustls integration implements an async TLS handshake as a manual state machi
 The `Timeout` type is a pin-projected enum with two variants:
 
 - `NoTimeout { future }` — passes through directly
-- `WithTimeout { future, sleep }` — polls both; if sleep completes first, returns `Error::Timeout`
+- `WithTimeout { future, sleep }` — polls both; if sleep completes first, returns `AioductError::Timeout`
 
 This avoids `tokio::select!` or any runtime-specific timeout mechanism, keeping the implementation runtime-agnostic.

@@ -114,7 +114,7 @@ fn resolve_redirect_missing_scheme() {
     let result = resolve_redirect(&base, "/new", None);
     assert!(result.is_err());
     match result.unwrap_err() {
-        Error::InvalidUrl(msg) => assert!(msg.contains("scheme")),
+        AioductError::InvalidUrl(msg) => assert!(msg.contains("scheme")),
         other => panic!("expected InvalidUrl, got {other:?}"),
     }
 }

@@ -804,7 +804,7 @@ async fn stuttered_chunked_download_complete() {
 
 // ── Bug-Finding Tests ─────────────────────────────────────────────────
 
-// BUG: error.rs:134-136 is_connect() returns true for Error::Timeout, but
+// BUG: error.rs:134-136 is_connect() returns true for AioductError::Timeout, but
 // Timeout is used for both connect timeouts AND read timeouts.
 // A read timeout during body streaming is NOT a connection failure.
 #[tokio::test]
@@ -849,14 +849,14 @@ async fn error_timeout_should_distinguish_connect_vs_read() {
     // is_connect should be false — we successfully connected, just timed out reading
     assert!(
         !err.is_connect(),
-        "BUG: error.rs:135 includes Error::Timeout in is_connect(). \
+        "BUG: error.rs:135 includes AioductError::Timeout in is_connect(). \
          A read timeout during body streaming is NOT a connection failure. \
          is_connect() should be false for read timeouts, but got true."
     );
 }
 
-// BUG: error.rs:134-136 is_connect() does not classify Error::Hyper as a connection
-// failure. Many connection-level failures (TCP reset, GOAWAY) surface as Error::Hyper.
+// BUG: error.rs:134-136 is_connect() does not classify AioductError::Hyper as a connection
+// failure. Many connection-level failures (TCP reset, GOAWAY) surface as AioductError::Hyper.
 #[tokio::test]
 async fn error_hyper_connection_refused_should_be_connect() {
     // Connect to a port where nothing is listening

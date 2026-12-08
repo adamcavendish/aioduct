@@ -99,7 +99,7 @@ async fn parked_after_upload<R: RuntimePoll, C: crate::runtime::ConnectorSend + 
         assert_eq!(response.bytes().await.unwrap(), "ok");
     } else {
         assert!(
-            matches!(result, Err(crate::Error::ReadTimeout)),
+            matches!(result, Err(crate::AioductError::ReadTimeout)),
             "{result:?}"
         );
     }
@@ -202,7 +202,7 @@ async fn check_deadline() {
         .await
         .expect("replacement reset the first-byte deadline");
     assert!(
-        matches!(result, Err(crate::Error::ReadTimeout)),
+        matches!(result, Err(crate::AioductError::ReadTimeout)),
         "{result:?}"
     );
     assert!(Instant::now() >= before_send + budget);
@@ -228,15 +228,15 @@ impl FirstExpiry {
         }
     }
 
-    fn assert_error(self, error: crate::Error) {
-        use crate::{Error, PoolError};
+    fn assert_error(self, error: crate::AioductError) {
+        use crate::{AioductError, PoolError};
         assert!(
             matches!(
                 (self, &error),
-                (Self::FirstByte, Error::ReadTimeout)
-                    | (Self::Total, Error::Timeout)
-                    | (Self::Connect, Error::ConnectTimeout)
-                    | (Self::Pool, Error::Pool(PoolError::WaitTimeout))
+                (Self::FirstByte, AioductError::ReadTimeout)
+                    | (Self::Total, AioductError::Timeout)
+                    | (Self::Connect, AioductError::ConnectTimeout)
+                    | (Self::Pool, AioductError::Pool(PoolError::WaitTimeout))
             ),
             "{self:?} expired first, got {error:?}"
         );

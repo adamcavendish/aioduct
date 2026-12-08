@@ -22,7 +22,7 @@ fn finalize(
     parts: &mut http::request::Parts,
     hint: ProtocolHint,
     version_changed: bool,
-) -> Result<ForwardDispatchPlan, Error> {
+) -> Result<ForwardDispatchPlan, AioductError> {
     let downstream_connect_protocol = capture_downstream_connect_protocol(parts)?;
     finalize_after_hook(
         parts,
@@ -37,7 +37,7 @@ fn finalize_after_hook(
     hint: ProtocolHint,
     version_changed: bool,
     downstream_connect_protocol: Option<&str>,
-) -> Result<ForwardDispatchPlan, Error> {
+) -> Result<ForwardDispatchPlan, AioductError> {
     let rewritten = "https://example.test/base?q=1".parse().unwrap();
     let downstream_version = parts.version;
     let downstream_method = parts.method.clone();
@@ -410,7 +410,7 @@ fn extended_connect_protocol_must_be_a_non_empty_token() {
             .err()
             .unwrap();
         assert!(
-            matches!(error, Error::InvalidHeader(ref message) if message.contains("non-empty HTTP token")),
+            matches!(error, AioductError::InvalidHeader(ref message) if message.contains("non-empty HTTP token")),
             "accepted protocol {protocol:?}: {error}"
         );
     }
@@ -435,7 +435,9 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
     )
     .err()
     .unwrap();
-    assert!(matches!(error, Error::Unsupported(ref message) if message.contains("cannot create")));
+    assert!(
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("cannot create"))
+    );
 
     for replacement in [None, Some("connect-udp")] {
         let mut changed = parts(
@@ -468,7 +470,7 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
             "cannot remove"
         };
         assert!(
-            matches!(error, Error::Unsupported(ref message) if message.contains(expected)),
+            matches!(error, AioductError::Unsupported(ref message) if message.contains(expected)),
             "unexpected protocol rewrite error: {error}"
         );
     }
@@ -486,7 +488,7 @@ fn h3_extended_connect_protocol_is_rejected() {
 
     let error = capture_downstream_connect_protocol(&mut request).unwrap_err();
     assert!(
-        matches!(error, Error::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
         "{error}"
     );
 }
@@ -526,14 +528,14 @@ fn options_asterisk_uses_protocol_specific_wire_targets() {
     let mut h2 = parts(http::Method::OPTIONS, "*", http::Version::HTTP_11);
     let error = finalize(&mut h2, ProtocolHint::Http2, false).err().unwrap();
     assert!(
-        matches!(error, Error::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("cannot be represented by the HTTP/2 transport")),
         "{error}"
     );
 
     let mut h3 = parts(http::Method::OPTIONS, "*", http::Version::HTTP_11);
     let error = finalize(&mut h3, ProtocolHint::Http3, false).err().unwrap();
     assert!(
-        matches!(error, Error::Unsupported(ref message) if message.contains("cannot encode authority-free OPTIONS *")),
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("cannot encode authority-free OPTIONS *")),
         "{error}"
     );
 }

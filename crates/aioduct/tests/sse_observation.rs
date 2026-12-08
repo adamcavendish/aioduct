@@ -4,7 +4,7 @@
 ))]
 
 use aioduct::{
-    Error, Interest, Observer, RequestInfo, RequestObservation, ResponseSseEvent, SseEvent,
+    AioductError, Interest, Observer, RequestInfo, RequestObservation, ResponseSseEvent, SseEvent,
     SseStatisticsSnapshot, SseStreamExt,
 };
 #[cfg(any(feature = "tokio", feature = "smol", feature = "blocking"))]
@@ -31,7 +31,7 @@ fn record(event: ResponseSseEvent<'_>) -> Event {
         ResponseSseEvent::Started => Event::Started,
         ResponseSseEvent::Error { error, statistics } => Event::Error {
             limit: match error {
-                Error::SseEventTooLarge { limit_bytes } => Some(*limit_bytes),
+                AioductError::SseEventTooLarge { limit_bytes } => Some(*limit_bytes),
                 _ => None,
             },
             statistics: statistics.copied(),
@@ -93,7 +93,7 @@ fn server(payload: &'static [u8]) -> String {
 const PAYLOAD: &[u8] = b":a\n:\n\nid: sticky\n\nretry: 3\nretry: 4\nretry: invalid\nretry: 18446744073709551616\n\nevent: custom\ndata:\n\nretry: 5\ndata: first\ndata: second\n\ndata: tail";
 const TAIL: &[u8] = b"data: tail";
 
-async fn consume<S: SseStreamExt>(mut stream: S) -> Result<usize, Error> {
+async fn consume<S: SseStreamExt>(mut stream: S) -> Result<usize, AioductError> {
     let mut delivered = 0;
     while let Some(event) = SseStreamExt::next(&mut stream).await {
         if matches!(event?, SseEvent::Message(_)) {
@@ -106,7 +106,9 @@ async fn consume<S: SseStreamExt>(mut stream: S) -> Result<usize, Error> {
 }
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
-fn consume_send<S>(stream: S) -> impl std::future::Future<Output = Result<usize, Error>> + Send
+fn consume_send<S>(
+    stream: S,
+) -> impl std::future::Future<Output = Result<usize, AioductError>> + Send
 where
     S: SseStreamExt + Send,
     for<'a> S::Next<'a>: Send,
@@ -281,7 +283,7 @@ async fn recoverable_sse_error_keeps_http_result_and_continues_statistics() {
         .with_max_payload_size(20);
     assert!(matches!(
         stream.next().await.unwrap().unwrap_err(),
-        Error::SseEventTooLarge { limit_bytes: 20 }
+        AioductError::SseEventTooLarge { limit_bytes: 20 }
     ));
     assert_eq!(*records.http.lock().unwrap(), vec![(true, None)]);
     assert!(matches!(

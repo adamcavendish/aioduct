@@ -111,7 +111,7 @@ use crate::body::RequestBodyLocal;
 use crate::body::RequestBodySend;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
 use crate::http2::Http2Config;
 use crate::pool::ConnectionPool;
@@ -354,33 +354,35 @@ pub(crate) fn extract_fragment(raw_url: &str) -> Option<String> {
 pub(crate) fn resolve_request_url(
     base: Option<&url::Url>,
     input: &str,
-) -> Result<(Uri, Option<String>), Error> {
+) -> Result<(Uri, Option<String>), AioductError> {
     match base {
         Some(base) => {
             let resolved = base
                 .join(input)
-                .map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+                .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
             if !matches!(resolved.scheme(), "http" | "https") {
-                return Err(Error::InvalidUrl(format!(
+                return Err(AioductError::InvalidUrl(format!(
                     "request URL scheme must be http or https, got `{}`",
                     resolved.scheme()
                 )));
             }
             if resolved.host_str().is_none_or(|h| h.is_empty()) {
-                return Err(Error::InvalidUrl("request URL must include a host".into()));
+                return Err(AioductError::InvalidUrl(
+                    "request URL must include a host".into(),
+                ));
             }
             let fragment = resolved.fragment().map(|f| f.to_owned());
             let uri: Uri = resolved
                 .as_str()
                 .parse()
-                .map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+                .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
             Ok((uri, fragment))
         }
         None => {
             let fragment = extract_fragment(input);
             let uri: Uri = input
                 .parse()
-                .map_err(|e| Error::InvalidUrl(format!("{e}")))?;
+                .map_err(|e| AioductError::InvalidUrl(format!("{e}")))?;
             Ok((uri, fragment))
         }
     }
@@ -390,34 +392,34 @@ fn resolve_redirect(
     base: &Uri,
     location: &str,
     original_fragment: Option<&str>,
-) -> Result<(Uri, Option<String>), Error> {
+) -> Result<(Uri, Option<String>), AioductError> {
     base.scheme_str()
-        .ok_or_else(|| Error::InvalidUrl("missing scheme in base".into()))?;
+        .ok_or_else(|| AioductError::InvalidUrl("missing scheme in base".into()))?;
     base.authority()
-        .ok_or_else(|| Error::InvalidUrl("missing authority in base".into()))?;
+        .ok_or_else(|| AioductError::InvalidUrl("missing authority in base".into()))?;
 
     // Use url::Url for fragment-aware resolution. http::Uri strips fragments
     // per RFC 7230, so we pass the original fragment explicitly for the RFC 7231
     // Section 7.1.2 requirement: if the Location header has no fragment, the
     // original request's fragment MUST be inherited.
     let base_url =
-        url::Url::parse(&base.to_string()).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+        url::Url::parse(&base.to_string()).map_err(|e| AioductError::InvalidUrl(e.to_string()))?;
     let mut next = base_url
         .join(location)
-        .map_err(|e| Error::InvalidUrl(format!("invalid redirect URL: {e}")))?;
+        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
 
     // Restrict the resolved target to http/https with a host. Without this, a
     // redirect to a non-http(s) absolute target (e.g. `ftp://host/path`) parses
     // into a valid `http::Uri` with an authority that dispatch then treats as
     // non-HTTPS and sends as cleartext HTTP to port 80.
     if !matches!(next.scheme(), "http" | "https") {
-        return Err(Error::Redirect(format!(
+        return Err(AioductError::Redirect(format!(
             "redirect target scheme must be http or https, got `{}`",
             next.scheme()
         )));
     }
     if next.host_str().is_none_or(|h| h.is_empty()) {
-        return Err(Error::Redirect(
+        return Err(AioductError::Redirect(
             "redirect target must include a host".into(),
         ));
     }
@@ -434,7 +436,7 @@ fn resolve_redirect(
     let uri: Uri = next
         .as_str()
         .parse()
-        .map_err(|e| Error::InvalidUrl(format!("invalid redirect URL: {e}")))?;
+        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
     Ok((uri, effective_fragment))
 }
 

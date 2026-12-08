@@ -40,10 +40,10 @@ async fn exercise<B, T>(
     counter: &ConnectionCounter,
     wait: Duration,
     hint: ProtocolHint,
-    request: impl AsyncFn(&str) -> Result<crate::Response<T>, crate::Error>,
+    request: impl AsyncFn(&str) -> Result<crate::Response<T>, crate::AioductError>,
 ) where
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
 {
     let before = counter.requests();
     let held = request("/held").await.unwrap();

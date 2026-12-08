@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
-use aioduct::{Error, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
 use bytes::Bytes;
 use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 fn assert_connect_timeout(error: &aioduct::SendError) {
     assert!(
-        matches!(error.error(), Error::ConnectTimeout),
+        matches!(error.error(), AioductError::ConnectTimeout),
         "expected ConnectTimeout, got: {error:?}"
     );
 }

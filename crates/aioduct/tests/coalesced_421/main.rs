@@ -542,7 +542,7 @@ async fn refund_while_signing(peer: Peer, cancel: bool) {
         drop(request);
     } else {
         let error = request.await.unwrap_err();
-        assert!(matches!(error.into_error(), aioduct::Error::Timeout));
+        assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
     }
     assert_eq!(budget.available(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -578,7 +578,7 @@ async fn retry_after_is_bounded_by_the_original_deadline() {
         .await
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::Error::Timeout));
+    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
     assert_eq!(peer.requests().len(), 2);
     assert_eq!(
         budget.available(),
@@ -673,7 +673,7 @@ async fn recovery_waits_at_the_target_cap_until_its_deadline() {
     assert!(futures_util::poll!(&mut next).is_pending());
     assert_eq!(client.pool_stats().waiters, 1);
     let error = recovery.await.unwrap_err();
-    assert!(matches!(error.into_error(), aioduct::Error::Timeout));
+    assert!(matches!(error.into_error(), aioduct::AioductError::Timeout));
     assert_eq!(budget.available(), 1);
     assert_eq!(classified_errors.load(Ordering::Relaxed), 0);
     assert_eq!(client.pool_stats().waiters, 1);
@@ -891,7 +891,7 @@ async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
         assert_eq!(client.pool_stats().waiters, 0);
         assert!(matches!(
             older_b.await.unwrap_err().into_error(),
-            aioduct::Error::Timeout
+            aioduct::AioductError::Timeout
         ));
         let wire = peer.requests();
         assert_eq!(wire.len(), 3, "{wire:?}");
@@ -1230,7 +1230,7 @@ async fn pending_alias_dns_respects_the_waiter_limit_and_pool_deadline() {
     );
     assert!(matches!(
         older.await.unwrap_err().into_error(),
-        aioduct::Error::Pool(aioduct::PoolError::WaitTimeout)
+        aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
     ));
     assert_eq!(*starts.borrow(), 3);
     let stats = client.pool_stats();

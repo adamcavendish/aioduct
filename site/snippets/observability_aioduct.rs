@@ -34,7 +34,7 @@ impl RequestObservation for Events {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder().observer(Events).build()?;
     let resp = client.get("https://httpbin.org/get")?.send().await?;
     println!("Status: {}", resp.status());

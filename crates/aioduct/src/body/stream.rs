@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::ResponseBodyLocal;
@@ -33,7 +33,7 @@ pub struct BodyNextSend<'a> {
 }
 
 impl Future for BodyNextSend<'_> {
-    type Output = Option<Result<Bytes, Error>>;
+    type Output = Option<Result<Bytes, AioductError>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().stream.poll_next(cx)
@@ -80,7 +80,7 @@ impl BodyStreamSend {
         BodyNextSend { stream: self }
     }
 
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, AioductError>>> {
         let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
         };
@@ -174,7 +174,7 @@ pub struct BodyNextLocal<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Future for BodyNextLocal<'_> {
-    type Output = Option<Result<Bytes, Error>>;
+    type Output = Option<Result<Bytes, AioductError>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().stream.poll_next(cx)
@@ -210,7 +210,7 @@ impl BodyStreamLocal {
         BodyNextLocal { stream: self }
     }
 
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, AioductError>>> {
         let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
         };

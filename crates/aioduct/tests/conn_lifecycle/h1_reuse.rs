@@ -405,7 +405,7 @@ async fn pool_max_connections_per_key_caps_concurrent_fresh_dials() {
             let resp = client.get(url.as_str()).unwrap().send().await?;
             let status = resp.status();
             let _ = resp.text().await?;
-            Ok::<_, aioduct::Error>(status)
+            Ok::<_, aioduct::AioductError>(status)
         }));
     }
 

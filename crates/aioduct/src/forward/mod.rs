@@ -19,7 +19,7 @@ use http_body_util::BodyExt;
 
 use crate::body::RequestBodySend;
 use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngineSend};
-use crate::error::{BuilderError, Error};
+use crate::error::{AioductError, BuilderError};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
     MessageSignatureSigner,
@@ -50,7 +50,7 @@ pub(crate) fn is_h1_upgrade_request(headers: &HeaderMap) -> bool {
 pub(crate) fn validate_final_forward_request_headers(
     version: http::Version,
     headers: &mut HeaderMap,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<u64>, AioductError> {
     hop_by_hop::validate_final_request_headers(version, headers)
 }
 
@@ -72,7 +72,7 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
     response: Response,
     policy: hop_by_hop::ResponseBodyPolicy,
     read_timeout: Option<Duration>,
-) -> Result<Response, Error> {
+) -> Result<Response, AioductError> {
     let eager_validate = policy.eager_validate_before_handoff();
     let response = response.map_body(|body| {
         let (body, owner) = body.into_parts();
@@ -119,7 +119,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     type Data = B::Data;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: std::pin::Pin<&mut Self>,
@@ -134,7 +134,7 @@ where
                     Err(error) => return Poll::Ready(Some(Err(error))),
                 },
                 Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Some(Err(Error::Other(error.into()))));
+                    return Poll::Ready(Some(Err(AioductError::Other(error.into()))));
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
@@ -161,7 +161,7 @@ pin_project_lite::pin_project! {
 
 impl Body for SanitizedForwardResponseBody {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: std::pin::Pin<&mut Self>,
@@ -217,15 +217,15 @@ impl Body for SanitizedForwardResponseBody {
 pub(crate) fn reject_response_finalization_for_tunnel_or_upgrade(
     parts: &http::request::Parts,
     force_h1_upgrade: bool,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if parts.method == http::Method::CONNECT {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "automatic forward response finalization does not support forwarded CONNECT requests"
                 .to_owned(),
         ));
     }
     if force_h1_upgrade || is_h1_upgrade_request(&parts.headers) {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "automatic forward response finalization does not support forwarded HTTP/1.1 upgrade requests"
                 .to_owned(),
         ));
@@ -237,14 +237,14 @@ pub(crate) fn prepare_forward_response_related_request(
     signature: Option<&AutomaticMessageSignature>,
     downstream_target_uri: Option<&Uri>,
     parts: &http::request::Parts,
-) -> Result<Option<ForwardResponseRelatedRequest>, Error> {
+) -> Result<Option<ForwardResponseRelatedRequest>, AioductError> {
     let Some(signature) = signature else {
         return Ok(None);
     };
 
     let requirements = signature.forward_response_requirements()?;
     if requirements.has_trailer_components {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "automatic response message signing does not support trailer components".to_owned(),
         ));
     }
@@ -263,7 +263,7 @@ pub(crate) fn prepare_forward_response_related_request(
     };
 
     if requirements.requires_full_downstream_target_uri && !is_full_uri(&target_uri) {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "automatic response message signing requires downstream_target_uri(...) or an absolute inbound URI for related-request @scheme, @authority, or @target-uri components"
                 .to_owned(),
         ));
@@ -280,13 +280,14 @@ pub(crate) fn prepare_forward_response_related_request(
 fn semantic_inbound_request_target(
     parts: &http::request::Parts,
     inbound_target: &request_target::InboundRequestTarget,
-) -> Result<Uri, Error> {
+) -> Result<Uri, AioductError> {
     match inbound_target {
         request_target::InboundRequestTarget::Asterisk { .. } => Ok(Uri::from_static("*")),
-        request_target::InboundRequestTarget::Authority(authority) => authority
-            .as_str()
-            .parse()
-            .map_err(|error| Error::InvalidUrl(format!("invalid CONNECT request target: {error}"))),
+        request_target::InboundRequestTarget::Authority(authority) => {
+            authority.as_str().parse().map_err(|error| {
+                AioductError::InvalidUrl(format!("invalid CONNECT request target: {error}"))
+            })
+        }
         request_target::InboundRequestTarget::Absolute { .. }
             if matches!(parts.version, http::Version::HTTP_2 | http::Version::HTTP_3) =>
         {
@@ -297,7 +298,7 @@ fn semantic_inbound_request_target(
                 .unwrap_or("/")
                 .parse()
                 .map_err(|error| {
-                    Error::InvalidUrl(format!("invalid semantic request target: {error}"))
+                    AioductError::InvalidUrl(format!("invalid semantic request target: {error}"))
                 })
         }
         request_target::InboundRequestTarget::Origin { .. }
@@ -308,14 +309,14 @@ fn semantic_inbound_request_target(
 fn semantic_inbound_target_uri(
     parts: &http::request::Parts,
     inbound_target: &request_target::InboundRequestTarget,
-) -> Result<Uri, Error> {
+) -> Result<Uri, AioductError> {
     if matches!(
         inbound_target,
         request_target::InboundRequestTarget::Asterisk { .. }
     ) && let (Some(scheme), Some(authority)) = (parts.uri.scheme(), parts.uri.authority())
     {
         return format!("{scheme}://{authority}").parse().map_err(|error| {
-            Error::InvalidUrl(format!(
+            AioductError::InvalidUrl(format!(
                 "invalid semantic target URI for OPTIONS *: {error}"
             ))
         });
@@ -326,7 +327,7 @@ fn semantic_inbound_target_uri(
 fn ensure_downstream_target_matches_request(
     downstream_target_uri: &Uri,
     request_target: &Uri,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if request_target.path() == "*" {
         if downstream_target_uri.path_and_query().is_none() {
             return Ok(());
@@ -335,14 +336,14 @@ fn ensure_downstream_target_matches_request(
             .path_and_query()
             .map(http::uri::PathAndQuery::as_str)
             .unwrap_or_default();
-        return Err(Error::InvalidUrl(format!(
+        return Err(AioductError::InvalidUrl(format!(
             "forward: downstream target URI for OPTIONS * must not include a path or query, got `{path_and_query}`"
         )));
     }
     let downstream_path_and_query = path_and_query_or_root(downstream_target_uri);
     let request_path_and_query = path_and_query_or_root(request_target);
     if downstream_path_and_query != request_path_and_query {
-        return Err(Error::InvalidUrl(format!(
+        return Err(AioductError::InvalidUrl(format!(
             "forward: downstream target URI path/query `{downstream_path_and_query}` does not match incoming request target `{request_path_and_query}`"
         )));
     }
@@ -362,7 +363,7 @@ pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
     max_bytes: Option<usize>,
     request_method: &http::Method,
     read_timeout: Option<Duration>,
-) -> Result<Response, Error> {
+) -> Result<Response, AioductError> {
     let Some(max_bytes) = max_bytes else {
         return Ok(resp);
     };
@@ -383,7 +384,7 @@ pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
     };
     crate::digest_fields::insert_sha256_content_digest(resp.headers_mut(), &body).map_err(
         |source| {
-            Error::InvalidHeader(format!(
+            AioductError::InvalidHeader(format!(
                 "generated response Content-Digest header value is invalid: {source}"
             ))
         },
@@ -720,7 +721,7 @@ where
     }
 
     /// Execute the forwarded request.
-    pub async fn send(mut self) -> Result<Response, Error> {
+    pub async fn send(mut self) -> Result<Response, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -750,7 +751,7 @@ where
         }
         let upstream = self
             .upstream
-            .ok_or_else(|| Error::InvalidUrl("forward: no upstream configured".into()))?;
+            .ok_or_else(|| AioductError::InvalidUrl("forward: no upstream configured".into()))?;
         let rewritten = rewrite_for_upstream(
             &mut parts,
             ForwardRewrite {
@@ -917,7 +918,7 @@ where
 
             if response_processing_enabled && resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
             {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "automatic forward response finalization does not support HTTP/1.1 switching protocols responses"
                         .to_owned(),
                 ));
@@ -1017,13 +1018,13 @@ where
 fn validate_forward_content_length(
     headers: &mut HeaderMap,
     body_size: http_body::SizeHint,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     let content_length =
         crate::message_framing::normalize_content_length(headers, "forwarded request")?;
     if let (Some(content_length), Some(exact)) = (content_length, body_size.exact())
         && content_length != exact
     {
-        return Err(Error::InvalidHeader(format!(
+        return Err(AioductError::InvalidHeader(format!(
             "forwarded request body length {exact} does not match Content-Length {content_length}"
         )));
     }
@@ -1240,7 +1241,7 @@ mod tests {
         let result = ForwardBuilderSend::new(&client, req).send().await;
         assert!(result.is_err());
         match result.unwrap_err() {
-            Error::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
+            AioductError::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
             other => panic!("expected InvalidUrl, got: {other:?}"),
         }
     }
@@ -1254,7 +1255,7 @@ mod tests {
             .send()
             .await;
         match result.unwrap_err() {
-            Error::InvalidUrl(msg) => assert!(msg.contains("upstream has no authority")),
+            AioductError::InvalidUrl(msg) => assert!(msg.contains("upstream has no authority")),
             other => panic!("expected InvalidUrl, got: {other:?}"),
         }
     }
@@ -1268,7 +1269,7 @@ mod tests {
             .send()
             .await;
         match result.unwrap_err() {
-            Error::InvalidUrl(msg) => assert!(msg.contains("invalid forward upstream")),
+            AioductError::InvalidUrl(msg) => assert!(msg.contains("invalid forward upstream")),
             other => panic!("expected InvalidUrl, got: {other:?}"),
         }
     }

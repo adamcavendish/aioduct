@@ -26,7 +26,7 @@ impl ConnectionObservation for EstablishmentRecorder {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
         let fact = match event {
             ConnectionObservationEvent::EstablishmentFailed { error, .. } => {
-                assert!(matches!(error, Error::ConnectTimeout));
+                assert!(matches!(error, AioductError::ConnectTimeout));
                 "failed"
             }
             ConnectionObservationEvent::EstablishmentCancelled { .. } => "cancelled",
@@ -45,7 +45,7 @@ fn nested_send_establishment_failures_and_scope_drop_have_one_terminal() {
     ))
     .unwrap();
     let scope = owner.establishment_scope().unwrap();
-    let error = Error::ConnectTimeout;
+    let error = AioductError::ConnectTimeout;
     owner.establishment_failed(&error);
     owner.establishment_failed(&error);
     scope.result(&Err::<(), _>(error));
@@ -62,7 +62,7 @@ fn nested_local_establishment_failures_and_scope_drop_have_one_terminal() {
     ))
     .unwrap();
     let scope = owner.establishment_scope().unwrap();
-    let error = Error::ConnectTimeout;
+    let error = AioductError::ConnectTimeout;
     owner.establishment_failed(&error);
     owner.establishment_failed(&error);
     scope.result(&Err::<(), _>(error));
@@ -278,7 +278,7 @@ struct ErrorRecorder(Arc<AtomicUsize>);
 impl ConnectionObservation for ErrorRecorder {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
         if let ConnectionObservationEvent::Closed {
-            error: Some(Error::Io(error)),
+            error: Some(AioductError::Io(error)),
             ..
         } = event
         {
@@ -306,7 +306,7 @@ fn deferred_terminal_borrows_the_original_noncloneable_error_and_drops_it_once()
     ))
     .unwrap();
     let admitted = owner.reserve_eligibility(true).unwrap();
-    owner.closed(Some(Error::Io(std::io::Error::other(source))));
+    owner.closed(Some(AioductError::Io(std::io::Error::other(source))));
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     admitted.dispatch();
@@ -350,10 +350,12 @@ fn rejected_terminal_error_is_destroyed_outside_the_admission_lock() {
     .unwrap();
     owner.closed(None);
     let drops = Arc::new(AtomicUsize::new(0));
-    owner.closed(Some(Error::Io(std::io::Error::other(ReentrantErrorDrop {
-        owner: Arc::downgrade(&owner.0),
-        drops: drops.clone(),
-    }))));
+    owner.closed(Some(AioductError::Io(std::io::Error::other(
+        ReentrantErrorDrop {
+            owner: Arc::downgrade(&owner.0),
+            drops: drops.clone(),
+        },
+    ))));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
@@ -391,10 +393,12 @@ fn local_error_destruction_can_reenter_and_unregister_its_receiver() {
     let drops = Arc::new(AtomicUsize::new(0));
     LocalConnectionObservationOwner::close_registered(
         connection,
-        Some(Error::Io(std::io::Error::other(ReentrantLocalErrorDrop {
-            connection,
-            drops: drops.clone(),
-        }))),
+        Some(AioductError::Io(std::io::Error::other(
+            ReentrantLocalErrorDrop {
+                connection,
+                drops: drops.clone(),
+            },
+        ))),
     );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

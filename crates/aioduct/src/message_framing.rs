@@ -11,7 +11,7 @@ use http_body::Body;
 #[cfg(all(test, feature = "tokio"))]
 use http_body::Frame;
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 /// HTTP/1.0 persistence is opt-in. A close option always wins (RFC 9112 §9.3).
 pub(crate) fn connection_close(version: http::Version, headers: &HeaderMap) -> bool {
@@ -36,7 +36,7 @@ pub(crate) fn connection_close(version: http::Version, headers: &HeaderMap) -> b
 pub(crate) fn normalize_content_length(
     headers: &mut HeaderMap,
     context: &str,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<u64>, AioductError> {
     let parsed = parse_content_length(headers, context)?;
 
     let Some(length) = parsed else {
@@ -46,7 +46,7 @@ pub(crate) fn normalize_content_length(
     headers.insert(
         CONTENT_LENGTH,
         HeaderValue::try_from(length.to_string()).map_err(|error| {
-            Error::InvalidHeader(format!(
+            AioductError::InvalidHeader(format!(
                 "invalid normalized {context} Content-Length: {error}"
             ))
         })?,
@@ -54,24 +54,24 @@ pub(crate) fn normalize_content_length(
     Ok(Some(length))
 }
 
-fn parse_content_length(headers: &HeaderMap, context: &str) -> Result<Option<u64>, Error> {
+fn parse_content_length(headers: &HeaderMap, context: &str) -> Result<Option<u64>, AioductError> {
     let mut parsed = None;
     for value in headers.get_all(CONTENT_LENGTH) {
         let value = value.to_str().map_err(|error| {
-            Error::InvalidHeader(format!("invalid {context} Content-Length: {error}"))
+            AioductError::InvalidHeader(format!("invalid {context} Content-Length: {error}"))
         })?;
         for item in value.split(',') {
             let item = item.trim_matches([' ', '\t']);
             if item.is_empty() || !item.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(Error::InvalidHeader(format!(
+                return Err(AioductError::InvalidHeader(format!(
                     "invalid {context} Content-Length `{value}`"
                 )));
             }
             let length = item.parse::<u64>().map_err(|_| {
-                Error::InvalidHeader(format!("invalid {context} Content-Length `{value}`"))
+                AioductError::InvalidHeader(format!("invalid {context} Content-Length `{value}`"))
             })?;
             if parsed.is_some_and(|previous| previous != length) {
-                return Err(Error::InvalidHeader(format!(
+                return Err(AioductError::InvalidHeader(format!(
                     "conflicting {context} Content-Length field values"
                 )));
             }
@@ -94,7 +94,7 @@ pub(crate) fn validate_response_content_length(
     status: http::StatusCode,
     headers: &mut HeaderMap,
     context: &str,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<u64>, AioductError> {
     if *request_method == http::Method::CONNECT && status.is_success() {
         // RFC 7230 section 3.3.3 requires clients to ignore both fields on a
         // successful CONNECT response, including values that would otherwise
@@ -106,12 +106,12 @@ pub(crate) fn validate_response_content_length(
 
     let length = normalize_content_length(headers, context)?;
     if length.is_some() && (status.is_informational() || status == http::StatusCode::NO_CONTENT) {
-        return Err(Error::InvalidHeader(format!(
+        return Err(AioductError::InvalidHeader(format!(
             "{context} response must not contain Content-Length for {request_method} {status}"
         )));
     }
     if status == http::StatusCode::RESET_CONTENT && length.is_some_and(|length| length != 0) {
-        return Err(Error::InvalidHeader(format!(
+        return Err(AioductError::InvalidHeader(format!(
             "{context} 205 response Content-Length must be zero"
         )));
     }
@@ -138,24 +138,23 @@ impl BodyLengthValidator {
         Self::from_expected(Some(expected))
     }
 
-    pub(crate) fn record(&mut self, count: usize, context: &str) -> Result<(), Error> {
+    pub(crate) fn record(&mut self, count: usize, context: &str) -> Result<(), AioductError> {
         let count = u64::try_from(count)
-            .map_err(|_| Error::InvalidHeader(format!("{context} body length overflow")))?;
-        self.seen = self
-            .seen
-            .checked_add(count)
-            .ok_or_else(|| Error::InvalidHeader(format!("{context} body length overflow")))?;
+            .map_err(|_| AioductError::InvalidHeader(format!("{context} body length overflow")))?;
+        self.seen = self.seen.checked_add(count).ok_or_else(|| {
+            AioductError::InvalidHeader(format!("{context} body length overflow"))
+        })?;
         if let Some(expected) = self.expected
             && self.seen > expected
         {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{context} body exceeds Content-Length {expected}"
             )));
         }
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self, context: &str) -> Result<(), Error> {
+    pub(crate) fn finish(&mut self, context: &str) -> Result<(), AioductError> {
         if self.finished {
             return Ok(());
         }
@@ -163,7 +162,7 @@ impl BodyLengthValidator {
         if let Some(expected) = self.expected
             && self.seen != expected
         {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{context} body ended after {} bytes but Content-Length is {expected}",
                 self.seen
             )));
@@ -200,13 +199,17 @@ pin_project_lite::pin_project! {
 #[cfg(all(test, feature = "tokio"))]
 impl<B> ContentLengthBody<B>
 where
-    B: Body<Data = Bytes, Error = Error>,
+    B: Body<Data = Bytes, Error = AioductError>,
 {
-    pub(crate) fn new(inner: B, expected: u64, context: &'static str) -> Result<Self, Error> {
+    pub(crate) fn new(
+        inner: B,
+        expected: u64,
+        context: &'static str,
+    ) -> Result<Self, AioductError> {
         if let Some(exact) = inner.size_hint().exact()
             && exact != expected
         {
-            return Err(Error::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "{context} body length {exact} does not match Content-Length {expected}"
             )));
         }
@@ -222,10 +225,10 @@ where
 #[cfg(all(test, feature = "tokio"))]
 impl<B> Body for ContentLengthBody<B>
 where
-    B: Body<Data = Bytes, Error = Error>,
+    B: Body<Data = Bytes, Error = AioductError>,
 {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -254,7 +257,7 @@ where
                     }
                     Err(_) => {
                         *this.terminal = true;
-                        Poll::Ready(Some(Err(Error::Other(
+                        Poll::Ready(Some(Err(AioductError::Other(
                             "unsupported request body frame".into(),
                         ))))
                     }
@@ -438,9 +441,10 @@ mod tests {
         let exact = ContentLengthBody::new(exact, 4, "test request").unwrap();
         assert_eq!(exact.collect().await.unwrap().to_bytes(), "body");
 
-        let short = http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<_, Error>(
-            Frame::data(Bytes::from_static(b"short")),
-        )]));
+        let short =
+            http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<_, AioductError>(
+                Frame::data(Bytes::from_static(b"short")),
+            )]));
         let mut short = Box::pin(ContentLengthBody::new(short, 6, "test request").unwrap());
         assert!(!short.is_end_stream());
         assert!(
@@ -460,9 +464,9 @@ mod tests {
                 .is_none()
         );
 
-        let chunks = futures_util::stream::iter([Ok::<_, Error>(Frame::data(Bytes::from_static(
-            b"too long",
-        )))]);
+        let chunks = futures_util::stream::iter([Ok::<_, AioductError>(Frame::data(
+            Bytes::from_static(b"too long"),
+        ))]);
         let long = http_body_util::StreamBody::new(chunks);
         let error = ContentLengthBody::new(long, 3, "test request")
             .unwrap()

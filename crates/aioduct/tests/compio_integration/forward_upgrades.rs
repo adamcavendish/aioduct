@@ -159,7 +159,7 @@ fn local_forward_rejects_invalid_or_hook_mutated_connect_protocol_before_io() {
             assert!(
                 matches!(
                     error,
-                    aioduct::Error::Unsupported(_) | aioduct::Error::InvalidHeader(_)
+                    aioduct::AioductError::Unsupported(_) | aioduct::AioductError::InvalidHeader(_)
                 ),
                 "{error}"
             );
@@ -515,7 +515,10 @@ fn local_forward_response_hook_cannot_change_selected_upgrade_protocol() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
         assert!(error.to_string().contains("upstream-selected"), "{error}");
     });
 }

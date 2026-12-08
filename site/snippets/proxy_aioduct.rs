@@ -3,7 +3,7 @@
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let proxy = aioduct::ProxyConfig::http("http://proxy.corp:8080")?;
 
     let client = TokioClient::builder()

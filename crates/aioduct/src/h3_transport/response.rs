@@ -10,7 +10,7 @@ use bytes::{Buf, Bytes};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 
-use crate::Error;
+use crate::AioductError;
 use crate::response::Response;
 
 use super::request::{
@@ -18,7 +18,7 @@ use super::request::{
 };
 
 type Cause = h3::error::ConnectionError;
-type FrameResult = Poll<Option<Result<Frame<Bytes>, Error>>>;
+type FrameResult = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
 
 #[derive(Clone, Default)]
 pub(super) struct ResponseOwners(Arc<Mutex<Registry>>);
@@ -46,7 +46,7 @@ impl ResponseOwners {
 
     fn register<B>(&self, body: B) -> ResponseBody<B>
     where
-        B: Body<Data = Bytes, Error = Error> + Unpin + Send + 'static,
+        B: Body<Data = Bytes, Error = AioductError> + Unpin + Send + 'static,
     {
         let record = Arc::new(Record(Mutex::new(State {
             owner: Some(Owner {
@@ -149,7 +149,7 @@ struct State<B> {
     // None can also mean an in-progress poll or destructor, not disposal.
     owner: Option<Owner<B>>,
     frames: VecDeque<Frame<Bytes>>,
-    error: Option<Error>,
+    error: Option<AioductError>,
     finished: bool,
     cause: Option<Cause>,
     reader: Option<Waker>,
@@ -175,7 +175,7 @@ impl<B> Drop for PollGuard<'_, B> {
             if !state.finished {
                 state.error = Some(match state.cause.clone() {
                     Some(cause) => closed_error(cause),
-                    None => Error::Other(Box::new(std::io::Error::other(
+                    None => AioductError::Other(Box::new(std::io::Error::other(
                         "HTTP/3 response polling was interrupted",
                     ))),
                 });
@@ -191,7 +191,7 @@ impl<B> Drop for PollGuard<'_, B> {
 
 impl<B> Record<B>
 where
-    B: Body<Data = Bytes, Error = Error> + Unpin,
+    B: Body<Data = Bytes, Error = AioductError> + Unpin,
 {
     fn snapshot(&self, mut owner: Owner<B>, cause: Cause) {
         let mut guard = PollGuard {
@@ -240,7 +240,7 @@ where
 
 impl<B> Revoke for Record<B>
 where
-    B: Body<Data = Bytes, Error = Error> + Unpin + Send,
+    B: Body<Data = Bytes, Error = AioductError> + Unpin + Send,
 {
     fn revoke(&self, cause: Cause) {
         let owner = {
@@ -278,10 +278,10 @@ impl<B> Drop for ResponseBody<B> {
 
 impl<B> Body for ResponseBody<B>
 where
-    B: Body<Data = Bytes, Error = Error> + Unpin,
+    B: Body<Data = Bytes, Error = AioductError> + Unpin,
 {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> FrameResult {
         self.get_mut()
@@ -291,7 +291,7 @@ where
 
 impl<B> ResponseBody<B>
 where
-    B: Body<Data = Bytes, Error = Error> + Unpin,
+    B: Body<Data = Bytes, Error = AioductError> + Unpin,
 {
     fn poll_with(
         &mut self,
@@ -363,7 +363,7 @@ where
     }
 }
 
-fn closed_error(cause: Cause) -> Error {
+fn closed_error(cause: Cause) -> AioductError {
     h3_error(
         H3Operation::ReceiveData,
         h3::error::StreamError::ConnectionError(cause),
@@ -374,7 +374,7 @@ struct ReceiveBody {
     lifecycle: Arc<super::lifecycle::Lifecycle>,
     stream: Option<H3RecvStream>,
     headers: Option<HeadersFuture>,
-    response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, Error>>>,
+    response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
     data_done: bool,
     upload: Option<UploadControlGuard>,
     complete: bool,
@@ -397,7 +397,7 @@ type HeadersFuture = Pin<
 
 impl Body for ReceiveBody {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> FrameResult {
         if !futures_util::ready!(self.poll_headers(cx)) {
@@ -437,7 +437,7 @@ impl Body for ReceiveBody {
                 }
                 Poll::Ready(None)
             }
-            Poll::Ready(Ok(Some(_))) => Poll::Ready(Some(Err(Error::Unsupported(
+            Poll::Ready(Ok(Some(_))) => Poll::Ready(Some(Err(AioductError::Unsupported(
                 "HTTP/3 response trailers are not supported by aioduct".to_owned(),
             )))),
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(prefer_driver_error(
@@ -483,7 +483,7 @@ impl Drop for ReceiveBody {
 /// A caller that stops polling before headers must not keep the stream alive.
 pub(super) struct Receiving {
     body: Option<ResponseBody<ReceiveBody>>,
-    headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, Error>>,
+    headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, AioductError>>,
     url: http::Uri,
 }
 
@@ -536,9 +536,11 @@ impl Receiving {
         &mut self,
         response: http::Response<()>,
         started: Option<std::time::Instant>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         let Some(body) = self.body.take() else {
-            return Err(Error::Other("HTTP/3 response already consumed".into()));
+            return Err(AioductError::Other(
+                "HTTP/3 response already consumed".into(),
+            ));
         };
         let (parts, ()) = response.into_parts();
         let mut response = Response::from_boxed(
@@ -551,7 +553,7 @@ impl Receiving {
 }
 
 impl Future for Receiving {
-    type Output = Result<http::Response<()>, Error>;
+    type Output = Result<http::Response<()>, AioductError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let headers = match Pin::new(&mut self.headers).poll(cx) {
@@ -577,7 +579,9 @@ impl Future for Receiving {
             }
         };
         let Some(body) = self.body.take() else {
-            return Poll::Ready(Err(Error::Other("HTTP/3 response already consumed".into())));
+            return Poll::Ready(Err(AioductError::Other(
+                "HTTP/3 response already consumed".into(),
+            )));
         };
         let response = match headers {
             Ok(result) => result,

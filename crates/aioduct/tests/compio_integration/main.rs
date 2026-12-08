@@ -1160,7 +1160,7 @@ fn test_compio_per_request_read_timeout_overrides_default() {
 
         let err = resp.text().await.unwrap_err();
         assert!(
-            matches!(err, aioduct::Error::ReadTimeout),
+            matches!(err, aioduct::AioductError::ReadTimeout),
             "per-request read_timeout should fire on stalled body, got: {err:?}"
         );
     });

@@ -160,7 +160,7 @@ the browser's `ReadableStream` and waits asynchronously through `JsFuture`.
 
 SSE: The `SseDecoder` (portable) can parse event streams from raw bytes on any
 target. However, the streaming `SseStream<B>` type requires `B: Body<Data =
-Bytes, Error = Error>`, which the WASM/WASI body stream types do not implement.
+Bytes, Error = AioductError>`, which the WASM/WASI body stream types do not implement.
 Feed bytes through `SseDecoder` manually on these targets.
 
 ### Redirects

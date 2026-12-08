@@ -9,7 +9,7 @@ use super::{AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngin
 use crate::body::RequestBody;
 use crate::body::RequestBodyLocal;
 use crate::digest_fields::ContentDigestBody;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::response::Response;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
@@ -41,7 +41,7 @@ where
         finalized_request: Option<&std::sync::Mutex<FinalizedRequestState>>,
         counter: Option<&crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<&crate::observer::LocalAttemptObserver>,
-    ) -> Result<PendingResponse, Error> {
+    ) -> Result<PendingResponse, AioductError> {
         let mut replay_snapshot = finalized_request.and_then(|state| {
             state
                 .lock()
@@ -61,7 +61,7 @@ where
             .map(FinalizedRequestSnapshot::effective_uri)
             .unwrap_or(&original_uri);
         if self.core.https_only && first_uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
-            return Err(Error::HttpsOnly(
+            return Err(AioductError::HttpsOnly(
                 first_uri.scheme_str().unwrap_or("none").to_owned(),
             ));
         }
@@ -381,7 +381,7 @@ where
                             ));
                         }
                         // Unreachable: if the guard matched, cache_entry was Some.
-                        return Err(Error::Other(
+                        return Err(AioductError::Other(
                             "stale cache entry unexpectedly missing".into(),
                         ));
                     }
@@ -523,7 +523,7 @@ where
             }
         }
 
-        Err(Error::TooManyRedirects(
+        Err(AioductError::TooManyRedirects(
             self.core.redirect_policy.max_redirects(),
         ))
     }
@@ -541,7 +541,7 @@ where
         finalized_request: Option<&std::sync::Mutex<FinalizedRequestState>>,
         counter: Option<&crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<&crate::observer::LocalAttemptObserver>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         let Some(ref digest) = self.core.digest_auth else {
             return Ok(resp);
         };
@@ -599,7 +599,7 @@ where
         let auth_value = digest
             .authorize_prepared(snapshot.method(), snapshot.request_uri(), &challenge)
             .ok_or_else(|| {
-                Error::Other("digest authorization failed after replay quiescence".into())
+                AioductError::Other("digest authorization failed after replay quiescence".into())
             })?;
 
         let authenticated = snapshot.with_digest_authorization(auth_value, challenge);
@@ -666,7 +666,7 @@ where
         request_headers: &HeaderMap,
         read_timeout: Option<Duration>,
         no_decompression: bool,
-    ) -> Result<(Response<crate::body::ResponseBodyLocal>, bool), Error> {
+    ) -> Result<(Response<crate::body::ResponseBodyLocal>, bool), AioductError> {
         let resp = if !no_decompression && !self.core.accept_encoding.is_empty() {
             resp.decompress(&self.core.accept_encoding)
         } else {

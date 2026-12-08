@@ -8,7 +8,7 @@ use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 use futures_channel::oneshot;
 
 use super::observation::{Handoff, HandoffMetadata, SendChannel, io_error};
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::{ChannelDetachReason, ChannelIoOperation};
 
 /// A bidirectional IO stream from an HTTP upgrade on a `Send` runtime.
@@ -94,7 +94,7 @@ impl PendingUpgradeSend {
         }
     }
 
-    pub(super) async fn claim(self) -> Result<RawUpgraded, Error> {
+    pub(super) async fn claim(self) -> Result<RawUpgraded, AioductError> {
         let io = self.ready.await.map_err(|_| closed())??;
         if self.close.is_closing() {
             return Err(closed().into());
@@ -365,7 +365,7 @@ impl tokio::io::AsyncWrite for UpgradedSend {
 pub(crate) async fn on_upgrade(
     response: &mut http::Response<crate::response::ResponseBodySend>,
     pending: Option<PendingUpgrade>,
-) -> Result<UpgradedSend, Error> {
+) -> Result<UpgradedSend, AioductError> {
     let mut handoff = response
         .extensions_mut()
         .remove::<HandoffMetadata>()
@@ -377,17 +377,17 @@ pub(crate) async fn on_upgrade(
         });
     let result = match pending {
         Some(PendingUpgrade::H1Send(pending)) => pending.claim().await,
-        Some(PendingUpgrade::H1Local(..)) => Err(Error::Unsupported(
+        Some(PendingUpgrade::H1Local(..)) => Err(AioductError::Unsupported(
             "HTTP/1 tunnel requires the Local runtime".into(),
         )),
         Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
             .await
             .map(|io| RawUpgraded::from_hyper(io, permit))
-            .map_err(|source| Error::Other(Box::new(source))),
+            .map_err(|source| AioductError::Other(Box::new(source))),
         None => hyper::upgrade::on(&mut *response)
             .await
             .map(|io| RawUpgraded::from_hyper(io, None))
-            .map_err(|source| Error::Other(Box::new(source))),
+            .map_err(|source| AioductError::Other(Box::new(source))),
     };
     let upgraded = match result {
         Ok(upgraded) => upgraded,

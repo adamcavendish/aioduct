@@ -20,11 +20,11 @@ impl Drop for Upload {
 
 impl http_body::Body for Upload {
     type Data = Bytes;
-    type Error = crate::Error;
+    type Error = crate::AioductError;
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, crate::AioductError>>> {
         std::task::Poll::Ready(
             self.data
                 .take()

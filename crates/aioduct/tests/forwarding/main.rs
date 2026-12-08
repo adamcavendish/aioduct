@@ -575,7 +575,10 @@ async fn forward_timeout() {
         .await;
 
     assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), aioduct::Error::Timeout));
+    assert!(matches!(
+        result.unwrap_err(),
+        aioduct::AioductError::Timeout
+    ));
 }
 
 #[tokio::test]

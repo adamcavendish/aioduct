@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::runtime::BlockingRuntime;
 use crate::traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt};
 
@@ -36,7 +36,7 @@ impl<C: HttpClient, R: BlockingRuntime> Clone for BlockingClient<C, R> {
 
 impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     /// Create a blocking client, returning an error if the runtime session cannot be built.
-    pub fn new(inner: C) -> Result<Self, Error> {
+    pub fn new(inner: C) -> Result<Self, AioductError> {
         Ok(Self {
             inner,
             session: R::new_session()?,
@@ -50,7 +50,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a GET request.
-    pub fn get(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn get(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.get(uri)?,
             session: self.session.clone(),
@@ -59,7 +59,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a HEAD request.
-    pub fn head(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn head(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.head(uri)?,
             session: self.session.clone(),
@@ -68,7 +68,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a POST request.
-    pub fn post(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn post(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.post(uri)?,
             session: self.session.clone(),
@@ -77,7 +77,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a PUT request.
-    pub fn put(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn put(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.put(uri)?,
             session: self.session.clone(),
@@ -86,7 +86,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a PATCH request.
-    pub fn patch(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn patch(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.patch(uri)?,
             session: self.session.clone(),
@@ -95,7 +95,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     }
 
     /// Start a DELETE request.
-    pub fn delete(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    pub fn delete(&self, uri: &str) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.delete(uri)?,
             session: self.session.clone(),
@@ -108,7 +108,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
         &self,
         method: Method,
         uri: &str,
-    ) -> Result<BlockingRequestBuilder<C, R>, Error> {
+    ) -> Result<BlockingRequestBuilder<C, R>, AioductError> {
         Ok(BlockingRequestBuilder {
             inner: self.inner.request(method, uri)?,
             session: self.session.clone(),
@@ -204,7 +204,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
     /// Send the request and block until the response is received.
     pub fn send(
         self,
-    ) -> Result<BlockingResponse<<C::RequestBuilder as RequestBuilderExt>::Response, R>, Error>
+    ) -> Result<BlockingResponse<<C::RequestBuilder as RequestBuilderExt>::Response, R>, AioductError>
     {
         let resp =
             R::block_on_session(&self.session, self.inner.send())?.map_err(|e| e.into_error())?;
@@ -291,32 +291,32 @@ impl<Resp: ResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
     }
 
     /// Returns an error if the status is 4xx or 5xx, consuming the response.
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self, AioductError> {
         let status = self.inner.status();
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
     }
 
     /// Returns an error if the status is 4xx or 5xx, without consuming the response.
-    pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
+    pub fn error_for_status_ref(&self) -> Result<&Self, AioductError> {
         let status = self.inner.status();
         if status.is_client_error() || status.is_server_error() {
-            Err(Error::Status(status))
+            Err(AioductError::Status(status))
         } else {
             Ok(self)
         }
     }
 
     /// Consume the response body and return it as bytes.
-    pub fn bytes(self) -> Result<Bytes, Error> {
+    pub fn bytes(self) -> Result<Bytes, AioductError> {
         R::block_on_session(&self.session, self.inner.bytes())?
     }
 
     /// Consume the response body and return it as a UTF-8 string.
-    pub fn text(self) -> Result<String, Error> {
+    pub fn text(self) -> Result<String, AioductError> {
         R::block_on_session(&self.session, self.inner.text())?
     }
 }
@@ -353,7 +353,7 @@ impl<S: SseStreamExt, R: BlockingRuntime> BlockingSseStream<S, R> {
 
     /// Returns the next SSE event, or `None` when the stream ends.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<Result<crate::SseEvent, Error>> {
+    pub fn next(&mut self) -> Option<Result<crate::SseEvent, AioductError>> {
         match R::block_on_session(&self.session, self.stream.next()) {
             Ok(event) => event,
             // Driver errors are not reclassified as body/parser errors and do
@@ -411,7 +411,7 @@ impl<R: BlockingRuntime> BlockingResponse<crate::Response, R> {
 
     /// Consume the response body and deserialize it as JSON.
     #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         R::block_on_session(&self.session, self.inner.json())?
     }
 }
@@ -823,8 +823,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let err = resp.error_for_status().unwrap_err();
         match err {
-            crate::error::Error::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
-            other => panic!("expected Error::Status, got: {other:?}"),
+            crate::error::AioductError::Status(s) => assert_eq!(s, StatusCode::NOT_FOUND),
+            other => panic!("expected AioductError::Status, got: {other:?}"),
         }
     }
 
@@ -851,8 +851,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let err = resp.error_for_status().unwrap_err();
         match err {
-            crate::error::Error::Status(s) => assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR),
-            other => panic!("expected Error::Status, got: {other:?}"),
+            crate::error::AioductError::Status(s) => {
+                assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            other => panic!("expected AioductError::Status, got: {other:?}"),
         }
     }
 
@@ -877,8 +879,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let err = resp.error_for_status_ref().unwrap_err();
         match err {
-            crate::error::Error::Status(s) => assert_eq!(s, StatusCode::FORBIDDEN),
-            other => panic!("expected Error::Status, got: {other:?}"),
+            crate::error::AioductError::Status(s) => assert_eq!(s, StatusCode::FORBIDDEN),
+            other => panic!("expected AioductError::Status, got: {other:?}"),
         }
     }
 

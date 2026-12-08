@@ -109,13 +109,17 @@ impl ClientEndpoint {
         self.raw.set_default_client_config(config);
     }
 
-    pub(crate) fn connect(&self, addr: SocketAddr, name: &str) -> Result<Connecting, crate::Error> {
+    pub(crate) fn connect(
+        &self,
+        addr: SocketAddr,
+        name: &str,
+    ) -> Result<Connecting, crate::AioductError> {
         let driver = self.driver.connection();
         let raw = self.runtime.construct(&driver, || {
             self.raw.connect(addr, name).map_err(|error| {
                 self.driver.outcome().map_or_else(
-                    || crate::Error::Other(Box::new(error)),
-                    |exit| crate::Error::Other(Box::new(exit)),
+                    || crate::AioductError::Other(Box::new(error)),
+                    |exit| crate::AioductError::Other(Box::new(exit)),
                 )
             })
         })?;
@@ -199,14 +203,17 @@ impl SharedEndpoints {
         })
     }
 
-    pub(crate) fn for_addr(&self, addr: SocketAddr) -> Result<&ClientEndpoint, crate::Error> {
+    pub(crate) fn for_addr(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<&ClientEndpoint, crate::AioductError> {
         let endpoint = if addr.is_ipv4() {
             &self.ipv4
         } else {
             &self.ipv6
         };
         endpoint.as_ref().ok_or_else(|| {
-            crate::Error::InvalidUrl(format!("no compatible HTTP/3 endpoint for {addr}"))
+            crate::AioductError::InvalidUrl(format!("no compatible HTTP/3 endpoint for {addr}"))
         })
     }
 
@@ -215,7 +222,7 @@ impl SharedEndpoints {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
-    ) -> Result<HandshakeGuard, crate::Error> {
+    ) -> Result<HandshakeGuard, crate::AioductError> {
         let endpoint = self.for_addr(addr)?;
         let (lifetime, returned) = ticket.start()?;
         let connecting = endpoint.connect(addr, server_name);
@@ -246,7 +253,7 @@ impl super::ExclusiveConfig {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
-    ) -> Result<HandshakeGuard, crate::Error> {
+    ) -> Result<HandshakeGuard, crate::AioductError> {
         let (mut lifetime, returned) = ticket.start()?;
         let endpoint =
             match ExclusiveEndpoint::bind(self.runtime.clone(), &self.client, self.local, addr) {

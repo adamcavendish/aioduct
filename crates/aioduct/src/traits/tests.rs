@@ -1,6 +1,6 @@
 use super::*;
 use crate::client::HttpEngineSend;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
 fn assert_http_client<C: HttpClient>() {}
@@ -10,7 +10,7 @@ fn http_engine_implements_http_client() {
     assert_http_client::<HttpEngineSend<TokioRuntime, TcpConnector>>();
 }
 
-fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, Error> {
+fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, AioductError> {
     client
         .get("http://example.com")?
         .header(

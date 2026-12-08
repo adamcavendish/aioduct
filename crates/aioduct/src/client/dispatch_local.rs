@@ -9,7 +9,7 @@ use super::request_replay::{ReplayableRequestHead, replay_request_local};
 use super::{AttemptTimeouts, DispatchDeadline};
 use super::{BodyReplayability, FreshConnectionRequired, HttpEngineCore, HttpEngineLocal};
 use crate::body::RequestBodyLocal;
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeAction;
 use crate::observer;
 use crate::pool::PooledConnection;
@@ -53,7 +53,7 @@ where
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         HttpEngineCore::<RequestBodyLocal>::start_observed_attempt(
             &mut request,
             original_uri,
@@ -131,7 +131,7 @@ where
         attempt_observer: &Option<observer::LocalAttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
-    ) -> Result<http::Request<RequestBodyLocal>, Error> {
+    ) -> Result<http::Request<RequestBodyLocal>, AioductError> {
         let mut request = replay_request_local(head, body);
         HttpEngineCore::<RequestBodyLocal>::start_observed_attempt(
             &mut request,
@@ -166,7 +166,7 @@ where
         body_replayability: BodyReplayability,
         attempt_observer: &Option<crate::observer::LocalAttemptObserver>,
         budget: &mut StaleReplayBudget,
-    ) -> Result<DispatchOutcome<RequestBodyLocal>, Error> {
+    ) -> Result<DispatchOutcome<RequestBodyLocal>, AioductError> {
         let mut recovery = if budget.reason().is_some() {
             timeouts.recovery_deadline(first_byte_timeout)
         } else {
@@ -218,7 +218,7 @@ where
                 None
             };
         if effective_hint == crate::pool::ProtocolHint::Http3 {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/3 is unavailable on Local runtimes".to_owned(),
             ));
         }
@@ -616,10 +616,14 @@ where
             let connect_fut = async {
                 if effective_hint == crate::pool::ProtocolHint::AdaptiveH2c {
                     let fallback_plan = proxy_h1_fallback_plan.as_ref().ok_or_else(|| {
-                        Error::Other("adaptive proxy probe is missing its H1 fallback plan".into())
+                        AioductError::Other(
+                            "adaptive proxy probe is missing its H1 fallback plan".into(),
+                        )
                     })?;
                     let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                        Error::Other("adaptive proxy probe is missing its route identity".into())
+                        AioductError::Other(
+                            "adaptive proxy probe is missing its route identity".into(),
+                        )
                     })?;
                     self.connect_via_proxy_plan_adaptive_h2c_local(
                         &dials,
@@ -749,7 +753,7 @@ where
                             self.core.tcp_keepalive_interval,
                             self.core.tcp_keepalive_retries,
                         )
-                        .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                        .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
                 }
                 if self.core.tcp_fast_open {
                     let _ = tcp_stream.set_fast_open();
@@ -770,7 +774,9 @@ where
                     .map_err(|e| e.with_remote_addr(addr))?
                 } else if force_h2c && effective_hint == crate::pool::ProtocolHint::AdaptiveH2c {
                     let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                        Error::Other("adaptive h2c probe is missing its route identity".into())
+                        AioductError::Other(
+                            "adaptive h2c probe is missing its route identity".into(),
+                        )
                     })?;
                     match self
                         .core
@@ -823,7 +829,7 @@ where
                                             self.core.tcp_keepalive_interval,
                                             self.core.tcp_keepalive_retries,
                                         )
-                                        .map_err(|e| Error::Io(e).with_remote_addr(addr))?;
+                                        .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
                                 }
                                 if self.core.tcp_fast_open {
                                     let _ = stream2.set_fast_open();
@@ -856,7 +862,7 @@ where
                     conn.remote_addr = Some(addr);
                 }
                 candidate.attach(&mut conn);
-                Ok::<_, Error>((conn, pending_h1_probe))
+                Ok::<_, AioductError>((conn, pending_h1_probe))
             };
 
             let result = connection_deadline.run::<R, _, _>(connect_fut).await;
@@ -996,7 +1002,7 @@ where
             ),
             std::net::SocketAddr,
         ),
-        Error,
+        AioductError,
     > {
         let local = self.core.local_address;
         crate::happy_eyeballs::race::<R, _, _, _, _>(
@@ -1013,7 +1019,7 @@ where
                 let result = if let Some(uri) = direct_uri.filter(|_| addrs.len() == 1) {
                     self.dial_tcp(uri, addr, local, ticket)
                         .await
-                        .map_err(|error| Error::Io(error).with_remote_addr(addr))
+                        .map_err(|error| AioductError::Io(error).with_remote_addr(addr))
                 } else {
                     crate::runtime::transport::connect_local::<R, C>(
                         &self.connector,
@@ -1022,7 +1028,7 @@ where
                         ticket,
                     )
                     .await
-                    .map_err(Error::Io)
+                    .map_err(AioductError::Io)
                 };
                 result.map(|stream| (stream, candidate))
             },
@@ -1059,7 +1065,7 @@ where
         original_uri: Uri,
         first_byte_timeout: Option<&FirstByte>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, AioductError> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
         }

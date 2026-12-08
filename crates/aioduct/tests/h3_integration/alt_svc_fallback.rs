@@ -429,7 +429,7 @@ async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertise
         tokio::time::sleep(connect).await;
         let error = get.await.unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::Timeout),
+            matches!(error.error(), aioduct::AioductError::Timeout),
             "{error:?}"
         );
         assert_eq!(tcp_count.requests(), 1);
@@ -473,7 +473,7 @@ async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fal
     tokio::time::sleep(total).await;
     let error = post.await.unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::Error::Timeout),
+        matches!(error.error(), aioduct::AioductError::Timeout),
         "{error:?}"
     );
 
@@ -485,7 +485,10 @@ async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fal
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(next.error(), aioduct::Error::Timeout), "{next:?}");
+    assert!(
+        matches!(next.error(), aioduct::AioductError::Timeout),
+        "{next:?}"
+    );
     assert_eq!(
         (
             tcp.connections(),
@@ -1043,7 +1046,7 @@ async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
     assert_eq!(response.text().await.unwrap(), "tcp");
     if let Some(expired) = expired {
         let error = expired.await.unwrap_err();
-        assert!(matches!(error, aioduct::Error::Timeout), "{error:?}");
+        assert!(matches!(error, aioduct::AioductError::Timeout), "{error:?}");
     }
     release.notify_one();
     assert_eq!(sse.text().await.unwrap(), "data: after\n\n");
@@ -1079,7 +1082,7 @@ async fn explicit_h3_preserves_the_advertised_quic_error() {
     let explicit = || client.get(&url).unwrap().version(Version::HTTP_3);
     let error = explicit().send().await.unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::Error::ConnectTimeout),
+        matches!(error.error(), aioduct::AioductError::ConnectTimeout),
         "{error:?}"
     );
     let mut packet = [0; 1500];
@@ -1088,7 +1091,7 @@ async fn explicit_h3_preserves_the_advertised_quic_error() {
 
     let next = explicit().send().await.unwrap_err();
     assert!(
-        matches!(next.error(), aioduct::Error::ConnectTimeout),
+        matches!(next.error(), aioduct::AioductError::ConnectTimeout),
         "{next:?}"
     );
     assert_eq!((direct_count.connections(), tcp_count.requests()), (0, 1));
@@ -1134,7 +1137,7 @@ async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_re
         .await
         .unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::Error::InvalidUrl(detail)
+        matches!(error.error(), aioduct::AioductError::InvalidUrl(detail)
             if detail.contains("alternate.test:443") && detail.contains("test DNS failure")
         ),
         "{error:?}"
@@ -1163,7 +1166,7 @@ async fn explicit_h3_without_a_quic_endpoint_returns_unsupported_before_dialing(
         .await
         .unwrap_err();
     assert!(
-        matches!(error.error(), aioduct::Error::Unsupported(_)),
+        matches!(error.error(), aioduct::AioductError::Unsupported(_)),
         "{error:?}"
     );
     assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
@@ -1185,7 +1188,7 @@ async fn explicit_h3_respects_the_configured_route_before_dialing() {
         .await
         .unwrap_err();
     assert!(
-        matches!(proxy_error.error(), aioduct::Error::Unsupported(_)),
+        matches!(proxy_error.error(), aioduct::AioductError::Unsupported(_)),
         "{proxy_error:?}"
     );
     assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
@@ -1203,7 +1206,7 @@ async fn explicit_h3_respects_the_configured_route_before_dialing() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            matches!(error.error(), aioduct::AioductError::Unsupported(_)),
             "{error:?}"
         );
     }
@@ -1221,7 +1224,7 @@ async fn explicit_h3_respects_the_configured_route_before_dialing() {
     ] {
         let error = request.send().await.unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::Unsupported(_)),
+            matches!(error.error(), aioduct::AioductError::Unsupported(_)),
             "{error:?}"
         );
     }
@@ -1336,7 +1339,7 @@ async fn invalid_outgoing_h3_host_preserves_the_connection_and_alt_svc() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.error(), aioduct::Error::InvalidHeader(_)),
+            matches!(error.error(), aioduct::AioductError::InvalidHeader(_)),
             "{error:?}"
         );
     }

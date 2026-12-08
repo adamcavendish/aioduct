@@ -211,7 +211,7 @@ async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Cha
         assert!(
             matches!(
                 error.error(),
-                aioduct::Error::Pool(aioduct::PoolError::WaitTimeout)
+                aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
             ),
             "{error:?}"
         );
@@ -437,16 +437,16 @@ async fn rerouted_upload_joins_the_destination_fifo_with_its_original_deadlines(
                 DestinationWait::PoolTimeout => assert!(
                     matches!(
                         error.error(),
-                        aioduct::Error::Pool(aioduct::PoolError::WaitTimeout)
+                        aioduct::AioductError::Pool(aioduct::PoolError::WaitTimeout)
                     ),
                     "{error:?}"
                 ),
                 DestinationWait::ConnectTimeout => assert!(
-                    matches!(error.error(), aioduct::Error::ConnectTimeout),
+                    matches!(error.error(), aioduct::AioductError::ConnectTimeout),
                     "{error:?}"
                 ),
                 DestinationWait::RequestTimeout => assert!(
-                    matches!(error.error(), aioduct::Error::Timeout),
+                    matches!(error.error(), aioduct::AioductError::Timeout),
                     "{error:?}"
                 ),
                 DestinationWait::Fifo => unreachable!(),

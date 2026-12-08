@@ -126,7 +126,7 @@ async fn forward_auto_invalid_te_is_rejected_after_tls_negotiates_http2() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)));
+    assert!(matches!(error, aioduct::AioductError::InvalidHeader(_)));
     assert_eq!(counter.requests(), 0);
 }
 
@@ -164,7 +164,10 @@ async fn forward_auto_rejects_invalid_header_value_after_tls_negotiates_http2() 
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert_eq!(counter.requests(), 0);
 }
 

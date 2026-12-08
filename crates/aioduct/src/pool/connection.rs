@@ -105,7 +105,7 @@ impl ConnectionMetrics {
         }
     }
 
-    pub(crate) fn observe_closed(&self, error: Option<crate::error::Error>) {
+    pub(crate) fn observe_closed(&self, error: Option<crate::error::AioductError>) {
         if !self.interested_in(crate::observer::Interest::CONNECTION_LIFECYCLE) {
             return;
         }

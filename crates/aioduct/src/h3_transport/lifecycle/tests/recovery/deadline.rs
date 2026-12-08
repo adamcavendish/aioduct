@@ -16,7 +16,7 @@ impl Budget {
         origin: &str,
         polls: Arc<AtomicUsize>,
         duration: Duration,
-    ) -> Result<crate::Response, crate::Error> {
+    ) -> Result<crate::Response, crate::AioductError> {
         let large = "q".repeat(32768);
         match self {
             Self::Total => {
@@ -51,13 +51,16 @@ impl Budget {
         }
     }
 
-    fn assert_expired(self, error: crate::Error) {
+    fn assert_expired(self, error: crate::AioductError) {
         assert!(
             matches!(
                 (self, &error),
-                (Self::Total, crate::Error::Timeout)
-                    | (Self::FirstByte, crate::Error::ReadTimeout)
-                    | (Self::ConnectBeforeFirstByte, crate::Error::ConnectTimeout)
+                (Self::Total, crate::AioductError::Timeout)
+                    | (Self::FirstByte, crate::AioductError::ReadTimeout)
+                    | (
+                        Self::ConnectBeforeFirstByte,
+                        crate::AioductError::ConnectTimeout
+                    )
             ),
             "{error:?}"
         );
@@ -384,7 +387,7 @@ async fn parked_replacement_dial(connect_first: bool) {
     assert!(
         matches!(
             (connect_first, error.error()),
-            (true, crate::Error::ConnectTimeout) | (false, crate::Error::Timeout)
+            (true, crate::AioductError::ConnectTimeout) | (false, crate::AioductError::Timeout)
         ),
         "{error:?}"
     );
@@ -498,7 +501,10 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     tokio::time::sleep(budget).await;
     release.send(()).unwrap();
     let error = post.await.unwrap_err();
-    assert!(matches!(error.error(), crate::Error::Timeout), "{error:?}");
+    assert!(
+        matches!(error.error(), crate::AioductError::Timeout),
+        "{error:?}"
+    );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1 + usize::from(during_signing)

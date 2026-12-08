@@ -8,7 +8,7 @@ use std::time::Duration;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
-    CONTENT_DIGEST, Error, HttpCache, HttpEngineSend, MessageSignatureBase,
+    AioductError, CONTENT_DIGEST, HttpCache, HttpEngineSend, MessageSignatureBase,
     MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError,
     sha256_content_digest_value_from_digest,
 };
@@ -250,7 +250,7 @@ async fn signer_error_aborts_request() {
         .unwrap_err();
     assert!(matches!(
         err.into_error(),
-        Error::MessageSignature(MessageSignatureError::Signer(message)) if message == "failed"
+        AioductError::MessageSignature(MessageSignatureError::Signer(message)) if message == "failed"
     ));
 }
 
@@ -283,7 +283,7 @@ async fn async_signer_error_aborts_request_before_dispatch() {
         .unwrap_err();
     assert!(matches!(
         err.into_error(),
-        Error::MessageSignature(MessageSignatureError::Signer(message)) if message == "async failed"
+        AioductError::MessageSignature(MessageSignatureError::Signer(message)) if message == "async failed"
     ));
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 }
@@ -552,7 +552,7 @@ async fn automatic_content_digest_rejects_streaming_body_without_manual_digest()
         .unwrap_err();
 
     assert!(
-        matches!(err.into_error(), Error::Unsupported(message) if message.contains("automatic Content-Digest"))
+        matches!(err.into_error(), AioductError::Unsupported(message) if message.contains("automatic Content-Digest"))
     );
 }
 
@@ -728,7 +728,7 @@ async fn forwarding_async_signing_is_included_in_timeout() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, Error::Timeout));
+    assert!(matches!(err, AioductError::Timeout));
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 }
 

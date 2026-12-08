@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::error::Error;
+use crate::error::AioductError;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::observation::{LocalSseContinuation, SendSseContinuation};
@@ -21,8 +21,8 @@ pub(super) trait SseSink {
     }
 
     fn body_complete(&mut self) {}
-    fn body_error(&mut self, _error: &Error) {}
-    fn error(&mut self, _error: &Error) {}
+    fn body_error(&mut self, _error: &AioductError) {}
+    fn error(&mut self, _error: &AioductError) {}
     fn end(&mut self) {}
 }
 
@@ -39,7 +39,7 @@ struct SseCore<B> {
     done: bool,
 }
 
-impl<B: Body<Data = bytes::Bytes, Error = Error> + Unpin> SseCore<B> {
+impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
     fn new(body: B) -> Self {
         Self {
             body,
@@ -53,7 +53,7 @@ impl<B: Body<Data = bytes::Bytes, Error = Error> + Unpin> SseCore<B> {
         &mut self,
         cx: &mut Context<'_>,
         sink: &mut S,
-    ) -> Poll<Option<Result<SseEvent, Error>>> {
+    ) -> Poll<Option<Result<SseEvent, AioductError>>> {
         loop {
             let event = if let Some(statistics) = sink.statistics() {
                 let event = self.decoder.decode_observed(&mut self.buf, statistics);
@@ -122,8 +122,8 @@ pub struct SseNext<'a, B> {
     stream: &'a mut SseStream<B>,
 }
 
-impl<B: Body<Data = bytes::Bytes, Error = Error> + Unpin> Future for SseNext<'_, B> {
-    type Output = Option<Result<SseEvent, Error>>;
+impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> Future for SseNext<'_, B> {
+    type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let stream = &mut *self.get_mut().stream;
         #[cfg(not(target_arch = "wasm32"))]
@@ -143,7 +143,7 @@ impl<B> std::fmt::Debug for SseStream<B> {
     }
 }
 
-impl<B: Body<Data = bytes::Bytes, Error = Error> + Unpin> SseStream<B> {
+impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseStream<B> {
     pub(crate) fn new(body: B) -> Self {
         Self {
             core: SseCore::new(body),
@@ -203,7 +203,7 @@ pub struct SseNextLocal<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Future for SseNextLocal<'_> {
-    type Output = Option<Result<SseEvent, Error>>;
+    type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let stream = &mut *self.get_mut().stream;
         stream.core.poll_next(cx, &mut stream.continuation)
@@ -373,13 +373,15 @@ mod tests {
 
         impl Body for ErrorBody {
             type Data = Bytes;
-            type Error = crate::error::Error;
+            type Error = crate::error::AioductError;
 
             fn poll_frame(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(crate::error::Error::Other("stream error".into()))))
+                Poll::Ready(Some(Err(crate::error::AioductError::Other(
+                    "stream error".into(),
+                ))))
             }
         }
 

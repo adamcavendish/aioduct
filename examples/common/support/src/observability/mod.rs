@@ -128,7 +128,10 @@ impl ReferenceObserver {
         }
     }
 
-    pub fn print_sse_application_event(&self, event: &Result<aioduct::SseEvent, aioduct::Error>) {
+    pub fn print_sse_application_event(
+        &self,
+        event: &Result<aioduct::SseEvent, aioduct::AioductError>,
+    ) {
         match event {
             Ok(aioduct::SseEvent::Message(message)) => self.application_line(
                 "SSE",
@@ -1014,7 +1017,7 @@ pub fn text_preview(bytes: &[u8]) -> String {
     format!("{text:?}")
 }
 
-pub fn error_text(error: &aioduct::Error) -> String {
+pub fn error_text(error: &aioduct::AioductError) -> String {
     compact_display(error)
 }
 

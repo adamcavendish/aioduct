@@ -1,7 +1,7 @@
 use std::{rc::Rc, sync::Arc};
 
 use crate::{
-    Error,
+    AioductError,
     body::{LocalBodyObserver, SendBodyObserver},
     observer::{
         ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode, ChannelIoEvent,
@@ -186,7 +186,7 @@ impl<R: Receiver> Handoff<R> {
         handoff
     }
 
-    pub(super) fn failed(&mut self, error: &Error) {
+    pub(super) fn failed(&mut self, error: &AioductError) {
         self.waiting = false;
         if self
             .receiver
@@ -308,7 +308,7 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(super) fn error(&self, operation: ChannelIoOperation, error: &Error) {
+    pub(super) fn error(&self, operation: ChannelIoOperation, error: &AioductError) {
         let direction_ended = match operation {
             ChannelIoOperation::Read => self.read_eof,
             ChannelIoOperation::Write
@@ -348,7 +348,7 @@ impl<R: Receiver> Drop for Channel<R> {
 pub(super) type SendChannel = Channel<Arc<dyn SendBodyObserver>>;
 pub(super) type LocalChannel = Channel<Rc<dyn LocalBodyObserver>>;
 
-/// Preserve the original io::Error allocation while borrowing it as aioduct::Error.
+/// Preserve the original io::Error allocation while borrowing it as aioduct::AioductError.
 pub(super) fn io_error<T, R: Receiver>(
     channel: &Option<Box<Channel<R>>>,
     operation: ChannelIoOperation,
@@ -357,9 +357,9 @@ pub(super) fn io_error<T, R: Receiver>(
     let Some(channel) = channel else {
         return Err(error);
     };
-    let error = Error::Io(error);
+    let error = AioductError::Io(error);
     channel.error(operation, &error);
-    let Error::Io(error) = error else {
+    let AioductError::Io(error) = error else {
         unreachable!("channel error wrapper changed")
     };
     Err(error)

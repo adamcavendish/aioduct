@@ -2,13 +2,13 @@ use std::env;
 
 use aioduct::{EnvCredentialResolver, NoProxy, ProxyConfig, ProxySettings, TokioClient};
 
-fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::Error> {
+fn parse_proxy(value: &str) -> Result<ProxyConfig, aioduct::AioductError> {
     ProxyConfig::detect_from_url(value)
-        .ok_or_else(|| aioduct::Error::InvalidUrl("invalid proxy URL".into()))
+        .ok_or_else(|| aioduct::AioductError::InvalidUrl("invalid proxy URL".into()))
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if !(3..=4).contains(&args.len()) {
         eprintln!(

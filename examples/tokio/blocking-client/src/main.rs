@@ -1,7 +1,7 @@
 use aioduct::BlockingTokioClient;
 use aioduct::TokioClient;
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     let engine = TokioClient::builder().build().unwrap();
     let client = BlockingTokioClient::new(engine).unwrap();
 

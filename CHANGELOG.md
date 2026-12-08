@@ -197,6 +197,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failures only. Response body processing errors now propagate directly to the caller 
   without automatic retry attempts.
 
+- **Breaking** Rename the public error type to `aioduct::AioductError`.
+  Variants, accessors and the `SendError` returned by `send()` are unchanged.
+
 ### Fixed
 - Update the locked smol executor dependency to async-executor 1.14.1, which
   fixes a use-after-free when a Waker fires during executor destruction.

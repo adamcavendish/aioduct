@@ -13,7 +13,7 @@ use std::{
 
 enum Step {
     Frame(Frame<Bytes>),
-    Error(Error),
+    Error(AioductError),
     Pending,
 }
 
@@ -24,11 +24,11 @@ struct Script {
 
 impl Body for Script {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
         self.polls.fetch_add(1, Ordering::Relaxed);
         match self.steps.pop_front() {
             Some(Step::Frame(frame)) => Poll::Ready(Some(Ok(frame))),
@@ -64,7 +64,7 @@ fn run<F: Future>(future: F) -> F::Output {
     panic!("script did not complete");
 }
 
-async fn collect<S: ByteStreamExt>(mut stream: S) -> Result<Vec<Bytes>, Error> {
+async fn collect<S: ByteStreamExt>(mut stream: S) -> Result<Vec<Bytes>, AioductError> {
     let mut chunks = Vec::new();
     while let Some(chunk) = ByteStreamExt::next(&mut stream).await {
         chunks.push(chunk?);
@@ -72,7 +72,7 @@ async fn collect<S: ByteStreamExt>(mut stream: S) -> Result<Vec<Bytes>, Error> {
     Ok(chunks)
 }
 
-fn collect_send<S>(stream: S) -> impl Future<Output = Result<Vec<Bytes>, Error>> + Send
+fn collect_send<S>(stream: S) -> impl Future<Output = Result<Vec<Bytes>, AioductError>> + Send
 where
     S: ByteStreamExt + Send,
     for<'a> S::Next<'a>: Send,
@@ -142,11 +142,11 @@ fn cancelling_send_next_keeps_consumed_trailers_and_remaining_data() {
 struct LocalScript(Script, Rc<()>);
 impl Body for LocalScript {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
         let this = self.get_mut();
         let _ = &this.1; // Deliberately keep the underlying source !Send.
         Pin::new(&mut this.0).poll_frame(cx)
@@ -189,7 +189,8 @@ impl std::fmt::Display for IdentityError {
 
 impl std::error::Error for IdentityError {}
 fn check_error<S: ByteStreamExt>(mut stream: S, identity: usize, polls: &AtomicUsize) {
-    let Error::Other(error) = run(ByteStreamExt::next(&mut stream)).unwrap().unwrap_err() else {
+    let AioductError::Other(error) = run(ByteStreamExt::next(&mut stream)).unwrap().unwrap_err()
+    else {
         panic!()
     };
     assert_eq!(&*error as *const _ as *const () as usize, identity);
@@ -203,7 +204,10 @@ fn error_is_moved_unchanged_and_both_native_streams_remain_fused() {
     for local in [false, true] {
         let error = Box::new(IdentityError(1));
         let identity = &*error as *const _ as usize;
-        let (body, polls) = script([Step::Error(Error::Other(error)), data(b"must not be read")]);
+        let (body, polls) = script([
+            Step::Error(AioductError::Other(error)),
+            data(b"must not be read"),
+        ]);
         if local {
             check_error(
                 BodyStreamLocal::from_response_body(ResponseBodyLocal::from_inner(Box::pin(

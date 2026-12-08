@@ -28,7 +28,7 @@ When any decompression feature is enabled:
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // With the `gzip` feature enabled, gzip responses are decompressed automatically
     let client = TokioClient::with_rustls();
 

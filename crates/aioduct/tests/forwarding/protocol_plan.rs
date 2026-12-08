@@ -176,7 +176,7 @@ async fn invalid_post_hook_protocol_metadata_fails_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::Unsupported(_)));
+    assert!(matches!(error, aioduct::AioductError::Unsupported(_)));
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
@@ -384,7 +384,7 @@ async fn forward_h2c_to_https_fails_before_io() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::Unsupported(_)));
+    assert!(matches!(error, aioduct::AioductError::Unsupported(_)));
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,

@@ -50,7 +50,7 @@ async fn start_upstream() -> SocketAddr {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let upstream_addr = start_upstream().await;
     println!("Upstream running on {upstream_addr}");
 

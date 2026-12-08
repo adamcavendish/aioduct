@@ -179,7 +179,9 @@ pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
-pub use error::{BlockingRuntimeError, Error, PoolError, PoolLimitError, PoolLimitKind, SendError};
+pub use error::{
+    AioductError, BlockingRuntimeError, PoolError, PoolLimitError, PoolLimitKind, SendError,
+};
 pub use forwarded::ForwardedElement;
 pub use hsts::HstsStore;
 pub use http2::Http2Config;

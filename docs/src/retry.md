@@ -15,7 +15,7 @@ use std::time::Duration;
 use aioduct::{TokioClient, RetryConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let resp = client
@@ -76,7 +76,7 @@ counters, and returns a `RetryDecision`:
 ```rust,no_run
 use aioduct::{TokioClient, RetryConfig, RetryDecision, RetryOutcome};
 
-# fn build() -> Result<(), aioduct::Error> {
+# fn build() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::builder()
     .retry(RetryConfig::default().classify(|ctx| match ctx.outcome() {
         // Retry a normally-final 404 (e.g. eventually-consistent resource).
@@ -181,7 +181,7 @@ let resp = client
     .body("payload")
     .send()
     .await?;
-# Ok::<_, aioduct::Error>(())
+# Ok::<_, aioduct::AioductError>(())
 ```
 
 ## Example: Resilient LLM API Client
@@ -191,7 +191,7 @@ use std::time::Duration;
 use aioduct::{TokioClient, RetryConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .retry(
             RetryConfig::default()

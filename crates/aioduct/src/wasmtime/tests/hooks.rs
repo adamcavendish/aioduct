@@ -12,7 +12,7 @@ impl WasiHostTransport for RecordingTransport {
         &self,
         _request: http::Request<crate::body::RequestBodySend>,
         options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::Error>> {
+    ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         *self.options.lock().expect("options lock") = Some(options);
         let worker = self.worker.lock().expect("worker lock").take();
         Box::pin(async move {

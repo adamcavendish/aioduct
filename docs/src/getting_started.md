@@ -36,7 +36,7 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "js
 use aioduct::{TokioClient, StatusCode};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let resp = client
@@ -57,7 +57,7 @@ async fn main() -> Result<(), aioduct::Error> {
 use aioduct::TokioClient;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::with_rustls();
 
     let resp = client
@@ -91,7 +91,7 @@ struct User {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::with_rustls();
 
     let resp = client
@@ -114,7 +114,7 @@ async fn main() -> Result<(), aioduct::Error> {
 ```rust,no_run
 use aioduct::SmolClient;
 
-fn main() -> Result<(), aioduct::Error> {
+fn main() -> Result<(), aioduct::AioductError> {
     smol::block_on(async {
         let client = SmolClient::new();
 

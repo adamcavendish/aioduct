@@ -1,7 +1,7 @@
 use aioduct::{NoProxy, ProxyConfig, ProxySettings, TokioClient};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // HTTP proxy
     println!("=== Proxy Configuration Examples ===\n");
 

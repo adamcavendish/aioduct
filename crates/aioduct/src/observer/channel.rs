@@ -1,5 +1,5 @@
 use super::Instant;
-use crate::Error;
+use crate::AioductError;
 
 /// An opaque association with one actual connection, not a resource handle.
 ///
@@ -98,7 +98,7 @@ pub enum ResponseChannelHandoffEvent<'a> {
         /// Accepted response metadata.
         info: ChannelHandoffInfo<'a>,
         /// Original returned error, not cloned.
-        error: &'a Error,
+        error: &'a AioductError,
         /// Fact timestamp.
         at: Instant,
     },
@@ -158,7 +158,7 @@ pub enum ChannelIoEvent<'a> {
         /// The actual raw operation.
         operation: ChannelIoOperation,
         /// Borrowed original error.
-        error: &'a Error,
+        error: &'a AioductError,
         /// Selected cumulative read delivery.
         read_bytes_so_far: Option<u64>,
         /// Selected cumulative write acceptance.

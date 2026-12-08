@@ -40,12 +40,15 @@ pub(crate) struct H2PeerSettingsConfirmation {
 }
 
 impl H2PeerSettingsConfirmation {
-    pub(crate) async fn accept_with_driver<R, D>(self, driver: &mut D) -> Result<(), crate::Error>
+    pub(crate) async fn accept_with_driver<R, D>(
+        self,
+        driver: &mut D,
+    ) -> Result<(), crate::AioductError>
     where
         R: crate::runtime::RuntimeCompletion,
         D: std::future::Future<Output = Result<(), hyper::Error>> + Unpin,
     {
-        use crate::Error;
+        use crate::AioductError;
         use std::future::Future;
         let mut confirmation = std::pin::pin!(self.confirmed_within::<R>());
         std::future::poll_fn(|cx| {
@@ -53,15 +56,17 @@ impl H2PeerSettingsConfirmation {
                 return Poll::Ready(if confirmed {
                     Ok(())
                 } else {
-                    Err(Error::Other(
+                    Err(AioductError::Other(
                         "HTTP/2 peer did not send a SETTINGS preface".into(),
                     ))
                 });
             }
             if let Poll::Ready(result) = Pin::new(&mut *driver).poll(cx) {
                 return Poll::Ready(Err(match result {
-                    Err(error) => Error::from(error),
-                    Ok(()) => Error::Other("HTTP/2 connection ended before peer SETTINGS".into()),
+                    Err(error) => AioductError::from(error),
+                    Ok(()) => {
+                        AioductError::Other("HTTP/2 connection ended before peer SETTINGS".into())
+                    }
                 }));
             }
             Poll::Pending
@@ -74,7 +79,7 @@ impl H2PeerSettingsConfirmation {
     }
 
     pub(crate) async fn confirmed_within<R: crate::runtime::RuntimeCompletion>(self) -> bool {
-        let confirmation = async { Ok::<_, crate::error::Error>(self.confirmed().await) };
+        let confirmation = async { Ok::<_, crate::error::AioductError>(self.confirmed().await) };
         crate::timeout::Timeout::WithTimeout {
             future: confirmation,
             sleep: R::sleep(CONFIRMATION_TIMEOUT),

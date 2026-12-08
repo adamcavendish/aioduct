@@ -1,6 +1,6 @@
 use aioduct::TokioClient;
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     // Force HTTP/2 without TLS upgrade negotiation (h2c)
     // This is useful for local services that speak HTTP/2 directly
     let client = TokioClient::builder().build().unwrap();

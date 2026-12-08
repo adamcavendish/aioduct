@@ -8,7 +8,7 @@ aioduct supports building `multipart/form-data` request bodies for file uploads 
 use aioduct::{TokioClient, Multipart};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let form = Multipart::new()
@@ -58,7 +58,7 @@ different multipart subtype, configure both explicitly:
 
 ```rust
 # use aioduct::Multipart;
-# fn build() -> Result<Multipart, aioduct::Error> {
+# fn build() -> Result<Multipart, aioduct::AioductError> {
 let form = Multipart::new()
     .with_boundary("WebKitFormBoundaryABC123")?
     .subtype("mixed")?
@@ -78,7 +78,7 @@ Combine text fields and file parts freely:
 use aioduct::{TokioClient, Multipart};
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     let image_data = std::fs::read("photo.jpg").unwrap();

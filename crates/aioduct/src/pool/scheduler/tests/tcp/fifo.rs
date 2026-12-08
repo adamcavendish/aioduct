@@ -52,8 +52,8 @@ enum AfterAssignment {
 
 async fn handoff<R: RuntimeCompletion, B: 'static>(
     pool: &ConnectionPool<B>,
-    finish_first: impl Future<Output = Result<String, crate::Error>>,
-    request: impl AsyncFn(&str) -> Result<String, crate::Error>,
+    finish_first: impl Future<Output = Result<String, crate::AioductError>>,
+    request: impl AsyncFn(&str) -> Result<String, crate::AioductError>,
     mode: AfterAssignment,
 ) {
     let physical = pool.inner.lock().unwrap().physical.clone();
@@ -168,7 +168,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(
     calls: &AtomicUsize,
     failed: oneshot::Receiver<Cleanup>,
     peer: oneshot::Receiver<TcpStream>,
-    request: impl AsyncFn(Duration) -> Result<String, crate::Error>,
+    request: impl AsyncFn(Duration) -> Result<String, crate::AioductError>,
 ) {
     let long = Duration::from_secs(4);
     assert!(request(long).await.is_err());
@@ -202,7 +202,10 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(
     );
     assert_eq!(waiting.await.unwrap(), "ok");
     assert_eq!(pool.snapshot().waiters, 0);
-    assert!(matches!(expired.await.unwrap_err(), crate::Error::Timeout));
+    assert!(matches!(
+        expired.await.unwrap_err(),
+        crate::AioductError::Timeout
+    ));
     until::<R>(|| charged(&physical) == 0).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -496,7 +499,7 @@ macro_rules! client_fifo {
                     assert_eq!(a.text().await.unwrap(), "a");
                     assert_eq!(next.await.unwrap().text().await.unwrap(), "next");
                     let error = expired.await.unwrap_err();
-                    assert!(matches!(error, crate::Error::Timeout), "{error:?}");
+                    assert!(matches!(error, crate::AioductError::Timeout), "{error:?}");
                     assert_eq!(client.pool_stats().waiters, 0);
                     crate::timeout::race_deadline(
                         until::<$rt>(|| client.pool_stats().connections == 0),

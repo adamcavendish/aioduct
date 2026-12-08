@@ -44,7 +44,7 @@ impl Receiver for Recorder {
                 write_bytes_so_far,
             } => {
                 let pointer = match error {
-                    Error::Io(error) => error
+                    AioductError::Io(error) => error
                         .get_ref()
                         .map_or(0, |source| std::ptr::from_ref(source) as *const () as usize),
                     _ => 0,
@@ -186,7 +186,7 @@ fn handoff_result_and_cancel_are_mutually_exclusive() {
                 );
             }
             1 => {
-                handoff.failed(&Error::Io(std::io::Error::other(Marker(9))));
+                handoff.failed(&AioductError::Io(std::io::Error::other(Marker(9))));
                 drop(handoff);
                 assert_eq!(
                     *recorder.0.lock().unwrap(),

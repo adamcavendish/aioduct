@@ -141,22 +141,22 @@ fn wasi_body_error_mapping_preserves_owned_io_error() {
 #[test]
 fn aioduct_error_mapping_uses_wasi_error_codes() {
     assert!(matches!(
-        map_aioduct_error(crate::Error::InvalidUrl("bad url".into())),
+        map_aioduct_error(crate::AioductError::InvalidUrl("bad url".into())),
         ErrorCode::HttpRequestUriInvalid
     ));
     assert!(matches!(
-        map_aioduct_error(crate::Error::HttpsOnly("http".into())),
+        map_aioduct_error(crate::AioductError::HttpsOnly("http".into())),
         ErrorCode::HttpRequestDenied
     ));
     assert!(matches!(
-        map_aioduct_error(crate::Error::Io(std::io::Error::new(
+        map_aioduct_error(crate::AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "missing destination",
         ))),
         ErrorCode::DestinationNotFound
     ));
     assert!(matches!(
-        map_aioduct_error(crate::Error::RemoteAddr {
+        map_aioduct_error(crate::AioductError::RemoteAddr {
             remote_addr: "127.0.0.1:80".parse().expect("address should parse"),
             source: Box::new(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
@@ -166,11 +166,11 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         ErrorCode::ConnectionTerminated
     ));
     assert!(matches!(
-        map_aioduct_error(crate::Error::ConnectTimeout),
+        map_aioduct_error(crate::AioductError::ConnectTimeout),
         ErrorCode::ConnectionTimeout
     ));
     assert!(matches!(
-        map_aioduct_error(crate::Error::WriteTimeout),
+        map_aioduct_error(crate::AioductError::WriteTimeout),
         ErrorCode::ConnectionWriteTimeout
     ));
 }

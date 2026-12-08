@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::runtime::RuntimeCompletion;
 
 /// The overall clock starts once per request attempt. Each new connection
@@ -44,8 +44,8 @@ impl AttemptTimeouts {
         )
     }
 
-    pub(crate) fn request_timed_out(self, error: &Error) -> bool {
-        matches!(error, Error::Timeout) && self.request_remaining() == Some(Duration::ZERO)
+    pub(crate) fn request_timed_out(self, error: &AioductError) -> bool {
+        matches!(error, AioductError::Timeout) && self.request_remaining() == Some(Duration::ZERO)
     }
 
     #[cfg(test)]
@@ -100,16 +100,16 @@ impl DispatchDeadline {
         self
     }
 
-    pub(crate) fn timeout_error(self) -> Error {
+    pub(crate) fn timeout_error(self) -> AioductError {
         match self.kind {
-            DeadlineKind::Request => Error::Timeout,
-            DeadlineKind::FirstByte => Error::ReadTimeout,
-            DeadlineKind::Connect => Error::ConnectTimeout,
+            DeadlineKind::Request => AioductError::Timeout,
+            DeadlineKind::FirstByte => AioductError::ReadTimeout,
+            DeadlineKind::Connect => AioductError::ConnectTimeout,
             DeadlineKind::PoolWait => crate::PoolError::WaitTimeout.into(),
         }
     }
 
-    pub(super) fn check(self) -> Result<(), Error> {
+    pub(super) fn check(self) -> Result<(), AioductError> {
         if self.end.is_some_and(|end| Instant::now() >= end) {
             return Err(self.timeout_error());
         }
@@ -143,7 +143,7 @@ pin_project_lite::pin_project! {
 }
 
 impl<F: Future> Future for BeforeDispatch<F> {
-    type Output = Result<F::Output, Error>;
+    type Output = Result<F::Output, AioductError>;
 
     fn poll(
         self: std::pin::Pin<&mut Self>,
@@ -192,25 +192,25 @@ impl ConnectionDeadline {
         self.request.with_earlier(connect, DeadlineKind::Connect)
     }
 
-    pub(crate) fn remaining(self) -> Result<Option<Duration>, Error> {
+    pub(crate) fn remaining(self) -> Result<Option<Duration>, AioductError> {
         let Some(timeout) = self.timeout else {
             return Ok(None);
         };
         let elapsed = self.started.elapsed();
         if elapsed >= timeout {
-            return Err(Error::ConnectTimeout);
+            return Err(AioductError::ConnectTimeout);
         }
         Ok(Some(timeout - elapsed))
     }
 
-    pub(crate) fn check(self) -> Result<(), Error> {
+    pub(crate) fn check(self) -> Result<(), AioductError> {
         self.acquisition_deadline().check()
     }
 
-    pub(crate) async fn run<R, F, T>(self, future: F) -> Result<T, Error>
+    pub(crate) async fn run<R, F, T>(self, future: F) -> Result<T, AioductError>
     where
         R: RuntimeCompletion,
-        F: Future<Output = Result<T, Error>>,
+        F: Future<Output = Result<T, AioductError>>,
     {
         // The timer wakes a pending caller. Check the absolute deadline before
         // each poll as well: a late poll can otherwise launch another address.
@@ -222,7 +222,7 @@ impl ConnectionDeadline {
             .await?
     }
 
-    pub(crate) async fn sleep<R>(self, duration: Duration) -> Result<(), Error>
+    pub(crate) async fn sleep<R>(self, duration: Duration) -> Result<(), AioductError>
     where
         R: RuntimeCompletion,
     {
@@ -248,8 +248,8 @@ impl ConnectionDeadline {
         // expiring before a handshake poll is fatal for the whole acquisition.
         let result = self.run::<R, _, _>(async { Ok(future.await) }).await?;
         match result {
-            Err(error) if matches!(error.error(), Error::Timeout) => {
-                Err(Error::ConnectTimeout.into())
+            Err(error) if matches!(error.error(), AioductError::Timeout) => {
+                Err(AioductError::ConnectTimeout.into())
             }
             other => other,
         }
@@ -271,22 +271,22 @@ mod tests {
         assert_eq!(pool, Some(end));
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
-            Error::Pool(crate::PoolError::WaitTimeout)
+            AioductError::Pool(crate::PoolError::WaitTimeout)
         ));
         dial.timeout = Some(Duration::from_secs(4));
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
-            Error::ConnectTimeout
+            AioductError::ConnectTimeout
         ));
         dial.request = DispatchDeadline::default().with_earlier(Some(now), DeadlineKind::FirstByte);
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
-            Error::ReadTimeout
+            AioductError::ReadTimeout
         ));
         dial.request = DispatchDeadline::default().with_earlier(Some(now), DeadlineKind::Request);
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
-            Error::Timeout
+            AioductError::Timeout
         ));
     }
 
@@ -303,19 +303,19 @@ mod tests {
             total
                 .with_earlier(Some(earlier), DeadlineKind::FirstByte)
                 .check(),
-            Err(Error::ReadTimeout)
+            Err(AioductError::ReadTimeout)
         ));
         assert!(matches!(
             total
                 .with_earlier(Some(end), DeadlineKind::FirstByte)
                 .check(),
-            Err(Error::Timeout)
+            Err(AioductError::Timeout)
         ));
         assert!(matches!(
             total
                 .with_earlier(Some(Instant::now()), DeadlineKind::FirstByte)
                 .check(),
-            Err(Error::Timeout)
+            Err(AioductError::Timeout)
         ));
     }
 
@@ -344,7 +344,10 @@ mod tests {
             AttemptTimeouts::new(Some(Duration::from_millis(1)), None).start_connection();
         std::thread::sleep(Duration::from_millis(5));
 
-        assert!(matches!(deadline.check(), Err(Error::ConnectTimeout)));
+        assert!(matches!(
+            deadline.check(),
+            Err(AioductError::ConnectTimeout)
+        ));
     }
 
     #[cfg(feature = "tokio")]
@@ -366,6 +369,6 @@ mod tests {
             .run::<TokioRuntime, _, ()>(std::future::pending())
             .await;
 
-        assert!(matches!(result, Err(Error::ConnectTimeout)));
+        assert!(matches!(result, Err(AioductError::ConnectTimeout)));
     }
 }

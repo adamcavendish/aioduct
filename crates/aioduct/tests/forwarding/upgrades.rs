@@ -228,7 +228,7 @@ async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() 
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)));
+    assert!(matches!(error, aioduct::AioductError::InvalidHeader(_)));
 
     let missing_connection = Request::builder()
         .method(http::Method::GET)
@@ -243,7 +243,7 @@ async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() 
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)));
+    assert!(matches!(error, aioduct::AioductError::InvalidHeader(_)));
 
     assert!(
         matches!(
@@ -294,7 +294,10 @@ async fn forward_h1_upgrade_rejects_hook_created_or_disjoint_offers_before_io() 
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+            "{error}"
+        );
     }
 
     assert!(
@@ -367,7 +370,7 @@ async fn forward_extended_connect_rejects_invalid_or_hook_mutated_protocol_befor
         assert!(
             matches!(
                 error,
-                aioduct::Error::Unsupported(_) | aioduct::Error::InvalidHeader(_)
+                aioduct::AioductError::Unsupported(_) | aioduct::AioductError::InvalidHeader(_)
             ),
             "{error}"
         );
@@ -577,7 +580,10 @@ async fn forward_h1_upgrade_rejects_an_unoffered_protocol_layer() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert!(error.to_string().contains("unoffered/2"), "{error}");
 }
 
@@ -612,7 +618,7 @@ async fn forward_rejects_unsolicited_incomplete_and_mismatched_h1_switches() {
         assert!(
             matches!(
                 error,
-                aioduct::Error::InvalidHeader(_) | aioduct::Error::Hyper(_)
+                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
             ),
             "unexpected error for {response_headers:?}: {error}"
         );
@@ -644,7 +650,10 @@ async fn forward_validates_switch_against_the_constrained_upstream_offer() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert!(error.to_string().contains("unoffered"), "{error}");
 }
 
@@ -673,7 +682,10 @@ async fn forward_response_hook_cannot_change_selected_upgrade_protocol() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, aioduct::Error::InvalidHeader(_)), "{error}");
+    assert!(
+        matches!(error, aioduct::AioductError::InvalidHeader(_)),
+        "{error}"
+    );
     assert!(error.to_string().contains("upstream-selected"), "{error}");
 }
 
@@ -896,7 +908,7 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::Error::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
+        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
         "{error:?}"
     );
     assert!(
@@ -1312,7 +1324,7 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
+        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
         "{error}"
     );
     disposed().await;
@@ -1338,7 +1350,7 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, aioduct::Error::Unsupported(message) if message.contains("requires status 200")),
+        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
         "{error}"
     );
     disposed().await;

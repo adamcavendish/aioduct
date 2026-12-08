@@ -1,7 +1,7 @@
 use http::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Parts as UriParts, PathAndQuery, Scheme, Uri};
 
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::pool::ProtocolHint;
 
 use super::hop_by_hop::{HeaderProtocol, ResponseHeaderPolicy};
@@ -47,7 +47,7 @@ impl DeferredForwardFraming {
         self,
         headers: &mut HeaderMap,
         version: http::Version,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         if !self.has_body {
             headers.remove(http::header::TRAILER);
         }
@@ -146,23 +146,25 @@ enum MethodSemanticClass {
 
 pub(crate) fn capture_downstream_connect_protocol(
     parts: &mut http::request::Parts,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<String>, AioductError> {
     let protocol = normalize_connect_protocol(&mut parts.extensions)?;
     if protocol.is_some() && parts.method != http::Method::CONNECT {
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
         ));
     }
     Ok(protocol)
 }
 
-fn normalize_connect_protocol(extensions: &mut http::Extensions) -> Result<Option<String>, Error> {
+fn normalize_connect_protocol(
+    extensions: &mut http::Extensions,
+) -> Result<Option<String>, AioductError> {
     #[cfg(feature = "http3")]
     if extensions.get::<h3::ext::Protocol>().is_some() {
         // TODO(http3-extended-connect): enable this only after aioduct can
         // validate peer settings and supervise the tunnel lifecycle end to end
         // while continuing to use upstream h3.
-        return Err(Error::Unsupported(
+        return Err(AioductError::Unsupported(
             "HTTP/3 extended CONNECT forwarding is not supported by aioduct".to_owned(),
         ));
     }
@@ -173,7 +175,7 @@ fn normalize_connect_protocol(extensions: &mut http::Extensions) -> Result<Optio
     if let Some(protocol) = protocol
         && !hop_by_hop::valid_token(protocol.as_bytes())
     {
-        return Err(Error::InvalidHeader(
+        return Err(AioductError::InvalidHeader(
             "extended CONNECT protocol metadata must be a non-empty HTTP token".to_owned(),
         ));
     }
@@ -183,7 +185,7 @@ fn normalize_connect_protocol(extensions: &mut http::Extensions) -> Result<Optio
 fn validate_connect_protocol_rewrite(
     downstream: Option<&str>,
     forwarded: Option<&str>,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     if downstream == forwarded {
         return Ok(());
     }
@@ -193,7 +195,7 @@ fn validate_connect_protocol_rewrite(
         (Some(_), Some(_)) => "a forward hook cannot change extended CONNECT protocol metadata",
         (None, None) => return Ok(()),
     };
-    Err(Error::Unsupported(message.to_owned()))
+    Err(AioductError::Unsupported(message.to_owned()))
 }
 
 /// Final protocol and request-target decisions for one wire dispatch.
@@ -232,9 +234,9 @@ impl ForwardDispatchPlan {
         downstream_method: &http::Method,
         downstream_accepts_trailers: bool,
         preserve_host: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, AioductError> {
         if parts.version == http::Version::HTTP_09 {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "forwarding HTTP/0.9 requests is not supported".to_owned(),
             ));
         }
@@ -243,7 +245,7 @@ impl ForwardDispatchPlan {
 
         let forwarded_connect_protocol = normalize_connect_protocol(&mut parts.extensions)?;
         if forwarded_connect_protocol.is_some() && parts.method != http::Method::CONNECT {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
             ));
         }
@@ -255,27 +257,27 @@ impl ForwardDispatchPlan {
         let is_extended_connect =
             forwarded_connect_protocol.is_some() && parts.method == http::Method::CONNECT;
         if is_extended_connect && !allow_extended_connect {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "extended CONNECT forwarding is unavailable on this runtime".to_owned(),
             ));
         }
         let is_h1_upgrade = force_h1_upgrade || is_h1_upgrade_request(&parts.headers);
         let h1_upgrade_offer = if is_h1_upgrade {
             let upstream_offer = hop_by_hop::h1_upgrade_offer(&parts.headers).ok_or_else(|| {
-                Error::InvalidHeader(
+                AioductError::InvalidHeader(
                     "HTTP/1.1 upgrade requires a valid downstream-compatible Upgrade offer"
                         .to_owned(),
                 )
             })?;
             let downstream_offer = downstream_h1_upgrade_offer.ok_or_else(|| {
-                Error::InvalidHeader(
+                AioductError::InvalidHeader(
                     "a forward hook cannot create an HTTP/1.1 upgrade that the downstream did not offer"
                         .to_owned(),
                 )
             })?;
             let shared_offer = upstream_offer.intersect(&downstream_offer);
             if shared_offer.is_empty() {
-                return Err(Error::InvalidHeader(
+                return Err(AioductError::InvalidHeader(
                     "the forwarded and downstream HTTP/1.1 Upgrade offers have no shared protocol"
                         .to_owned(),
                 ));
@@ -286,7 +288,7 @@ impl ForwardDispatchPlan {
             None
         };
         if is_h1_upgrade && parts.method == http::Method::CONNECT {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "a forwarded CONNECT request cannot also be an HTTP/1.1 upgrade".to_owned(),
             ));
         }
@@ -300,7 +302,7 @@ impl ForwardDispatchPlan {
         };
         let downstream_protocol = header_protocol_for_version(downstream_version)?;
         if mode == ForwardMode::H1Upgrade && downstream_version != http::Version::HTTP_11 {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/1.1 upgrades require an HTTP/1.1 downstream request".to_owned(),
             ));
         }
@@ -315,14 +317,14 @@ impl ForwardDispatchPlan {
                 {
                     authority.clone()
                 } else {
-                    return Err(Error::InvalidUrl(
+                    return Err(AioductError::InvalidUrl(
                         "forward: ordinary CONNECT hooks must use an authority-form target"
                             .to_owned(),
                     ));
                 }
             } else {
                 inbound_target.connect_authority().cloned().ok_or_else(|| {
-                    Error::InvalidUrl(
+                    AioductError::InvalidUrl(
                         "forward: ordinary CONNECT requires an authority-form inbound target"
                             .to_owned(),
                     )
@@ -337,7 +339,7 @@ impl ForwardDispatchPlan {
         };
         let (full_uri, scheme) = super::scheme::canonicalize_http_uri(full_uri)?;
         if requested_hint == ProtocolHint::H2c && scheme == Scheme::HTTPS {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "h2c forwarding requires a plaintext HTTP upstream".to_owned(),
             ));
         }
@@ -347,7 +349,7 @@ impl ForwardDispatchPlan {
             rewrite_host(
                 &mut parts.headers,
                 full_uri.authority().ok_or_else(|| {
-                    Error::InvalidUrl("forward: final URI has no authority".into())
+                    AioductError::InvalidUrl("forward: final URI has no authority".into())
                 })?,
             )?;
         }
@@ -356,7 +358,7 @@ impl ForwardDispatchPlan {
         if version_changed_by_hook {
             let version_egress = egress_for_explicit_version(parts.version)?;
             if egress != EgressProtocol::Negotiated && egress != version_egress {
-                return Err(Error::Unsupported(format!(
+                return Err(AioductError::Unsupported(format!(
                     "forward hook requested {:?}, which conflicts with {:?} dispatch",
                     parts.version, requested_hint
                 )));
@@ -368,7 +370,7 @@ impl ForwardDispatchPlan {
             ForwardMode::H1Upgrade => match egress {
                 EgressProtocol::Negotiated | EgressProtocol::Http1 => EgressProtocol::Http1,
                 EgressProtocol::Http2 | EgressProtocol::Http3 => {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "HTTP/1.1 upgrade forwarding conflicts with the requested upstream protocol"
                             .to_owned(),
                     ));
@@ -377,7 +379,7 @@ impl ForwardDispatchPlan {
             ForwardMode::ExtendedConnect => match egress {
                 EgressProtocol::Negotiated | EgressProtocol::Http2 => EgressProtocol::Http2,
                 EgressProtocol::Http1 | EgressProtocol::Http3 => {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "extended CONNECT forwarding requires HTTP/2".to_owned(),
                     ));
                 }
@@ -404,7 +406,7 @@ impl ForwardDispatchPlan {
                 // the h2 crate's HTTP/1 translation default of `:scheme=http`.
                 EgressProtocol::Negotiated => egress = EgressProtocol::Http1,
                 EgressProtocol::Http2 => {
-                    return Err(Error::Unsupported(
+                    return Err(AioductError::Unsupported(
                         "authority-omitted HTTPS OPTIONS * cannot be represented by the HTTP/2 transport"
                             .to_owned(),
                     ));
@@ -415,17 +417,17 @@ impl ForwardDispatchPlan {
 
         if egress == EgressProtocol::Http3 {
             if !allow_h3 {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 forwarding is unavailable on this runtime".to_owned(),
                 ));
             }
             if scheme != Scheme::HTTPS {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "HTTP/3 forwarding requires an HTTPS upstream".to_owned(),
                 ));
             }
             if parts.method == http::Method::CONNECT {
-                return Err(Error::Unsupported(
+                return Err(AioductError::Unsupported(
                     "ordinary CONNECT forwarding over HTTP/3 is not supported".to_owned(),
                 ));
             }
@@ -434,7 +436,7 @@ impl ForwardDispatchPlan {
             && egress == EgressProtocol::Http2
             && !allow_extended_connect
         {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/2 CONNECT forwarding is unavailable on this runtime".to_owned(),
             ));
         }
@@ -456,7 +458,7 @@ impl ForwardDispatchPlan {
             forwarded_authority(
                 &mut parts.headers,
                 full_uri.authority().ok_or_else(|| {
-                    Error::InvalidUrl("forward: final URI has no authority".into())
+                    AioductError::InvalidUrl("forward: final URI has no authority".into())
                 })?,
                 preserve_host,
                 inbound_target.preserved_authority(),
@@ -490,7 +492,7 @@ impl ForwardDispatchPlan {
         if target_form == RequestTargetForm::AsteriskAuthorityOmitted {
             // TODO(http3-malformed-fields): remove this fail-closed boundary
             // when upstream h3 can encode :scheme without :authority.
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "HTTP/3 forwarding cannot encode authority-free OPTIONS * with upstream h3"
                     .to_owned(),
             ));
@@ -515,7 +517,7 @@ impl ForwardDispatchPlan {
                 }
             });
         let deferred_target = (egress == EgressProtocol::Negotiated).then(|| {
-            Ok::<_, Error>(DeferredForwardTarget {
+            Ok::<_, AioductError>(DeferredForwardTarget {
                 h1_uri: request_uri(
                     &full_uri,
                     if server_wide_options.is_some() {
@@ -640,7 +642,7 @@ impl ForwardDispatchPlan {
         &self,
         parts: &mut http::request::Parts,
         body_is_end_stream: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AioductError> {
         parts.uri = self.request_uri.clone();
         parts.version = self.request_version;
         parts.extensions.insert(self.protocol_hint);
@@ -677,7 +679,7 @@ fn apply_http11_request_framing(
     headers: &mut HeaderMap,
     has_body: bool,
     has_trailer_declaration: bool,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     headers.remove(http::header::TRANSFER_ENCODING);
     if !has_body {
         headers.remove(http::header::TRAILER);
@@ -702,13 +704,13 @@ fn header_protocol_for_egress(egress: EgressProtocol) -> HeaderProtocol {
     }
 }
 
-fn header_protocol_for_version(version: http::Version) -> Result<HeaderProtocol, Error> {
+fn header_protocol_for_version(version: http::Version) -> Result<HeaderProtocol, AioductError> {
     match version {
         http::Version::HTTP_10 => Ok(HeaderProtocol::Http10),
         http::Version::HTTP_11 => Ok(HeaderProtocol::Http11),
         http::Version::HTTP_2 => Ok(HeaderProtocol::Http2),
         http::Version::HTTP_3 => Ok(HeaderProtocol::Http3),
-        _ => Err(Error::Unsupported(format!(
+        _ => Err(AioductError::Unsupported(format!(
             "forwarding downstream HTTP version {version:?} is not supported"
         ))),
     }
@@ -723,12 +725,12 @@ fn egress_for_hint(hint: ProtocolHint) -> EgressProtocol {
     }
 }
 
-fn egress_for_explicit_version(version: http::Version) -> Result<EgressProtocol, Error> {
+fn egress_for_explicit_version(version: http::Version) -> Result<EgressProtocol, AioductError> {
     match version {
         http::Version::HTTP_10 | http::Version::HTTP_11 => Ok(EgressProtocol::Http1),
         http::Version::HTTP_2 => Ok(EgressProtocol::Http2),
         http::Version::HTTP_3 => Ok(EgressProtocol::Http3),
-        _ => Err(Error::Unsupported(format!(
+        _ => Err(AioductError::Unsupported(format!(
             "forward hook selected unsupported HTTP version {version:?}"
         ))),
     }
@@ -737,11 +739,11 @@ fn egress_for_explicit_version(version: http::Version) -> Result<EgressProtocol,
 fn validate_method_rewrite(
     downstream_method: &http::Method,
     upstream_method: &http::Method,
-) -> Result<(), Error> {
+) -> Result<(), AioductError> {
     let downstream_class = method_semantic_class(downstream_method);
     let upstream_class = method_semantic_class(upstream_method);
     if downstream_class != upstream_class {
-        return Err(Error::Unsupported(format!(
+        return Err(AioductError::Unsupported(format!(
             "forward hooks cannot rewrite {downstream_method} to {upstream_method} across HEAD or CONNECT response semantic classes"
         )));
     }
@@ -762,15 +764,15 @@ fn resolve_hook_uri(
     rewritten_uri: &Uri,
     hook_uri: &Uri,
     method: &http::Method,
-) -> Result<(Uri, Option<ServerWideOptions>), Error> {
+) -> Result<(Uri, Option<ServerWideOptions>), AioductError> {
     if hook_uri.path() == "*" {
         if hook_uri.path_and_query().map(|value| value.as_str()) != Some("*") {
-            return Err(Error::InvalidUrl(
+            return Err(AioductError::InvalidUrl(
                 "the asterisk request target must not include a query".to_owned(),
             ));
         }
         if *method != http::Method::OPTIONS {
-            return Err(Error::Unsupported(
+            return Err(AioductError::Unsupported(
                 "the asterisk request target is only valid for OPTIONS".to_owned(),
             ));
         }
@@ -790,7 +792,7 @@ fn resolve_hook_uri(
                     }),
                 ))
             }
-            _ => Err(Error::InvalidUrl(format!(
+            _ => Err(AioductError::InvalidUrl(format!(
                 "forward: invalid asterisk request target `{hook_uri}`"
             ))),
         };
@@ -800,7 +802,7 @@ fn resolve_hook_uri(
         (Some(_), Some(authority)) => {
             validate_authority(authority)?;
             if !hook_uri.path().is_empty() && !hook_uri.path().starts_with('/') {
-                return Err(Error::InvalidUrl(
+                return Err(AioductError::InvalidUrl(
                     "forward: absolute request targets must use an absolute path".to_owned(),
                 ));
             }
@@ -819,7 +821,7 @@ fn resolve_hook_uri(
             uri_parts.path_and_query = hook_uri.path_and_query().cloned();
             Uri::from_parts(uri_parts)
                 .map(|uri| (uri, None))
-                .map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+                .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
         }
         (None, Some(authority)) if *method == http::Method::CONNECT => {
             let mut uri_parts = rewritten_uri.clone().into_parts();
@@ -827,41 +829,41 @@ fn resolve_hook_uri(
             uri_parts.path_and_query = Some(PathAndQuery::from_static("/"));
             Uri::from_parts(uri_parts)
                 .map(|uri| (uri, None))
-                .map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+                .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
         }
-        _ => Err(Error::InvalidUrl(format!(
+        _ => Err(AioductError::InvalidUrl(format!(
             "forward: unsupported request target `{hook_uri}`"
         ))),
     }
 }
 
-fn normalize_absolute_hook_uri(uri: &Uri) -> Result<Uri, Error> {
+fn normalize_absolute_hook_uri(uri: &Uri) -> Result<Uri, AioductError> {
     let path_and_query = match uri.path_and_query() {
         Some(path_and_query) if !path_and_query.as_str().starts_with('?') => {
             return Ok(uri.clone());
         }
         Some(path_and_query) => format!("/{}", path_and_query.as_str())
             .parse()
-            .map_err(|error| Error::InvalidUrl(format!("forward: {error}")))?,
+            .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))?,
         None => PathAndQuery::from_static("/"),
     };
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(path_and_query);
-    Uri::from_parts(parts).map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+    Uri::from_parts(parts).map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
 }
 
 fn pathless_absolute_uri(
     uri: &Uri,
     authority: Option<&http::uri::Authority>,
-) -> Result<Uri, Error> {
+) -> Result<Uri, AioductError> {
     let scheme = uri
         .scheme()
-        .ok_or_else(|| Error::InvalidUrl("forward: final URI has no scheme".into()))?;
-    let authority =
-        authority.ok_or_else(|| Error::InvalidUrl("forward: final URI has no authority".into()))?;
+        .ok_or_else(|| AioductError::InvalidUrl("forward: final URI has no scheme".into()))?;
+    let authority = authority
+        .ok_or_else(|| AioductError::InvalidUrl("forward: final URI has no authority".into()))?;
     format!("{scheme}://{authority}")
         .parse()
-        .map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+        .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
 }
 
 pub(crate) struct ForwardRewrite<'a> {
@@ -882,7 +884,7 @@ pub(crate) struct ForwardRewriteResult {
 pub(crate) fn rewrite_for_upstream(
     parts: &mut http::request::Parts,
     rewrite: ForwardRewrite<'_>,
-) -> Result<ForwardRewriteResult, Error> {
+) -> Result<ForwardRewriteResult, AioductError> {
     hop_by_hop::validate_inbound_request_headers(parts.version, &mut parts.headers)?;
     let inbound_target = InboundRequestTarget::capture(parts)?;
     let trailer_policy = TrailerPolicy::capture_request_for_version(&parts.headers, parts.version);
@@ -928,7 +930,7 @@ pub(crate) fn rewrite_for_upstream(
         .upstream
         .authority()
         .cloned()
-        .ok_or_else(|| Error::InvalidUrl("forward: upstream has no authority".into()))?;
+        .ok_or_else(|| AioductError::InvalidUrl("forward: upstream has no authority".into()))?;
 
     let server_wide_options_authority_in_target =
         inbound_target.server_wide_options_authority_in_target();
@@ -966,14 +968,14 @@ pub(crate) fn rewrite_for_upstream(
     };
     let path_and_query: PathAndQuery = path_and_query
         .parse()
-        .map_err(|error| Error::InvalidUrl(format!("forward: invalid path: {error}")))?;
+        .map_err(|error| AioductError::InvalidUrl(format!("forward: invalid path: {error}")))?;
 
     let mut uri_parts = UriParts::default();
     uri_parts.scheme = Some(upstream_scheme);
     uri_parts.authority = Some(upstream_authority.clone());
     uri_parts.path_and_query = Some(path_and_query);
     let full_uri = Uri::from_parts(uri_parts)
-        .map_err(|error| Error::InvalidUrl(format!("forward: {error}")))?;
+        .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))?;
 
     if rewrite.preserve_host {
         if let Some(authority) = inbound_target.preserved_authority() {
@@ -1012,11 +1014,13 @@ pub(crate) fn rewrite_for_upstream(
     })
 }
 
-fn rewrite_host(headers: &mut HeaderMap, authority: &http::uri::Authority) -> Result<(), Error> {
-    let host = authority
-        .as_str()
-        .parse::<HeaderValue>()
-        .map_err(|error| Error::InvalidHeader(format!("invalid upstream Host field: {error}")))?;
+fn rewrite_host(
+    headers: &mut HeaderMap,
+    authority: &http::uri::Authority,
+) -> Result<(), AioductError> {
+    let host = authority.as_str().parse::<HeaderValue>().map_err(|error| {
+        AioductError::InvalidHeader(format!("invalid upstream Host field: {error}"))
+    })?;
     headers.remove(HOST);
     headers.insert(HOST, host);
     Ok(())
@@ -1027,19 +1031,19 @@ fn forwarded_authority(
     fallback: &http::uri::Authority,
     require_host: bool,
     preserved_authority: Option<&http::uri::Authority>,
-) -> Result<http::uri::Authority, Error> {
+) -> Result<http::uri::Authority, AioductError> {
     match single_host_field(headers)? {
         HostField::Authority(host) => Ok(host),
         HostField::Missing if require_host => {
             let authority = preserved_authority.ok_or_else(|| {
-                Error::InvalidHeader(
+                AioductError::InvalidHeader(
                     "preserve_host requires an inbound authority or Host field".to_owned(),
                 )
             })?;
             rewrite_host(headers, authority)?;
             Ok(authority.clone())
         }
-        HostField::Empty if require_host => Err(Error::InvalidHeader(
+        HostField::Empty if require_host => Err(AioductError::InvalidHeader(
             "preserve_host cannot use an empty Host field as an upstream authority".to_owned(),
         )),
         HostField::Missing | HostField::Empty => {
@@ -1053,14 +1057,14 @@ fn request_uri(
     full_uri: &Uri,
     target_form: RequestTargetForm,
     authority_override: Option<&http::uri::Authority>,
-) -> Result<Uri, Error> {
+) -> Result<Uri, AioductError> {
     match target_form {
         RequestTargetForm::Origin => full_uri
             .path_and_query()
             .map(|path_and_query| path_and_query.as_str())
             .unwrap_or("/")
             .parse()
-            .map_err(|error| Error::Other(Box::new(error))),
+            .map_err(|error| AioductError::Other(Box::new(error))),
         RequestTargetForm::Absolute => {
             let Some(authority) = authority_override else {
                 return Ok(full_uri.clone());
@@ -1070,14 +1074,15 @@ fn request_uri(
             }
             let mut parts = full_uri.clone().into_parts();
             parts.authority = Some(authority.clone());
-            Uri::from_parts(parts).map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+            Uri::from_parts(parts)
+                .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
         }
         RequestTargetForm::Authority => authority_override
             .or_else(|| full_uri.authority())
-            .ok_or_else(|| Error::InvalidUrl("forward: final URI has no authority".into()))?
+            .ok_or_else(|| AioductError::InvalidUrl("forward: final URI has no authority".into()))?
             .as_str()
             .parse()
-            .map_err(|error| Error::Other(Box::new(error))),
+            .map_err(|error| AioductError::Other(Box::new(error))),
         RequestTargetForm::Asterisk => Ok(Uri::from_static("*")),
         // `http::Uri` cannot represent a scheme without an authority. The H3
         // encoder consumes `ForwardAsteriskAuthority` to omit `:authority` for
@@ -1086,7 +1091,8 @@ fn request_uri(
             let mut parts = full_uri.clone().into_parts();
             parts.authority = authority_override.cloned();
             parts.path_and_query = Some(PathAndQuery::from_static("*"));
-            Uri::from_parts(parts).map_err(|error| Error::InvalidUrl(format!("forward: {error}")))
+            Uri::from_parts(parts)
+                .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
         }
     }
 }

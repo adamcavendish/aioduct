@@ -33,7 +33,7 @@ use http_body_util::{BodyExt, StreamBody};
 use futures_util::stream;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::new();
 
     // Create a stream of body frames
@@ -64,7 +64,7 @@ use http_body_util::{BodyExt, StreamBody};
 use tokio::io::AsyncReadExt;
 
 #[tokio::main]
-async fn main() -> Result<(), aioduct::Error> {
+async fn main() -> Result<(), aioduct::AioductError> {
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
         .build()?;
@@ -75,7 +75,7 @@ async fn main() -> Result<(), aioduct::Error> {
     let mapped = futures_util::StreamExt::map(stream, |result| {
         result
             .map(|bytes| hyper::body::Frame::data(bytes))
-            .map_err(|e| aioduct::Error::Io(e))
+            .map_err(|e| aioduct::AioductError::Io(e))
     });
     let body: RequestBodySend = StreamBody::new(mapped).boxed();
 

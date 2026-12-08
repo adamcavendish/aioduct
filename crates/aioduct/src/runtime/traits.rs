@@ -21,7 +21,7 @@ pub trait RuntimeCompletion: 'static {
     ///
     /// Creates a single-threaded runtime and blocks the current thread until
     /// the future completes. Used by the blocking client wrapper.
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::Error>;
+    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError>;
 }
 
 /// Runtime support for the blocking client, with a persistent connection-driving session.
@@ -30,13 +30,13 @@ pub trait BlockingRuntime: RuntimeCompletion {
     type Session: Clone + 'static;
 
     /// Create a session that remains alive across blocking calls.
-    fn new_session() -> Result<Self::Session, crate::error::Error>;
+    fn new_session() -> Result<Self::Session, crate::error::AioductError>;
 
     /// Drive one future on the session. Calls for a session must be serialized.
     fn block_on_session<F: Future>(
         session: &Self::Session,
         future: F,
-    ) -> Result<F::Output, crate::error::Error>;
+    ) -> Result<F::Output, crate::error::AioductError>;
 }
 
 /// Thread-local spawning for completion-based runtimes (compio, wasm).

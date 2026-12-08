@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::AioductError;
 use crate::observer::{
     Interest, LocalRequestObservationHandle, NoopConnectionObservation, Observer, RequestFinish,
     RequestFinishReason, RequestInfo, RequestObservation, ResponseInfo, ResponseSource,
@@ -39,9 +39,9 @@ struct Recorder {
     panic_on_end: bool,
 }
 
-fn source(error: &Error) -> Option<usize> {
+fn source(error: &AioductError) -> Option<usize> {
     match error {
-        Error::Other(error) => Some(std::ptr::from_ref(&**error) as *const () as usize),
+        AioductError::Other(error) => Some(std::ptr::from_ref(&**error) as *const () as usize),
         _ => None,
     }
 }
@@ -95,7 +95,7 @@ impl RequestObservation for Recorder {
 
 enum Step {
     Data(&'static [u8]),
-    Error(Error),
+    Error(AioductError),
     Pending,
 }
 
@@ -106,11 +106,11 @@ struct Script {
 
 impl Body for Script {
     type Data = Bytes;
-    type Error = Error;
+    type Error = AioductError;
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
         self.polls.fetch_add(1, Ordering::Relaxed);
         match self.steps.pop_front() {
             Some(Step::Data(data)) => Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(data))))),
@@ -280,7 +280,7 @@ fn decoder_error_does_not_end_http_and_later_body_eof_can_succeed() {
         let mut stream = stream.with_max_payload_size(12);
         assert!(matches!(
             run(SseStreamExt::next(&mut stream)).unwrap().unwrap_err(),
-            Error::SseEventTooLarge { limit_bytes: 12 }
+            AioductError::SseEventTooLarge { limit_bytes: 12 }
         ));
         assert_eq!(recorder.facts.lock().unwrap().len(), 2); // Started + SSE Error, no HTTP failure.
         assert!(matches!(
@@ -388,7 +388,7 @@ fn original_noncloneable_body_error_is_borrowed_by_both_lifecycles() {
             panic_on_end: false,
         };
         let steps = [
-            Step::Error(Error::Other(Box::new(Marker(7)))),
+            Step::Error(AioductError::Other(Box::new(Marker(7)))),
             Step::Data(b"data: recovered\n\n"),
         ];
         if is_local {

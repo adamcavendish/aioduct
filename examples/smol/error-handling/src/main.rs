@@ -1,6 +1,6 @@
 use aioduct_example_support::smol_threads;
 
-use aioduct::{Error, SmolClient};
+use aioduct::{AioductError, SmolClient};
 
 fn main() {
     // SAFETY: main has not started any other threads.
@@ -17,10 +17,10 @@ fn main() {
         // Match specific error variants
         match fetch_nonexistent(&client).await {
             Ok(_) => println!("Unexpected success"),
-            Err(Error::Status(status)) => {
+            Err(AioductError::Status(status)) => {
                 println!("Got HTTP error status: {status}");
             }
-            Err(Error::Timeout) => {
+            Err(AioductError::Timeout) => {
                 println!("Request timed out");
             }
             Err(e) => {
@@ -44,7 +44,7 @@ fn main() {
     })
 }
 
-async fn fetch_with_status_check(client: &SmolClient) -> Result<String, Error> {
+async fn fetch_with_status_check(client: &SmolClient) -> Result<String, AioductError> {
     let resp = client
         .get("https://httpbin.org/status/404")?
         .send()
@@ -53,7 +53,7 @@ async fn fetch_with_status_check(client: &SmolClient) -> Result<String, Error> {
     resp.text().await
 }
 
-async fn fetch_nonexistent(client: &SmolClient) -> Result<String, Error> {
+async fn fetch_nonexistent(client: &SmolClient) -> Result<String, AioductError> {
     client
         .get("https://httpbin.org/status/503")?
         .send()

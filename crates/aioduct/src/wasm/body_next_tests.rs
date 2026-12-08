@@ -32,7 +32,7 @@ fn body(f: &JsValue) -> WasmBodyStream {
     }
 }
 
-async fn generic_next<S: ByteStreamExt>(stream: &mut S) -> Option<Result<Bytes, Error>> {
+async fn generic_next<S: ByteStreamExt>(stream: &mut S) -> Option<Result<Bytes, AioductError>> {
     ByteStreamExt::next(stream).await
 }
 
@@ -83,7 +83,7 @@ async fn js_read_rejection_is_returned_once() {
     let mut stream = body(&f);
     fail(&f);
     let error = generic_next(&mut stream).await.unwrap().unwrap_err();
-    assert!(matches!(error, Error::Other(_)));
+    assert!(matches!(error, AioductError::Other(_)));
     assert!(generic_next(&mut stream).await.is_none());
 }
 
@@ -168,7 +168,7 @@ async fn named_sse_next_returns_recoverable_limit_error_and_later_message() {
     close(&f);
     assert!(matches!(
         SseStreamExt::next(&mut stream).await.unwrap().unwrap_err(),
-        Error::SseEventTooLarge { limit_bytes: 12 }
+        AioductError::SseEventTooLarge { limit_bytes: 12 }
     ));
     assert!(matches!(
         SseStreamExt::next(&mut stream).await.unwrap().unwrap(),
@@ -185,7 +185,7 @@ async fn named_sse_next_returns_js_rejection_without_hiding_error() {
     fail(&f);
     assert!(matches!(
         SseStreamExt::next(&mut stream).await.unwrap().unwrap_err(),
-        Error::Other(_)
+        AioductError::Other(_)
     ));
     assert!(SseStreamExt::next(&mut stream).await.is_none());
 }

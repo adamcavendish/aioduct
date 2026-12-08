@@ -66,14 +66,14 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     }
 
     /// Build the configured [`HttpEngineLocal`] for a completion-based runtime.
-    pub fn build_local(mut self) -> Result<HttpEngineLocal<R, C, O>, crate::error::Error> {
+    pub fn build_local(mut self) -> Result<HttpEngineLocal<R, C, O>, crate::error::AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
 
         #[cfg(unix)]
         if self.unix_socket.is_some() {
-            return Err(crate::Error::Unsupported(
+            return Err(crate::AioductError::Unsupported(
                 "Unix domain sockets require a Tokio or smol Send client".into(),
             ));
         }

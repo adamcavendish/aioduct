@@ -28,7 +28,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::Error;
+use crate::AioductError;
 
 /// Custom DNS resolver trait.
 ///
@@ -58,11 +58,11 @@ pub trait Resolve: Send + Sync + 'static {
     ///
     /// Existing implementations that only provide addresses through
     /// [`Resolve::resolve`] or [`Resolve::resolve_all`] return an
-    /// [`Error::Unsupported`] here. Opt in by supplying a complete address
+    /// [`AioductError::Unsupported`] here. Opt in by supplying a complete address
     /// set for each reported scope and family.
     fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
         Box::pin(futures_util::stream::once(async {
-            Err(Error::Unsupported(
+            Err(AioductError::Unsupported(
                 "resolver does not provide complete endpoint sets".to_owned(),
             ))
         }))
@@ -162,7 +162,7 @@ impl Resolve for StaticResolver {
             return fallback.resolve_endpoints(query);
         }
         Box::pin(futures_util::stream::once(async move {
-            Err(Error::InvalidUrl(format!(
+            Err(AioductError::InvalidUrl(format!(
                 "no DNS resolver configured for {}:{}",
                 query.host, query.port
             )))

@@ -53,7 +53,7 @@ async fn h3_transport_write_times_out_when_flow_control_stalls() {
         .unwrap_err();
 
     assert!(
-        matches!(error.error(), aioduct::Error::WriteTimeout),
+        matches!(error.error(), aioduct::AioductError::WriteTimeout),
         "expected H3 transport write timeout, got {error:?}"
     );
 }
@@ -142,7 +142,7 @@ async fn h3_detached_upload_uses_transport_progress_timeout() {
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
         let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::Error>(hyper::body::Frame::data(data))
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
     }))
     .boxed_unsync();
     let response = tokio::time::timeout(

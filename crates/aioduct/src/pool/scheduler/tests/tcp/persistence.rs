@@ -160,7 +160,7 @@ async fn exchange<R, B, T, E>(
 ) where
     R: RuntimeCompletion,
     B: 'static,
-    T: http_body::Body<Data = Bytes, Error = crate::Error>,
+    T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
     E: std::fmt::Debug,
 {
     let (upload, frames) = mpsc::unbounded();

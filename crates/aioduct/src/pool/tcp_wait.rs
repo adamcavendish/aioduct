@@ -113,7 +113,8 @@ impl<B: 'static> ConnectionPool<B> {
         key: &PoolKey,
         connection: &mut ConnectionDeadline,
         observer: Option<&O>,
-    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), crate::Error> {
+    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), crate::AioductError>
+    {
         match self
             .acquire_tcp::<R, O>(key, false, connection, observer)
             .await?
@@ -129,7 +130,7 @@ impl<B: 'static> ConnectionPool<B> {
         reuse: impl Into<TcpReuse<'a>>,
         connection: &mut ConnectionDeadline,
         observer: Option<&O>,
-    ) -> Result<TcpAdmission<B>, crate::Error> {
+    ) -> Result<TcpAdmission<B>, crate::AioductError> {
         Ok(self
             .acquire_routed::<R, O>(
                 key,
@@ -153,7 +154,7 @@ impl<B: 'static> ConnectionPool<B> {
         observer: Option<&O>,
         #[cfg(feature = "rustls")] mut discovery: Option<AliasRoute<'_>>,
         #[cfg(feature = "rustls")] alias_dns: impl Future<Output = AliasResolution>,
-    ) -> Result<Option<TcpAdmission<B>>, crate::Error> {
+    ) -> Result<Option<TcpAdmission<B>>, crate::AioductError> {
         let (physical, limit) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
