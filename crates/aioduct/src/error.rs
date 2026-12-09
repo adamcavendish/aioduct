@@ -78,7 +78,8 @@ pub enum AioductError {
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
 
-    /// The response had a 4xx or 5xx status code.
+    /// The response had an unexpected or error HTTP status code (such as 4xx/5xx
+    /// from `error_for_status` or a non-2xx fallback `GET` in `chunk_download`).
     #[error("HTTP status error: {0}")]
     Status(http::StatusCode),
 

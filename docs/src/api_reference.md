@@ -914,7 +914,7 @@ use aioduct::AioductError;
 // AioductError::InvalidUrl(_)   — URL parse or scheme errors
 // AioductError::InvalidHeader(_) — header name or value errors
 // AioductError::Unsupported(_)  — runtime or transport does not support an option
-// AioductError::Status(_)       — HTTP 4xx/5xx from error_for_status()
+// AioductError::Status(_)       — unexpected or error HTTP status (e.g. 4xx/5xx from error_for_status(), non-2xx in chunk_download)
 // AioductError::Other(_)        — other boxed errors
 ```
 

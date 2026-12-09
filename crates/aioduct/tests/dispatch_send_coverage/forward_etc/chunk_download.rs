@@ -96,10 +96,10 @@ async fn chunk_download_fallback_no_ranges() {
     assert_eq!(result.data, Bytes::from("hello aioduct"));
 }
 
-// ── 78. Chunk download HEAD fails returns error ──────────────────────────────
+// ── 78. Chunk download 404 returns status error ──────────────────────────────
 
 #[tokio::test]
-async fn chunk_download_head_failure_returns_error() {
+async fn chunk_download_not_found_returns_status_error() {
     let (addr, _counter) = h1_server_with(|_req| async move {
         Ok::<_, Infallible>(
             Response::builder()
@@ -115,10 +115,13 @@ async fn chunk_download_head_failure_returns_error() {
         .build()
         .unwrap();
 
-    let result = client
-        .chunk_download(&format!("http://{addr}/missing"))
-        .download()
-        .await;
+    let url = format!("http://{addr}/missing");
+    let err = client.chunk_download(&url).download().await.unwrap_err();
 
-    assert!(result.is_err(), "HEAD failure should propagate error");
+    assert_eq!(
+        err.status(),
+        Some(http::StatusCode::NOT_FOUND),
+        "404 on HEAD and fallback GET should return 404 status error"
+    );
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url));
 }

@@ -54,7 +54,10 @@ pub(crate) fn normalize_content_length(
     Ok(Some(length))
 }
 
-fn parse_content_length(headers: &HeaderMap, context: &str) -> Result<Option<u64>, AioductError> {
+pub(crate) fn parse_content_length(
+    headers: &HeaderMap,
+    context: &str,
+) -> Result<Option<u64>, AioductError> {
     let mut parsed = None;
     for value in headers.get_all(CONTENT_LENGTH) {
         let value = value.to_str().map_err(|error| {

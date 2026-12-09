@@ -525,7 +525,7 @@ async fn test_empty_body_response() {
     assert_eq!(body, "");
 }
 #[tokio::test]
-async fn test_chunk_download_head_fails() {
+async fn test_chunk_download_head_rejected_falls_back_to_get() {
     let (addr, _counter) = h1_server_with(|req| async move {
         if req.method() == http::Method::HEAD {
             Ok::<_, Infallible>(
@@ -544,8 +544,204 @@ async fn test_chunk_download_head_fails() {
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .download()
+        .await
+        .unwrap();
+    assert_eq!(result.total_size, 14);
+    assert_eq!(result.data, Bytes::from("full body data"));
+}
+#[tokio::test]
+async fn test_chunk_download_head_403_405_501_falls_back_to_get() {
+    for head_status in [403u16, 405, 501] {
+        let (addr, _counter) = h1_server_with(move |req| async move {
+            if req.method() == http::Method::HEAD {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(head_status)
+                        .body(Full::new(Bytes::from("head rejected")))
+                        .unwrap(),
+                )
+            } else {
+                Ok(Response::builder()
+                    .header("content-length", "5")
+                    .body(Full::new(Bytes::from("video")))
+                    .unwrap())
+            }
+        })
         .await;
-    assert!(result.is_err());
+
+        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/file");
+
+        let control = client
+            .get(&url)
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(control.as_ref(), b"video");
+
+        let result = client
+            .chunk_download(&url)
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, 5, "HEAD {head_status} fallback size");
+        assert_eq!(
+            result.data.as_ref(),
+            b"video",
+            "HEAD {head_status} fallback body"
+        );
+    }
+}
+#[tokio::test]
+async fn test_chunk_download_fallback_get_non_2xx_returns_status_error() {
+    // 1. Both HEAD and GET return 404.
+    let (addr_404, _counter) = h1_server_with(|_req| async move {
+        Ok::<_, Infallible>(
+            Response::builder()
+                .status(404)
+                .body(Full::new(Bytes::from("not found")))
+                .unwrap(),
+        )
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url_404 = format!("http://{addr_404}/missing");
+    let err = client
+        .chunk_download(&url_404)
+        .download()
+        .await
+        .unwrap_err();
+    assert!(err.is_status(), "expected status error, got: {err:?}");
+    assert_eq!(err.status(), Some(http::StatusCode::NOT_FOUND));
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url_404));
+
+    // 2. HEAD succeeds without Accept-Ranges, then fallback GET returns 500.
+    let (addr_500, _counter) = h1_server_with(|req| async move {
+        if req.method() == http::Method::HEAD {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-length", "10")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        } else {
+            Ok(Response::builder()
+                .status(500)
+                .body(Full::new(Bytes::from("server error")))
+                .unwrap())
+        }
+    })
+    .await;
+
+    let url_500 = format!("http://{addr_500}/broken");
+    let err = client
+        .chunk_download(&url_500)
+        .download()
+        .await
+        .unwrap_err();
+    assert!(err.is_status(), "expected status error, got: {err:?}");
+    assert_eq!(err.status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url_500));
+}
+#[tokio::test]
+async fn test_chunk_download_head_transport_error_does_not_fall_back_to_get() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Invalid URL fails immediately.
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let err = client
+        .chunk_download("not a valid url")
+        .download()
+        .await
+        .unwrap_err();
+    assert!(!err.is_status(), "invalid URL should not be a status error");
+
+    // 2. Transport error on HEAD (peer closes connection without a response)
+    //    must propagate directly without issuing a fallback GET.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_server = accepted.clone();
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted_server.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let err = client
+        .chunk_download(&format!("http://{addr}/file"))
+        .download()
+        .await
+        .unwrap_err();
+    assert!(
+        !err.is_status(),
+        "HEAD transport error must propagate directly, got: {err:?}"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "HEAD transport failure must not trigger a fallback GET"
+    );
+    server.abort();
+}
+#[tokio::test]
+async fn test_chunk_download_redirect_disabled_3xx_behavior() {
+    let (addr, _counter) = h1_server_with(|req| async move {
+        if req.uri().path() == "/head-302-get-200" {
+            if req.method() == http::Method::HEAD {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(302)
+                        .header("location", "/target")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            } else {
+                Ok(Response::new(Full::new(Bytes::from("direct body"))))
+            }
+        } else {
+            Ok(Response::builder()
+                .status(302)
+                .header("location", "/target")
+                .body(Full::new(Bytes::from("redirect body")))
+                .unwrap())
+        }
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .redirect_policy(aioduct::RedirectPolicy::none())
+        .build()
+        .unwrap();
+
+    // HEAD 302 falls back to GET; GET 200 succeeds.
+    let ok = client
+        .chunk_download(&format!("http://{addr}/head-302-get-200"))
+        .download()
+        .await
+        .unwrap();
+    assert_eq!(ok.total_size, 11);
+    assert_eq!(ok.data.as_ref(), b"direct body");
+
+    // HEAD 302 falls back to GET; GET 302 returns Status(302) with URL context.
+    let url_302 = format!("http://{addr}/both-302");
+    let err = client
+        .chunk_download(&url_302)
+        .download()
+        .await
+        .unwrap_err();
+    assert!(err.is_status(), "expected status error, got: {err:?}");
+    assert_eq!(err.status(), Some(http::StatusCode::FOUND));
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url_302));
 }
 #[tokio::test]
 async fn test_chunk_download_fallback_to_get() {

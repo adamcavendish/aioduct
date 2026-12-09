@@ -30,7 +30,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
 3. **Parallel fetch** — spawns concurrent `Range` requests via the runtime without per-fragment decompression
 4. **Reassembly and decoding** — collects chunks in order, verifies `Content-Encoding` consistency across fragments (and `HEAD` when present), concatenates the slices, and decodes the complete stream once when the origin served a content-encoded representation and decompression is enabled (RFC 9110 §8.4, §15.3.7.3)
 
-If the server doesn't support range requests (no `Accept-Ranges: bytes` header or missing `Content-Length`), the download falls back to a single GET request.
+If the server rejects `HEAD` (any status other than `200 OK` / `203 Non-Authoritative Information`, such as `403`, `405`, or `501` on `GET`-only signed URLs) or doesn't advertise valid range support (missing `Accept-Ranges: bytes`, `Accept-Ranges: none`, or missing/zero/invalid `Content-Length`), the download falls back to a single `GET` request. If the fallback `GET` itself returns a non-2xx status, `download()` returns `AioductError::Status` wrapped with the request URL context.
 
 ## Configuration
 

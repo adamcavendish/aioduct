@@ -3,14 +3,17 @@ use std::marker::PhantomData;
 use futures_channel::mpsc;
 use futures_core::Stream;
 use http::HeaderValue;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
+use http::header::RANGE;
 
 use crate::client::HttpEngineLocal;
 use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
-use super::{ChunkDownloadResult, DownloadedChunk, ReassemblyDecompression, reassemble_chunks};
+use super::{
+    ChunkDownloadResult, DownloadedChunk, HeadProbe, ReassemblyDecompression,
+    collect_fallback_response, finish_head_probe, reassemble_chunks,
+};
 
 /// Parallel range-request downloader for `!Send` runtimes.
 #[must_use = "a ChunkDownloadLocal does nothing unless you call `.download()`"]
@@ -73,14 +76,21 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     /// `206 Partial Content` fragments are kept raw during transfer, verified
     /// for consistent `Content-Encoding`, and decoded once after reassembly
     /// unless decompression is disabled on the client or via
-    /// [`Self::no_decompression`] (RFC 9110 §8.4, §15.3.7.3). Falls back to a
-    /// single `GET` when `Accept-Ranges: bytes` or a positive `Content-Length`
-    /// is absent.
+    /// [`Self::no_decompression`] (RFC 9110 §8.4, §15.3.7.3).
     ///
-    /// Returns [`AioductError`] if `HEAD` fails, any ranged chunk does not
-    /// return `206 Partial Content`, chunk `Content-Encoding` headers disagree
-    /// with each other or with `HEAD`, or post-reassembly decoding fails or
-    /// exceeds the client's `max_decoded_size`.
+    /// Falls back to a single `GET` when `HEAD` returns any status other than
+    /// `200 OK` or `203 Non-Authoritative Information` (such as `403`, `405`,
+    /// or `501` on `GET`-only signed URLs), when `Accept-Ranges: bytes` is
+    /// absent or overridden by `none` (RFC 9110 §14.3), or when
+    /// `Content-Length` is missing, zero, invalid, or conflicting
+    /// (RFC 9110 §8.6).
+    ///
+    /// Returns [`AioductError`] if a request fails at the transport or URL
+    /// layer, the fallback single `GET` returns a non-2xx status
+    /// ([`AioductError::Status`] wrapped with request URL context), any ranged
+    /// chunk does not return `206 Partial Content`, chunk `Content-Encoding`
+    /// headers disagree with each other or with `HEAD`, or post-reassembly
+    /// decoding fails or exceeds the client's `max_decoded_size`.
     pub async fn download(self) -> Result<ChunkDownloadResult, AioductError> {
         let client = self.client;
         let url = self.url;
@@ -95,42 +105,20 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             .no_decompression()
             .send()
             .await?;
+        let probe = finish_head_probe(head_resp).await;
 
-        if !head_resp.status().is_success() {
-            return Err(AioductError::Other(
-                format!("HEAD request failed: {}", head_resp.status()).into(),
-            ));
-        }
-
-        let head_encodings = parse_content_encodings(head_resp.headers());
-
-        let accepts_ranges = head_resp
-            .headers()
-            .get(ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.contains("bytes"))
-            .unwrap_or(false);
-
-        let content_length = head_resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-
-        let total_size = match content_length {
-            Some(len) if accepts_ranges && len > 0 => len,
-            _ => {
+        let (total_size, head_encodings) = match probe {
+            HeadProbe::Ranged {
+                total_size,
+                encodings,
+            } => (total_size, encodings),
+            HeadProbe::FallbackGet => {
                 let mut req = client.get_local(&url)?;
                 if no_decompression {
                     req = req.no_decompression();
                 }
                 let resp = req.send().await?;
-                let data = resp.bytes().await?;
-                let len = data.len() as u64;
-                return Ok(ChunkDownloadResult {
-                    total_size: len,
-                    data,
-                });
+                return collect_fallback_response(resp).await;
             }
         };
 

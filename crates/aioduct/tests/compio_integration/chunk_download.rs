@@ -156,7 +156,7 @@ fn test_compio_chunk_download_local_with_ranges() {
 }
 
 #[test]
-fn test_compio_chunk_download_head_failure() {
+fn test_compio_chunk_download_not_found_returns_status_error() {
     let addr = start_server_with_tokio(|_req| async move {
         Ok::<_, Infallible>(
             Response::builder()
@@ -168,11 +168,81 @@ fn test_compio_chunk_download_head_failure() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let result = client
-            .chunk_download_local(&format!("http://{addr}/missing"))
+        let url = format!("http://{addr}/missing");
+        let err = client
+            .chunk_download_local(&url)
             .download()
-            .await;
-        assert!(result.is_err(), "HEAD failure should return error");
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            Some(http::StatusCode::NOT_FOUND),
+            "404 on HEAD and fallback GET should return 404 status error"
+        );
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+    });
+}
+
+#[test]
+fn compio_chunk_download_head_403_falls_back_to_get() {
+    let addr = start_server_with_tokio(|req| async move {
+        if req.method() == http::Method::HEAD {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(403)
+                    .body(Full::new(Bytes::from("head not allowed")))
+                    .unwrap(),
+            )
+        } else {
+            Ok(Response::builder()
+                .header("content-length", "5")
+                .body(Full::new(Bytes::from("video")))
+                .unwrap())
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+
+        let result = client
+            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, 5);
+        assert_eq!(result.data.as_ref(), b"video");
+    });
+}
+
+#[test]
+fn compio_chunk_download_fallback_get_500_returns_status_error() {
+    let addr = start_server_with_tokio(|req| async move {
+        if req.method() == http::Method::HEAD {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(403)
+                    .body(Full::new(Bytes::from("head not allowed")))
+                    .unwrap(),
+            )
+        } else {
+            Ok(Response::builder()
+                .status(500)
+                .body(Full::new(Bytes::from("internal error")))
+                .unwrap())
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/broken");
+        let err = client
+            .chunk_download_local(&url)
+            .download()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
     });
 }
 
