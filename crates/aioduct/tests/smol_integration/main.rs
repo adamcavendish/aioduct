@@ -16,7 +16,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 
 use aioduct::HttpEngineSend;
-use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime};
+use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime, TcpConnector};
 
 #[test]
 fn explicit_h3_without_a_smol_endpoint_returns_unsupported_before_dialing() {
@@ -1090,5 +1090,37 @@ fn smol_chunk_download_decodes_content_encoded_206_gzip() {
             .unwrap();
         assert_eq!(raw.total_size, encoded.len() as u64);
         assert_eq!(raw.data.as_ref(), encoded.as_slice());
+    });
+}
+
+#[test]
+fn smol_chunk_download_head_403_falls_back_to_get() {
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            if req.method() == http::Method::HEAD {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(403)
+                        .body(Full::new(Bytes::from("head not allowed")))
+                        .unwrap(),
+                )
+            } else {
+                Ok(Response::builder()
+                    .header("content-length", "5")
+                    .body(Full::new(Bytes::from("video")))
+                    .unwrap())
+            }
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
+        let result = client
+            .chunk_download(&format!("http://{addr}/file"))
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, 5);
+        assert_eq!(result.data.as_ref(), b"video");
     });
 }

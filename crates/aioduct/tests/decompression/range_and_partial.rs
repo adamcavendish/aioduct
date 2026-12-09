@@ -723,3 +723,51 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
     assert_eq!(result.total_size, plain.len() as u64);
     assert_eq!(result.data.as_ref(), plain.as_slice());
 }
+
+/// When HEAD is rejected (403), the fallback GET follows both default
+/// decompression and per-download `no_decompression()`.
+#[cfg(feature = "gzip")]
+#[tokio::test]
+async fn chunk_download_head_403_fallback_respects_decompression_settings() {
+    let plain = sample_payload();
+    let encoded = Arc::new(gzip_encode(&plain));
+    let encoded_server = encoded.clone();
+
+    let (addr, _counter) = h1_server_with(move |req: Request<hyper::body::Incoming>| {
+        let encoded = encoded_server.clone();
+        async move {
+            if req.method() == http::Method::HEAD {
+                return Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(403)
+                        .body(Full::new(Bytes::from("head forbidden")))
+                        .unwrap(),
+                );
+            }
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-length", encoded.len().to_string())
+                    .header("content-encoding", "gzip")
+                    .body(Full::new(Bytes::copy_from_slice(&encoded)))
+                    .unwrap(),
+            )
+        }
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url = format!("http://{addr}/file");
+
+    let decoded = client.chunk_download(&url).download().await.unwrap();
+    assert_eq!(decoded.total_size, plain.len() as u64);
+    assert_eq!(decoded.data.as_ref(), plain.as_slice());
+
+    let raw = client
+        .chunk_download(&url)
+        .no_decompression()
+        .download()
+        .await
+        .unwrap();
+    assert_eq!(raw.total_size, encoded.len() as u64);
+    assert_eq!(raw.data.as_ref(), encoded.as_slice());
+}
