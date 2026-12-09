@@ -7,14 +7,11 @@ use std::convert::Infallible;
     feature = "brotli",
     feature = "zstd"
 ))]
+use std::sync::Arc;
+#[cfg(feature = "gzip")]
+use std::sync::Mutex;
+#[cfg(feature = "gzip")]
 use std::sync::atomic::{AtomicU32, Ordering};
-#[cfg(any(
-    feature = "gzip",
-    feature = "deflate",
-    feature = "brotli",
-    feature = "zstd"
-))]
-use std::sync::{Arc, Mutex};
 #[cfg(any(
     feature = "gzip",
     feature = "deflate",
@@ -848,3 +845,5 @@ async fn gzip_bomb_rejected_by_max_decoded_size() {
 
 #[cfg(feature = "gzip")]
 mod no_decompression;
+#[cfg(any(feature = "gzip", feature = "zstd"))]
+mod range_and_partial;

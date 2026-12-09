@@ -160,8 +160,9 @@ impl<B> HttpEngineCore<B> {
         self.apply_default_headers_with(headers, false);
     }
 
-    /// Apply default headers; when `skip_accept_encoding` is set, the
-    /// `Accept-Encoding` header is not added (per-request `no_decompression`).
+    /// Apply default headers; when `skip_accept_encoding` is set or the request
+    /// carries a `Range` header, the automatic `Accept-Encoding` header is not
+    /// added (per-request `no_decompression` or RFC 9110 byte-range safety).
     pub(super) fn apply_default_headers_with(
         &self,
         headers: &mut HeaderMap,
@@ -172,7 +173,7 @@ impl<B> HttpEngineCore<B> {
                 headers.insert(name, value.clone());
             }
         }
-        if skip_accept_encoding {
+        if skip_accept_encoding || headers.contains_key(http::header::RANGE) {
             return;
         }
         if let Some(ref val) = self.accept_encoding_header

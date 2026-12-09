@@ -175,3 +175,173 @@ fn test_compio_chunk_download_head_failure() {
         assert!(result.is_err(), "HEAD failure should return error");
     });
 }
+
+#[cfg(feature = "gzip")]
+#[test]
+fn compio_chunk_download_decodes_content_encoded_206_gzip() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = b"AIODUCT-RANGE-REPRO-".repeat(40);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = Arc::new(encoder.finish().unwrap());
+    let encoded_server = encoded.clone();
+
+    let addr = start_server_with_tokio(move |req| {
+        let encoded = encoded_server.clone();
+        async move {
+            if req.method() == http::Method::HEAD {
+                return Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("accept-ranges", "bytes")
+                        .header("content-length", encoded.len().to_string())
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            if let Some(range) = req.headers().get("range") {
+                let spec = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                let (first, last) = spec.split_once('-').unwrap();
+                let first: usize = first.parse().unwrap();
+                let last: usize = last.parse().unwrap();
+                return Ok(Response::builder()
+                    .status(206)
+                    .header(
+                        "content-range",
+                        format!("bytes {first}-{last}/{}", encoded.len()),
+                    )
+                    .header("content-length", (last - first + 1).to_string())
+                    .header("content-encoding", "gzip")
+                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                    .unwrap());
+            }
+            Ok(Response::builder()
+                .header("content-length", encoded.len().to_string())
+                .header("content-encoding", "gzip")
+                .body(Full::new(Bytes::copy_from_slice(&encoded)))
+                .unwrap())
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/file");
+
+        let control = client
+            .get_local(&url)
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(control.as_ref(), plain.as_slice());
+
+        let result = client
+            .chunk_download_local(&url)
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, plain.len() as u64);
+        assert_eq!(result.data.as_ref(), plain.as_slice());
+
+        let raw = client
+            .chunk_download_local(&url)
+            .chunks(2)
+            .no_decompression()
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(raw.total_size, encoded.len() as u64);
+        assert_eq!(raw.data.as_ref(), encoded.as_slice());
+
+        // Manual Range request on Local engine preserves 206 fragment and headers.
+        let mid = encoded.len() / 2;
+        let partial = client
+            .get_local(&url)
+            .unwrap()
+            .header(
+                http::header::RANGE,
+                format!("bytes=0-{}", mid - 1).parse().unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial
+                .headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(partial.bytes().await.unwrap().as_ref(), &encoded[..mid]);
+    });
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn compio_chunk_download_decodes_content_encoded_206_zstd() {
+    use std::sync::Arc;
+
+    let plain = b"AIODUCT-RANGE-REPRO-".repeat(40);
+    let encoded = Arc::new(zstd::encode_all(&plain[..], 1).unwrap());
+    let encoded_server = encoded.clone();
+
+    let addr = start_server_with_tokio(move |req| {
+        let encoded = encoded_server.clone();
+        async move {
+            if req.method() == http::Method::HEAD {
+                return Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("accept-ranges", "bytes")
+                        .header("content-length", encoded.len().to_string())
+                        .header("content-encoding", "zstd")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            let spec = req
+                .headers()
+                .get("range")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("bytes=")
+                .unwrap();
+            let (first, last) = spec.split_once('-').unwrap();
+            let first: usize = first.parse().unwrap();
+            let last: usize = last.parse().unwrap();
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(206)
+                    .header(
+                        "content-range",
+                        format!("bytes {first}-{last}/{}", encoded.len()),
+                    )
+                    .header("content-length", (last - first + 1).to_string())
+                    .header("content-encoding", "zstd")
+                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                    .unwrap(),
+            )
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let result = client
+            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, plain.len() as u64);
+        assert_eq!(result.data.as_ref(), plain.as_slice());
+    });
+}

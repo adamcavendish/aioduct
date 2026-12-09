@@ -6,6 +6,17 @@ use super::{Response, ResponseBodySend};
 
 impl Response {
     pub(crate) fn decompress(self, accept: &crate::decompress::AcceptEncoding) -> Self {
+        // RFC 9110 §15.3.5, §15.3.7, §15.4.5: 204/304 responses have no body, and
+        // 206 Partial Content carries a byte range of the coded representation that
+        // is not independently decodable.
+        if matches!(
+            self.inner.status(),
+            http::StatusCode::NO_CONTENT
+                | http::StatusCode::PARTIAL_CONTENT
+                | http::StatusCode::NOT_MODIFIED
+        ) {
+            return self;
+        }
         let (mut parts, body) = self.inner.into_parts();
         let (boxed, owner) = body.into_parts();
         let boxed = crate::decompress::maybe_decompress(&mut parts.headers, boxed, accept);
