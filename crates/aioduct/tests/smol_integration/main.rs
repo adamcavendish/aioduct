@@ -1016,3 +1016,79 @@ fn drop_body_stream_after_one_chunk_no_hang_smol() {
         );
     });
 }
+
+#[cfg(feature = "gzip")]
+#[test]
+fn smol_chunk_download_decodes_content_encoded_206_gzip() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = b"AIODUCT-RANGE-REPRO-".repeat(40);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = Arc::new(encoder.finish().unwrap());
+    let encoded_server = encoded.clone();
+
+    smol::block_on(async {
+        let addr = start_server_with(move |req| {
+            let encoded = encoded_server.clone();
+            async move {
+                if req.method() == http::Method::HEAD {
+                    return Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("accept-ranges", "bytes")
+                            .header("content-length", encoded.len().to_string())
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    );
+                }
+                if let Some(range) = req.headers().get("range") {
+                    let spec = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                    let (first, last) = spec.split_once('-').unwrap();
+                    let first: usize = first.parse().unwrap();
+                    let last: usize = last.parse().unwrap();
+                    return Ok(Response::builder()
+                        .status(206)
+                        .header(
+                            "content-range",
+                            format!("bytes {first}-{last}/{}", encoded.len()),
+                        )
+                        .header("content-length", (last - first + 1).to_string())
+                        .header("content-encoding", "gzip")
+                        .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .header("content-length", encoded.len().to_string())
+                    .header("content-encoding", "gzip")
+                    .body(Full::new(Bytes::copy_from_slice(&encoded)))
+                    .unwrap())
+            }
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let url = format!("http://{addr}/file");
+
+        let result = client
+            .chunk_download(&url)
+            .chunks(2)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.total_size, plain.len() as u64);
+        assert_eq!(result.data.as_ref(), plain.as_slice());
+
+        let raw = client
+            .chunk_download(&url)
+            .chunks(2)
+            .no_decompression()
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(raw.total_size, encoded.len() as u64);
+        assert_eq!(raw.data.as_ref(), encoded.as_slice());
+    });
+}

@@ -25,10 +25,10 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
 ## How It Works
 
-1. **HEAD request** — checks `Accept-Ranges: bytes` and `Content-Length` headers
+1. **HEAD request** — checks `Accept-Ranges: bytes` and `Content-Length` headers without injecting automatic `Accept-Encoding`
 2. **Range splitting** — divides the file into N equal-sized chunks
-3. **Parallel fetch** — spawns concurrent `Range` requests via the runtime
-4. **Reassembly** — collects chunks in order and concatenates them
+3. **Parallel fetch** — spawns concurrent `Range` requests via the runtime without per-fragment decompression
+4. **Reassembly and decoding** — collects chunks in order, verifies `Content-Encoding` consistency across fragments (and `HEAD` when present), concatenates the slices, and decodes the complete stream once when the origin served a content-encoded representation and decompression is enabled (RFC 9110 §8.4, §15.3.7.3)
 
 If the server doesn't support range requests (no `Accept-Ranges: bytes` header or missing `Content-Length`), the download falls back to a single GET request.
 
@@ -37,12 +37,13 @@ If the server doesn't support range requests (no `Accept-Ranges: bytes` header o
 | Method | Default | Description |
 |--------|---------|-------------|
 | `.chunks(n)` | 4 | Number of parallel range requests |
+| `.no_decompression()` | disabled | Skip post-reassembly (and fallback GET) decompression and return raw transfer bytes |
 
 ## Result
 
 `ChunkDownloadResult` contains:
 
-- `total_size: u64` — the total file size in bytes
+- `total_size: u64` — the final length of `data` in bytes (decoded length when decompressed, raw encoded length when decompression is disabled)
 - `data: Bytes` — the complete downloaded content
 
 ## Server Requirements

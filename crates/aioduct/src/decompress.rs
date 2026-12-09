@@ -1,8 +1,11 @@
+use bytes::Bytes;
 use http::HeaderMap;
 #[cfg(test)]
 use http::header::ACCEPT_ENCODING;
+use http::header::CONTENT_ENCODING;
 
 use crate::body::RequestBodySend;
+use crate::error::AioductError;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AcceptEncoding {
@@ -110,6 +113,30 @@ pub(crate) fn set_accept_encoding(headers: &mut HeaderMap, accept: &AcceptEncodi
     }
 }
 
+/// Parse and normalize all `Content-Encoding` header values in application order.
+///
+/// Combines multiple `Content-Encoding` header lines and comma-separated lists per
+/// RFC 9110 §5.3 and §8.4, trims whitespace, lowercases tokens, canonicalizes
+/// `"x-gzip"` to `"gzip"` (RFC 9110 §8.4.1.3), and drops empty entries and
+/// `"identity"`.
+pub(crate) fn parse_content_encodings(headers: &HeaderMap) -> Vec<String> {
+    let mut encodings = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let raw = String::from_utf8_lossy(value.as_bytes());
+        for token in raw.split(',').map(str::trim) {
+            if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
+                let normalized = if token.eq_ignore_ascii_case("x-gzip") {
+                    "gzip".to_owned()
+                } else {
+                    token.to_ascii_lowercase()
+                };
+                encodings.push(normalized);
+            }
+        }
+    }
+    encodings
+}
+
 pub(crate) fn maybe_decompress(
     headers: &mut HeaderMap,
     body: RequestBodySend,
@@ -141,6 +168,42 @@ pub(crate) fn maybe_decompress(
     }
 }
 
+/// Decompress a complete, reassembled representation according to `encodings` and `accept`.
+///
+/// Applies decoders from outermost to innermost encoding (reverse of `Content-Encoding`
+/// order, RFC 9110 §8.4), enforces `accept.max_decoded_size`, and stops at the first
+/// unsupported or disabled encoding just like streaming [`maybe_decompress`].
+pub(crate) fn decompress_bytes(
+    data: Bytes,
+    encodings: &[String],
+    accept: &AcceptEncoding,
+) -> Result<Bytes, AioductError> {
+    if data.is_empty() || encodings.is_empty() || accept.is_empty() {
+        return Ok(data);
+    }
+
+    #[cfg(any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    ))]
+    {
+        decompress_bytes_impl(data, encodings, accept)
+    }
+
+    #[cfg(not(any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    )))]
+    {
+        let _ = (encodings, accept);
+        Ok(data)
+    }
+}
+
 // ---------- decompression impl (only compiled when at least one codec is enabled) ----------
 
 #[cfg(any(
@@ -162,17 +225,57 @@ mod imp {
     use crate::body::RequestBodySend;
     use crate::error::AioductError;
 
-    use super::AcceptEncoding;
+    use super::{AcceptEncoding, parse_content_encodings};
+
+    struct BoundedBuf {
+        buf: Vec<u8>,
+        total_written: u64,
+        max_decoded_size: Option<u64>,
+    }
+
+    impl BoundedBuf {
+        fn new(max_decoded_size: Option<u64>) -> Self {
+            Self {
+                buf: Vec::new(),
+                total_written: 0,
+                max_decoded_size,
+            }
+        }
+
+        fn take(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.buf)
+        }
+    }
+
+    impl Write for BoundedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let new_total = self.total_written.saturating_add(data.len() as u64);
+            if let Some(max) = self.max_decoded_size
+                && new_total > max
+            {
+                return Err(std::io::Error::other(format!(
+                    "decompressed body exceeds max size of {max} bytes"
+                )));
+            }
+            self.buf.extend_from_slice(data);
+            self.total_written = new_total;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     enum StreamDecoder {
         #[cfg(feature = "gzip")]
-        Gzip(flate2::write::GzDecoder<Vec<u8>>),
+        Gzip(flate2::write::GzDecoder<BoundedBuf>),
         #[cfg(feature = "deflate")]
-        Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+        Deflate(flate2::write::ZlibDecoder<BoundedBuf>),
         #[cfg(feature = "brotli")]
-        Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+        Brotli(Box<brotli::DecompressorWriter<BoundedBuf>>),
         #[cfg(feature = "zstd")]
-        Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+        Zstd(zstd::stream::write::Decoder<'static, BoundedBuf>),
     }
 
     impl StreamDecoder {
@@ -200,56 +303,67 @@ mod imp {
         fn take_output(&mut self) -> Vec<u8> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => std::mem::take(d.get_mut()),
+                StreamDecoder::Gzip(d) => d.get_mut().take(),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => std::mem::take(d.get_mut()),
+                StreamDecoder::Deflate(d) => d.get_mut().take(),
                 #[cfg(feature = "brotli")]
-                StreamDecoder::Brotli(d) => std::mem::take(d.get_mut()),
+                StreamDecoder::Brotli(d) => d.get_mut().take(),
                 #[cfg(feature = "zstd")]
-                StreamDecoder::Zstd(d) => std::mem::take(d.get_mut()),
+                StreamDecoder::Zstd(d) => d.get_mut().take(),
             }
         }
 
         fn finish(self) -> Result<Vec<u8>, AioductError> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => d.finish().map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Gzip(d) => d
+                    .finish()
+                    .map(|b| b.buf)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => {
-                    d.finish().map_err(|e| AioductError::Other(Box::new(e)))
-                }
+                StreamDecoder::Deflate(d) => d
+                    .finish()
+                    .map(|b| b.buf)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
                 #[cfg(feature = "brotli")]
                 StreamDecoder::Brotli(mut d) => {
-                    d.flush().map_err(|e| AioductError::Other(Box::new(e)))?;
-                    Ok(std::mem::take(d.get_mut()))
+                    d.close().map_err(|e| AioductError::Other(Box::new(e)))?;
+                    Ok(d.get_mut().take())
                 }
                 #[cfg(feature = "zstd")]
-                StreamDecoder::Zstd(mut d) => {
-                    d.flush().map_err(|e| AioductError::Other(Box::new(e)))?;
-                    Ok(std::mem::take(d.get_mut()))
-                }
+                StreamDecoder::Zstd(d) => d
+                    .finish()
+                    .map(|b| b.buf)
+                    .map_err(|e| AioductError::Other(Box::new(e))),
             }
         }
 
         #[cfg(feature = "gzip")]
-        fn new_gzip() -> Self {
-            StreamDecoder::Gzip(flate2::write::GzDecoder::new(Vec::new()))
+        fn new_gzip(max_decoded_size: Option<u64>) -> Self {
+            StreamDecoder::Gzip(flate2::write::GzDecoder::new(BoundedBuf::new(
+                max_decoded_size,
+            )))
         }
 
         #[cfg(feature = "deflate")]
-        fn new_deflate() -> Self {
-            StreamDecoder::Deflate(flate2::write::ZlibDecoder::new(Vec::new()))
+        fn new_deflate(max_decoded_size: Option<u64>) -> Self {
+            StreamDecoder::Deflate(flate2::write::ZlibDecoder::new(BoundedBuf::new(
+                max_decoded_size,
+            )))
         }
 
         #[cfg(feature = "brotli")]
-        fn new_brotli() -> Self {
-            StreamDecoder::Brotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096)))
+        fn new_brotli(max_decoded_size: Option<u64>) -> Self {
+            StreamDecoder::Brotli(Box::new(brotli::DecompressorWriter::new(
+                BoundedBuf::new(max_decoded_size),
+                4096,
+            )))
         }
 
         #[cfg(feature = "zstd")]
-        fn new_zstd() -> Result<Self, AioductError> {
+        fn new_zstd(max_decoded_size: Option<u64>) -> Result<Self, AioductError> {
             Ok(StreamDecoder::Zstd(
-                zstd::stream::write::Decoder::new(Vec::new())
+                zstd::stream::write::Decoder::new(BoundedBuf::new(max_decoded_size))
                     .map_err(|e| AioductError::Other(Box::new(e)))?,
             ))
         }
@@ -260,8 +374,6 @@ mod imp {
         decoder: Option<StreamDecoder>,
         finished: bool,
         has_data: bool,
-        total_decoded: u64,
-        max_decoded_size: Option<u64>,
     }
 
     impl http_body::Body for DecompressBody {
@@ -295,18 +407,6 @@ mod imp {
                                     if output.is_empty() {
                                         continue;
                                     }
-                                    self.total_decoded += output.len() as u64;
-                                    if let Some(max) = self.max_decoded_size
-                                        && self.total_decoded > max
-                                    {
-                                        self.finished = true;
-                                        return Poll::Ready(Some(Err(AioductError::Other(
-                                            format!(
-                                                "decompressed body exceeds max size of {max} bytes"
-                                            )
-                                            .into(),
-                                        ))));
-                                    }
                                     return Poll::Ready(Some(Ok(hyper::body::Frame::data(
                                         Bytes::from(output),
                                     ))));
@@ -330,17 +430,6 @@ mod imp {
                             return match decoder.finish() {
                                 Ok(remaining) => {
                                     if !remaining.is_empty() {
-                                        self.total_decoded += remaining.len() as u64;
-                                        if let Some(max) = self.max_decoded_size
-                                            && self.total_decoded > max
-                                        {
-                                            return Poll::Ready(Some(Err(AioductError::Other(
-                                                format!(
-                                                    "decompressed body exceeds max size of {max} bytes"
-                                                )
-                                                .into(),
-                                            ))));
-                                        }
                                         Poll::Ready(Some(Ok(hyper::body::Frame::data(
                                             Bytes::from(remaining),
                                         ))))
@@ -364,23 +453,24 @@ mod imp {
         encoding: &str,
         accept: &AcceptEncoding,
     ) -> Option<Result<StreamDecoder, AioductError>> {
+        let max = accept.max_decoded_size;
         #[cfg(feature = "gzip")]
         if (encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip"))
             && accept.gzip
         {
-            return Some(Ok(StreamDecoder::new_gzip()));
+            return Some(Ok(StreamDecoder::new_gzip(max)));
         }
         #[cfg(feature = "deflate")]
         if encoding.eq_ignore_ascii_case("deflate") && accept.deflate {
-            return Some(Ok(StreamDecoder::new_deflate()));
+            return Some(Ok(StreamDecoder::new_deflate(max)));
         }
         #[cfg(feature = "brotli")]
         if encoding.eq_ignore_ascii_case("br") && accept.brotli {
-            return Some(Ok(StreamDecoder::new_brotli()));
+            return Some(Ok(StreamDecoder::new_brotli(max)));
         }
         #[cfg(feature = "zstd")]
         if encoding.eq_ignore_ascii_case("zstd") && accept.zstd {
-            return Some(StreamDecoder::new_zstd());
+            return Some(StreamDecoder::new_zstd(max));
         }
         None
     }
@@ -390,16 +480,7 @@ mod imp {
         body: RequestBodySend,
         accept: &AcceptEncoding,
     ) -> RequestBodySend {
-        let encoding_str = match headers.get(CONTENT_ENCODING) {
-            Some(v) => String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            None => return body,
-        };
-
-        let encodings: Vec<&str> = encoding_str
-            .split(',')
-            .map(str::trim)
-            .filter(|e| !e.eq_ignore_ascii_case("identity") && !e.is_empty())
-            .collect();
+        let encodings = parse_content_encodings(headers);
 
         if encodings.is_empty() {
             return body;
@@ -417,8 +498,6 @@ mod imp {
                         decoder: Some(decoder),
                         finished: false,
                         has_data: false,
-                        total_decoded: 0,
-                        max_decoded_size: accept.max_decoded_size,
                     };
                     current_body = decompress.boxed_unsync();
                 }
@@ -441,6 +520,44 @@ mod imp {
 
         current_body
     }
+
+    pub(super) fn decompress_bytes_impl(
+        data: Bytes,
+        encodings: &[String],
+        accept: &AcceptEncoding,
+    ) -> Result<Bytes, AioductError> {
+        const DECODE_CHUNK_SIZE: usize = 16 * 1024;
+
+        let mut current = data;
+        for encoding in encodings.iter().rev() {
+            if current.is_empty() {
+                break;
+            }
+            let mut decoder = match make_decoder(encoding, accept) {
+                Some(Ok(decoder)) => decoder,
+                Some(Err(err)) => return Err(err),
+                None => break,
+            };
+
+            let mut decoded = Vec::new();
+            for chunk in current.chunks(DECODE_CHUNK_SIZE) {
+                decoder.write_chunk(chunk)?;
+                let out = decoder.take_output();
+                if !out.is_empty() {
+                    decoded.extend_from_slice(&out);
+                }
+            }
+
+            let remaining = decoder.finish()?;
+            if !remaining.is_empty() {
+                decoded.extend_from_slice(&remaining);
+            }
+
+            current = Bytes::from(decoded);
+        }
+
+        Ok(current)
+    }
 }
 
 #[cfg(any(
@@ -449,7 +566,7 @@ mod imp {
     feature = "brotli",
     feature = "zstd"
 ))]
-use imp::decompress_impl;
+use imp::{decompress_bytes_impl, decompress_impl};
 
 #[cfg(test)]
 mod tests;

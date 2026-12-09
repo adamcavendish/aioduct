@@ -466,6 +466,90 @@ fn decompress_passthrough_no_encoding() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+#[cfg(all(feature = "gzip", feature = "tokio"))]
+#[tokio::test]
+async fn decompress_skips_206_partial_content_and_preserves_headers() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&b"AIODUCT-RANGE-REPRO-".repeat(40))
+        .unwrap();
+    let encoded = encoder.finish().unwrap();
+    let slice = bytes::Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let body = ResponseBodySend::from_boxed(
+        http_body_util::Full::new(slice.clone())
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    let inner = http::Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(http::header::CONTENT_ENCODING, "gzip")
+        .header(http::header::CONTENT_LENGTH, slice.len().to_string())
+        .header(
+            http::header::CONTENT_RANGE,
+            format!("bytes 0-{}/{}", slice.len() - 1, encoded.len()),
+        )
+        .body(body)
+        .unwrap();
+    let resp = Response::new(inner, "http://example.com".parse().unwrap());
+    let accept = crate::decompress::AcceptEncoding::default();
+    let resp = resp.decompress(&accept);
+
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(slice.len().to_string().as_str())
+    );
+    let collected = resp.bytes().await.unwrap();
+    assert_eq!(collected, slice);
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn decompress_skips_204_and_304_and_preserves_headers() {
+    let accept = crate::decompress::AcceptEncoding::default();
+    for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
+        let body = ResponseBodySend::from_boxed(
+            http_body_util::Empty::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        );
+        let inner = http::Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .header(http::header::CONTENT_LENGTH, "49")
+            .body(body)
+            .unwrap();
+        let resp = Response::new(inner, "http://example.com".parse().unwrap()).decompress(&accept);
+        assert_eq!(resp.status(), status);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("49")
+        );
+    }
+}
+
 #[cfg(feature = "tokio")]
 #[test]
 fn apply_read_timeout_wraps_body() {

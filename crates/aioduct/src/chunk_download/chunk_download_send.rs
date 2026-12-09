@@ -1,22 +1,24 @@
 use std::marker::PhantomData;
 
-use bytes::{BufMut, BytesMut};
 use futures_channel::mpsc;
 use futures_core::Stream;
 use http::HeaderValue;
 use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
 
 use crate::client::HttpEngineSend;
+use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
-use super::ChunkDownloadResult;
+use super::{ChunkDownloadResult, DownloadedChunk, ReassemblyDecompression, reassemble_chunks};
 
 /// Parallel range-request downloader for large files.
+#[must_use = "a ChunkDownloadSend does nothing unless you call `.download()`"]
 pub struct ChunkDownloadSend<R: RuntimePoll, C: ConnectorSend, O = crate::observer::NoopObserver> {
     client: HttpEngineSend<R, C, O>,
     url: String,
     chunks: usize,
+    no_decompression: bool,
     _runtime: PhantomData<(R, C)>,
 }
 
@@ -40,6 +42,7 @@ where
             client,
             url,
             chunks: 4,
+            no_decompression: false,
             _runtime: PhantomData,
         }
     }
@@ -50,18 +53,50 @@ where
         self
     }
 
+    /// Disable automatic decompression for this download.
+    ///
+    /// When enabled, the returned bytes are the raw transfer representation without
+    /// post-reassembly decoding (and the fallback single `GET` also suppresses
+    /// `Accept-Encoding` and response decoding), overriding the client default.
+    pub fn no_decompression(mut self) -> Self {
+        self.no_decompression = true;
+        self
+    }
+
     /// Execute the download and return the reassembled data.
+    ///
+    /// Probes the target with `HEAD` and fetches byte ranges without automatic
+    /// `Accept-Encoding` so all requests negotiate the same representation
+    /// (RFC 9110 §14.1.2). If the origin serves a content-coded representation,
+    /// `206 Partial Content` fragments are kept raw during transfer, verified
+    /// for consistent `Content-Encoding`, and decoded once after reassembly
+    /// unless decompression is disabled on the client or via
+    /// [`Self::no_decompression`] (RFC 9110 §8.4, §15.3.7.3). Falls back to a
+    /// single `GET` when `Accept-Ranges: bytes` or a positive `Content-Length`
+    /// is absent.
+    ///
+    /// Returns [`AioductError`] if `HEAD` fails, any ranged chunk does not
+    /// return `206 Partial Content`, chunk `Content-Encoding` headers disagree
+    /// with each other or with `HEAD`, or post-reassembly decoding fails or
+    /// exceeds the client's `max_decoded_size`.
     pub async fn download(self) -> Result<ChunkDownloadResult, AioductError> {
         let client = self.client;
         let url = self.url;
+        let no_decompression = self.no_decompression;
 
-        let head_resp = client.head(&url)?.send().await?;
+        // Omit automatic Accept-Encoding on HEAD and ranged GETs so both negotiate
+        // the same representation (RFC 9110 §14.1.2). If the origin still serves a
+        // content-encoded representation, fragments are fetched raw and decoded once
+        // after reassembly.
+        let head_resp = client.head(&url)?.no_decompression().send().await?;
 
         if !head_resp.status().is_success() {
             return Err(AioductError::Other(
                 format!("HEAD request failed: {}", head_resp.status()).into(),
             ));
         }
+
+        let head_encodings = parse_content_encodings(head_resp.headers());
 
         let accepts_ranges = head_resp
             .headers()
@@ -79,7 +114,11 @@ where
         let total_size = match content_length {
             Some(len) if accepts_ranges && len > 0 => len,
             _ => {
-                let resp = client.get(&url)?.send().await?;
+                let mut req = client.get(&url)?;
+                if no_decompression {
+                    req = req.no_decompression();
+                }
+                let resp = req.send().await?;
                 let data = resp.bytes().await?;
                 let len = data.len() as u64;
                 return Ok(ChunkDownloadResult {
@@ -92,7 +131,7 @@ where
         let num_chunks = (self.chunks as u64).min(total_size) as usize;
         let chunk_size = total_size / num_chunks as u64;
 
-        let (tx, mut rx) = mpsc::unbounded::<(usize, Result<bytes::Bytes, AioductError>)>();
+        let (tx, mut rx) = mpsc::unbounded::<(usize, Result<DownloadedChunk, AioductError>)>();
 
         for i in 0..num_chunks {
             let start = i as u64 * chunk_size;
@@ -108,10 +147,15 @@ where
             let tx = tx.clone();
 
             R::spawn_send(async move {
-                let result: Result<bytes::Bytes, AioductError> = async {
+                let result: Result<DownloadedChunk, AioductError> = async {
                     let range_header = HeaderValue::from_str(&range_value)
                         .map_err(|e| AioductError::Other(Box::new(e)))?;
-                    let resp = client.get(&url)?.header(RANGE, range_header).send().await?;
+                    let resp = client
+                        .get(&url)?
+                        .no_decompression()
+                        .header(RANGE, range_header)
+                        .send()
+                        .await?;
 
                     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
                         return Err(AioductError::Other(
@@ -123,7 +167,9 @@ where
                         ));
                     }
 
-                    resp.bytes().await
+                    let encodings = parse_content_encodings(resp.headers());
+                    let data = resp.bytes().await?;
+                    Ok(DownloadedChunk { data, encodings })
                 }
                 .await;
 
@@ -133,7 +179,7 @@ where
 
         drop(tx);
 
-        let mut results: Vec<Option<Result<bytes::Bytes, AioductError>>> =
+        let mut results: Vec<Option<Result<DownloadedChunk, AioductError>>> =
             (0..num_chunks).map(|_| None).collect();
         let mut received = 0;
 
@@ -155,21 +201,26 @@ where
             }
         }
 
-        let mut buf = BytesMut::with_capacity(total_size as usize);
-        for result in results {
-            let data = result.ok_or_else(|| AioductError::Other("missing chunk".into()))??;
-            buf.put(data);
-        }
+        let decompression = if no_decompression {
+            ReassemblyDecompression::Disabled
+        } else {
+            ReassemblyDecompression::Enabled
+        };
 
-        Ok(ChunkDownloadResult {
+        reassemble_chunks(
             total_size,
-            data: buf.freeze(),
-        })
+            &head_encodings,
+            results,
+            &client.core.accept_encoding,
+            decompression,
+        )
     }
 }
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
+    use bytes::{BufMut, BytesMut};
+
     use super::*;
     use crate::runtime::TokioRuntime;
     use crate::runtime::tokio_rt::TcpConnector;
@@ -261,6 +312,15 @@ mod tests {
         };
         let dbg = format!("{result:?}");
         assert!(dbg.contains("42"));
+    }
+
+    #[test]
+    fn no_decompression_sets_flag() {
+        let client = crate::HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let dl = client.chunk_download("http://example.com/file");
+        assert!(!dl.no_decompression);
+        let dl = dl.no_decompression();
+        assert!(dl.no_decompression);
     }
 
     #[test]

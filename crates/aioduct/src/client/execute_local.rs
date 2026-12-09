@@ -667,7 +667,12 @@ where
         read_timeout: Option<Duration>,
         no_decompression: bool,
     ) -> Result<(Response<crate::body::ResponseBodyLocal>, bool), AioductError> {
-        let resp = if !no_decompression && !self.core.accept_encoding.is_empty() {
+        // RFC 9110 §9.3.2: HEAD responses carry representation metadata without a body;
+        // do not strip Content-Encoding or Content-Length by running decompression.
+        let resp = if !no_decompression
+            && !self.core.accept_encoding.is_empty()
+            && *method != Method::HEAD
+        {
             resp.decompress(&self.core.accept_encoding)
         } else {
             resp

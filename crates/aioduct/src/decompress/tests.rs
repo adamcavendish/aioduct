@@ -716,3 +716,255 @@ async fn decompress_strips_content_length() {
     let collected = result_body.collect().await.unwrap().to_bytes();
     assert_eq!(&collected[..], b"content length must go");
 }
+
+#[test]
+fn parse_content_encodings_normalizes_multiple_headers_and_skips_identity() {
+    let mut headers = HeaderMap::new();
+    headers.append(CONTENT_ENCODING, " GZIP , identity ".parse().unwrap());
+    headers.append(CONTENT_ENCODING, ", Zstd, ".parse().unwrap());
+
+    assert_eq!(parse_content_encodings(&headers), vec!["gzip", "zstd"]);
+}
+
+#[test]
+fn parse_content_encodings_canonicalizes_x_gzip_to_gzip() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, "X-GZip".parse().unwrap());
+
+    assert_eq!(parse_content_encodings(&headers), vec!["gzip"]);
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn decompress_bytes_gzip_round_trip() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = b"AIODUCT-RANGE-REPRO-".repeat(40);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = Bytes::from(encoder.finish().unwrap());
+
+    let decoded =
+        decompress_bytes(encoded, &["gzip".to_owned()], &AcceptEncoding::default()).unwrap();
+    assert_eq!(decoded.as_ref(), plain.as_slice());
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn decompress_bytes_zstd_round_trip() {
+    let plain = b"AIODUCT-ZSTD-REPRO-".repeat(40);
+    let encoded = Bytes::from(zstd::encode_all(&plain[..], 1).unwrap());
+
+    let decoded =
+        decompress_bytes(encoded, &["zstd".to_owned()], &AcceptEncoding::default()).unwrap();
+    assert_eq!(decoded.as_ref(), plain.as_slice());
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn decompress_bytes_deflate_round_trip() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let plain = b"hello deflate bytes";
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(plain).unwrap();
+    let encoded = Bytes::from(encoder.finish().unwrap());
+
+    let decoded =
+        decompress_bytes(encoded, &["deflate".to_owned()], &AcceptEncoding::default()).unwrap();
+    assert_eq!(decoded.as_ref(), plain);
+}
+
+#[cfg(feature = "brotli")]
+#[test]
+fn decompress_bytes_brotli_round_trip() {
+    use std::io::Write;
+
+    let plain = b"hello brotli bytes";
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 1, 22);
+        encoder.write_all(plain).unwrap();
+    }
+
+    let decoded = decompress_bytes(
+        Bytes::from(encoded),
+        &["br".to_owned()],
+        &AcceptEncoding::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded.as_ref(), plain);
+}
+
+#[cfg(all(feature = "gzip", feature = "zstd"))]
+#[test]
+fn decompress_bytes_stacked_encodings() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = b"stacked gzip then zstd payload";
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(plain).unwrap();
+    let gzipped = gz.finish().unwrap();
+    let double_encoded = Bytes::from(zstd::encode_all(&gzipped[..], 1).unwrap());
+
+    let decoded = decompress_bytes(
+        double_encoded,
+        &["gzip".to_owned(), "zstd".to_owned()],
+        &AcceptEncoding::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded.as_ref(), plain);
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn decompress_bytes_truncated_gzip_errors() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = b"AIODUCT-RANGE-REPRO-".repeat(40);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = encoder.finish().unwrap();
+    let truncated = Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let err =
+        decompress_bytes(truncated, &["gzip".to_owned()], &AcceptEncoding::default()).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "truncated gzip stream must return an error"
+    );
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn decompress_bytes_enforces_max_decoded_size() {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let plain = vec![b'A'; 4096];
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let encoded = Bytes::from(encoder.finish().unwrap());
+
+    let accept = AcceptEncoding {
+        max_decoded_size: Some(128),
+        ..AcceptEncoding::default()
+    };
+    let err = decompress_bytes(encoded, &["gzip".to_owned()], &accept).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds max size"),
+        "expected max size error, got: {err}"
+    );
+}
+
+#[test]
+fn decompress_bytes_unknown_encoding_passthrough() {
+    let raw = Bytes::from_static(b"opaque-bytes");
+    let decoded = decompress_bytes(
+        raw.clone(),
+        &["custom".to_owned()],
+        &AcceptEncoding::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded, raw);
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn decompress_bytes_truncated_zstd_errors() {
+    let plain = b"AIODUCT-ZSTD-PAYLOAD-".repeat(40);
+    let encoded = zstd::encode_all(&plain[..], 1).unwrap();
+    let truncated = Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let err =
+        decompress_bytes(truncated, &["zstd".to_owned()], &AcceptEncoding::default()).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "truncated zstd stream must return an error"
+    );
+}
+
+#[cfg(feature = "brotli")]
+#[test]
+fn decompress_bytes_truncated_brotli_errors() {
+    use std::io::Write;
+
+    let plain = b"AIODUCT-BROTLI-PAYLOAD-".repeat(40);
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 1, 22);
+        encoder.write_all(&plain).unwrap();
+    }
+    let truncated = Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let err =
+        decompress_bytes(truncated, &["br".to_owned()], &AcceptEncoding::default()).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "truncated brotli stream must return an error"
+    );
+}
+
+#[cfg(all(feature = "zstd", feature = "tokio"))]
+#[tokio::test]
+async fn maybe_decompress_truncated_zstd_errors() {
+    use http_body_util::BodyExt;
+
+    let plain = b"AIODUCT-ZSTD-STREAM-".repeat(40);
+    let encoded = zstd::encode_all(&plain[..], 1).unwrap();
+    let truncated = Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, "zstd".parse().unwrap());
+    let body: RequestBodySend = http_body_util::Full::new(truncated)
+        .map_err(|never| match never {})
+        .boxed_unsync();
+
+    let result_body = maybe_decompress(&mut headers, body, &AcceptEncoding::default());
+    assert!(
+        result_body.collect().await.is_err(),
+        "truncated streaming zstd body must return an error"
+    );
+}
+
+#[cfg(all(feature = "brotli", feature = "tokio"))]
+#[tokio::test]
+async fn maybe_decompress_truncated_brotli_errors() {
+    use std::io::Write;
+
+    use http_body_util::BodyExt;
+
+    let plain = b"AIODUCT-BROTLI-STREAM-".repeat(40);
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 1, 22);
+        encoder.write_all(&plain).unwrap();
+    }
+    let truncated = Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, "br".parse().unwrap());
+    let body: RequestBodySend = http_body_util::Full::new(truncated)
+        .map_err(|never| match never {})
+        .boxed_unsync();
+
+    let result_body = maybe_decompress(&mut headers, body, &AcceptEncoding::default());
+    assert!(
+        result_body.collect().await.is_err(),
+        "truncated streaming brotli body must return an error"
+    );
+}
