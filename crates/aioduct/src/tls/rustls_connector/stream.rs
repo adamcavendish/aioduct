@@ -1,5 +1,5 @@
 use std::io;
-use std::io::{Read as StdRead, Write as StdWrite};
+use std::io::{BufRead as _, Read as StdRead, Write as StdWrite};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -46,6 +46,7 @@ fn poll_shutdown_retry<S: Write + Unpin>(
 pub struct TlsStream<S> {
     pub(super) inner: S,
     pub(super) tls: rustls::ClientConnection,
+    pending_read_error: Option<io::Error>,
     pending_write_error: Option<io::Error>,
     write_shutdown: bool,
 }
@@ -56,8 +57,19 @@ impl<S> TlsStream<S> {
         Self {
             inner,
             tls,
+            pending_read_error: None,
             pending_write_error: None,
             write_shutdown: false,
+        }
+    }
+
+    fn finish_read_error(&mut self, total: usize, err: io::Error) -> Poll<io::Result<()>> {
+        if total > 0 {
+            self.pending_read_error = Some(err);
+            Poll::Ready(Ok(()))
+        } else {
+            self.pending_read_error = None;
+            Poll::Ready(Err(err))
         }
     }
 
@@ -74,6 +86,36 @@ impl<S> TlsStream<S> {
 
 impl<S: Unpin> Unpin for TlsStream<S> {}
 
+enum PlaintextDrain {
+    Filled,
+    Eof,
+    NeedCiphertext,
+}
+
+fn drain_plaintext(
+    tls: &mut rustls::ClientConnection,
+    buf: &mut rt::ReadBufCursor<'_>,
+    total: &mut usize,
+) -> io::Result<PlaintextDrain> {
+    let mut reader = tls.reader();
+    while buf.remaining() > 0 {
+        match reader.fill_buf() {
+            Ok([]) => return Ok(PlaintextDrain::Eof),
+            Ok(chunk) => {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                reader.consume(n);
+                *total += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(PlaintextDrain::NeedCiphertext);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(PlaintextDrain::Filled)
+}
+
 impl<S> Read for TlsStream<S>
 where
     S: Read + Write + Unpin,
@@ -83,60 +125,66 @@ where
         cx: &mut Context<'_>,
         mut buf: rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-
-        let plaintext_slice = unsafe {
-            let uninit = buf.as_mut();
-            std::slice::from_raw_parts_mut(uninit.as_mut_ptr() as *mut u8, uninit.len())
-        };
-
-        // First, try to read any buffered plaintext from rustls
-        match this.tls.reader().read(plaintext_slice) {
-            Ok(n) if n > 0 => {
-                unsafe { buf.advance(n) };
-                return Poll::Ready(Ok(()));
-            }
-            Ok(_) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Poll::Ready(Err(e)),
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
 
-        // Keep feeding ciphertext until we get plaintext or the inner stream
-        // returns Pending. This handles TLS messages (like NewSessionTicket)
-        // that produce no plaintext — we must loop back to read_tls so the
-        // waker gets properly registered on the inner stream.
+        let this = self.get_mut();
+        let mut total = 0usize;
+        let mut write_pending = false;
+
+        // Drain already-decrypted plaintext and keep pulling ready ciphertext
+        // until the caller's cursor is full, EOF/error is reached, or the
+        // underlying transport returns Pending. Returning after a single 16 KiB
+        // TLS record caps Hyper's adaptive HTTP/1 read buffer and forces extra
+        // body-channel handoffs.
         loop {
-            match read_tls(&mut this.tls, &mut this.inner, cx) {
-                Poll::Ready(Ok(0)) => match this.tls.reader().read(plaintext_slice) {
-                    Ok(n) => {
-                        unsafe { buf.advance(n) };
-                        return Poll::Ready(Ok(()));
-                    }
-                    Err(e) => return Poll::Ready(Err(e)),
-                },
-                Poll::Ready(Ok(_n)) => {
-                    this.tls
-                        .process_new_packets()
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    if this.tls.wants_write() {
-                        match write_tls(&mut this.tls, &mut this.inner, cx) {
-                            Poll::Ready(Ok(_)) | Poll::Pending => {}
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        }
-                    }
-                    match this.tls.reader().read(plaintext_slice) {
-                        Ok(n) if n > 0 => {
-                            unsafe { buf.advance(n) };
-                            return Poll::Ready(Ok(()));
-                        }
-                        Ok(_) => {}
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Poll::Ready(Err(e)),
-                    }
-                    // No plaintext yet (e.g. NewSessionTicket), loop to read more ciphertext
+            match drain_plaintext(&mut this.tls, &mut buf, &mut total) {
+                Ok(PlaintextDrain::Filled | PlaintextDrain::Eof) => {
+                    return Poll::Ready(Ok(()));
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Ok(PlaintextDrain::NeedCiphertext) => {}
+                Err(e) => return this.finish_read_error(total, e),
+            }
+
+            if let Some(e) = this.pending_read_error.take() {
+                return this.finish_read_error(total, e);
+            }
+
+            match read_tls(&mut this.tls, &mut this.inner, cx) {
+                Poll::Ready(Ok(0)) => {
+                    return match drain_plaintext(&mut this.tls, &mut buf, &mut total) {
+                        Ok(
+                            PlaintextDrain::Filled
+                            | PlaintextDrain::Eof
+                            | PlaintextDrain::NeedCiphertext,
+                        ) => Poll::Ready(Ok(())),
+                        Err(e) => this.finish_read_error(total, e),
+                    };
+                }
+                Poll::Ready(Ok(_n)) => {
+                    if let Err(e) = this.tls.process_new_packets() {
+                        return this.finish_read_error(
+                            total,
+                            io::Error::new(io::ErrorKind::InvalidData, e),
+                        );
+                    }
+                    if this.tls.wants_write() && !write_pending {
+                        match write_tls(&mut this.tls, &mut this.inner, cx) {
+                            Poll::Ready(Ok(_)) => {}
+                            Poll::Pending => write_pending = true,
+                            Poll::Ready(Err(e)) => return this.finish_read_error(total, e),
+                        }
+                    }
+                }
+                Poll::Ready(Err(e)) => return this.finish_read_error(total, e),
+                Poll::Pending => {
+                    return if total > 0 {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
+                }
             }
         }
     }

@@ -10,6 +10,12 @@ use futures_util::task::ArcWake;
 use tokio::sync::Notify;
 
 #[derive(Debug)]
+pub(super) enum ScriptedRead {
+    PassThrough,
+    Error(io::ErrorKind),
+}
+
+#[derive(Debug)]
 pub(super) enum ScriptedWrite {
     Partial(usize),
     Zero,
@@ -21,7 +27,7 @@ pub(super) enum ScriptedWrite {
 struct WriteControlState {
     write_budget: Option<usize>,
     budget_generation: u64,
-    scripted_reads: VecDeque<io::ErrorKind>,
+    scripted_reads: VecDeque<ScriptedRead>,
     scripted_writes: VecDeque<ScriptedWrite>,
     pending_write_waker: Option<Waker>,
     read_calls: usize,
@@ -55,6 +61,11 @@ impl WriteControl {
     }
 
     pub(super) fn script_reads(&self, reads: impl IntoIterator<Item = io::ErrorKind>) {
+        self.state.lock().unwrap().scripted_reads =
+            reads.into_iter().map(ScriptedRead::Error).collect();
+    }
+
+    pub(super) fn script_read_steps(&self, reads: impl IntoIterator<Item = ScriptedRead>) {
         self.state.lock().unwrap().scripted_reads = reads.into_iter().collect();
     }
 
@@ -126,7 +137,7 @@ impl<S: Read + Unpin> Read for WriteBudgetIo<S> {
             state.read_calls += 1;
             state.scripted_reads.pop_front()
         };
-        if let Some(kind) = scripted {
+        if let Some(ScriptedRead::Error(kind)) = scripted {
             return Poll::Ready(Err(io::Error::from(kind)));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
