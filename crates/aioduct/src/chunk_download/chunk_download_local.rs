@@ -2,17 +2,15 @@ use std::marker::PhantomData;
 
 use futures_channel::mpsc;
 use futures_core::Stream;
-use http::HeaderValue;
 use http::header::RANGE;
 
 use crate::client::HttpEngineLocal;
-use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
 use super::{
-    ChunkDownloadResult, DownloadedChunk, HeadProbe, ReassemblyDecompression,
-    collect_fallback_response, finish_head_probe, reassemble_chunks,
+    ChunkDownloadResult, DownloadedChunk, ExpectedChunkRange, HeadProbe, ReassemblyDecompression,
+    collect_chunk_response, collect_fallback_response, finish_head_probe, reassemble_chunks,
 };
 
 /// Parallel range-request downloader for `!Send` runtimes.
@@ -88,9 +86,12 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     /// Returns [`AioductError`] if a request fails at the transport or URL
     /// layer, the fallback single `GET` returns a non-2xx status
     /// ([`AioductError::Status`] wrapped with request URL context), any ranged
-    /// chunk does not return `206 Partial Content`, chunk `Content-Encoding`
-    /// headers disagree with each other or with `HEAD`, or post-reassembly
-    /// decoding fails or exceeds the client's `max_decoded_size`.
+    /// chunk does not return a single-part `206 Partial Content` whose
+    /// `Content-Range` (RFC 9110 §§14.4, 15.3.7), optional `Content-Length`,
+    /// and received byte length match the requested byte range and known
+    /// representation size, chunk `Content-Encoding` headers disagree with each
+    /// other or with `HEAD`, or post-reassembly decoding fails or exceeds the
+    /// client's `max_decoded_size`.
     pub async fn download(self) -> Result<ChunkDownloadResult, AioductError> {
         let client = self.client;
         let url = self.url;
@@ -135,15 +136,14 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 (i as u64 + 1) * chunk_size - 1
             };
 
+            let range = ExpectedChunkRange::new(start, end, total_size)?;
             let url = url.clone();
-            let range_value = format!("bytes={start}-{end}");
             let client = client.clone();
             let tx = tx.clone();
 
             R::spawn_local(async move {
                 let result: Result<DownloadedChunk, AioductError> = async {
-                    let range_header = HeaderValue::from_str(&range_value)
-                        .map_err(|e| AioductError::Other(Box::new(e)))?;
+                    let range_header = range.range_header_value()?;
                     let resp = client
                         .get_local(&url)?
                         .no_decompression()
@@ -151,19 +151,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                         .send()
                         .await?;
 
-                    if resp.status() != http::StatusCode::PARTIAL_CONTENT {
-                        return Err(AioductError::Other(
-                            format!(
-                                "chunk request failed: expected 206 Partial Content, got {}",
-                                resp.status()
-                            )
-                            .into(),
-                        ));
-                    }
-
-                    let encodings = parse_content_encodings(resp.headers());
-                    let data = resp.bytes().await?;
-                    Ok(DownloadedChunk { data, encodings })
+                    collect_chunk_response(resp, range).await
                 }
                 .await;
 

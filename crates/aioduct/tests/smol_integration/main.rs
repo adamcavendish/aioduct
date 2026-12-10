@@ -1124,3 +1124,43 @@ fn smol_chunk_download_head_403_falls_back_to_get() {
         assert_eq!(result.data.as_ref(), b"video");
     });
 }
+
+#[test]
+fn smol_chunk_download_rejects_mismatched_content_range() {
+    const DATA: &[u8] = b"AAAABBBBCCCC";
+    smol::block_on(async {
+        let addr = start_server_with(|req| async move {
+            if req.method() == http::Method::HEAD {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("accept-ranges", "bytes")
+                        .header("content-length", DATA.len().to_string())
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            } else {
+                Ok(Response::builder()
+                    .status(206)
+                    .header("content-range", format!("bytes 0-3/{}", DATA.len()))
+                    .header("content-length", "4")
+                    .body(Full::new(Bytes::from_static(&DATA[0..4])))
+                    .unwrap())
+            }
+        })
+        .await;
+
+        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/file");
+        let err = client
+            .chunk_download(&url)
+            .chunks(3)
+            .download()
+            .await
+            .unwrap_err();
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+        assert!(
+            err.to_string().contains("Content-Range mismatch"),
+            "expected Content-Range mismatch error, got: {err}"
+        );
+    });
+}

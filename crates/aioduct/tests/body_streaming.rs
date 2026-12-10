@@ -11,6 +11,7 @@ use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
 use aioduct_test_server::h1::h1_server_with;
+use aioduct_test_server::raw::raw_server;
 
 #[cfg(feature = "json")]
 #[tokio::test]
@@ -800,6 +801,10 @@ async fn test_chunk_download_with_custom_chunks() {
                 let chunk = &data.as_bytes()[start..=end];
                 Ok(Response::builder()
                     .status(206)
+                    .header(
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", data.len()),
+                    )
                     .body(Full::new(Bytes::copy_from_slice(chunk)))
                     .unwrap())
             } else {
@@ -881,6 +886,242 @@ async fn test_chunk_download_rejects_200_to_range_request() {
     assert!(
         result.is_err(),
         "chunk download should reject 200 OK to Range request (would cause corrupted data)"
+    );
+}
+
+#[tokio::test]
+async fn test_chunk_download_rejects_mismatched_content_range() {
+    const DATA: &[u8] = b"AAAABBBBCCCC";
+    let (addr, _counter) = h1_server_with(|req| async move {
+        if req.method() == http::Method::HEAD {
+            return Ok::<_, Infallible>(
+                Response::builder()
+                    .header("accept-ranges", "bytes")
+                    .header("content-length", DATA.len().to_string())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            );
+        }
+        if req.headers().contains_key("range") {
+            return Ok(Response::builder()
+                .status(206)
+                .header("content-range", format!("bytes 0-3/{}", DATA.len()))
+                .header("content-length", "4")
+                .body(Full::new(Bytes::from_static(&DATA[0..4])))
+                .unwrap());
+        }
+        Ok(Response::builder()
+            .header("content-length", DATA.len().to_string())
+            .body(Full::new(Bytes::from_static(DATA)))
+            .unwrap())
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url = format!("http://{addr}/file");
+
+    let control = client
+        .get(&url)
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(control.as_ref(), DATA);
+
+    let err = client
+        .chunk_download(&url)
+        .chunks(3)
+        .download()
+        .await
+        .unwrap_err();
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+    assert!(
+        err.to_string().contains("Content-Range mismatch"),
+        "expected Content-Range mismatch error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
+    const DATA: &[u8] = b"AAAABBBBCCCC";
+    let (addr, _counter) = h1_server_with(|req| async move {
+        if req.method() == http::Method::HEAD {
+            return Ok::<_, Infallible>(
+                Response::builder()
+                    .header("accept-ranges", "bytes")
+                    .header("content-length", DATA.len().to_string())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            );
+        }
+        let range = req
+            .headers()
+            .get("range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("bytes=")
+            .unwrap();
+        let (start, end) = range.split_once('-').unwrap();
+        let start: usize = start.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        let slice = &DATA[start..=end];
+
+        match req.uri().path() {
+            "/missing-cr" => Ok(Response::builder()
+                .status(206)
+                .body(Full::new(Bytes::copy_from_slice(slice)))
+                .unwrap()),
+            "/wrong-total" => Ok(Response::builder()
+                .status(206)
+                .header("content-range", format!("bytes {start}-{end}/99"))
+                .body(Full::new(Bytes::copy_from_slice(slice)))
+                .unwrap()),
+            "/multipart" => Ok(Response::builder()
+                .status(206)
+                .header("content-type", "multipart/byteranges; boundary=SEP")
+                .body(Full::new(Bytes::copy_from_slice(slice)))
+                .unwrap()),
+            "/multipart-with-cr" => Ok(Response::builder()
+                .status(206)
+                .header("content-type", "multipart/byteranges; boundary=SEP")
+                .header(
+                    "content-range",
+                    format!("bytes {start}-{end}/{}", DATA.len()),
+                )
+                .body(Full::new(Bytes::copy_from_slice(slice)))
+                .unwrap()),
+            _ => unreachable!(),
+        }
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+
+    for (path, expected_msg) in [
+        ("/missing-cr", "missing required Content-Range"),
+        ("/wrong-total", "Content-Range total mismatch"),
+        ("/multipart", "multipart/byteranges"),
+        ("/multipart-with-cr", "multipart/byteranges"),
+    ] {
+        let url = format!("http://{addr}{path}");
+        let err = client
+            .chunk_download(&url)
+            .chunks(3)
+            .download()
+            .await
+            .unwrap_err();
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+        assert!(
+            err.to_string().contains(expected_msg),
+            "path {path}: expected `{expected_msg}`, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
+    const DATA: &[u8] = b"AAAABBBBCCCC";
+    let (addr, _counter) = h1_server_with(|req| async move {
+        if req.method() == http::Method::HEAD {
+            return Ok::<_, Infallible>(
+                Response::builder()
+                    .header("accept-ranges", "bytes")
+                    .header("content-length", DATA.len().to_string())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            );
+        }
+        let range = req
+            .headers()
+            .get("range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("bytes=")
+            .unwrap();
+        let (start, end) = range.split_once('-').unwrap();
+        let start: usize = start.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        Ok(Response::builder()
+            .status(206)
+            .header("content-range", format!("bytes {start}-{end}/*"))
+            .body(Full::new(Bytes::copy_from_slice(&DATA[start..=end])))
+            .unwrap())
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let result = client
+        .chunk_download(&format!("http://{addr}/wildcard-total"))
+        .chunks(3)
+        .download()
+        .await
+        .unwrap();
+    assert_eq!(result.total_size, DATA.len() as u64);
+    assert_eq!(result.data.as_ref(), DATA);
+}
+
+#[tokio::test]
+async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_length() {
+    async fn start_chunked_206_server(part_payload: &'static [u8]) -> std::net::SocketAddr {
+        raw_server(move |req_bytes| async move {
+            let req = String::from_utf8_lossy(&req_bytes);
+            if req.starts_with("HEAD ") {
+                return b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            }
+            let span = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once("bytes="))
+                .map(|(_, s)| s.trim())
+                .unwrap();
+            let mut resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {span}/12\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                part_payload.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(part_payload);
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            resp
+        })
+        .await
+    }
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+
+    // Short chunked body (2 bytes instead of 4, no Content-Length)
+    let short_addr = start_chunked_206_server(b"AA").await;
+    let short_url = format!("http://{short_addr}/short");
+    let err = client
+        .chunk_download(&short_url)
+        .chunks(3)
+        .download()
+        .await
+        .unwrap_err();
+    assert_eq!(err.url().map(|u| u.to_string()), Some(short_url));
+    assert!(
+        err.to_string().contains("chunk body length mismatch"),
+        "expected short body mismatch error, got: {err}"
+    );
+
+    // Oversized chunked body (6 bytes instead of 4, no Content-Length)
+    let over_addr = start_chunked_206_server(b"AAAAAA").await;
+    let over_url = format!("http://{over_addr}/oversized");
+    let err = client
+        .chunk_download(&over_url)
+        .chunks(3)
+        .download()
+        .await
+        .unwrap_err();
+    assert_eq!(err.url().map(|u| u.to_string()), Some(over_url));
+    assert!(
+        err.to_string().contains("chunk body length mismatch"),
+        "expected oversized body mismatch error, got: {err}"
     );
 }
 

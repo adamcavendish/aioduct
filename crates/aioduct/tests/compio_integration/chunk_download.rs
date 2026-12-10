@@ -1,3 +1,5 @@
+use aioduct_test_server::raw::raw_server;
+
 use super::*;
 
 #[test]
@@ -22,6 +24,10 @@ fn test_compio_chunk_download_with_ranges() {
                     let slice = &data[start..=end];
                     Ok(Response::builder()
                         .status(206)
+                        .header(
+                            "content-range",
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
                         .body(Full::new(Bytes::from(slice.to_vec())))
                         .unwrap())
                 } else {
@@ -130,6 +136,10 @@ fn test_compio_chunk_download_local_with_ranges() {
                 let slice = &body_data[start..=end];
                 return Ok(Response::builder()
                     .status(206)
+                    .header(
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", body_data.len()),
+                    )
                     .body(Full::new(Bytes::copy_from_slice(slice)))
                     .unwrap());
             }
@@ -413,5 +423,90 @@ fn compio_chunk_download_decodes_content_encoded_206_zstd() {
             .unwrap();
         assert_eq!(result.total_size, plain.len() as u64);
         assert_eq!(result.data.as_ref(), plain.as_slice());
+    });
+}
+
+#[test]
+fn compio_chunk_download_rejects_mismatched_content_range() {
+    const DATA: &[u8] = b"AAAABBBBCCCC";
+    let addr = start_server_with_tokio(|req| async move {
+        if req.method() == http::Method::HEAD {
+            return Ok::<_, Infallible>(
+                Response::builder()
+                    .header("accept-ranges", "bytes")
+                    .header("content-length", DATA.len().to_string())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            );
+        }
+        Ok(Response::builder()
+            .status(206)
+            .header("content-range", format!("bytes 0-3/{}", DATA.len()))
+            .header("content-length", "4")
+            .body(Full::new(Bytes::from_static(&DATA[0..4])))
+            .unwrap())
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/file");
+        let err = client
+            .chunk_download_local(&url)
+            .chunks(3)
+            .download()
+            .await
+            .unwrap_err();
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+        assert!(
+            err.to_string().contains("Content-Range mismatch"),
+            "expected Content-Range mismatch error, got: {err}"
+        );
+    });
+}
+
+#[test]
+fn compio_chunk_download_rejects_short_chunk_body_without_content_length() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let addr = raw_server(|req_bytes| async move {
+                let req = String::from_utf8_lossy(&req_bytes);
+                if req.starts_with("HEAD ") {
+                    return b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+                }
+                let span = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once("bytes="))
+                    .map(|(_, s)| s.trim())
+                    .unwrap();
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {span}/12\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nAA\r\n0\r\n\r\n"
+                )
+                .into_bytes()
+            })
+            .await;
+            tx.send(addr).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+
+    let addr = rx.recv().unwrap();
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let url = format!("http://{addr}/short");
+        let err = client
+            .chunk_download_local(&url)
+            .chunks(3)
+            .download()
+            .await
+            .unwrap_err();
+        assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+        assert!(
+            err.to_string().contains("chunk body length mismatch"),
+            "expected short body mismatch error, got: {err}"
+        );
     });
 }
