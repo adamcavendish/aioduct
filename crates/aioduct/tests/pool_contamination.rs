@@ -27,41 +27,72 @@ async fn extra_bytes_after_content_length_skip_on_reuse() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
+    // Keep the listener bound for the lifetime of the test so evicting the
+    // first connection cannot free the ephemeral port for another concurrent
+    // test before the second request connects.
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut conn_index = 0usize;
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let is_first_conn = conn_index == 0;
+            conn_index += 1;
 
-        // ── Request 1 ───────────────────────────────────────────────────
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert!(n > 0);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if is_first_conn {
+                    // ── Request 1 ───────────────────────────────────────────
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
 
-        // Response body is exactly 5 bytes ("hello"). After that, extra bytes
-        // form a complete injected HTTP response that a naive pool consumer
-        // might read as the response to the next request.
-        let response1 = b"HTTP/1.1 200 OK\r\n\
-            Content-Length: 5\r\n\
-            Connection: keep-alive\r\n\
-            \r\n\
-            helloHTTP/1.1 200 OK\r\n\
-            X-Injected: true\r\n\
-            Content-Length: 0\r\n\
-            Connection: keep-alive\r\n\
-            \r\n";
-        stream.write_all(response1).await.unwrap();
+                    // Response body is exactly 5 bytes ("hello"). After that, extra bytes
+                    // form a complete injected HTTP response that a naive pool consumer
+                    // might read as the response to the next request.
+                    let response1 = b"HTTP/1.1 200 OK\r\n\
+                        Content-Length: 5\r\n\
+                        Connection: keep-alive\r\n\
+                        \r\n\
+                        helloHTTP/1.1 200 OK\r\n\
+                        X-Injected: true\r\n\
+                        Content-Length: 0\r\n\
+                        Connection: keep-alive\r\n\
+                        \r\n";
+                    if stream.write_all(response1).await.is_err() {
+                        return;
+                    }
 
-        // ── Request 2 ───────────────────────────────────────────────────
-        let n = stream.read(&mut buf).await.unwrap();
-        if n == 0 {
-            return; // client closed
+                    // ── Request 2 (if connection were reused) ───────────────
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return; // client closed
+                    }
+                } else {
+                    // Fresh connection opened after the first connection was evicted.
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                }
+
+                let response2 = b"HTTP/1.1 200 OK\r\n\
+                    Content-Length: 4\r\n\
+                    Connection: keep-alive\r\n\
+                    \r\n\
+                    safe";
+                let _ = stream.write_all(response2).await;
+                let _ = stream.flush().await;
+            });
         }
-
-        let response2 = b"HTTP/1.1 200 OK\r\n\
-            Content-Length: 4\r\n\
-            Connection: keep-alive\r\n\
-            \r\n\
-            safe";
-        stream.write_all(response2).await.unwrap();
-        stream.flush().await.unwrap();
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()

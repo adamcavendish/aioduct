@@ -23,53 +23,83 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 /// request) by a second, complete HTTP response. This simulates a server that
 /// pipelines an unsolicited response on the same connection.
 ///
-/// The client must either:
-/// - Read the pipelined response and get "SAFE" as the second response body, or
-/// - Evict the connection from the pool and open a fresh connection.
+/// The client must not consume the smuggled "SAFE" response: it must either
+/// evict the connection and receive "OKOK" on a fresh connection, or fail the
+/// second request.
 #[tokio::test]
 async fn chunked_body_trailers_then_pipelined_response_clean() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
+    // Keep the listener bound for the lifetime of the test so evicting the
+    // first connection cannot free the ephemeral port for another concurrent
+    // test before the second request connects.
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut conn_index = 0usize;
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let is_first_conn = conn_index == 0;
+            conn_index += 1;
 
-        for req_num in 0..2 {
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if is_first_conn {
+                    for req_num in 0..2 {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let _ = n;
 
-            if req_num == 0 {
-                // Request 1: chunked body with trailers, then an unsolicited
-                // pipelined HTTP response sent without waiting for the client
-                // to send the next request.
-                let response = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Transfer-Encoding: chunked\r\n",
-                    "Connection: keep-alive\r\n",
-                    "\r\n",
-                    "5\r\nhello\r\n0\r\n\r\nX-Trailer: val\r\n\r\n",
-                    "HTTP/1.1 200 OK\r\n",
-                    "Content-Length: 4\r\n",
-                    "\r\n",
-                    "SAFE",
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            } else {
-                // Request 2: if the connection is still alive (i.e., the
-                // pipelined response was consumed and the client is still
-                // talking), send a normal response.
-                let response = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Content-Length: 4\r\n",
-                    "Connection: keep-alive\r\n",
-                    "\r\n",
-                    "OKOK",
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
+                        if req_num == 0 {
+                            // Request 1: chunked body with trailers, then an unsolicited
+                            // pipelined HTTP response sent without waiting for the client
+                            // to send the next request.
+                            let response = concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Transfer-Encoding: chunked\r\n",
+                                "Connection: keep-alive\r\n",
+                                "\r\n",
+                                "5\r\nhello\r\n0\r\n\r\nX-Trailer: val\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Length: 4\r\n",
+                                "\r\n",
+                                "SAFE",
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        } else {
+                            let response = concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Length: 4\r\n",
+                                "Connection: keep-alive\r\n",
+                                "\r\n",
+                                "OKOK",
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        }
+                    }
+                } else {
+                    // Fresh connection opened after the first connection was evicted.
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let response = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Length: 4\r\n",
+                        "Connection: keep-alive\r\n",
+                        "\r\n",
+                        "OKOK",
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
         }
     });
 
