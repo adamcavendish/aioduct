@@ -771,3 +771,54 @@ async fn chunk_download_head_403_fallback_respects_decompression_settings() {
     assert_eq!(raw.total_size, encoded.len() as u64);
     assert_eq!(raw.data.as_ref(), encoded.as_slice());
 }
+
+/// Content-encoded 206 chunks with mismatched Content-Range are rejected before
+/// reassembly or decompression.
+#[cfg(feature = "gzip")]
+#[tokio::test]
+async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
+    let plain = sample_payload();
+    let encoded = Arc::new(gzip_encode(&plain));
+    let encoded_server = encoded.clone();
+
+    let (addr, _counter) = h1_server_with(move |req: Request<hyper::body::Incoming>| {
+        let encoded = encoded_server.clone();
+        async move {
+            if req.method() == http::Method::HEAD {
+                return Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("accept-ranges", "bytes")
+                        .header("content-length", encoded.len().to_string())
+                        .header("content-encoding", "gzip")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            let mid = encoded.len() / 2 - 1;
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(206)
+                    .header("content-range", format!("bytes 0-{mid}/{}", encoded.len()))
+                    .header("content-length", (mid + 1).to_string())
+                    .header("content-encoding", "gzip")
+                    .body(Full::new(Bytes::copy_from_slice(&encoded[..=mid])))
+                    .unwrap(),
+            )
+        }
+    })
+    .await;
+
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url = format!("http://{addr}/file");
+    let err = client
+        .chunk_download(&url)
+        .chunks(2)
+        .download()
+        .await
+        .unwrap_err();
+    assert_eq!(err.url().map(|u| u.to_string()), Some(url));
+    assert!(
+        err.to_string().contains("Content-Range mismatch"),
+        "expected Content-Range mismatch error, got: {err}"
+    );
+}

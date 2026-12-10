@@ -27,8 +27,8 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
 1. **HEAD request** — checks `Accept-Ranges: bytes` and `Content-Length` headers without injecting automatic `Accept-Encoding`
 2. **Range splitting** — divides the file into N equal-sized chunks
-3. **Parallel fetch** — spawns concurrent `Range` requests via the runtime without per-fragment decompression
-4. **Reassembly and decoding** — collects chunks in order, verifies `Content-Encoding` consistency across fragments (and `HEAD` when present), concatenates the slices, and decodes the complete stream once when the origin served a content-encoded representation and decompression is enabled (RFC 9110 §8.4, §15.3.7.3)
+3. **Parallel fetch** — spawns concurrent `Range` requests via the runtime without per-fragment decompression, validating that each chunk returns a single-part `206 Partial Content` (never `multipart/byteranges`) with a `Content-Range` matching the requested byte span and known total length (accepting `*` unknown complete length per RFC 9110 §14.4), matching optional `Content-Length`, and exact received byte length (RFC 9110 §§14.4, 14.6, 15.3.7)
+4. **Reassembly and decoding** — collects chunks in order, verifies total reassembled length and `Content-Encoding` consistency across fragments (and `HEAD` when present), concatenates the slices, and decodes the complete stream once when the origin served a content-encoded representation and decompression is enabled (RFC 9110 §8.4, §15.3.7.3)
 
 If the server rejects `HEAD` (any status other than `200 OK` / `203 Non-Authoritative Information`, such as `403`, `405`, or `501` on `GET`-only signed URLs) or doesn't advertise valid range support (missing `Accept-Ranges: bytes`, `Accept-Ranges: none`, or missing/zero/invalid `Content-Length`), the download falls back to a single `GET` request. If the fallback `GET` itself returns a non-2xx status, `download()` returns `AioductError::Status` wrapped with the request URL context.
 
@@ -52,7 +52,7 @@ For parallel download to activate, the server must:
 
 - Respond to HEAD with `Accept-Ranges: bytes`
 - Include a `Content-Length` header
-- Support `Range: bytes=start-end` requests and respond with `206 Partial Content`
+- Support `Range: bytes=start-end` requests and respond with single-part `206 Partial Content` carrying a matching `Content-Range` header (RFC 9110 §§14.4, 15.3.7.1) and the exact requested bytes
 
 ## Example: Download and Save to File
 
