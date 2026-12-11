@@ -21,6 +21,7 @@ mod exchange_admission;
 mod request_frames;
 mod request_streaming;
 mod retry_evidence;
+mod socket_factory;
 mod transport_progress;
 
 #[tokio::test]

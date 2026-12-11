@@ -15,6 +15,7 @@ mod driver;
 mod endpoint;
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) use endpoint::ClientEndpoint;
+pub use endpoint::H3UdpSocketFactory;
 use endpoint::SharedEndpoints;
 
 mod lifecycle;
@@ -152,15 +153,27 @@ pub(crate) struct ExclusiveConfig {
     runtime: Arc<dyn quinn::Runtime>,
     client: quinn::ClientConfig,
     local: Option<IpAddr>,
+    socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
 }
 
 impl Endpoints {
+    #[cfg(test)]
     pub(crate) fn new(
         tls: Arc<rustls::ClientConfig>,
         local: Option<IpAddr>,
         finite: bool,
     ) -> Result<Self, AioductError> {
-        let client = quinn_client_config(tls)?;
+        Self::new_with(tls, local, finite, None, None)
+    }
+
+    pub(crate) fn new_with(
+        tls: Arc<rustls::ClientConfig>,
+        local: Option<IpAddr>,
+        finite: bool,
+        h3_config: Option<&crate::http3::Http3Config>,
+        socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+    ) -> Result<Self, AioductError> {
+        let client = quinn_client_config_with(tls, h3_config)?;
         let local = local.map(|ip| ip.to_canonical());
         let runtime = quinn::default_runtime()
             .ok_or_else(|| std::io::Error::other("no async runtime found for HTTP/3"))?;
@@ -169,10 +182,14 @@ impl Endpoints {
                 runtime,
                 client,
                 local,
+                socket_factory,
             }))
         } else {
-            Ok(Self::Shared(Arc::new(SharedEndpoints::bind(
-                runtime, &client, local,
+            Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
+                runtime,
+                &client,
+                local,
+                socket_factory.as_ref(),
             )?)))
         }
     }
@@ -363,11 +380,24 @@ fn ensure_h3_alpn(config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig
     Arc::new(config)
 }
 
+#[cfg(test)]
 fn quinn_client_config(
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<quinn::ClientConfig, AioductError> {
+    quinn_client_config_with(tls_config, None)
+}
+
+fn quinn_client_config_with(
+    tls_config: Arc<rustls::ClientConfig>,
+    h3_config: Option<&crate::http3::Http3Config>,
+) -> Result<quinn::ClientConfig, AioductError> {
     let mut transport_config = quinn::TransportConfig::default();
-    transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+    match h3_config {
+        Some(config) => config.apply(&mut transport_config)?,
+        None => {
+            transport_config.keep_alive_interval(Some(crate::http3::DEFAULT_KEEP_ALIVE_INTERVAL));
+        }
+    }
 
     let tls_config = ensure_h3_alpn(tls_config);
     let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)

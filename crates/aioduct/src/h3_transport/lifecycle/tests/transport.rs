@@ -889,6 +889,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
             runtime,
             client: config,
             local: Some(remote.ip()),
+            socket_factory: None,
         })
     } else {
         Endpoints::Shared(Arc::new(

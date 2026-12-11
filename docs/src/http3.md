@@ -539,6 +539,44 @@ be enabled safely:
 These boundaries avoid promising behavior that would require maintaining a
 private fork of the HTTP/3 protocol implementation.
 
+## Transport Tuning and Custom UDP Sockets
+
+Use `Http3Config` with `HttpEngineBuilder::http3_config(...)` to tune QUIC
+flow-control windows, idle timeout, keep-alive interval, initial RTT, and MTU
+settings for high-BDP or intra-datacenter links. When unset, aioduct keeps
+Quinn's default transport parameters with a 15-second keep-alive interval.
+
+```rust,no_run
+use std::time::Duration;
+use aioduct::{Http3Config, TokioClient};
+
+let h3 = Http3Config::new()
+    .stream_receive_window(32 * 1024 * 1024)
+    .receive_window(64 * 1024 * 1024)
+    .send_window(64 * 1024 * 1024)
+    .initial_rtt(Duration::from_millis(1));
+
+let _client = TokioClient::builder()
+    .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
+    .http3(true)?
+    .http3_config(h3)
+    .build()?;
+# Ok::<(), aioduct::AioductError>(())
+```
+
+To run HTTP/3 over a custom datagram transport (such as a user-space DPDK UDP
+stack or an in-memory simulated network), implement `H3UdpSocketFactory` and
+pass it to `HttpEngineBuilder::h3_udp_socket_factory(...)`.
+
+- In shared-endpoint mode (`pool_max_connections_per_key` unset), aioduct calls
+  `bind_shared(local)` per address family and treats
+  `ErrorKind::AddrNotAvailable` / `ErrorKind::Unsupported` as family
+  unavailability.
+- In finite-cap mode (`pool_max_connections_per_key` set), aioduct calls
+  `bind_exclusive(local, remote)` per outbound dial candidate and requires the
+  returned `Arc<dyn quinn::AsyncUdpSocket>` to be uniquely owned
+  (`Arc::strong_count == 1`) so exclusive socket disposal receipts remain exact.
+
 ## Limitations
 
 - **Experimental** — the h3 ecosystem is pre-1.0.

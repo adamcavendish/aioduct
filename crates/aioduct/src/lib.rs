@@ -167,6 +167,9 @@ mod alt_svc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+/// HTTP/3 (QUIC) transport configuration.
+pub mod http3;
 
 // ── Re-exports: portable ─────────────────────────────────────────────────────
 
@@ -184,8 +187,12 @@ pub use digest_fields::{
 };
 pub use error::{AioductError, PoolLimitKind};
 pub use forwarded::ForwardedElement;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub use h3_transport::H3UdpSocketFactory;
 pub use hsts::HstsStore;
 pub use http2::Http2Config;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub use http3::Http3Config;
 pub use link::Link;
 pub use message_signatures::{
     AcceptSignature, AcceptSignatureEntry, AcceptSignatureFulfillment, AcceptSignatureParams,
