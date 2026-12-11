@@ -15,6 +15,7 @@ use http::{StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
 use crate::body::RequestBodySend;
+use crate::content_range::ContentRange;
 use crate::error::AioductError;
 
 struct BufferedBody {
@@ -417,6 +418,18 @@ impl<B> Response<B> {
             .ok()?
             .parse()
             .ok()
+    }
+
+    /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
+    /// 15.3.7, 15.5.17).
+    ///
+    /// Returns `None` unless the response is a single-part `206 Partial Content`
+    /// with a satisfied byte range or a `416 Range Not Satisfiable` with an
+    /// unsatisfied byte range (`bytes */complete-length`). Returns `None` for
+    /// all other status codes, `206` `multipart/byteranges` responses, repeated
+    /// headers, or invalid/non-`bytes` values.
+    pub fn content_range(&self) -> Option<ContentRange> {
+        ContentRange::from_response(self.status(), self.headers())
     }
 
     /// Parse all `Link` headers from the response (RFC 8288).

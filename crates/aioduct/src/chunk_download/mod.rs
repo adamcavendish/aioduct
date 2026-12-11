@@ -2,10 +2,11 @@ mod chunk_download_local;
 mod chunk_download_send;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE};
+use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body_util::BodyExt;
 
+use crate::content_range::{ContentRange, is_multipart_byteranges};
 use crate::decompress::{AcceptEncoding, decompress_bytes, parse_content_encodings};
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
@@ -155,69 +156,6 @@ impl ExpectedChunkRange {
     }
 }
 
-/// Parsed single-part `bytes` `Content-Range` value (RFC 9110 §§14.1, 14.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ByteContentRange {
-    first: u64,
-    last: u64,
-    complete_length: Option<u64>,
-}
-
-fn parse_rfc_digits(value: &str) -> Option<u64> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse::<u64>().ok()
-}
-
-/// Parse a `bytes` single-part `Content-Range` field value per RFC 9110 §§14.1, 14.4.
-///
-/// Accepts `range-unit SP first-pos "-" last-pos "/" ( complete-length / "*" )`
-/// with case-insensitive `bytes` range unit and outer OWS. Rejects
-/// `unsatisfied-range` (`*/total`), unknown range units, `last-pos < first-pos`,
-/// `complete-length <= last-pos`, non-digit numerals, and integer overflow.
-fn parse_byte_content_range(value: &str) -> Option<ByteContentRange> {
-    let trimmed = value.trim_matches([' ', '\t']);
-    let (unit, rest) = trimmed.split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    let (range_part, total_part) = rest.split_once('/')?;
-    let (first_str, last_str) = range_part.split_once('-')?;
-    let first = parse_rfc_digits(first_str)?;
-    let last = parse_rfc_digits(last_str)?;
-    if last < first {
-        return None;
-    }
-    let complete_length = if total_part == "*" {
-        None
-    } else {
-        let total = parse_rfc_digits(total_part)?;
-        if total <= last {
-            return None;
-        }
-        Some(total)
-    };
-    Some(ByteContentRange {
-        first,
-        last,
-        complete_length,
-    })
-}
-
-fn is_multipart_byteranges(headers: &HeaderMap) -> bool {
-    headers.get_all(CONTENT_TYPE).iter().any(|value| {
-        let media_type = value
-            .as_bytes()
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        media_type.eq_ignore_ascii_case(b"multipart/byteranges")
-            || media_type.eq_ignore_ascii_case(b"multipart/x-byteranges")
-    })
-}
-
 /// Validate headers of a single-part `206 Partial Content` chunk response
 /// against the requested inclusive byte span and known representation size
 /// (RFC 9110 §§14.4, 14.6, 15.3.7).
@@ -249,23 +187,29 @@ fn validate_chunk_headers(
     let raw_range = header_value
         .to_str()
         .map_err(|e| AioductError::Other(Box::new(e)))?;
-    let parsed = parse_byte_content_range(raw_range).ok_or_else(|| {
+    let parsed = ContentRange::parse(raw_range).ok_or_else(|| {
         AioductError::Other(
             format!("chunk 206 response has invalid Content-Range `{raw_range}`").into(),
         )
     })?;
+    let Some((first, last)) = parsed.byte_range() else {
+        return Err(AioductError::Other(
+            format!("chunk 206 response has invalid Content-Range `{raw_range}`").into(),
+        ));
+    };
+    let complete_length = parsed.complete_length();
 
-    if parsed.first != expected.start || parsed.last != expected.end {
+    if first != expected.start || last != expected.end {
         return Err(AioductError::Other(
             format!(
-                "chunk Content-Range mismatch: expected bytes {}-{}, got {}-{}",
-                expected.start, expected.end, parsed.first, parsed.last
+                "chunk Content-Range mismatch: expected bytes {}-{}, got {first}-{last}",
+                expected.start, expected.end
             )
             .into(),
         ));
     }
 
-    if let Some(total) = parsed.complete_length
+    if let Some(total) = complete_length
         && total != expected.total
     {
         return Err(AioductError::Other(
@@ -440,7 +384,7 @@ pub(super) fn reassemble_chunks(
 
 #[cfg(test)]
 mod tests {
-    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
+    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 
     use super::*;
 
@@ -694,96 +638,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_byte_content_range_accepts_valid_rfc9110_values() {
-        assert_eq!(
-            parse_byte_content_range("bytes 0-3/12"),
-            Some(ByteContentRange {
-                first: 0,
-                last: 3,
-                complete_length: Some(12),
-            })
-        );
-        assert_eq!(
-            parse_byte_content_range("Bytes 4-7/12"),
-            Some(ByteContentRange {
-                first: 4,
-                last: 7,
-                complete_length: Some(12),
-            })
-        );
-        assert_eq!(
-            parse_byte_content_range("BYTES 0-0/1"),
-            Some(ByteContentRange {
-                first: 0,
-                last: 0,
-                complete_length: Some(1),
-            })
-        );
-        assert_eq!(
-            parse_byte_content_range("bytes 0-3/*"),
-            Some(ByteContentRange {
-                first: 0,
-                last: 3,
-                complete_length: None,
-            })
-        );
-        assert_eq!(
-            parse_byte_content_range(" \tbytes 10-19/100\t "),
-            Some(ByteContentRange {
-                first: 10,
-                last: 19,
-                complete_length: Some(100),
-            })
-        );
-        assert_eq!(
-            parse_byte_content_range("bytes 0-18446744073709551614/18446744073709551615"),
-            Some(ByteContentRange {
-                first: 0,
-                last: u64::MAX - 1,
-                complete_length: Some(u64::MAX),
-            })
-        );
-    }
-
-    #[test]
-    fn parse_byte_content_range_rejects_invalid_rfc9110_values() {
-        for invalid in [
-            "",
-            "bytes",
-            "bytes 0-3",
-            "items 0-3/12",
-            "bytes */12",
-            "bytes */*",
-            "bytes 3-0/12",
-            "bytes 0-12/12",
-            "bytes 0-3/3",
-            "bytes 0-3/0",
-            "bytes +0-3/12",
-            "bytes 0-+3/12",
-            "bytes 0-3/+12",
-            "bytes -1-3/12",
-            "bytes  0-3/12",
-            "bytes 0 - 3/12",
-            "bytes 0-3 / 12",
-            "bytes 0-3/12/34",
-            "bytes 0-3-4/12",
-            "bytes 0-18446744073709551616/18446744073709551617",
-        ] {
-            assert_eq!(
-                parse_byte_content_range(invalid),
-                None,
-                "expected invalid Content-Range `{invalid}` to be rejected"
-            );
-        }
-    }
-
-    #[test]
     fn validate_chunk_headers_checks_range_total_multipart_and_content_length() {
         let range = ExpectedChunkRange::new(4, 7, 12).unwrap();
 
         // Invalid requested range bounds are rejected up front.
         assert!(ExpectedChunkRange::new(12, 12, 12).is_err());
         assert!(ExpectedChunkRange::new(8, 4, 12).is_err());
+
+        // Unsatisfied Content-Range (`bytes */total`) is invalid on 206.
+        let mut unsatisfied = HeaderMap::new();
+        unsatisfied.insert(CONTENT_RANGE, "bytes */12".parse().unwrap());
+        assert!(
+            validate_chunk_headers(&unsatisfied, range)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Content-Range")
+        );
 
         // Matching range + matching Content-Length
         let mut ok = HeaderMap::new();

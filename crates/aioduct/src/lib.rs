@@ -51,6 +51,8 @@ pub use auto_tune::AutoTuneConfig;
 /// HTTP response caching with conditional validation.
 pub mod cache;
 mod clock;
+/// `Content-Range` header parsing (RFC 9110 §14.4).
+pub mod content_range;
 /// Cookie storage and automatic cookie handling.
 pub mod cookie;
 mod decompress;
@@ -174,6 +176,7 @@ pub use bandwidth::BandwidthLimiter;
 pub use body::BodyStreamLocal;
 pub use body::{BodyStreamSend, RequestBody};
 pub use cache::{CacheConfig, CacheEntry, CacheStore, HttpCache, InMemoryCacheStore};
+pub use content_range::ContentRange;
 pub use cookie::{Cookie, CookieJar, SameSite};
 pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,

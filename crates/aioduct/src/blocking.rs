@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 
+use crate::content_range::ContentRange;
 use crate::error::AioductError;
 use crate::runtime::BlockingRuntime;
 use crate::traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt};
@@ -287,6 +288,16 @@ impl<Resp: ResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
             .ok()?
             .parse()
             .ok()
+    }
+
+    /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
+    /// 15.3.7, 15.5.17).
+    ///
+    /// Returns `None` unless the response is a single-part `206 Partial Content`
+    /// with a satisfied byte range or a `416 Range Not Satisfiable` with an
+    /// unsatisfied byte range (`bytes */complete-length`).
+    pub fn content_range(&self) -> Option<ContentRange> {
+        self.inner.content_range()
     }
 
     /// Returns an error if the status is 4xx or 5xx, consuming the response.
@@ -902,6 +913,34 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.content_length(), Some(7));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn blocking_response_content_range_present() {
+        let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
+            Ok(hyper::Response::builder()
+                .status(206)
+                .header("content-range", "bytes 0-3/12")
+                .header("content-length", "4")
+                .body(http_body_util::Full::new(bytes::Bytes::from("AAAA")))
+                .unwrap())
+        });
+        let engine = crate::HttpEngineSend::<
+            crate::runtime::TokioRuntime,
+            crate::runtime::tokio_rt::TcpConnector,
+        >::new();
+        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .unwrap();
+        let range = resp.content_range().unwrap();
+        assert_eq!(range.byte_range(), Some((0, 3)));
+        assert_eq!(range.byte_len(), Some(4));
+        assert_eq!(range.complete_length(), Some(12));
+        assert!(!range.is_unsatisfied());
     }
 
     #[cfg(all(feature = "tokio", feature = "json"))]

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased — 0.3
 
+### Added
+- Add `ContentRange` with strict RFC 9110 §§14.4, 15.3.7, and 15.5.17 byte-range
+  parsing, invariant-preserving formatting, and accessors (`byte_range()`,
+  `byte_len()`, `complete_length()`, `is_unsatisfied()`), exposed via
+  `content_range()` on `Response`, `BlockingResponse`, `WasmResponse`,
+  `WasiResponse`, and `ResponseExt` for single-part `206 Partial Content` and
+  unsatisfied `416 Range Not Satisfiable` responses.
+
 ### Changed
 - A fixed Unix socket takes precedence over HTTP/3 preference and Alt-Svc
   throughout redirects. A smol client can dial that socket when its caller

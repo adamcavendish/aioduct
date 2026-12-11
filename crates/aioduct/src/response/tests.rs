@@ -90,6 +90,94 @@ fn content_length_non_numeric() {
 }
 
 #[test]
+fn content_range_enforces_rfc9110_status_and_header_semantics() {
+    let satisfied = Response::new(
+        http::Response::builder()
+            .status(206)
+            .header("Content-Range", "bytes 0-9/100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    let parsed = satisfied.content_range().unwrap();
+    assert_eq!(parsed.byte_range(), Some((0, 9)));
+    assert_eq!(parsed.byte_len(), Some(10));
+    assert_eq!(parsed.complete_length(), Some(100));
+    assert!(!parsed.is_unsatisfied());
+
+    let unsatisfied = Response::new(
+        http::Response::builder()
+            .status(416)
+            .header("Content-Range", "bytes */100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    let parsed = unsatisfied.content_range().unwrap();
+    assert_eq!(parsed.byte_range(), None);
+    assert_eq!(parsed.complete_length(), Some(100));
+    assert!(parsed.is_unsatisfied());
+
+    // RFC 9110 §14.4: no meaning for status codes other than 206 and 416.
+    let ok_with_range = Response::new(
+        http::Response::builder()
+            .status(200)
+            .header("Content-Range", "bytes 0-9/100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    assert_eq!(ok_with_range.content_range(), None);
+
+    // Mismatched range kind for status code.
+    let partial_unsatisfied = Response::new(
+        http::Response::builder()
+            .status(206)
+            .header("Content-Range", "bytes */100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    assert_eq!(partial_unsatisfied.content_range(), None);
+
+    let rns_satisfied = Response::new(
+        http::Response::builder()
+            .status(416)
+            .header("Content-Range", "bytes 0-9/100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    assert_eq!(rns_satisfied.content_range(), None);
+
+    // RFC 9110 §15.3.7.2: multipart/byteranges carries Content-Range per part, not top-level.
+    let multipart = Response::new(
+        http::Response::builder()
+            .status(206)
+            .header("Content-Type", "multipart/byteranges; boundary=abc")
+            .header("Content-Range", "bytes 0-9/100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    assert_eq!(multipart.content_range(), None);
+
+    let missing = make_response(200);
+    assert_eq!(missing.content_range(), None);
+
+    let duplicate = Response::new(
+        http::Response::builder()
+            .status(206)
+            .header("Content-Range", "bytes 0-9/100")
+            .header("Content-Range", "bytes 0-9/100")
+            .body(empty_body())
+            .unwrap(),
+        "http://example.com".parse().unwrap(),
+    );
+    assert_eq!(duplicate.content_range(), None);
+}
+
+#[test]
 fn remote_addr_initially_none() {
     let resp = make_response(200);
     assert!(resp.remote_addr().is_none());
