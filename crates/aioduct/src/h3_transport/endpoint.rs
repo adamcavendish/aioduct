@@ -17,6 +17,35 @@ use super::lifecycle::HandshakeGuard;
 use crate::runtime::RuntimePoll;
 use crate::runtime::transport::DialTicket;
 
+/// Factory for creating custom QUIC UDP sockets used by HTTP/3 endpoints.
+///
+/// Pass an implementation to
+/// [`HttpEngineBuilder::h3_udp_socket_factory`](crate::HttpEngineBuilder::h3_udp_socket_factory)
+/// to run HTTP/3 over an alternative datagram transport such as a user-space
+/// DPDK UDP stack or an in-memory simulated network.
+pub trait H3UdpSocketFactory: Send + Sync + 'static {
+    /// Bind a shared UDP socket for the requested local IP address.
+    ///
+    /// When [`HttpEngineBuilder::local_address`](crate::HttpEngineBuilder::local_address)
+    /// is unset, aioduct calls this once for IPv4 (`0.0.0.0`) and once for
+    /// IPv6 (`::`). Returning an [`io::Error`] with kind
+    /// [`io::ErrorKind::AddrNotAvailable`] or [`io::ErrorKind::Unsupported`]
+    /// indicates that the address family is unavailable on this transport.
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>>;
+
+    /// Bind an exclusively owned UDP socket for a single outbound dial candidate.
+    ///
+    /// Used when the client enforces a finite per-key connection limit. The
+    /// returned [`Arc`] must be uniquely owned (`Arc::strong_count == 1`) so
+    /// aioduct can verify deterministic I/O disposal before returning pool
+    /// capacity.
+    fn bind_exclusive(
+        &self,
+        local: IpAddr,
+        remote: SocketAddr,
+    ) -> io::Result<Arc<dyn AsyncUdpSocket>>;
+}
+
 fn bind_udp(ip: IpAddr) -> io::Result<UdpSocket> {
     let addr = SocketAddr::new(ip, 0);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
@@ -29,10 +58,10 @@ fn bind_udp(ip: IpAddr) -> io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
-fn shared_sockets(
+fn shared_sockets<S>(
     local: Option<IpAddr>,
-    bind: impl Fn(IpAddr) -> io::Result<UdpSocket>,
-) -> io::Result<(Option<UdpSocket>, Option<UdpSocket>)> {
+    bind: impl Fn(IpAddr) -> io::Result<S>,
+) -> io::Result<(Option<S>, Option<S>)> {
     let optional = |ip| match bind(ip) {
         Ok(socket) => Ok(Some(socket)),
         Err(error) if family_unavailable(&error) => Ok(None),
@@ -181,19 +210,27 @@ pub(crate) struct SharedEndpoints {
 }
 
 impl SharedEndpoints {
+    #[cfg(test)]
     pub(super) fn bind(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,
         local: Option<IpAddr>,
     ) -> io::Result<Self> {
-        let (ipv4, ipv6) = shared_sockets(local, bind_udp)?;
-        let endpoint = |socket| -> io::Result<ClientEndpoint> {
-            let mut endpoint = ClientEndpoint::new(
-                None,
-                runtime.wrap_udp_socket(socket)?,
-                None,
-                runtime.clone(),
-            )?;
+        Self::bind_with_factory(runtime, config, local, None)
+    }
+
+    pub(super) fn bind_with_factory(
+        runtime: Arc<dyn quinn::Runtime>,
+        config: &quinn::ClientConfig,
+        local: Option<IpAddr>,
+        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+    ) -> io::Result<Self> {
+        let (ipv4, ipv6) = match socket_factory {
+            Some(factory) => shared_sockets(local, |ip| factory.bind_shared(ip))?,
+            None => shared_sockets(local, |ip| runtime.wrap_udp_socket(bind_udp(ip)?))?,
+        };
+        let endpoint = |socket: Arc<dyn AsyncUdpSocket>| -> io::Result<ClientEndpoint> {
+            let mut endpoint = ClientEndpoint::new(None, socket, None, runtime.clone())?;
             endpoint.set_default_client_config(config.clone());
             Ok(endpoint)
         };
@@ -255,17 +292,22 @@ impl super::ExclusiveConfig {
         server_name: &str,
     ) -> Result<HandshakeGuard, crate::AioductError> {
         let (mut lifetime, returned) = ticket.start()?;
-        let endpoint =
-            match ExclusiveEndpoint::bind(self.runtime.clone(), &self.client, self.local, addr) {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    // No driver was spawned. Socket creation and registration
-                    // returned synchronously and their local owners are gone.
-                    lifetime.finish(Ok(()));
-                    let _ = returned.send(());
-                    return Err(error.into());
-                }
-            };
+        let endpoint = match ExclusiveEndpoint::bind_with_factory(
+            self.runtime.clone(),
+            &self.client,
+            self.local,
+            addr,
+            self.socket_factory.as_ref(),
+        ) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                // No driver was spawned. Socket creation and registration
+                // returned synchronously and their local owners are gone.
+                lifetime.finish(Ok(()));
+                let _ = returned.send(());
+                return Err(error.into());
+            }
+        };
         let connecting = endpoint.endpoint.connect(addr, server_name);
         let driver = connecting
             .as_ref()
@@ -374,17 +416,39 @@ pub(super) struct ExclusiveEndpoint {
 impl ExclusiveEndpoint {
     /// The caller has reserved capacity. Bind the family of this destination
     /// directly so IPv4 also works on hosts with IPv6-only wildcard sockets.
+    #[cfg(test)]
     pub(super) fn bind(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,
         local: Option<IpAddr>,
         remote: SocketAddr,
     ) -> io::Result<Self> {
+        Self::bind_with_factory(runtime, config, local, remote, None)
+    }
+
+    pub(super) fn bind_with_factory(
+        runtime: Arc<dyn quinn::Runtime>,
+        config: &quinn::ClientConfig,
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+    ) -> io::Result<Self> {
         let bind_ip = local.unwrap_or_else(|| match remote {
             SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
             SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
         });
-        let socket = runtime.wrap_udp_socket(bind_udp(bind_ip)?)?;
+        let socket = match socket_factory {
+            Some(factory) => {
+                let socket = factory.bind_exclusive(bind_ip, remote)?;
+                if Arc::strong_count(&socket) != 1 {
+                    return Err(io::Error::other(
+                        "H3UdpSocketFactory::bind_exclusive must return a uniquely owned socket",
+                    ));
+                }
+                socket
+            }
+            None => runtime.wrap_udp_socket(bind_udp(bind_ip)?)?,
+        };
         let (done, released) = oneshot::channel();
         let mut endpoint = ClientEndpoint::new(None, socket.clone(), Some(done), runtime)?;
         endpoint.set_default_client_config(config.clone());
@@ -452,7 +516,8 @@ mod tests {
                 io::ErrorKind::AddrNotAvailable
             );
         }
-        let both_missing = shared_sockets(None, |_| Err(io::ErrorKind::AddrNotAvailable.into()));
+        let both_missing =
+            shared_sockets::<UdpSocket>(None, |_| Err(io::ErrorKind::AddrNotAvailable.into()));
         assert_eq!(
             both_missing.unwrap_err().kind(),
             io::ErrorKind::AddrNotAvailable

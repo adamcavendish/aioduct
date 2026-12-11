@@ -106,6 +106,27 @@ where
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Configure HTTP/3 (QUIC) transport parameters such as flow-control windows,
+    /// keep-alive interval, idle timeout, and MTU settings.
+    pub fn http3_config(mut self, config: crate::http3::Http3Config) -> Self {
+        self.h3_config = Some(config);
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Configure a custom UDP socket factory for HTTP/3 QUIC endpoints.
+    ///
+    /// When set, aioduct delegates both shared and exclusive QUIC socket
+    /// creation to `factory` instead of binding OS UDP sockets directly.
+    pub fn h3_udp_socket_factory(
+        mut self,
+        factory: Arc<dyn crate::h3_transport::H3UdpSocketFactory>,
+    ) -> Self {
+        self.h3_udp_socket_factory = Some(factory);
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn enable_h3(&mut self) -> Result<(), crate::error::AioductError> {
         if self.tls.is_none() {
             return Err(crate::error::AioductError::Other(
@@ -265,10 +286,12 @@ where
             let tls = tls
                 .as_ref()
                 .ok_or_else(|| crate::error::AioductError::Other("HTTP/3 requires TLS".into()))?;
-            Some(crate::h3_transport::Endpoints::new(
+            Some(crate::h3_transport::Endpoints::new_with(
                 tls.config().clone(),
                 self_.local_address,
                 self_.pool_max_connections_per_key.is_some(),
+                self_.h3_config.as_ref(),
+                self_.h3_udp_socket_factory,
             )?)
         } else {
             None

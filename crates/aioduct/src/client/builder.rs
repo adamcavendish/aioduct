@@ -102,6 +102,10 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) h3_zero_rtt: bool,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) h3_config: Option<crate::http3::Http3Config>,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
     pub(super) builder_error: Option<BuilderError>,
     pub(super) _phantom: PhantomData<(R, C)>,
 }
@@ -188,6 +192,10 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_zero_rtt: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_config: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_udp_socket_factory: None,
             builder_error: None,
             _phantom: PhantomData,
         }
@@ -277,6 +285,10 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             prefer_h3: self.prefer_h3,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_zero_rtt: self.h3_zero_rtt,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_config: self.h3_config,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_udp_socket_factory: self.h3_udp_socket_factory,
             builder_error: self.builder_error,
             _phantom: PhantomData,
         }
