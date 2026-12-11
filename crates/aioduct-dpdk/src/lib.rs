@@ -1,0 +1,38 @@
+//! DPDK 24.11 LTS dual-mode transport runtime and hybrid HTTP/3 adapter for `aioduct`.
+//!
+//! All `unsafe` FFI interactions with DPDK are strictly confined to [`pmd`];
+//! L2/L3/ARP/ICMP/UDP packet processing lives in the `#![forbid(unsafe_code)]`
+//! `aioduct-dpdk-net` crate.
+
+#![deny(missing_docs)]
+#![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
+
+/// Configuration types for EAL, dual port ownership modes, CIDRs, and read-only neighbor loading.
+pub mod config;
+/// Structured error types for `aioduct-dpdk`.
+pub mod error;
+/// Dual-path DPDK + OS kernel UDP socket and `aioduct::H3UdpSocketFactory`.
+pub mod hybrid;
+/// DPDK 24.11 LTS PMD runtime, port probing/setup, and queue packet device (`unsafe` isolated).
+pub mod pmd;
+/// Server-side QUIC / HTTP/3 endpoint helper over DPDK UDP.
+pub mod server;
+#[cfg(any(test, all(target_os = "linux", feature = "dpdk")))]
+mod steering;
+/// Dedicated per-queue worker thread and synchronous UDP socket binder.
+pub mod worker;
+
+#[cfg(target_os = "linux")]
+pub use config::read_linux_proc_arp;
+pub use config::{
+    DpdkEalConfig, DpdkPortConfig, Ipv4Cidr, MemoryMode, OffloadOverrides, PortOwnershipMode,
+    parse_proc_arp, split_port_range,
+};
+pub use error::DpdkError;
+pub use hybrid::{HybridH3SocketFactory, HybridUdpSocket};
+pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin_current_thread};
+#[cfg(all(target_os = "linux", feature = "dpdk"))]
+pub use pmd::{DpdkPort, DpdkQueueDevice, DpdkRuntime};
+pub use server::DpdkH3ServerEndpoint;
+pub use worker::{DpdkUdpWorker, FlowHook, NoopFlowHook, PollMode, UdpBinder};

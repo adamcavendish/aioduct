@@ -12,6 +12,8 @@ repository = "https://github.com/adamcavendish/aioduct"
 [workspace.dependencies]
 atomic-waker = "1"
 aioduct = { path = "crates/aioduct" }
+aioduct-dpdk-net = { path = "crates/aioduct-dpdk-net" }
+aioduct-dpdk-sys = { path = "crates/aioduct-dpdk-sys" }
 aioduct-example-support = { path = "examples/common/support" }
 aioduct-test-server = { path = "crates/aioduct-test-server" }
 aioduct-test-support = { path = "crates/aioduct-test-support" }

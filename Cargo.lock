@@ -149,6 +149,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioduct-dpdk"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "aioduct-dpdk-net",
+ "aioduct-dpdk-sys",
+ "aioduct-test-server",
+ "atomic-waker",
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "http",
+ "http-body",
+ "http-body-util",
+ "libc",
+ "parking_lot 0.13.0",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "aioduct-dpdk-net"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "atomic-waker",
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "http",
+ "http-body-util",
+ "parking_lot 0.13.0",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "aioduct-dpdk-sys"
+version = "0.2.6"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
+
+[[package]]
 name = "aioduct-example-support"
 version = "0.2.6"
 dependencies = [

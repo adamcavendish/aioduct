@@ -1,0 +1,143 @@
+use std::net::Ipv4Addr;
+
+/// Accumulate the un-folded ones'-complement 16-bit big-endian sum over `data` (RFC 1071).
+#[must_use]
+pub fn ones_complement_sum(data: &[u8]) -> u32 {
+    let mut sum: u64 = 0;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let a = u16::from_be_bytes([chunk[0], chunk[1]]);
+        let b = u16::from_be_bytes([chunk[2], chunk[3]]);
+        let c = u16::from_be_bytes([chunk[4], chunk[5]]);
+        let d = u16::from_be_bytes([chunk[6], chunk[7]]);
+        sum += u64::from(a) + u64::from(b) + u64::from(c) + u64::from(d);
+    }
+    let (pairs, tail) = rem.as_chunks::<2>();
+    for pair in pairs {
+        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let [last] = tail {
+        sum += u64::from(u16::from_be_bytes([*last, 0]));
+    }
+    while (sum >> 32) != 0 {
+        sum = (sum & 0xffff_ffff) + (sum >> 32);
+    }
+    sum as u32
+}
+
+/// Fold a 32-bit ones'-complement accumulator down to 16 bits without inverting.
+#[must_use]
+pub fn fold_sum(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// Finalize a 32-bit ones'-complement accumulator into a standard internet checksum.
+#[must_use]
+pub fn finalize_checksum(sum: u32) -> u16 {
+    !fold_sum(sum)
+}
+
+/// Compute the IPv4 header checksum (RFC 791).
+#[must_use]
+pub fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    finalize_checksum(ones_complement_sum(header))
+}
+
+/// Compute the un-complemented IPv4 pseudo-header sum expected by DPDK L4 TX checksum offloads.
+#[must_use]
+pub fn ipv4_pseudo_header_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4_len: u16) -> u16 {
+    let s = src.octets();
+    let d = dst.octets();
+    let sum = u32::from(u16::from_be_bytes([s[0], s[1]]))
+        + u32::from(u16::from_be_bytes([s[2], s[3]]))
+        + u32::from(u16::from_be_bytes([d[0], d[1]]))
+        + u32::from(u16::from_be_bytes([d[2], d[3]]))
+        + u32::from(proto)
+        + u32::from(l4_len);
+    fold_sum(sum)
+}
+
+/// Compute the RFC 768 IPv4 UDP checksum over header fields and payload.
+///
+/// Maps a computed zero checksum to `0xffff` as required by RFC 768.
+#[must_use]
+pub fn ipv4_udp_checksum(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> u16 {
+    let udp_len = (8usize.saturating_add(payload.len())) as u16;
+    let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 17, udp_len));
+    let hdr = u32::from(src_port) + u32::from(dst_port) + u32::from(udp_len);
+    let data = ones_complement_sum(payload);
+    let cksum = finalize_checksum(phdr + hdr + data);
+    if cksum == 0 { 0xffff } else { cksum }
+}
+
+/// Verify an incoming RFC 768 IPv4 UDP datagram (`udp_bytes` includes the 8-byte UDP header).
+///
+/// Returns `true` when valid (or when the sender omitted the optional IPv4 UDP checksum `0`).
+#[must_use]
+pub fn verify_ipv4_udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_bytes: &[u8]) -> bool {
+    if udp_bytes.len() < 8 {
+        return false;
+    }
+    let wire_cksum = u16::from_be_bytes([udp_bytes[6], udp_bytes[7]]);
+    if wire_cksum == 0 {
+        return true;
+    }
+    let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 17, udp_bytes.len() as u16));
+    let total = phdr + ones_complement_sum(udp_bytes);
+    finalize_checksum(total) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc1071_ipv4_header_checksum_matches_known_vector() {
+        // Classic RFC 1071 / Wikipedia IPv4 header example: checksum 0xb861.
+        let mut hdr = [
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        let cksum = ipv4_header_checksum(&hdr);
+        assert_eq!(cksum, 0xb861);
+        hdr[10..12].copy_from_slice(&cksum.to_be_bytes());
+        assert_eq!(ipv4_header_checksum(&hdr), 0);
+    }
+
+    #[test]
+    fn udp_checksum_roundtrip_and_odd_length_payload() {
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let payload = b"hello-dpdk-udp!";
+        let cksum = ipv4_udp_checksum(src, dst, 40000, 4433, payload);
+        assert_ne!(cksum, 0);
+
+        let mut udp = Vec::with_capacity(8 + payload.len());
+        udp.extend_from_slice(&40000u16.to_be_bytes());
+        udp.extend_from_slice(&4433u16.to_be_bytes());
+        udp.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&cksum.to_be_bytes());
+        udp.extend_from_slice(payload);
+
+        assert!(verify_ipv4_udp_checksum(src, dst, &udp));
+        udp[10] ^= 0x01;
+        assert!(!verify_ipv4_udp_checksum(src, dst, &udp));
+    }
+
+    #[test]
+    fn udp_zero_wire_checksum_is_accepted_on_rx() {
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let udp = [0x10, 0x00, 0x20, 0x00, 0x00, 0x09, 0x00, 0x00, 0x42];
+        assert!(verify_ipv4_udp_checksum(src, dst, &udp));
+    }
+}

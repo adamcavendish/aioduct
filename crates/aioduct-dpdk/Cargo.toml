@@ -1,0 +1,64 @@
+[package]
+name = "aioduct-dpdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "DPDK 24.11 LTS dual-mode transport runtime and hybrid HTTP/3 adapter for aioduct"
+
+[features]
+default = ["rustls-ring"]
+# Enable native Linux DPDK 24.11 LTS PMD linking via aioduct-dpdk-sys.
+dpdk = ["aioduct-dpdk-sys/dpdk"]
+# Enable the `dpdk-h3-probe` binary and its HTTP/3 benchmark/TLS dependencies (implies `dpdk`).
+probe = [
+    "dpdk",
+    "dep:bytes",
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio",
+]
+rustls-ring = ["aioduct/rustls-ring", "quinn/rustls-ring"]
+rustls-aws-lc-rs = ["aioduct/rustls-aws-lc-rs", "quinn/rustls-aws-lc-rs"]
+
+[dependencies]
+aioduct = { workspace = true, features = ["tokio", "http3", "rustls"] }
+aioduct-dpdk-net.workspace = true
+aioduct-dpdk-sys.workspace = true
+atomic-waker.workspace = true
+bytes = { workspace = true, optional = true }
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+libc.workspace = true
+parking_lot.workspace = true
+quinn = { workspace = true, features = ["runtime-tokio"] }
+rustls = { workspace = true, features = ["std"], optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync"], optional = true }
+
+[dev-dependencies]
+aioduct-test-server = { workspace = true, features = ["http3"] }
+bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+rcgen.workspace = true
+rustls = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+
+[[bin]]
+name = "dpdk-h3-probe"
+path = "src/bin/dpdk_h3_probe.rs"
+required-features = ["probe"]

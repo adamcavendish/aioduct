@@ -576,6 +576,42 @@ pass it to `HttpEngineBuilder::h3_udp_socket_factory(...)`.
   `bind_exclusive(local, remote)` per outbound dial candidate and requires the
   returned `Arc<dyn quinn::AsyncUdpSocket>` to be uniquely owned
   (`Arc::strong_count == 1`) so exclusive socket disposal receipts remain exact.
+  The factory runs on a blocking worker. If a dial is cancelled during a bind,
+  its pool slot stays reserved until the bind returns and the socket is dropped.
+  Shared factories still run synchronously during client construction.
+
+### DPDK UDP sockets
+
+The workspace's unpublished `aioduct-dpdk` adapter uses DPDK **24.11.x**
+on Linux. Give each worker its queue and the matching
+`port.udp_flow_hook(queue_id, local_ip)`. Dedicated multi-queue ports use
+bounded software forwarding for packets delivered to a different queue by
+RSS. Shared ports require exact hardware rules and keep ARP on the kernel
+side. Seed each next-hop MAC in `NetConfig::static_neighbors` or through
+`UdpBinder::insert_static_neighbor` before binding. For off-subnet peers,
+seed the gateway. Missing entries return `HostUnreachable`. The probe reads
+the kernel neighbor cache at startup and accepts an explicit next-hop
+`--peer-mac` with `--peer-ip`.
+
+An explicit IPv4 source must match the DPDK worker for a DPDK route.
+The hybrid socket uses the available Quinn runtime for kernel UDP. With the
+pinned Quinn version each connection polls writability immediately before
+a synchronous send. The adapter associates backpressure only with that
+poller and path. Recheck this call order when upgrading Quinn.
+
+Keep the initial QUIC datagram size within the link MTU minus 28 bytes for
+IPv4/UDP. Quinn's UDP interface does not distinguish probes from data.
+As in `quinn-udp`, oversized individual datagrams are lost locally so
+DPLPMTUD can recover. Direct UDP callers can use
+`DpdkUdpSocket::try_send_datagrams` for a strict link-size error.
+Validated ICMP reductions apply only to the quoted UDP path and expire.
+When a worker stops, pending socket operations wake and return `BrokenPipe`.
+
+Check `remove_udp_rx_flow` errors and the active rule count. A failed
+removal remains counted and blocks rebinding. A failed device stop or close
+retains DMA storage and EAL for the rest of the process. Restart the
+process to recover from this state. EAL initialization is process-wide
+and cannot be repeated after cleanup.
 
 ## Limitations
 
