@@ -1,0 +1,1011 @@
+use std::collections::{HashMap, VecDeque};
+use std::mem;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+use atomic_waker::AtomicWaker;
+use parking_lot::RwLock;
+use quinn::udp::EcnCodepoint;
+
+use crate::arp::{ArpLookup, ArpTable, PendingUdp};
+use crate::checksum::ipv4_header_checksum;
+use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxPacket};
+use crate::error::NetError;
+use crate::udp::{
+    DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram, UdpTxDatagram,
+};
+use crate::wire::{
+    ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETHERTYPE_ARP, ETHERTYPE_IPV4, EtherFrame,
+    ICMP_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_UDP, IPV4_MIN_HDR_LEN, IcmpEchoReplyParams, IcmpMessage,
+    Ipv4Packet, UDP_HDR_LEN, UdpDatagram, UdpFrameParams, build_arp_frame,
+    build_icmp_echo_reply_frame, build_udp_frame,
+};
+
+/// Configuration for a per-worker [`NetStack`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct NetConfig {
+    /// Interface IPv4 address.
+    pub local_ip: Ipv4Addr,
+    /// IPv4 subnet prefix length (`0..=32`).
+    pub prefix_len: u8,
+    /// Default IPv4 gateway for destinations outside `local_ip/prefix_len`.
+    pub gateway: Ipv4Addr,
+    /// Optional 802.1Q VLAN identifier.
+    pub vlan_id: Option<u16>,
+    /// Worker-owned ephemeral UDP port slice.
+    pub ephemeral_ports: RangeInclusive<u16>,
+    /// Static ARP neighbors. Required for each next hop on a device
+    /// that does not receive ARP replies, including isolated shared ports.
+    pub static_neighbors: Vec<(Ipv4Addr, MacAddr)>,
+    /// Per-socket RX ring capacity in datagrams.
+    pub rx_ring_capacity: usize,
+    /// Per-socket TX ring capacity in datagrams.
+    pub tx_ring_capacity: usize,
+    /// Maximum GSO transmit segments advertised to Quinn (`max_transmit_segments`).
+    pub max_transmit_segments: usize,
+    /// Maximum software GRO receive segments coalesced per buffer (`max_receive_segments`).
+    pub max_receive_segments: usize,
+    /// Maximum RX packets drained per `poll_once` iteration.
+    pub rx_burst_size: usize,
+    /// Maximum TX datagrams drained per `poll_once` iteration.
+    pub tx_burst_size: usize,
+}
+
+impl NetConfig {
+    /// Create a sensible default configuration for a single-subnet IPv4 interface.
+    #[must_use]
+    pub fn new(local_ip: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr) -> Self {
+        Self {
+            local_ip,
+            prefix_len,
+            gateway,
+            vlan_id: None,
+            ephemeral_ports: 20000..=60000,
+            static_neighbors: Vec::new(),
+            rx_ring_capacity: 2048,
+            tx_ring_capacity: 2048,
+            max_transmit_segments: 16,
+            max_receive_segments: 16,
+            rx_burst_size: 64,
+            tx_burst_size: 64,
+        }
+    }
+
+    /// Validate configuration invariants.
+    pub fn validate(&self) -> Result<(), NetError> {
+        if self.prefix_len > 32 {
+            return Err(NetError::InvalidConfig("IPv4 prefix_len must be <= 32"));
+        }
+        if *self.ephemeral_ports.start() == 0
+            || self.ephemeral_ports.start() > self.ephemeral_ports.end()
+        {
+            return Err(NetError::InvalidConfig("invalid ephemeral port range"));
+        }
+        if let Some(vid) = self.vlan_id
+            && vid > 4095
+        {
+            return Err(NetError::InvalidConfig("802.1Q VLAN ID must be <= 4095"));
+        }
+        Ok(())
+    }
+}
+
+/// Counters returned by a single [`NetStack::poll_once`] cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollStats {
+    /// Ethernet frames pulled from `PacketDevice::rx_burst`.
+    pub rx_frames: usize,
+    /// UDP datagrams delivered into socket RX rings.
+    pub udp_rx_delivered: usize,
+    /// Incoming UDP datagrams dropped because no socket was bound or RX ring was full.
+    pub udp_rx_dropped: usize,
+    /// Malformed or bad-checksum frames dropped on RX.
+    pub rx_malformed: usize,
+    /// Ethernet frames submitted to `PacketDevice::tx_burst`.
+    pub tx_frames: usize,
+    /// ARP packets processed on RX.
+    pub arp_rx: usize,
+    /// ICMP packets processed on RX.
+    pub icmp_rx: usize,
+}
+
+// RFC 9000 §14.2.1: an ICMP quote must identify a recent transmission on
+// this exact path. The worker has one local IPv4 address. Keep only a bounded
+// history of packets large enough to lower the PMTU. The prefix covers the
+// longest QUIC destination CID, including a long header's version and length.
+const QUOTE_PREFIX: usize = 26;
+const MIN_QUIC_MTU: u16 = 1200 + (IPV4_MIN_HDR_LEN + UDP_HDR_LEN) as u16;
+type UdpPath = (u16, SocketAddrV4);
+
+struct SentPacket {
+    path: UdpPath,
+    ip_id: u16,
+    len: u16,
+    prefix: [u8; QUOTE_PREFIX],
+    sent_ns: u64,
+}
+
+#[derive(Default)]
+struct PathMtus {
+    recent: VecDeque<SentPacket>,
+    limits: HashMap<UdpPath, (u16, u64)>,
+}
+
+impl PathMtus {
+    fn permit(&mut self, path: UdpPath, ip_id: u16, payload: &[u8], now: u64) -> bool {
+        let len = payload.len() + IPV4_MIN_HDR_LEN + UDP_HDR_LEN;
+        if len <= usize::from(MIN_QUIC_MTU) {
+            return true;
+        }
+        if !self.limits.is_empty()
+            && self
+                .limits
+                .get(&path)
+                .is_some_and(|&(mtu, expires)| now < expires && len > usize::from(mtu))
+        {
+            return false;
+        }
+        if self.recent.len() == 256 {
+            self.recent.pop_front();
+        }
+        let mut prefix = [0; QUOTE_PREFIX];
+        prefix.copy_from_slice(&payload[..QUOTE_PREFIX]);
+        self.recent.push_back(SentPacket {
+            path,
+            ip_id,
+            len: len as u16,
+            prefix,
+            sent_ns: now,
+        });
+        true
+    }
+
+    fn feedback(&mut self, local: Ipv4Addr, quote: &[u8], mtu: u16, now: u64) {
+        // We only emit 20-byte IPv4 headers with DF set. A router may
+        // truncate the quoted payload or change TTL and the IP checksum.
+        if mtu < MIN_QUIC_MTU
+            || quote.len() < 28
+            || quote[0] != 0x45
+            || quote[6..8] != [0x40, 0]
+            || quote[9] != IP_PROTO_UDP
+            || quote[12..16] != local.octets()
+            || ipv4_header_checksum(&quote[..20]) != 0
+        {
+            return;
+        }
+        let word = |i: usize| u16::from_be_bytes([quote[i], quote[i + 1]]);
+        let len = word(2);
+        if len <= mtu || word(24) != len - 20 {
+            return;
+        }
+        let peer = Ipv4Addr::new(quote[16], quote[17], quote[18], quote[19]);
+        let path = (word(20), SocketAddrV4::new(peer, word(22)));
+        let quoted = &quote[28..quote.len().min(28 + QUOTE_PREFIX)];
+        if !self.recent.iter().rev().any(|sent| {
+            sent.path == path
+                && sent.ip_id == word(4)
+                && sent.len == len
+                && now.saturating_sub(sent.sent_ns) < 10_000_000_000
+                && sent.prefix.starts_with(quoted)
+        }) {
+            return;
+        }
+        self.limits.retain(|_, (_, expires)| now < *expires);
+        if self.limits.len() < 256 || self.limits.contains_key(&path) {
+            let limit = self
+                .limits
+                .entry(path)
+                .or_insert((mtu, now.saturating_add(60_000_000_000)));
+            limit.0 = limit.0.min(mtu);
+        }
+    }
+}
+
+/// Pure safe Rust L2/L3/ARP/ICMP/UDP packet engine driving one [`PacketDevice`].
+pub struct NetStack<D: PacketDevice> {
+    device: D,
+    config: NetConfig,
+    arp: ArpTable,
+    udp: UdpPortTable,
+    driver_waker: Arc<AtomicWaker>,
+    ip_id: u16,
+    paths: PathMtus,
+    now_ns: u64,
+    rx_scratch: Vec<RxPacket>,
+    rx_udp_batch: Vec<UdpRxDatagram>,
+    rx_recycle_scratch: Vec<Vec<u8>>,
+    tx_udp_scratch: Vec<UdpTxDatagram>,
+    tx_recycle_bufs: Vec<Vec<u8>>,
+    tx_queue: Vec<TxPacket>,
+}
+
+impl<D: PacketDevice> NetStack<D> {
+    /// Create a new [`NetStack`] owning `device`.
+    pub fn new(device: D, config: NetConfig) -> Result<Self, NetError> {
+        config.validate()?;
+        let mtu = device.mtu();
+        let min_ip_len = (IPV4_MIN_HDR_LEN + UDP_HDR_LEN) as u16;
+        if mtu <= min_ip_len {
+            return Err(NetError::InvalidConfig("device MTU too small for IPv4/UDP"));
+        }
+        let max_payload_len = usize::from(mtu - min_ip_len);
+        let mut arp = ArpTable::new(config.local_ip, config.prefix_len, config.gateway);
+        for &(ip, mac) in &config.static_neighbors {
+            arp.insert_static(ip, mac);
+        }
+        let driver_waker = Arc::new(AtomicWaker::new());
+        let mut udp = UdpPortTable::new(
+            UdpPortTableConfig {
+                local_ip: config.local_ip,
+                ephemeral_ports: config.ephemeral_ports.clone(),
+                rx_ring_capacity: config.rx_ring_capacity,
+                tx_ring_capacity: config.tx_ring_capacity,
+                max_payload_len,
+                max_transmit_segments: config.max_transmit_segments,
+                max_receive_segments: config.max_receive_segments,
+            },
+            Arc::clone(&driver_waker),
+        );
+        if !device.receives_arp() {
+            // Publish only pinned routes to socket senders. Passive learning
+            // in the worker must not mask a missing shared-port neighbor.
+            let mut routes = ArpTable::new(config.local_ip, config.prefix_len, config.gateway);
+            for &(ip, mac) in &config.static_neighbors {
+                if mac == MacAddr::ZERO || mac.is_broadcast() {
+                    return Err(NetError::InvalidConfig("invalid static next-hop MAC"));
+                }
+                routes.insert_static(ip, mac);
+            }
+            udp.static_routes = Some(Arc::new(RwLock::new(routes)));
+        }
+        Ok(Self {
+            device,
+            paths: PathMtus::default(),
+            now_ns: 0,
+            config,
+            arp,
+            udp,
+            driver_waker,
+            ip_id: 1,
+            rx_scratch: Vec::with_capacity(64),
+            rx_udp_batch: Vec::with_capacity(64),
+            rx_recycle_scratch: Vec::with_capacity(128),
+            tx_udp_scratch: Vec::with_capacity(64),
+            tx_recycle_bufs: Vec::with_capacity(64),
+            tx_queue: Vec::with_capacity(128),
+        })
+    }
+
+    /// Return the waker signaled whenever a socket enqueues outbound packets or drops.
+    #[must_use]
+    pub fn driver_waker(&self) -> Arc<AtomicWaker> {
+        Arc::clone(&self.driver_waker)
+    }
+
+    /// Borrow the underlying [`PacketDevice`].
+    #[must_use]
+    pub fn device(&self) -> &D {
+        &self.device
+    }
+
+    /// Mutably borrow the underlying [`PacketDevice`].
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
+    /// Return the smallest unexpired IPv4 PMTU estimate across active paths.
+    /// Each limit applies only to its own UDP source port and remote address.
+    #[must_use]
+    pub fn path_mtu(&self) -> u16 {
+        self.paths
+            .limits
+            .iter()
+            .filter_map(|(&(port, _), &(mtu, until))| {
+                (until > self.now_ns && self.udp.has_active_port(port)).then_some(mtu)
+            })
+            .min()
+            .unwrap_or_else(|| self.device.mtu())
+    }
+
+    /// Bind a local UDP socket (`Some(port)` for fixed port, `None` for ephemeral port).
+    pub fn bind_udp(&mut self, port: Option<u16>) -> Result<DpdkUdpSocket, NetError> {
+        let socket = self.udp.bind(port)?;
+        let bound = socket.bound_addr().port();
+        self.paths.recent.retain(|sent| sent.path.0 != bound);
+        self.paths.limits.retain(|&(src, _), _| src != bound);
+        Ok(socket)
+    }
+
+    /// Drain pending UDP port bind/release events.
+    pub fn drain_port_events(&mut self, out: &mut Vec<UdpPortEvent>) -> usize {
+        self.udp.drain_events(out)
+    }
+
+    /// Return `true` if there are queued UDP port bind/release events.
+    #[must_use]
+    pub fn has_port_events(&self) -> bool {
+        self.udp.has_events()
+    }
+
+    /// Return all UDP ports currently bound on this stack.
+    #[must_use]
+    pub fn active_udp_ports(&self) -> Vec<u16> {
+        self.udp.active_ports()
+    }
+
+    /// Seed or update a static ARP neighbor mapping.
+    pub fn insert_static_neighbor(&mut self, ip: Ipv4Addr, mac: MacAddr) {
+        if mac != MacAddr::ZERO && !mac.is_broadcast() {
+            self.arp.insert_static(ip, mac);
+            if let Some(routes) = &self.udp.static_routes {
+                routes.write().insert_static(ip, mac);
+            }
+        }
+    }
+
+    /// Drive one non-blocking RX → protocol → timer → TX cycle using monotonic timestamp `now_ns`.
+    pub fn poll_once(&mut self, now_ns: u64) -> PollStats {
+        self.now_ns = now_ns;
+        let mut stats = PollStats::default();
+        self.udp.reap_closed();
+
+        // 0. Return consumed RX frame buffers from sockets back to the packet device pool.
+        self.rx_recycle_scratch.clear();
+        if self
+            .udp
+            .drain_rx_recycled(&mut self.rx_recycle_scratch, 128)
+            > 0
+        {
+            for buf in self.rx_recycle_scratch.drain(..) {
+                self.device.recycle_rx_buf(buf);
+            }
+        }
+
+        // 1. Receive and demultiplex incoming Ethernet frames.
+        self.rx_scratch.clear();
+        let rx_count = self
+            .device
+            .rx_burst(&mut self.rx_scratch, self.config.rx_burst_size);
+        stats.rx_frames = rx_count;
+        let local_mac = self.device.mac_addr();
+        let offloads = self.device.offloads();
+
+        let max_tx_queue = self.config.tx_burst_size.max(1).saturating_mul(4);
+        let max_ctrl_tx_queue = max_tx_queue.saturating_add(16);
+
+        // Drain rx_scratch by taking ownership so we can call self.device methods freely.
+        let mut rx_batch = mem::take(&mut self.rx_scratch);
+        let mut rx_udp_port: Option<u16> = None;
+        let mut rx_udp_batch = mem::take(&mut self.rx_udp_batch);
+        rx_udp_batch.clear();
+
+        for pkt in rx_batch.drain(..) {
+            let mut moved_to_udp: Option<(
+                u16,
+                SocketAddr,
+                Ipv4Addr,
+                Option<EcnCodepoint>,
+                usize,
+                usize,
+            )> = None;
+            {
+                let parsed_eth = EtherFrame::parse(&pkt.data);
+                let eth = match parsed_eth {
+                    Ok(e) => e,
+                    Err(_) => {
+                        stats.rx_malformed += 1;
+                        self.device.recycle_rx_buf(pkt.data);
+                        continue;
+                    }
+                };
+                if eth.vlan_id != self.config.vlan_id {
+                    self.device.recycle_rx_buf(pkt.data);
+                    continue;
+                }
+                if eth.dst_mac != local_mac && !eth.dst_mac.is_broadcast() {
+                    self.device.recycle_rx_buf(pkt.data);
+                    continue;
+                }
+
+                match eth.ethertype {
+                    ETHERTYPE_ARP => {
+                        stats.arp_rx += 1;
+                        match ArpPacket::parse(eth.payload) {
+                            Ok(arp) => {
+                                if !self.handle_arp(arp, now_ns, max_ctrl_tx_queue) {
+                                    stats.rx_malformed += 1;
+                                }
+                            }
+                            Err(_) => stats.rx_malformed += 1,
+                        }
+                    }
+                    ETHERTYPE_IPV4 => match Ipv4Packet::parse(eth.payload, pkt.meta) {
+                        Ok(ip) if ip.dst == self.config.local_ip => {
+                            if self.arp.is_local_subnet(ip.src) {
+                                let flushed = self.arp.touch(ip.src, eth.src_mac, now_ns);
+                                if !flushed.is_empty() {
+                                    self.flush_pending_udp(
+                                        eth.src_mac,
+                                        flushed,
+                                        local_mac,
+                                        offloads,
+                                        max_ctrl_tx_queue,
+                                    );
+                                }
+                            }
+                            match ip.proto {
+                                IP_PROTO_UDP => {
+                                    match UdpDatagram::parse(ip.src, ip.dst, ip.payload, pkt.meta) {
+                                        Ok(udp) => {
+                                            if !self.udp.has_active_port(udp.dst_port) {
+                                                stats.udp_rx_dropped += 1;
+                                            } else {
+                                                let payload_offset =
+                                                    eth.header_len + ip.header_len + UDP_HDR_LEN;
+                                                moved_to_udp = Some((
+                                                    udp.dst_port,
+                                                    SocketAddr::from((ip.src, udp.src_port)),
+                                                    ip.dst,
+                                                    ip.ecn,
+                                                    payload_offset,
+                                                    udp.payload.len(),
+                                                ));
+                                            }
+                                        }
+                                        Err(_) => stats.rx_malformed += 1,
+                                    }
+                                }
+                                IP_PROTO_ICMP => {
+                                    stats.icmp_rx += 1;
+                                    match IcmpMessage::parse(ip.payload) {
+                                        Ok(IcmpMessage::EchoRequest {
+                                            identifier,
+                                            sequence,
+                                            payload,
+                                        }) => {
+                                            if self.tx_queue.len() < max_ctrl_tx_queue {
+                                                let buf =
+                                                    self.device.alloc_tx_buf(64 + payload.len());
+                                                let ip_id = self.next_ip_id();
+                                                let reply = build_icmp_echo_reply_frame(
+                                                    buf,
+                                                    IcmpEchoReplyParams {
+                                                        dst_mac: eth.src_mac,
+                                                        src_mac: local_mac,
+                                                        vlan_id: self.config.vlan_id,
+                                                        src_ip: self.config.local_ip,
+                                                        dst_ip: ip.src,
+                                                        ip_id,
+                                                        identifier,
+                                                        sequence,
+                                                    },
+                                                    payload,
+                                                    offloads,
+                                                );
+                                                self.tx_queue.push(reply);
+                                            }
+                                        }
+                                        Ok(IcmpMessage::FragmentationNeeded { next_hop_mtu }) => {
+                                            self.paths.feedback(
+                                                self.config.local_ip,
+                                                &ip.payload[ICMP_HDR_LEN..],
+                                                next_hop_mtu,
+                                                now_ns,
+                                            );
+                                        }
+                                        Ok(IcmpMessage::Other { .. }) => {}
+                                        Err(_) => stats.rx_malformed += 1,
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => stats.rx_malformed += 1,
+                    },
+                    _ => {}
+                }
+            }
+            if let Some((dst_port, src, dst_ip, ecn, payload_offset, payload_len)) = moved_to_udp {
+                if let Some(prev_port) = rx_udp_port
+                    && prev_port != dst_port
+                {
+                    let (deliv, drop_n) = self.udp.deliver_rx_batch(prev_port, &mut rx_udp_batch);
+                    stats.udp_rx_delivered += deliv;
+                    stats.udp_rx_dropped += drop_n;
+                }
+                rx_udp_port = Some(dst_port);
+                rx_udp_batch.push(UdpRxDatagram {
+                    src,
+                    dst_ip,
+                    ecn,
+                    buffer: pkt.data,
+                    payload_offset,
+                    payload_len,
+                });
+            } else {
+                self.device.recycle_rx_buf(pkt.data);
+            }
+        }
+        if let Some(port) = rx_udp_port
+            && !rx_udp_batch.is_empty()
+        {
+            let (deliv, drop_n) = self.udp.deliver_rx_batch(port, &mut rx_udp_batch);
+            stats.udp_rx_delivered += deliv;
+            stats.udp_rx_dropped += drop_n;
+        }
+        self.rx_udp_batch = rx_udp_batch;
+        self.rx_scratch = rx_batch;
+
+        // 2. Drain outbound UDP datagrams from bound sockets while respecting tx_queue capacity.
+        let tx_budget = max_tx_queue
+            .saturating_sub(self.tx_queue.len())
+            .min(self.config.tx_burst_size);
+        if tx_budget > 0 {
+            self.tx_udp_scratch.clear();
+            self.udp.drain_tx(&mut self.tx_udp_scratch, tx_budget);
+            let mut udp_batch = mem::take(&mut self.tx_udp_scratch);
+            let mut tx_recycle = mem::take(&mut self.tx_recycle_bufs);
+            tx_recycle.clear();
+            let mut tx_recycle_port: Option<u16> = None;
+            for dgram in udp_batch.drain(..) {
+                let src_port = dgram.src_port;
+                if let Some(mut used) = self.enqueue_udp_tx(dgram, now_ns, max_ctrl_tx_queue) {
+                    used.clear();
+                    if let Some(prev) = tx_recycle_port
+                        && prev != src_port
+                    {
+                        self.udp.recycle_tx_payloads(prev, &mut tx_recycle);
+                    }
+                    tx_recycle_port = Some(src_port);
+                    tx_recycle.push(used);
+                }
+            }
+            if let Some(port) = tx_recycle_port
+                && !tx_recycle.is_empty()
+            {
+                self.udp.recycle_tx_payloads(port, &mut tx_recycle);
+            }
+            self.tx_recycle_bufs = tx_recycle;
+            self.tx_udp_scratch = udp_batch;
+        }
+
+        // 3. Advance ARP timers and retransmit unresolved requests.
+        let resend = self.arp.poll_timers(now_ns);
+        for target_ip in resend {
+            self.enqueue_arp_request(target_ip, max_ctrl_tx_queue);
+        }
+
+        // 4. Flush pending Ethernet frames to the packet device.
+        if !self.tx_queue.is_empty() {
+            stats.tx_frames = self.device.tx_burst(&mut self.tx_queue);
+        }
+
+        stats
+    }
+
+    fn flush_pending_udp(
+        &mut self,
+        dst_mac: MacAddr,
+        flushed: Vec<PendingUdp>,
+        local_mac: MacAddr,
+        offloads: OffloadCaps,
+        max_tx_queue: usize,
+    ) {
+        for pending in flushed {
+            if self.tx_queue.len() >= max_tx_queue {
+                break;
+            }
+            let ip_id = self.next_ip_id();
+            let path = (
+                pending.src_port,
+                SocketAddrV4::new(pending.dst_ip, pending.dst_port),
+            );
+            if !self
+                .paths
+                .permit(path, ip_id, &pending.payload, self.now_ns)
+            {
+                continue;
+            }
+            let buf = self.device.alloc_tx_buf(64 + pending.payload.len());
+            let frame = build_udp_frame(
+                buf,
+                UdpFrameParams {
+                    dst_mac,
+                    src_mac: local_mac,
+                    vlan_id: self.config.vlan_id,
+                    src_ip: self.config.local_ip,
+                    dst_ip: pending.dst_ip,
+                    src_port: pending.src_port,
+                    dst_port: pending.dst_port,
+                    ip_id,
+                    ecn: pending.ecn,
+                    dont_fragment: true,
+                },
+                &pending.payload,
+                offloads,
+            );
+            self.tx_queue.push(frame);
+        }
+    }
+
+    fn handle_arp(&mut self, arp: ArpPacket, now_ns: u64, max_tx_queue: usize) -> bool {
+        if arp.opcode != ARP_OP_REQUEST && arp.opcode != ARP_OP_REPLY {
+            return false;
+        }
+        if arp.sender_ip.is_unspecified() || arp.sender_ip == self.config.local_ip {
+            return true;
+        }
+        let local_mac = self.device.mac_addr();
+        let offloads = self.device.offloads();
+        let should_learn =
+            arp.target_ip == self.config.local_ip || self.arp.has_entry(arp.sender_ip);
+        if should_learn {
+            let flushed = self.arp.learn(arp.sender_ip, arp.sender_mac, now_ns);
+            if !flushed.is_empty() {
+                self.flush_pending_udp(arp.sender_mac, flushed, local_mac, offloads, max_tx_queue);
+            }
+        }
+        if arp.opcode == ARP_OP_REQUEST
+            && arp.target_ip == self.config.local_ip
+            && self.tx_queue.len() < max_tx_queue
+        {
+            let buf = self.device.alloc_tx_buf(64);
+            let reply = build_arp_frame(
+                buf,
+                arp.sender_mac,
+                local_mac,
+                self.config.vlan_id,
+                ArpPacket {
+                    opcode: ARP_OP_REPLY,
+                    sender_mac: local_mac,
+                    sender_ip: self.config.local_ip,
+                    target_mac: arp.sender_mac,
+                    target_ip: arp.sender_ip,
+                },
+            );
+            self.tx_queue.push(reply);
+        }
+        true
+    }
+
+    fn enqueue_udp_tx(
+        &mut self,
+        dgram: UdpTxDatagram,
+        now_ns: u64,
+        max_ctrl_tx_queue: usize,
+    ) -> Option<Vec<u8>> {
+        let dst_ip = *dgram.dst.ip();
+        let next_hop = self.arp.next_hop(dst_ip);
+        let dst_mac = match self.arp.resolve(next_hop, now_ns) {
+            ArpLookup::Resolved(mac) => mac,
+            ArpLookup::Stale { mac, send_probe } => {
+                if send_probe {
+                    self.enqueue_arp_request(next_hop, max_ctrl_tx_queue);
+                }
+                mac
+            }
+            ArpLookup::Pending { send_request } => {
+                self.arp.enqueue_pending(
+                    next_hop,
+                    PendingUdp {
+                        dst_ip,
+                        src_port: dgram.src_port,
+                        dst_port: dgram.dst.port(),
+                        ecn: dgram.ecn,
+                        payload: dgram.payload,
+                    },
+                );
+                if send_request {
+                    self.enqueue_arp_request(next_hop, max_ctrl_tx_queue);
+                }
+                return None;
+            }
+        };
+        let local_mac = self.device.mac_addr();
+        let offloads = self.device.offloads();
+        let ip_id = self.next_ip_id();
+        if !self
+            .paths
+            .permit((dgram.src_port, dgram.dst), ip_id, &dgram.payload, now_ns)
+        {
+            return Some(dgram.payload);
+        }
+        let buf = self.device.alloc_tx_buf(64 + dgram.payload.len());
+        let frame = build_udp_frame(
+            buf,
+            UdpFrameParams {
+                dst_mac,
+                src_mac: local_mac,
+                vlan_id: self.config.vlan_id,
+                src_ip: self.config.local_ip,
+                dst_ip,
+                src_port: dgram.src_port,
+                dst_port: dgram.dst.port(),
+                ip_id,
+                ecn: dgram.ecn,
+                dont_fragment: true,
+            },
+            &dgram.payload,
+            offloads,
+        );
+        self.tx_queue.push(frame);
+        Some(dgram.payload)
+    }
+
+    fn enqueue_arp_request(&mut self, target_ip: Ipv4Addr, max_tx_queue: usize) {
+        if self.tx_queue.len() >= max_tx_queue {
+            return;
+        }
+        let local_mac = self.device.mac_addr();
+        let buf = self.device.alloc_tx_buf(64);
+        let frame = build_arp_frame(
+            buf,
+            MacAddr::BROADCAST,
+            local_mac,
+            self.config.vlan_id,
+            ArpPacket {
+                opcode: ARP_OP_REQUEST,
+                sender_mac: local_mac,
+                sender_ip: self.config.local_ip,
+                target_mac: MacAddr::ZERO,
+                target_ip,
+            },
+        );
+        self.tx_queue.push(frame);
+    }
+
+    fn next_ip_id(&mut self) -> u16 {
+        let id = self.ip_id;
+        self.ip_id = self.ip_id.wrapping_add(1);
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::IoSliceMut;
+    use std::net::SocketAddrV4;
+    use std::task::{Context, Poll, Waker};
+
+    use quinn::AsyncUdpSocket as _;
+    use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
+
+    use super::*;
+    use crate::checksum::ipv4_header_checksum;
+    use crate::device::{RxFrameMeta, TxFrameMeta};
+    use crate::sim::{LinkProfile, SimNetwork};
+    use crate::wire::{ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH, ICMP_TYPE_ECHO_REQUEST};
+
+    #[test]
+    fn stack_arp_resolution_and_udp_delivery_roundtrip() {
+        let net = SimNetwork::new(LinkProfile::default());
+        let w1 = Arc::new(AtomicWaker::new());
+        let w2 = Arc::new(AtomicWaker::new());
+        let dev1 = net.attach_port(MacAddr::new([0x02, 0, 0, 0, 0, 1]), w1);
+        let dev2 = net.attach_port(MacAddr::new([0x02, 0, 0, 0, 0, 2]), w2);
+
+        let ip1 = Ipv4Addr::new(10, 0, 0, 1);
+        let ip2 = Ipv4Addr::new(10, 0, 0, 2);
+        let mut s1 = NetStack::new(dev1, NetConfig::new(ip1, 24, ip1)).unwrap();
+        let mut s2 = NetStack::new(dev2, NetConfig::new(ip2, 24, ip2)).unwrap();
+
+        let sock1 = s1.bind_udp(Some(40001)).unwrap();
+        let sock2 = s2.bind_udp(Some(4433)).unwrap();
+
+        let tx = Transmit {
+            destination: SocketAddr::V4(SocketAddrV4::new(ip2, 4433)),
+            ecn: Some(EcnCodepoint::Ect1),
+            contents: b"hello-via-arp",
+            segment_size: None,
+            src_ip: None,
+        };
+        sock1.try_send(&tx).unwrap();
+
+        // Tick 1: s1 sends ARP Request and parks UDP packet.
+        assert_eq!(s1.poll_once(1_000).tx_frames, 1);
+        // Tick 2: s2 receives ARP Request and emits ARP Reply.
+        let r2 = s2.poll_once(2_000);
+        assert_eq!(r2.arp_rx, 1);
+        assert_eq!(r2.tx_frames, 1);
+        // Tick 3: s1 receives ARP Reply and flushes parked UDP packet.
+        let r1 = s1.poll_once(3_000);
+        assert_eq!(r1.arp_rx, 1);
+        assert_eq!(r1.tx_frames, 1);
+        // Tick 4: s2 receives UDP datagram.
+        let r2 = s2.poll_once(4_000);
+        assert_eq!(r2.udp_rx_delivered, 1);
+
+        let mut buf = [0u8; 64];
+        let mut bufs = [IoSliceMut::new(&mut buf)];
+        let mut meta = [RecvMeta::default()];
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let count = match sock2.poll_recv(&mut cx, &mut bufs, &mut meta) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("expected Ready(Ok(1)), got {other:?}"),
+        };
+        assert_eq!(count, 1);
+        assert_eq!(&buf[..meta[0].len], b"hello-via-arp");
+        assert_eq!(meta[0].addr, SocketAddr::V4(SocketAddrV4::new(ip1, 40001)));
+        assert_eq!(meta[0].ecn, Some(EcnCodepoint::Ect1));
+    }
+
+    #[test]
+    fn stack_handles_icmp_echo_and_frag_needed_pmtu() {
+        let net = SimNetwork::new(LinkProfile {
+            mtu: 9000,
+            ..LinkProfile::default()
+        });
+        let w1 = Arc::new(AtomicWaker::new());
+        let w2 = Arc::new(AtomicWaker::new());
+        let mac1 = MacAddr::new([0x02, 0, 0, 0, 0, 10]);
+        let mac2 = MacAddr::new([0x02, 0, 0, 0, 0, 20]);
+        let mut dev1 = net.attach_port(mac1, w1);
+        let dev2 = net.attach_port(mac2, w2);
+
+        let ip1 = Ipv4Addr::new(10, 0, 0, 10);
+        let ip2 = Ipv4Addr::new(10, 0, 0, 20);
+        let mut s2 = NetStack::new(dev2, NetConfig::new(ip2, 24, ip2)).unwrap();
+        s2.insert_static_neighbor(ip1, mac1);
+        let sock2 = s2.bind_udp(Some(4433)).unwrap();
+        assert_eq!(s2.path_mtu(), 9000);
+
+        // Craft ICMP Echo Request from dev1 -> s2.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(mac2.as_bytes());
+        frame.extend_from_slice(mac1.as_bytes());
+        frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        let ip_start = frame.len();
+        frame.extend_from_slice(&[
+            0x45,
+            0x00,
+            0x00,
+            0x20,
+            0x00,
+            0x01,
+            0x40,
+            0x00,
+            64,
+            IP_PROTO_ICMP,
+            0x00,
+            0x00,
+        ]);
+        frame.extend_from_slice(&ip1.octets());
+        frame.extend_from_slice(&ip2.octets());
+        let ip_ck = ipv4_header_checksum(&frame[ip_start..ip_start + 20]);
+        frame[ip_start + 10..ip_start + 12].copy_from_slice(&ip_ck.to_be_bytes());
+        let icmp_start = frame.len();
+        frame.extend_from_slice(&[
+            ICMP_TYPE_ECHO_REQUEST,
+            0,
+            0,
+            0,
+            0xaa,
+            0xbb,
+            0x00,
+            0x01,
+            b'o',
+            b'k',
+            b'!',
+            b'!',
+        ]);
+        let icmp_ck = ipv4_header_checksum(&frame[icmp_start..]);
+        frame[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_ck.to_be_bytes());
+
+        let mut tx = vec![TxPacket {
+            data: frame,
+            meta: TxFrameMeta::default(),
+        }];
+        dev1.tx_burst(&mut tx);
+        let stats = s2.poll_once(1_000);
+        assert_eq!(stats.icmp_rx, 1);
+        assert_eq!(stats.tx_frames, 1);
+
+        let mut rx = Vec::new();
+        assert_eq!(dev1.rx_burst(&mut rx, 8), 1);
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(ip.proto, IP_PROTO_ICMP);
+
+        // Craft RFC 792 ICMP Fragmentation Needed (8B ICMP + 20B IPv4 + 8B data) reporting MTU 1500.
+        let mut frag = Vec::new();
+        frag.extend_from_slice(mac2.as_bytes());
+        frag.extend_from_slice(mac1.as_bytes());
+        frag.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        let ip_start = frag.len();
+        let total_ip_len: u16 = 20 + 36;
+        frag.extend_from_slice(&[
+            0x45,
+            0x00,
+            (total_ip_len >> 8) as u8,
+            total_ip_len as u8,
+            0x00,
+            0x02,
+            0x40,
+            0x00,
+            64,
+            IP_PROTO_ICMP,
+            0x00,
+            0x00,
+        ]);
+        frag.extend_from_slice(&ip1.octets());
+        frag.extend_from_slice(&ip2.octets());
+        let ip_ck = ipv4_header_checksum(&frag[ip_start..ip_start + 20]);
+        frag[ip_start + 10..ip_start + 12].copy_from_slice(&ip_ck.to_be_bytes());
+        let icmp_start = frag.len();
+        frag.extend_from_slice(&[
+            ICMP_TYPE_DEST_UNREACH,
+            ICMP_CODE_FRAG_NEEDED,
+            0,
+            0,
+            0,
+            0,
+            (1500u16 >> 8) as u8,
+            1500u16 as u8,
+        ]);
+        // Append 28 bytes of quoted original IPv4 header + 8 bytes of UDP header.
+        frag.extend_from_slice(&[0u8; 28]);
+        frag[icmp_start + 8] = 0x45;
+        let icmp_ck = ipv4_header_checksum(&frag[icmp_start..]);
+        frag[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_ck.to_be_bytes());
+
+        let send_feedback = |dev: &mut crate::sim::SimPacketDevice, data| {
+            dev.tx_burst(&mut vec![TxPacket {
+                data,
+                meta: TxFrameMeta::default(),
+            }]);
+        };
+        send_feedback(&mut dev1, frag.clone());
+        s2.poll_once(2_000);
+        assert_eq!(s2.path_mtu(), 9000);
+
+        let oversized = vec![0xaa; 2000];
+        let mut tx = Transmit {
+            destination: SocketAddr::V4(SocketAddrV4::new(ip1, 4433)),
+            ecn: None,
+            contents: &oversized,
+            segment_size: None,
+            src_ip: None,
+        };
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(3_000).tx_frames, 1);
+        rx.clear();
+        assert_eq!(dev1.rx_burst(&mut rx, 1), 1);
+        let packet = EtherFrame::parse(&rx[0].data).unwrap().payload;
+        // A longer quote has to match the QUIC prefix as well as the tuple.
+        let mut quote = packet[..28 + QUOTE_PREFIX].to_vec();
+        quote[29] ^= 1;
+        s2.paths.feedback(ip2, &quote, 1500, 3_100);
+        assert_eq!(s2.path_mtu(), 9000);
+        frag[icmp_start + 8..].copy_from_slice(&packet[..28]);
+        frag[icmp_start + 2..icmp_start + 4].fill(0);
+        let sum = ipv4_header_checksum(&frag[icmp_start..]);
+        frag[icmp_start + 2..icmp_start + 4].copy_from_slice(&sum.to_be_bytes());
+        send_feedback(&mut dev1, frag);
+        s2.poll_once(4_000);
+        assert_eq!(s2.path_mtu(), 1500);
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(5_000).tx_frames, 0);
+        tx.destination.set_port(4434);
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(6_000).tx_frames, 1);
+        tx.destination.set_port(4433);
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(61_000_000_000).tx_frames, 1);
+        assert_eq!(s2.path_mtu(), 9000);
+
+        // Even recent, byte-for-byte valid feedback belongs to the old bind.
+        rx.clear();
+        assert_eq!(dev1.rx_burst(&mut rx, 2), 2);
+        let packet = EtherFrame::parse(&rx[1].data).unwrap().payload;
+        s2.paths.feedback(ip2, packet, 1500, 61_000_000_001);
+        assert_eq!(s2.path_mtu(), 1500);
+        drop(sock2);
+        let _rebound = s2.bind_udp(Some(4433)).unwrap();
+        s2.paths.feedback(ip2, packet, 1500, 61_000_000_002);
+        assert_eq!(s2.path_mtu(), 9000);
+    }
+}

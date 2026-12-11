@@ -14,8 +14,8 @@ use super::driver::{Driver, DriverRuntime, HandleOwner, SocketOperation};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::lifecycle::HandshakeGuard;
-use crate::runtime::RuntimePoll;
 use crate::runtime::transport::DialTicket;
+use crate::runtime::{RuntimePoll, TransportLifetime};
 
 /// Factory for creating custom QUIC UDP sockets used by HTTP/3 endpoints.
 ///
@@ -38,7 +38,8 @@ pub trait H3UdpSocketFactory: Send + Sync + 'static {
     /// Used when the client enforces a finite per-key connection limit. The
     /// returned [`Arc`] must be uniquely owned (`Arc::strong_count == 1`) so
     /// aioduct can verify deterministic I/O disposal before returning pool
-    /// capacity.
+    /// capacity. The call runs on a blocking worker. Cancellation waits for
+    /// the worker to release any unclaimed socket before returning capacity.
     fn bind_exclusive(
         &self,
         local: IpAddr,
@@ -284,6 +285,52 @@ impl SharedEndpoints {
     }
 }
 
+// An exclusive bind may still be in progress when its dial is cancelled.
+// Keep both receipts with the work, including while its result is in transit.
+// In the unclaimed tuple the socket drops before this guard.
+struct BindReceipt(Option<(TransportLifetime, oneshot::Sender<()>)>);
+
+impl Drop for BindReceipt {
+    fn drop(&mut self) {
+        if let Some((lifetime, returned)) = self.0.take()
+            && !std::thread::panicking()
+        {
+            lifetime.finish(Ok(()));
+            let _ = returned.send(());
+        }
+    }
+}
+
+async fn run_bind<T: Send + 'static>(bind: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    // Tokio's blocking pool enters the runtime, as required by factories
+    // that register kernel sockets with the current Quinn reactor.
+    #[cfg(feature = "tokio")]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return handle.spawn_blocking(bind).await.map_err(io::Error::other);
+    }
+    #[cfg(feature = "smol")]
+    {
+        Ok(smol::unblock(bind).await)
+    }
+    #[cfg(not(feature = "smol"))]
+    {
+        // A caller can supply a Quinn runtime through feature unification.
+        let (send, receive) = oneshot::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(bind());
+        })?;
+        receive.await.map_err(io::Error::other)
+    }
+}
+
+fn local_bind_ip(local: Option<IpAddr>, remote: SocketAddr) -> IpAddr {
+    local.unwrap_or(if remote.is_ipv4() {
+        Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        Ipv6Addr::UNSPECIFIED.into()
+    })
+}
+
 impl super::ExclusiveConfig {
     pub(super) async fn connect<R: RuntimePoll>(
         &self,
@@ -291,23 +338,18 @@ impl super::ExclusiveConfig {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<HandshakeGuard, crate::AioductError> {
-        let (mut lifetime, returned) = ticket.start()?;
-        let endpoint = match ExclusiveEndpoint::bind_with_factory(
-            self.runtime.clone(),
-            &self.client,
-            self.local,
-            addr,
-            self.socket_factory.as_ref(),
-        ) {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                // No driver was spawned. Socket creation and registration
-                // returned synchronously and their local owners are gone.
-                lifetime.finish(Ok(()));
-                let _ = returned.send(());
-                return Err(error.into());
-            }
+        let receipt = BindReceipt(Some(ticket.start()?));
+        let bind_ip = local_bind_ip(self.local, addr);
+        let (socket, mut receipt) = if let Some(factory) = self.socket_factory.clone() {
+            run_bind(move || (factory.bind_exclusive(bind_ip, addr), receipt)).await?
+        } else {
+            (self.runtime.wrap_udp_socket(bind_udp(bind_ip)?), receipt)
         };
+        let endpoint = ExclusiveEndpoint::from_socket(self.runtime.clone(), &self.client, socket?)?;
+        let (mut lifetime, returned) = receipt
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("missing HTTP/3 bind receipt"))?;
         let connecting = endpoint.endpoint.connect(addr, server_name);
         let driver = connecting
             .as_ref()
@@ -423,32 +465,20 @@ impl ExclusiveEndpoint {
         local: Option<IpAddr>,
         remote: SocketAddr,
     ) -> io::Result<Self> {
-        Self::bind_with_factory(runtime, config, local, remote, None)
+        let socket = runtime.wrap_udp_socket(bind_udp(local_bind_ip(local, remote))?)?;
+        Self::from_socket(runtime, config, socket)
     }
 
-    pub(super) fn bind_with_factory(
+    fn from_socket(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,
-        local: Option<IpAddr>,
-        remote: SocketAddr,
-        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        socket: Arc<dyn AsyncUdpSocket>,
     ) -> io::Result<Self> {
-        let bind_ip = local.unwrap_or_else(|| match remote {
-            SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
-            SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
-        });
-        let socket = match socket_factory {
-            Some(factory) => {
-                let socket = factory.bind_exclusive(bind_ip, remote)?;
-                if Arc::strong_count(&socket) != 1 {
-                    return Err(io::Error::other(
-                        "H3UdpSocketFactory::bind_exclusive must return a uniquely owned socket",
-                    ));
-                }
-                socket
-            }
-            None => runtime.wrap_udp_socket(bind_udp(bind_ip)?)?,
-        };
+        if Arc::strong_count(&socket) != 1 {
+            return Err(io::Error::other(
+                "H3UdpSocketFactory::bind_exclusive must return a uniquely owned socket",
+            ));
+        }
         let (done, released) = oneshot::channel();
         let mut endpoint = ClientEndpoint::new(None, socket.clone(), Some(done), runtime)?;
         endpoint.set_default_client_config(config.clone());
@@ -493,6 +523,82 @@ impl ExclusiveEndpoint {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_factory_bind_keeps_capacity_until_the_worker_drops_its_socket() {
+        use std::sync::mpsc;
+
+        use parking_lot::Mutex;
+        use quinn::Runtime as _;
+
+        use crate::runtime::tokio_rt::TokioRuntime;
+
+        struct SlowBind {
+            started: Mutex<Option<oneshot::Sender<SocketAddr>>>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl H3UdpSocketFactory for SlowBind {
+            fn bind_shared(&self, _: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+                unreachable!()
+            }
+
+            fn bind_exclusive(
+                &self,
+                ip: IpAddr,
+                _: SocketAddr,
+            ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+                let socket = bind_udp(ip)?;
+                self.started
+                    .lock()
+                    .take()
+                    .unwrap()
+                    .send(socket.local_addr()?)
+                    .unwrap();
+                // Bound the wait so a regression fails instead of hanging the executor.
+                self.resume
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                quinn::TokioRuntime.wrap_udp_socket(socket)
+            }
+        }
+
+        aioduct_test_server::tls::install_crypto_provider();
+        let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
+        let (started, ready) = oneshot::channel();
+        let (resume, wait) = mpsc::channel();
+        let config = super::super::ExclusiveConfig {
+            runtime: Arc::new(quinn::TokioRuntime),
+            client: super::super::quinn_client_config(tls.config().clone()).unwrap(),
+            local: Some(Ipv4Addr::LOCALHOST.into()),
+            socket_factory: Some(Arc::new(SlowBind {
+                started: Mutex::new(Some(started)),
+                resume: Mutex::new(wait),
+            })),
+        };
+        let (ticket, receipt) = DialTicket::new();
+        let mut connect = Box::pin(config.connect::<TokioRuntime>(
+            ticket,
+            (Ipv4Addr::LOCALHOST, 443).into(),
+            "localhost",
+        ));
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        let local = ready.await.unwrap();
+        drop(connect);
+        let mut disposed = std::pin::pin!(receipt.disposed());
+        assert!(futures_util::poll!(&mut disposed).is_pending());
+        assert_eq!(
+            UdpSocket::bind(local).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), disposed)
+            .await
+            .unwrap()
+            .unwrap();
+        UdpSocket::bind(local).unwrap();
+    }
 
     #[test]
     fn wildcard_bind_accepts_a_single_family_and_propagates_other_errors() {

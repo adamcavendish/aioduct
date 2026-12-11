@@ -1,0 +1,27 @@
+[package]
+name = "aioduct-dpdk-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure safe Rust L2/L3/UDP user-space packet engine and deterministic simulator for aioduct DPDK"
+
+[dependencies]
+atomic-waker.workspace = true
+parking_lot.workspace = true
+quinn = { workspace = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+aioduct = { workspace = true, features = ["tokio", "http3", "rustls", "rustls-ring"] }
+bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-ring"] }
+rcgen.workspace = true
+rustls = { workspace = true, features = ["std", "ring"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
