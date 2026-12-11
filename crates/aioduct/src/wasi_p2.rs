@@ -15,6 +15,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::content_range::ContentRange;
 use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
@@ -696,6 +697,16 @@ impl WasiResponse {
         &self.url
     }
 
+    /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
+    /// 15.3.7, 15.5.17).
+    ///
+    /// Returns `None` unless the response is a single-part `206 Partial Content`
+    /// with a satisfied byte range or a `416 Range Not Satisfiable` with an
+    /// unsatisfied byte range (`bytes */complete-length`).
+    pub fn content_range(&self) -> Option<ContentRange> {
+        ContentRange::from_response(self.status, &self.headers)
+    }
+
     /// Consume the response and return the body bytes.
     pub fn bytes(mut self) -> Result<Bytes, AioductError> {
         let observation = self.observation.take();
@@ -1035,7 +1046,10 @@ impl Drop for WasiSseStream {
 
 #[cfg(test)]
 mod tests {
+    use http::header::{CONTENT_RANGE, CONTENT_TYPE};
+
     use super::*;
+    use crate::traits::ResponseExt;
 
     #[test]
     fn new_client_has_user_agent() {
@@ -1272,5 +1286,45 @@ mod tests {
         }
         assert!(stream.done);
         assert!(WasiBodyStream::next(&mut stream).is_none());
+    }
+
+    #[test]
+    fn wasi_response_content_range_semantics() {
+        let make_resp = |status: StatusCode, headers: HeaderMap| WasiResponse {
+            status,
+            headers,
+            body: WasiBody::Consumed,
+            url: "https://example.com/".parse().unwrap(),
+            observation: None,
+        };
+
+        let mut satisfied = HeaderMap::new();
+        satisfied.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-3/12"));
+        let partial = make_resp(StatusCode::PARTIAL_CONTENT, satisfied.clone());
+        let range = partial.content_range().unwrap();
+        assert_eq!(range.byte_range(), Some((0, 3)));
+        assert_eq!(range.complete_length(), Some(12));
+        assert_eq!(ResponseExt::content_range(&partial), Some(range));
+
+        let ok = make_resp(StatusCode::OK, satisfied.clone());
+        assert_eq!(ok.content_range(), None);
+
+        let mut multipart = satisfied;
+        multipart.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("multipart/byteranges; boundary=abc"),
+        );
+        assert_eq!(
+            make_resp(StatusCode::PARTIAL_CONTENT, multipart).content_range(),
+            None
+        );
+
+        let mut unsatisfied = HeaderMap::new();
+        unsatisfied.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */12"));
+        let rns = make_resp(StatusCode::RANGE_NOT_SATISFIABLE, unsatisfied);
+        let rns_range = rns.content_range().unwrap();
+        assert!(rns_range.is_unsatisfied());
+        assert_eq!(rns_range.complete_length(), Some(12));
+        assert_eq!(ResponseExt::content_range(&rns), Some(rns_range));
     }
 }

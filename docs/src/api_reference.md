@@ -626,10 +626,22 @@ let status = resp.status();           // StatusCode
 let headers = resp.headers();         // &HeaderMap
 let version = resp.version();         // Version
 let length = resp.content_length();   // Option<u64>
+let range = resp.content_range();     // Option<ContentRange> — RFC 9110 §14.4 byte Content-Range
 let url = resp.url();                 // &Uri — final URL after redirects
 # Ok(())
 # }
 ```
+
+`content_range()` is available on `Response`, `BlockingResponse`, `WasmResponse`,
+`WasiResponse`, and `ResponseExt`. Following RFC 9110 §§14.4, 15.3.7, and
+15.5.17, it returns `Some(ContentRange)` only for a single-part
+`206 Partial Content` response with a satisfied byte range (excluding
+`multipart/byteranges` / `multipart/x-byteranges`) or a
+`416 Range Not Satisfiable` response with an unsatisfied byte range
+(`bytes */complete-length`). Duplicate headers, non-`bytes` range units, invalid
+bounds, and other status codes return `None`. Inspect the parsed value with
+`byte_range()` (`Option<(u64, u64)>`), `byte_len()` (`Option<u64>`),
+`complete_length()` (`Option<u64>`), `is_unsatisfied()` (`bool`), or `Display`.
 
 ### Error on Status
 
@@ -707,7 +719,7 @@ These traits provide a common interface across client types. Implementations mus
 |---------------------|----------------------------------------------------------|
 | `HttpClient`        | Common client interface (`get`, `post`, etc.)            |
 | `RequestBuilderExt` | Common request builder methods (`header`, `body`, etc.)  |
-| `ResponseExt`       | Common response methods (`status`, `text`, `bytes`, etc.)|
+| `ResponseExt`       | Common response methods (`status`, `headers`, `content_range`, `text`, `bytes`, etc.)|
 | `ByteStreamExt`     | Streaming body helpers                                   |
 
 Use these traits to write generic code that works with any aioduct client type.

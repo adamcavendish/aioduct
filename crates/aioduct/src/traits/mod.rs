@@ -21,6 +21,7 @@ use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 
+use crate::content_range::ContentRange;
 use crate::error::AioductError;
 
 /// Unified HTTP client trait — consumers program against this.
@@ -124,6 +125,16 @@ pub trait ResponseExt {
 
     /// Returns the response headers.
     fn headers(&self) -> &HeaderMap;
+
+    /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
+    /// 15.3.7, 15.5.17).
+    ///
+    /// Returns `None` unless the response is a single-part `206 Partial Content`
+    /// with a satisfied byte range or a `416 Range Not Satisfiable` with an
+    /// unsatisfied byte range (`bytes */complete-length`).
+    fn content_range(&self) -> Option<ContentRange> {
+        ContentRange::from_response(self.status(), self.headers())
+    }
 
     /// Consume the response and return the body as bytes.
     fn bytes(self) -> impl Future<Output = Result<Bytes, AioductError>>;

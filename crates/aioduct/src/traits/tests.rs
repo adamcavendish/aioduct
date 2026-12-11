@@ -1,6 +1,10 @@
+use http::header::CONTENT_RANGE;
+use http_body_util::{BodyExt, Full};
+
 use super::*;
 use crate::client::HttpEngineSend;
 use crate::error::AioductError;
+use crate::response::{Response, ResponseBodySend};
 use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
 fn assert_http_client<C: HttpClient>() {}
@@ -29,12 +33,55 @@ fn generic_request_building() {
     assert!(builder.is_ok());
 }
 
+fn make_send_response_with_headers(
+    status: StatusCode,
+    headers: HeaderMap,
+    body_bytes: &[u8],
+) -> Response {
+    let body = Full::new(Bytes::from(body_bytes.to_vec()))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let send_body = ResponseBodySend::from_boxed(body);
+    let mut inner = http::Response::builder()
+        .status(status)
+        .body(send_body)
+        .unwrap();
+    *inner.headers_mut() = headers;
+    Response::new(inner, "http://example.com/".parse().unwrap())
+}
+
+#[test]
+fn response_ext_content_range_send() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-3/12"));
+    let resp = make_send_response_with_headers(StatusCode::PARTIAL_CONTENT, headers, b"");
+    let range = ResponseExt::content_range(&resp).unwrap();
+    assert_eq!(range.byte_range(), Some((0, 3)));
+    assert_eq!(range.byte_len(), Some(4));
+    assert_eq!(range.complete_length(), Some(12));
+    assert!(!range.is_unsatisfied());
+
+    let mut unsatisfied_headers = HeaderMap::new();
+    unsatisfied_headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */12"));
+    let ok_resp = make_send_response_with_headers(StatusCode::OK, unsatisfied_headers.clone(), b"");
+    assert_eq!(ResponseExt::content_range(&ok_resp), None);
+
+    let rns_resp = make_send_response_with_headers(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        unsatisfied_headers,
+        b"",
+    );
+    let rns_range = ResponseExt::content_range(&rns_resp).unwrap();
+    assert!(rns_range.is_unsatisfied());
+    assert_eq!(rns_range.complete_length(), Some(12));
+}
+
 #[cfg(feature = "compio")]
 mod compio_local_tests {
     use super::*;
+    use crate::body::ResponseBodyLocal;
     use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector as CompioTcpConnector};
-    use http_body_util::BodyExt;
 
     #[test]
     fn http_engine_local_implements_http_client() {
@@ -67,23 +114,11 @@ mod compio_local_tests {
 
     /// Helper to construct a `Response<ResponseBodyLocal>` for trait tests.
     fn make_local_response_with_headers(
-        status: http::StatusCode,
-        headers: http::header::HeaderMap,
+        status: StatusCode,
+        headers: HeaderMap,
         body_bytes: &[u8],
-    ) -> crate::response::Response<crate::body::ResponseBodyLocal> {
-        use crate::response::ResponseBodySend;
-
-        let body = http_body_util::Full::new(bytes::Bytes::from(body_bytes.to_vec()))
-            .map_err(|never| match never {})
-            .boxed_unsync();
-        let send_body = ResponseBodySend::from_boxed(body);
-        let mut inner = http::Response::builder()
-            .status(status)
-            .body(send_body)
-            .unwrap();
-        *inner.headers_mut() = headers;
-        let resp = crate::response::Response::new(inner, "http://example.com/".parse().unwrap());
-        resp.into_local()
+    ) -> Response<ResponseBodyLocal> {
+        make_send_response_with_headers(status, headers, body_bytes).into_local()
     }
 
     #[test]
@@ -161,5 +196,18 @@ mod compio_local_tests {
             let text = ResponseExt::text(resp).await.unwrap();
             assert_eq!(text, "response text content");
         });
+    }
+
+    #[test]
+    fn response_ext_content_range() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 10-19/100"));
+
+        let resp = make_local_response_with_headers(StatusCode::PARTIAL_CONTENT, headers, b"");
+        let range = ResponseExt::content_range(&resp).unwrap();
+        assert_eq!(range.byte_range(), Some((10, 19)));
+        assert_eq!(range.byte_len(), Some(10));
+        assert_eq!(range.complete_length(), Some(100));
+        assert!(!range.is_unsatisfied());
     }
 }
