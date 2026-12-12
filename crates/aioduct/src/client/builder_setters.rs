@@ -109,7 +109,10 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// H3 stream stays charged until connection disposal, including after EOF.
     /// Once this budget is exhausted and all exchanges end, H3 retires the
     /// connection. A limit of one requires a new handshake for each request.
-    pub fn pool_max_in_flight_requests_per_connection(mut self, max: NonZeroUsize) -> Self {
+    ///
+    /// A final value of zero makes `build()` or `build_local()` return
+    /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
+    pub fn pool_max_in_flight_requests_per_connection(mut self, max: usize) -> Self {
         self.pool_max_in_flight_requests_per_connection = Some(max);
         self
     }

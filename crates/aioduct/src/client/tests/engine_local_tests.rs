@@ -14,6 +14,20 @@ mod tests {
     }
 
     #[test]
+    fn compio_rejects_zero_exchange_limit_at_build_local() {
+        let err = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            .pool_max_in_flight_requests_per_connection(0)
+            .build_local()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::AioductError::ZeroLimit {
+                field: "pool_max_in_flight_requests_per_connection"
+            }
+        ));
+    }
+
+    #[test]
     fn get_local_valid_url() {
         let client = test_client();
         assert!(client.get_local("http://example.com").is_ok());

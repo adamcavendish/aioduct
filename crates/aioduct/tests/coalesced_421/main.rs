@@ -271,7 +271,7 @@ async fn assert_alias_occupancy(peer: &Peer, path: &str, physical_limit: usize) 
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(physical_limit)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+        .pool_max_in_flight_requests_per_connection(3)
         .retry(RetryConfig::default().max_retries(0))
         .build()
         .unwrap();
@@ -312,7 +312,7 @@ async fn recovery<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer, cappe
     let builder = if capped {
         builder
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(8).unwrap())
+            .pool_max_in_flight_requests_per_connection(8)
     } else {
         builder
     };
@@ -621,7 +621,7 @@ async fn recovery_waits_at_the_target_cap_until_its_deadline() {
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(3))
         .pool_max_waiters(1)
         .retry(
@@ -804,7 +804,7 @@ async fn alias_checkout_respects_an_older_waiter_for_its_target() {
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(3))
         .pool_max_waiters(1)
         .build()
@@ -848,7 +848,7 @@ async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
     let client = peer
         .builder::<R, C>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -961,7 +961,7 @@ async fn a_421_revokes_another_unclaimed_alias_without_losing_its_place() {
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+        .pool_max_in_flight_requests_per_connection(3)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -1039,7 +1039,7 @@ async fn a_single_origin_handoff_starts_no_optional_dns() {
             },
         )
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -1094,7 +1094,7 @@ async fn zero_wait_alias<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer
         .builder::<R, C>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .retry(RetryConfig::default().max_retries(0))
         .build()
         .unwrap();
@@ -1174,7 +1174,7 @@ async fn an_existing_alias_with_slow_dns_allows_an_exact_handoff() {
         .builder::<TokioRuntime, TcpConnector>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -1206,7 +1206,7 @@ async fn pending_alias_dns_respects_the_waiter_limit_and_pool_deadline() {
         .builder::<TokioRuntime, TcpConnector>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_max_waiters(1)
         .pool_connection_wait_timeout(Duration::from_millis(300))
         .retry(RetryConfig::default().max_retries(0))
@@ -1254,7 +1254,7 @@ async fn an_unstarted_dial_reuses_its_lookup_and_releases_its_reservation() {
             .builder::<TokioRuntime, TcpConnector>()
             .resolver(resolver)
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .pool_connection_wait_timeout(wait)
             .build()
             .unwrap();
@@ -1292,7 +1292,7 @@ async fn late_alias_dns_leaves_owner_credit_free_then_uses_the_original_ticket()
         .builder::<TokioRuntime, TcpConnector>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -1352,7 +1352,7 @@ async fn a_queued_origin_requires_the_resolved_peer_even_with_a_matching_san() {
             },
         )
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -1402,7 +1402,7 @@ async fn a_fast_alias_respects_the_full_target_queue_while_its_dns_is_pending() 
             },
         )
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_max_waiters(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()

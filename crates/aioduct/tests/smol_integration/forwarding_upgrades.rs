@@ -514,7 +514,7 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
     let upstream = server.address;
     let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .build()
         .unwrap();
     let mut forward = client
@@ -564,7 +564,7 @@ async fn assert_converted_h2_response_closes_tunnel(expected_protocol: Option<&'
     let upstream = server.address;
     let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();
     let response = client

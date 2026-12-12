@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use aioduct::SmolClient;
@@ -24,7 +23,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let result = client
             .chunk_download(url)
-            .chunks(NonZeroUsize::new(4).unwrap()) // 4 parallel range requests
+            .chunks(4) // 4 parallel range requests
             .download()
             .await?;
 

@@ -12,7 +12,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use crate::auto_tune::AutoTuneConfig;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
-use crate::error::BuilderError;
+use crate::error::{AioductError, BuilderError};
 use crate::http2::Http2Config;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
@@ -35,7 +35,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) pool_wait_timeout: Duration,
     pub(super) pool_max_waiters: usize,
     pub(super) pool_max_connections_per_key: Option<NonZeroUsize>,
-    pub(super) pool_max_in_flight_requests_per_connection: Option<NonZeroUsize>,
+    pub(super) pool_max_in_flight_requests_per_connection: Option<usize>,
     pub(super) no_connection_reuse: bool,
     pub(super) tcp_fast_open: bool,
     pub(super) redirect_policy: RedirectPolicy,
@@ -203,6 +203,16 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
 }
 
 impl<R, C, O> HttpEngineBuilder<R, C, O> {
+    pub(super) fn pool_exchange_limit(&self) -> Result<Option<NonZeroUsize>, AioductError> {
+        self.pool_max_in_flight_requests_per_connection
+            .map(|max| {
+                NonZeroUsize::new(max).ok_or(AioductError::ZeroLimit {
+                    field: "pool_max_in_flight_requests_per_connection",
+                })
+            })
+            .transpose()
+    }
+
     /// Replace the request-level observer used by subsequently built clients.
     ///
     /// The observer type is selected at the builder boundary. It is not

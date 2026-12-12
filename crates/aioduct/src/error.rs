@@ -123,6 +123,13 @@ pub enum AioductError {
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
+    /// A builder option that requires a positive value was set to zero.
+    #[error("{field} must be greater than zero")]
+    ZeroLimit {
+        /// Name of the builder method that set the limit.
+        field: &'static str,
+    },
+
     /// A configured pool limit prevented a request from proceeding.
     #[error("{}", pool_limit_message(.kind, .limit))]
     PoolLimit {

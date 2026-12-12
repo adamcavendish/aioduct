@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 #[cfg(feature = "gzip")]
 use std::io::Write;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -13,7 +12,7 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
     AioductError, HttpCache, HttpEngineSend, Probe, RetryBudget, RetryConfig, Validator,
 };
-use aioduct_test_server::h1::h1_server_with;
+use aioduct_test_server::h1::{h1_server, h1_server_with};
 use aioduct_test_server::raw::raw_streaming_server;
 use bytes::Bytes;
 #[cfg(feature = "gzip")]
@@ -29,19 +28,52 @@ fn gzip_encode(data: &[u8], level: Compression) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn nz_usize(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
-}
-
-fn nz_u64(n: u64) -> NonZeroU64 {
-    NonZeroU64::new(n).unwrap()
-}
-
 fn parse_range_header(headers: &hyper::HeaderMap) -> Option<(usize, usize)> {
     let raw = headers.get("range")?.to_str().ok()?;
     let spec = raw.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
     Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+#[tokio::test]
+async fn zero_download_limits_fail_before_either_probe_or_buffer_changes() {
+    let (addr, counter) = h1_server().await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url = format!("http://{addr}/file");
+    let mut out = b"keep".to_vec();
+
+    for probe in [Probe::Head, Probe::Get] {
+        let download = || client.chunk_download(&url).probe(probe);
+        for (builder, expected) in [
+            (download().chunks(0), "chunks"),
+            (download().chunk_bytes(0), "chunk_bytes"),
+            (download().concurrency(0), "concurrency"),
+        ] {
+            let err = builder.download_into(&mut out).await.unwrap_err();
+            assert!(matches!(err, AioductError::ZeroLimit { field } if field == expected));
+            assert_eq!(out, b"keep");
+        }
+    }
+    assert_eq!(counter.connections(), 0);
+}
+
+#[tokio::test]
+async fn download_checks_only_the_final_sizing_and_concurrency() {
+    let (addr, _) = h1_server().await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let url = format!("http://{addr}/file");
+    for builder in [
+        client.chunk_download(&url).chunks(0).chunk_bytes(8),
+        client.chunk_download(&url).chunk_bytes(0).chunks(2),
+    ] {
+        let result = builder
+            .concurrency(0)
+            .concurrency(1)
+            .download()
+            .await
+            .unwrap();
+        assert_eq!(result.data, "hello aioduct");
+    }
 }
 
 #[tokio::test]
@@ -99,8 +131,8 @@ async fn probe_get_avoids_head_and_sends_if_range_on_remaining_parts() {
     let result = client
         .chunk_download(&format!("http://{addr}/signed"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(8 * 1024))
-        .concurrency(nz_usize(3))
+        .chunk_bytes(8 * 1024)
+        .concurrency(3)
         .if_range(Validator::StrongEtag)
         .download()
         .await
@@ -145,7 +177,7 @@ async fn probe_get_single_206_covers_whole_object_without_validator_or_second_re
     let result = client
         .chunk_download(&format!("http://{addr}/small"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(4096))
+        .chunk_bytes(4096)
         .download()
         .await
         .unwrap();
@@ -226,7 +258,7 @@ async fn probe_get_handles_416_empty_200_ignore_range_wildcard_and_404() {
     let full = client
         .chunk_download(&format!("http://{addr}/ignore-range"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(4))
+        .chunk_bytes(4)
         .download()
         .await
         .unwrap();
@@ -236,7 +268,7 @@ async fn probe_get_handles_416_empty_200_ignore_range_wildcard_and_404() {
     let wildcard = client
         .chunk_download(&format!("http://{addr}/wildcard"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(4))
+        .chunk_bytes(4)
         .download()
         .await
         .unwrap();
@@ -308,8 +340,8 @@ async fn chunk_bytes_and_concurrency_cap_in_flight_parts() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunk_bytes(nz_u64(4096))
-        .concurrency(nz_usize(3))
+        .chunk_bytes(4096)
+        .concurrency(3)
         .download()
         .await
         .unwrap();
@@ -401,7 +433,7 @@ async fn max_bytes_enforced_on_probe_head_probe_get_and_chunked_fallback() {
     let err = client
         .chunk_download(&format!("http://{addr}/probe-get-big"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(100))
+        .chunk_bytes(100)
         .max_bytes(500)
         .download()
         .await
@@ -417,7 +449,7 @@ async fn max_bytes_enforced_on_probe_head_probe_get_and_chunked_fallback() {
     // 3. Exact boundary (total == max_bytes) succeeds.
     let ok = client
         .chunk_download(&format!("http://{addr}/exact"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .max_bytes(100)
         .download()
         .await
@@ -520,7 +552,7 @@ async fn max_bytes_rejects_gzip_expansion_on_ranged_206() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/bomb"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .max_bytes(1024)
         .download()
         .await
@@ -638,7 +670,7 @@ async fn validator_if_range_200_replacement_and_mismatch_detection() {
     // 1. If-Range mismatch -> 200 OK replacement returns complete v2 cleanly.
     let replaced = client
         .chunk_download(&format!("http://{addr}/honors-if-range"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -649,7 +681,7 @@ async fn validator_if_range_200_replacement_and_mismatch_detection() {
     let url_changed = format!("http://{addr}/ignores-if-range-changed-etag");
     let err = client
         .chunk_download(&url_changed)
-        .chunks(nz_usize(2))
+        .chunks(2)
         .retry(
             RetryConfig::default()
                 .max_retries(2)
@@ -664,7 +696,7 @@ async fn validator_if_range_200_replacement_and_mismatch_detection() {
     // 3. Origin omits ETag on 206 -> ValidatorMismatch with actual: None.
     let err = client
         .chunk_download(&format!("http://{addr}/omits-206-etag"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();
@@ -778,7 +810,7 @@ async fn validator_policies_weak_etag_strong_last_modified_and_none() {
     // Weak ETag MUST NOT fall back to Last-Modified (RFC 9110 §13.1.5) -> single GET fallback.
     let res = client
         .chunk_download(&format!("http://{addr}/weak-etag-plus-lm"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download()
         .await
         .unwrap();
@@ -788,7 +820,7 @@ async fn validator_policies_weak_etag_strong_last_modified_and_none() {
     // Strong Last-Modified works under Validator::Strong (4 ranged GETs)...
     let res = client
         .chunk_download(&format!("http://{addr}/strong-lm-only"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .if_range(Validator::Strong)
         .download()
         .await
@@ -799,7 +831,7 @@ async fn validator_policies_weak_etag_strong_last_modified_and_none() {
     // ...but Validator::StrongEtag refuses Last-Modified and falls back to plain GET.
     let res = client
         .chunk_download(&format!("http://{addr}/strong-lm-only"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .if_range(Validator::StrongEtag)
         .download()
         .await
@@ -814,7 +846,7 @@ async fn validator_policies_weak_etag_strong_last_modified_and_none() {
     // Validator::None opts into unvalidated parallel range downloads without If-Range.
     let res = client
         .chunk_download(&format!("http://{addr}/no-validator"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .if_range(Validator::None)
         .download()
         .await
@@ -863,7 +895,7 @@ async fn prefix_subrange_continuation_completes_parts_per_rfc9110() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/capped"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -946,7 +978,7 @@ async fn per_part_retry_recovers_503_and_mid_body_reset_without_retrying_healthy
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/retry"))
-        .chunks(nz_usize(3))
+        .chunks(3)
         .retry(
             RetryConfig::default()
                 .max_retries(2)
@@ -1014,7 +1046,7 @@ async fn download_into_reuses_caller_buffer_without_reallocation_and_rolls_back_
 
     let written = client
         .chunk_download(&format!("http://{addr}/ok"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download_into(&mut buf)
         .await
         .unwrap();
@@ -1026,7 +1058,7 @@ async fn download_into_reuses_caller_buffer_without_reallocation_and_rolls_back_
     let mut err_buf = b"PRESERVE".to_vec();
     let err = client
         .chunk_download(&format!("http://{addr}/fail"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download_into(&mut err_buf)
         .await
         .unwrap_err();
@@ -1085,7 +1117,7 @@ async fn cancellation_drops_in_flight_parts_synchronously_and_rolls_back_buffer(
         let mut dl = std::pin::pin!(
             client
                 .chunk_download(&format!("http://{addr}/slow"))
-                .chunks(nz_usize(3))
+                .chunks(3)
                 .download_into(&mut buf)
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1182,7 +1214,7 @@ async fn if_range_206_allows_omitted_content_encoding_per_rfc9110_15_3_7() {
     // Probe::Head establishes Content-Encoding: gzip; If-Range 206 parts + subranges omit it.
     let res = client
         .chunk_download(&format!("http://{addr}/head-omit"))
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap();
@@ -1193,7 +1225,7 @@ async fn if_range_206_allows_omitted_content_encoding_per_rfc9110_15_3_7() {
     let res = client
         .chunk_download(&format!("http://{addr}/probe-get-omit"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64((encoded.len() / 2).max(1) as u64))
+        .chunk_bytes((encoded.len() / 2).max(1) as u64)
         .download()
         .await
         .unwrap();
@@ -1203,7 +1235,7 @@ async fn if_range_206_allows_omitted_content_encoding_per_rfc9110_15_3_7() {
     // Explicit conflicting Content-Encoding on an If-Range 206 part still errors.
     let err = client
         .chunk_download(&format!("http://{addr}/explicit-mismatch"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();
@@ -1215,7 +1247,7 @@ async fn if_range_206_allows_omitted_content_encoding_per_rfc9110_15_3_7() {
     // Without If-Range (Validator::None), omitted Content-Encoding violates RFC 9110 §15.3.7.
     let err = client
         .chunk_download(&format!("http://{addr}/no-if-range-omit"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .if_range(Validator::None)
         .download()
         .await
@@ -1294,7 +1326,7 @@ async fn max_bytes_bounds_streaming_decompression_on_200_fallback_probe_and_repl
         let err = client
             .chunk_download(&format!("http://{addr}{path}"))
             .probe(probe)
-            .chunks(nz_usize(2))
+            .chunks(2)
             .max_bytes(4096)
             .download_into(&mut buf)
             .await
@@ -1388,7 +1420,7 @@ async fn probe_get_single_206_retries_mid_body_failure_with_and_without_validato
     let res = client
         .chunk_download(&format!("http://{addr}/validated"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(1024))
+        .chunk_bytes(1024)
         .retry(retry.clone())
         .download()
         .await
@@ -1401,7 +1433,7 @@ async fn probe_get_single_206_retries_mid_body_failure_with_and_without_validato
     let res = client
         .chunk_download(&format!("http://{addr}/no-validator"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(1024))
+        .chunk_bytes(1024)
         .retry(retry)
         .download()
         .await
@@ -1502,7 +1534,7 @@ async fn cached_client_enforces_max_bytes_without_eager_buffering_and_isolates_2
     // Multi-part 206 download on a cached client must not serve part 0's cached slice to other parts.
     let res = client
         .chunk_download(&format!("http://{addr}/ranged-cacheable"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download()
         .await
         .unwrap();
@@ -1565,7 +1597,7 @@ async fn probe_get_enforces_single_retry_cap_and_200_replacement_budget_accounti
     let err = client
         .chunk_download(&format!("http://{addr}/probe-cap"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(64))
+        .chunk_bytes(64)
         .retry(
             RetryConfig::default()
                 .max_retries(2)
@@ -1597,7 +1629,7 @@ async fn probe_get_enforces_single_retry_cap_and_200_replacement_budget_accounti
     let budget = RetryBudget::new(1, 1);
     let _ = client
         .chunk_download(&format!("http://{addr}/repl-budget"))
-        .chunks(nz_usize(1))
+        .chunks(1)
         .retry(
             RetryConfig::default()
                 .max_retries(3)
@@ -1687,7 +1719,7 @@ async fn if_range_formats_obs_date_last_modified_as_imf_fixdate() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let res = client
         .chunk_download(&format!("http://{addr}/obs-date"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -1732,7 +1764,7 @@ async fn redirects_cannot_combine_distinct_resources_with_the_same_etag() {
             .chunk_download(&format!("http://{addr}/{path}"))
             .probe(Probe::Get)
             .max_bytes(4)
-            .chunk_bytes(nz_u64(2))
+            .chunk_bytes(2)
     };
     let mut out = b"prefix".to_vec();
     let err = download("rotate")
@@ -1767,8 +1799,8 @@ async fn get_probe_uses_the_first_logical_chunk_and_preserves_equal_boundaries()
     let res = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
         .chunk_download(&format!("http://{addr}/"))
         .probe(Probe::Get)
-        .chunks(nz_usize(3))
-        .concurrency(nz_usize(1))
+        .chunks(3)
+        .concurrency(1)
         .download()
         .await
         .unwrap();
@@ -1806,7 +1838,7 @@ async fn prefix_continuation_does_not_refresh_the_part_retry_limit() {
     let err = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
         .chunk_download(&format!("http://{addr}/"))
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(4))
+        .chunk_bytes(4)
         .retry(
             RetryConfig::default()
                 .max_retries(1)

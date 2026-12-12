@@ -97,7 +97,7 @@ async fn expired_refusal(during_open: bool, phase: Budget) {
         .unwrap()
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(4).unwrap())
+        .pool_max_in_flight_requests_per_connection(4)
         .build()
         .unwrap();
     let (response, (peer, mut h3, mut sse)) = join(

@@ -529,7 +529,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .build_local()
             .unwrap();
         let mut request = Request::builder()
@@ -581,7 +581,7 @@ fn local_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+            .pool_max_in_flight_requests_per_connection(2)
             .build_local()
             .unwrap();
         let request = Request::builder()

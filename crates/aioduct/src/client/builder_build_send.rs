@@ -169,6 +169,7 @@ where
         }
         let self_ = this;
 
+        let exchange_limit = self_.pool_exchange_limit()?;
         let pool = if self_.no_connection_reuse {
             ConnectionPool::new().without_connection_reuse()
         } else {
@@ -181,7 +182,7 @@ where
                 pool
             }
         }
-        .with_max_active_streams_per_connection(self_.pool_max_in_flight_requests_per_connection)
+        .with_max_active_streams_per_connection(exchange_limit)
         .with_max_active_per_host(self_.pool_max_connections_per_key)
         .with_tcp_wait(
             self_.pool_wait_timeout,

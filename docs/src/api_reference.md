@@ -33,7 +33,7 @@ let client = TokioClient::builder()
     .pool_max_lifetime(Duration::from_secs(600))
     .pool_max_idle_connections_per_key(10)
     .pool_max_connections_per_key(64)
-    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(100).unwrap())
+    .pool_max_in_flight_requests_per_connection(100)
     .auto_tune(aioduct::AutoTuneConfig::default())
     .build()?;
 ```
@@ -79,7 +79,7 @@ All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>
 | `pool_max_lifetime(Duration)` | None | Maximum connection age before reuse stops |
 | `pool_max_idle_connections_per_key(usize)` | 10 | Idle connections per lookup key (0 disables idle retention)      |
 | `pool_max_connections_per_key(usize)` | Unlimited | Physical dial candidates and transports per capacity key, including disposal (0 is unlimited) |
-| `pool_max_in_flight_requests_per_connection(NonZeroUsize)` | H2 256, H3 1,024 | Local exchange budget per connection. An explicit value applies to both protocols. |
+| `pool_max_in_flight_requests_per_connection(usize)` | H2 256, H3 1,024 | Positive local exchange budget per connection for both protocols. Zero fails at build time. |
 | `pool_connection_wait_timeout(Duration)` | Zero | Maximum time in the native pool queue at a finite physical cap |
 | `pool_max_waiters(usize)` | 256 | Global bound on queued and assigned tickets awaiting claim |
 | `default_headers(HeaderMap)` | User-Agent | Headers applied to every request |
@@ -913,6 +913,7 @@ use aioduct::AioductError;
 // AioductError::Hyper(_)        — hyper protocol errors
 // AioductError::Io(_)           — I/O errors
 // AioductError::Tls(_)          — TLS errors
+// AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
 // AioductError::PoolWaitTimeout — the pool wait deadline elapsed
 // AioductError::Blocking*       — blocking client misuse variants

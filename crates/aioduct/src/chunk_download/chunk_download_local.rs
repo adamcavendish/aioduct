@@ -1,7 +1,6 @@
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -151,7 +150,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownloadLocal
     /// Replaces any prior [`Self::chunk_bytes`] setting. When
     /// [`Self::concurrency`] is not set explicitly, up to `n` parts run in
     /// parallel.
-    pub fn chunks(mut self, n: NonZeroUsize) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn chunks(mut self, n: usize) -> Self {
         self.config.sizing = PartSizing::Chunks(n);
         self
     }
@@ -160,7 +160,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownloadLocal
     ///
     /// Replaces any prior [`Self::chunks`] setting. When [`Self::concurrency`]
     /// is not set explicitly, up to 4 parts run in parallel.
-    pub fn chunk_bytes(mut self, size: NonZeroU64) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn chunk_bytes(mut self, size: u64) -> Self {
         self.config.sizing = PartSizing::ChunkBytes(size);
         self
     }
@@ -169,7 +170,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownloadLocal
     ///
     /// When omitted, defaults to the chunk count in [`Self::chunks`] mode or 4
     /// in [`Self::chunk_bytes`] mode.
-    pub fn concurrency(mut self, max: NonZeroUsize) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn concurrency(mut self, max: usize) -> Self {
         self.config.concurrency = Some(max);
         self
     }
@@ -216,6 +218,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownloadLocal
 
     /// Execute the download and append the complete representation into `out`,
     /// returning the number of bytes appended.
+    ///
+    /// Returns [`AioductError::ZeroLimit`] before sending a request if the
+    /// selected part count, part size or concurrency is zero.
     ///
     /// Writes ranged parts directly into disjoint slices of one preallocated
     /// buffer. Scheduling state scales with concurrency. Decompression needs
@@ -269,14 +274,6 @@ mod tests {
         HttpEngineLocal::new()
     }
 
-    fn nz_usize(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).unwrap()
-    }
-
-    fn nz_u64(n: u64) -> NonZeroU64 {
-        NonZeroU64::new(n).unwrap()
-    }
-
     #[test]
     fn debug_format() {
         let client = test_client();
@@ -299,23 +296,23 @@ mod tests {
             "http://example.com/file.bin".into(),
         )
         .probe(Probe::Get)
-        .chunk_bytes(nz_u64(8 << 20))
-        .concurrency(nz_usize(2))
+        .chunk_bytes(8 << 20)
+        .concurrency(2)
         .max_bytes(64 << 20)
         .if_range(Validator::StrongEtag)
         .retry(RetryConfig::default().max_retries(3))
         .no_decompression();
 
         assert_eq!(dl.config.probe, Probe::Get);
-        assert_eq!(dl.config.sizing, PartSizing::ChunkBytes(nz_u64(8 << 20)));
-        assert_eq!(dl.config.concurrency, Some(nz_usize(2)));
+        assert_eq!(dl.config.sizing, PartSizing::ChunkBytes(8 << 20));
+        assert_eq!(dl.config.concurrency, Some(2));
         assert_eq!(dl.config.max_bytes, Some(64 << 20));
         assert_eq!(dl.config.validator, Validator::StrongEtag);
         assert_eq!(dl.config.retry.as_ref().map(|r| r.max_retries), Some(3));
         assert!(dl.config.no_decompression);
 
-        let switched = dl.chunks(nz_usize(6));
-        assert_eq!(switched.config.sizing, PartSizing::Chunks(nz_usize(6)));
+        let switched = dl.chunks(6);
+        assert_eq!(switched.config.sizing, PartSizing::Chunks(6));
     }
 
     #[test]
@@ -326,7 +323,7 @@ mod tests {
             "http://example.com/file.bin".into(),
         );
         assert_eq!(dl.config.probe, Probe::Head);
-        assert_eq!(dl.config.sizing, PartSizing::Chunks(nz_usize(4)));
+        assert_eq!(dl.config.sizing, PartSizing::Chunks(4));
         assert_eq!(dl.config.concurrency, None);
         assert_eq!(dl.config.max_bytes, None);
         assert_eq!(dl.config.validator, Validator::Strong);

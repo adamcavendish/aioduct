@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -177,7 +176,7 @@ fn bench_chunk_download(c: &mut Criterion) {
                 b.to_async(&*RT).iter(|| async {
                     let result = AIODUCT_H1
                         .chunk_download(&url)
-                        .chunks(NonZeroUsize::new(n).unwrap())
+                        .chunks(n)
                         .download()
                         .await
                         .unwrap();

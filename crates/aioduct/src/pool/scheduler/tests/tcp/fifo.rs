@@ -315,7 +315,7 @@ macro_rules! client_fifo {
                         .tls(tls)
                         .pool_max_connections_per_key(1)
                         .pool_max_idle_connections_per_key(usize::from(h2))
-                        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+                        .pool_max_in_flight_requests_per_connection(1)
                         .pool_connection_wait_timeout(Duration::from_secs(2))
                         .pool_max_waiters(2);
                     let builder = if force_h1 {

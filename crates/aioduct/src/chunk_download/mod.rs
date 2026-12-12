@@ -3,8 +3,6 @@ mod chunk_download_send;
 mod engine;
 mod validator;
 
-use std::num::{NonZeroU64, NonZeroUsize};
-
 use bytes::Bytes;
 use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -23,8 +21,8 @@ pub use validator::Validator;
 
 use validator::{SelectedValidator, extract_validator};
 
-const DEFAULT_CHUNKS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const DEFAULT_CHUNKS: usize = 4;
+const DEFAULT_CONCURRENCY: usize = 4;
 
 /// Initial probe method used by a parallel chunk download to discover range
 /// support, representation length, and validators.
@@ -54,15 +52,15 @@ pub struct ChunkDownloadResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PartSizing {
-    Chunks(NonZeroUsize),
-    ChunkBytes(NonZeroU64),
+    Chunks(usize),
+    ChunkBytes(u64),
 }
 
 #[derive(Clone, Debug)]
 struct DownloadConfig {
     probe: Probe,
     sizing: PartSizing,
-    concurrency: Option<NonZeroUsize>,
+    concurrency: Option<usize>,
     max_bytes: Option<u64>,
     validator: Validator,
     retry: Option<RetryConfig>,
@@ -84,14 +82,21 @@ impl Default for DownloadConfig {
 }
 
 impl DownloadConfig {
+    fn validate(&self) -> Result<(), AioductError> {
+        let field = match self.sizing {
+            PartSizing::Chunks(0) => "chunks",
+            PartSizing::ChunkBytes(0) => "chunk_bytes",
+            _ if self.concurrency == Some(0) => "concurrency",
+            _ => return Ok(()),
+        };
+        Err(AioductError::ZeroLimit { field })
+    }
+
     fn effective_concurrency(&self) -> usize {
-        if let Some(c) = self.concurrency {
-            return c.get();
-        }
-        match self.sizing {
-            PartSizing::Chunks(n) => n.get(),
-            PartSizing::ChunkBytes(_) => DEFAULT_CONCURRENCY.get(),
-        }
+        self.concurrency.unwrap_or(match self.sizing {
+            PartSizing::Chunks(n) => n,
+            PartSizing::ChunkBytes(_) => DEFAULT_CONCURRENCY,
+        })
     }
 
     /// Inclusive end offset for the initial `Probe::Get` `Range: bytes=0-{end}`
@@ -100,7 +105,7 @@ impl DownloadConfig {
         match self.sizing {
             PartSizing::Chunks(_) => 0,
             PartSizing::ChunkBytes(size) => {
-                let desired_end = size.get() - 1;
+                let desired_end = size - 1;
                 match self.max_bytes {
                     Some(0) => 0,
                     Some(limit) => desired_end.min(limit - 1),
@@ -272,10 +277,10 @@ impl ExpectedChunkRange {
 fn plan_ranges(total: u64, sizing: PartSizing) -> impl Iterator<Item = ExpectedChunkRange> {
     let (count, step) = match sizing {
         PartSizing::Chunks(n) => {
-            let count = (n.get() as u64).min(total);
+            let count = (n as u64).min(total);
             (count, total / count.max(1))
         }
-        PartSizing::ChunkBytes(size) => (total.div_ceil(size.get()), size.get()),
+        PartSizing::ChunkBytes(size) => (total.div_ceil(size), size),
     };
     (0..count).map(move |i| {
         // Every non-final boundary is strictly below total, including
@@ -454,14 +459,6 @@ mod tests {
     };
 
     use super::*;
-
-    fn nz_usize(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).unwrap()
-    }
-
-    fn nz_u64(n: u64) -> NonZeroU64 {
-        NonZeroU64::new(n).unwrap()
-    }
 
     #[test]
     fn classify_head_probe_ranged_for_200_and_203_with_strong_validator() {
@@ -703,30 +700,24 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ranges(100, PartSizing::Chunks(nz_usize(4))),
+            ranges(100, PartSizing::Chunks(4)),
             [(0, 24), (25, 49), (50, 74), (75, 99)]
         );
+        assert_eq!(ranges(10, PartSizing::Chunks(3)), [(0, 2), (3, 5), (6, 9)]);
+        assert_eq!(ranges(3, PartSizing::Chunks(10)), [(0, 0), (1, 1), (2, 2)]);
         assert_eq!(
-            ranges(10, PartSizing::Chunks(nz_usize(3))),
-            [(0, 2), (3, 5), (6, 9)]
-        );
-        assert_eq!(
-            ranges(3, PartSizing::Chunks(nz_usize(10))),
-            [(0, 0), (1, 1), (2, 2)]
-        );
-        assert_eq!(
-            ranges(10, PartSizing::ChunkBytes(nz_u64(4))),
+            ranges(10, PartSizing::ChunkBytes(4)),
             [(0, 3), (4, 7), (8, 9)]
         );
-        assert!(ranges(0, PartSizing::Chunks(nz_usize(1))).is_empty());
+        assert!(ranges(0, PartSizing::Chunks(1)).is_empty());
     }
 
     #[test]
     fn tiny_parts_are_planned_lazily_even_for_large_objects() {
-        let mut ranges = plan_ranges(u64::MAX, PartSizing::ChunkBytes(NonZeroU64::MIN));
+        let mut ranges = plan_ranges(u64::MAX, PartSizing::ChunkBytes(1));
         assert_eq!(ranges.next().unwrap().start(), 0);
         assert_eq!(ranges.next().unwrap().end(), 1);
-        let huge = plan_ranges(u64::MAX, PartSizing::ChunkBytes(nz_u64(u64::MAX - 1)));
+        let huge = plan_ranges(u64::MAX, PartSizing::ChunkBytes(u64::MAX - 1));
         assert_eq!(huge.last().unwrap().len(), 1);
     }
 
@@ -906,21 +897,21 @@ mod tests {
         assert_eq!(cfg.probe_get_end(), 0);
 
         let fixed = DownloadConfig {
-            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            sizing: PartSizing::ChunkBytes(16 << 20),
             ..DownloadConfig::default()
         };
         assert_eq!(fixed.effective_concurrency(), 4);
         assert_eq!(fixed.probe_get_end(), (16 << 20) - 1);
 
         let capped = DownloadConfig {
-            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            sizing: PartSizing::ChunkBytes(16 << 20),
             max_bytes: Some(1024),
             ..DownloadConfig::default()
         };
         assert_eq!(capped.probe_get_end(), 1023);
 
         let zero_cap = DownloadConfig {
-            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            sizing: PartSizing::ChunkBytes(16 << 20),
             max_bytes: Some(0),
             ..DownloadConfig::default()
         };

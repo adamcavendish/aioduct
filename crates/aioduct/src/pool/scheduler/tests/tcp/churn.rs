@@ -202,7 +202,7 @@ macro_rules! churn_case {
                 let mut builder = crate::$client::<$rt, TcpConnector>::builder()
                     .tls(tls)
                     .pool_max_connections_per_key(1)
-                    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+                    .pool_max_in_flight_requests_per_connection(1)
                     .pool_max_waiters(HOSTS)
                     .pool_connection_wait_timeout(TEST_TIMEOUT)
                     .pool_idle_timeout(Duration::from_millis(80));

@@ -29,7 +29,7 @@ async fn cancel_returned<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         .unwrap()
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(3))
         .build()
         .unwrap();

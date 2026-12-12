@@ -30,7 +30,7 @@ fn client_settings<R, C>(
         .http2_initial_stream_window_size(1024)
         .http2_adaptive_window(false)
         .pool_max_connections_per_key(cap)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(wait)
         .pool_max_waiters(if wait.is_zero() { 0 } else { 2 })
 }
@@ -132,7 +132,7 @@ macro_rules! test_routes {
                 .enable_all()
                 .build()
                 .unwrap();
-            for (configured, limit) in [(None, 256), (std::num::NonZeroUsize::new(320), 320)] {
+            for (configured, limit) in [(None, 256), (Some(320), 320)] {
                 let (release, gate) = tokio::sync::watch::channel(false);
                 let (addr, counter) =
                     server.block_on(aioduct_test_server::h2::h2_server_with(move |req| {
