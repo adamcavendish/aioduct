@@ -59,7 +59,7 @@ impl Resolve for SystemResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        endpoint_resolution::system_endpoint_answers(self.resolve_all(&query.host, query.port))
+        endpoint_resolution::list_answers(self.resolve_all(&query.host, query.port), query)
     }
 }
 

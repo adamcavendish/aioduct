@@ -6,7 +6,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 
 | Feature               | Dependencies                                | Stability    | Description                                                                                                        |
 |-----------------------|---------------------------------------------|--------------|--------------------------------------------------------------------------------------------------------------------|
-| `tokio`               | tokio, blocking                             | Stable       | Tokio async runtime                                                                                                |
+| `tokio`               | tokio, async-io, blocking                   | Stable       | Tokio async runtime                                                                                                |
 | `smol`                | smol, async-io, futures-io, blocking        | Stable       | Smol async runtime                                                                                                 |
 | `compio`              | compio-runtime, async-io, blocking          | Experimental | Compio runtime (io_uring / IOCP)                                                                                   |
 | `wasm`                | wasm-bindgen, web-sys, js-sys               | Experimental | Compatible browser/worker Fetch runtime                                                                            |
@@ -34,6 +34,11 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 The native runtimes depend on the `blocking` crate for explicit
 [`SystemResolver` lookups](runtime.md#native-dns-resolution). Enable the
 separate `blocking` feature to use a synchronous client.
+
+Native builds use `async-io` for [endpoint discovery deadlines](runtime.md#primary-and-fallback-timing).
+The timer and `SystemResolver` work on any native executor. Hickory and
+Tokio's default resolver require a Tokio context. Browser and WASI targets
+use host-managed resolution.
 
 ## TLS Provider Features
 
