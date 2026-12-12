@@ -93,7 +93,7 @@ fn recorder(interest: Interest) -> Recorder {
     Recorder(Arc::new(Mutex::new(Vec::new())), interest)
 }
 
-fn server(connect: bool) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+fn server(connect: bool) -> (String, impl Future<Output = Vec<u8>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -110,17 +110,21 @@ fn server(connect: bool) -> (String, std::thread::JoinHandle<Vec<u8>>) {
         }
         assert_eq!(header.starts_with(b"CONNECT "), connect);
         let head: &[u8] = if connect {
-            b"HTTP/1.1 200 Connection Established\r\n\r\n"
+            b"HTTP/1.1 200 Connection Established\r\n\r\nabc"
         } else {
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n"
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\nabc"
         };
         socket.write_all(head).unwrap();
-        socket.write_all(b"abc").unwrap();
         let mut received = Vec::new();
-        let _ = socket.read_to_end(&mut received);
+        socket
+            .read_to_end(&mut received)
+            .expect("channel peer must receive EOF");
         received
     });
-    (format!("http://{address}/"), thread)
+    // Dropping an unopened response can leave the connection driver
+    // responsible for closing the socket. Keep its executor running.
+    let received = blocking::unblock(move || thread.join().unwrap());
+    (format!("http://{address}/"), received)
 }
 
 async fn exchange<U: hyper::rt::Read + hyper::rt::Write + Unpin>(mut channel: U) {
@@ -253,7 +257,7 @@ async fn native_h1_upgrade_and_plain_connect_have_independent_lifecycles_and_int
             let response = request.send().await.unwrap();
             assert!(recorder.0.lock().unwrap().is_empty());
             exchange(response.upgrade().await.unwrap()).await;
-            assert_eq!(server.join().unwrap(), b"xyz");
+            assert_eq!(server.await, b"xyz");
             verify(&recorder, connect);
         }
     }
@@ -282,7 +286,7 @@ fn smol_handoff_and_channel_bytes() {
             .await
             .unwrap();
         exchange(response.upgrade().await.unwrap()).await;
-        assert_eq!(server.join().unwrap(), b"xyz");
+        assert_eq!(server.await, b"xyz");
         verify(&recorder, false);
     });
 }
@@ -310,7 +314,7 @@ fn compio_handoff_counts_prefetched_bytes_once_when_delivered() {
             .await
             .unwrap();
         exchange(response.upgrade().await.unwrap()).await;
-        assert_eq!(server.join().unwrap(), b"xyz");
+        assert_eq!(server.await, b"xyz");
         verify(&recorder, false);
     });
 }
@@ -349,7 +353,7 @@ async fn into_inner_detaches_channel_observation_while_io_continues() {
         ))
     );
     exchange(raw).await;
-    assert_eq!(server.join().unwrap(), b"xyz");
+    assert_eq!(server.await, b"xyz");
     assert_eq!(recorder.0.lock().unwrap().len(), 4);
 }
 
@@ -496,7 +500,7 @@ async fn dropping_an_unopened_handoff_does_not_invent_started_or_cancelled() {
         .unwrap();
     drop(response);
     assert_eq!(*recorder.0.lock().unwrap(), vec![Fact::HttpAbandoned]);
-    assert!(server.join().unwrap().is_empty());
+    assert!(server.await.is_empty());
 }
 
 #[cfg(feature = "tokio")]
@@ -522,6 +526,6 @@ async fn disabled_channel_has_no_request_or_channel_callbacks() {
         .await
         .unwrap();
     exchange(response.upgrade().await.unwrap()).await;
-    assert_eq!(server.join().unwrap(), b"xyz");
+    assert_eq!(server.await, b"xyz");
     assert!(recorder.0.lock().unwrap().is_empty());
 }
