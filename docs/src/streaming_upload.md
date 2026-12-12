@@ -11,9 +11,12 @@ Internally, request bodies are represented as `RequestBody`, which has two varia
 
 Buffered bodies can be retried and redirected automatically. Streaming bodies are consumed on first use — retries and 307/308 redirects that preserve the body will send an empty body on subsequent attempts.
 
-Use `write_timeout()` to bound stalls while streaming request chunks. The
-timeout applies to gaps between upload chunks, not to DNS, TCP, TLS, response
-headers, or response body reads:
+Use `write_timeout()` to limit gaps in upload progress. On native HTTP/1.1
+and HTTP/2, a stalled body source or an engine that stops accepting body
+data returns `WriteTimeout`. Progress is measured as the engine takes data,
+including slices of large buffered bodies. Once it has accepted the whole
+body, use `timeout()` to bound the wait for response headers. Connection
+setup and response body reads have separate timeouts.
 
 ```rust,no_run
 use std::time::Duration;

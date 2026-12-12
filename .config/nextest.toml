@@ -6,7 +6,7 @@ filter = "test(bandwidth_limiter_should_not_busy_loop) | test(test_connect_tunne
 slow-timeout = { period = "10s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-filter = "test(write_timeout_triggers_on_slow_server) | test(write_timeout_not_retried) | test(blocking_send_error)"
+filter = "test(blocking_send_error)"
 slow-timeout = { period = "10s", terminate-after = 2 }
 
 [[profile.default.overrides]]

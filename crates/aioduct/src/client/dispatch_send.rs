@@ -19,7 +19,7 @@ use crate::pool::{
 use crate::response::Response;
 use crate::runtime::transport::DialTicket;
 use crate::runtime::{ConnectorSend, RuntimePoll, SocketConfig};
-use crate::timeout::FirstByte;
+use crate::timeout::{FirstByte, UploadProgress};
 
 use super::request_replay::{ReplayableRequestHead, replay_request_send};
 
@@ -1758,12 +1758,16 @@ where
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
     ) -> Result<Response, AioductError> {
+        let (request, upload) = UploadProgress::prepare(
+            request,
+            conn.version(),
+            write_timeout,
+            http_body_util::BodyExt::boxed_unsync,
+        );
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare(request, http_body_util::BodyExt::boxed_unsync),
             None => request,
         };
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = write_timeout;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let measure_tcp = self.core.h3_endpoint.is_some() && !conn.is_h3();
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -1782,7 +1786,7 @@ where
         );
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let fut = crate::alt_svc::RequestTime::measure(measure_tcp, fut);
-        fut.await
+        UploadProgress::watch::<R, _, _>(upload, fut).await
     }
 
     async fn try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1793,12 +1797,16 @@ where
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
     ) -> Result<Response, PooledSendError<RequestBodySend>> {
+        let (request, upload) = UploadProgress::prepare(
+            request,
+            conn.version(),
+            write_timeout,
+            http_body_util::BodyExt::boxed_unsync,
+        );
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare(request, http_body_util::BodyExt::boxed_unsync),
             None => request,
         };
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = write_timeout;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let measure_tcp = self.core.h3_endpoint.is_some() && !conn.is_h3();
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -1817,7 +1825,7 @@ where
         );
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let future = crate::alt_svc::RequestTime::measure(measure_tcp, future);
-        let result = future.await;
+        let result = UploadProgress::watch::<R, _, _>(upload, future).await;
         if matches!(result, Err(PooledSendError::Failed(_)))
             && let Some(clock) = first_byte_timeout
         {

@@ -342,9 +342,6 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.inner().unwrap_or(&error),
-        aioduct::AioductError::Hyper(_)
-    ));
+    assert!(error.is_write_timeout(), "{error:?}");
     assert_eq!(*records.request_body_failures.lock().unwrap(), vec![1]);
 }
