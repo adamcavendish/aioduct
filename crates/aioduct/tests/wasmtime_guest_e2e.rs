@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ::wasmtime::component::{Component, Linker, ResourceTable};
-use ::wasmtime::{Config, Engine, Store};
+use ::wasmtime::{Config, Engine, OptLevel, Store};
 use ::wasmtime_wasi::p2::bindings::Command as WasiCommand;
 use ::wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use ::wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
@@ -45,7 +45,7 @@ impl WasiHttpView for HostState {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guest_wasi_client_is_serviced_by_host_adapter() -> Result<(), Box<dyn std::error::Error>> {
-    let component = build_wasi_demo_component()?;
+    let component = tokio::task::spawn_blocking(load_wasi_demo_component).await??;
     let (addr, server) = demo_server().await?;
     let origin = format!("http://{addr}");
     let hooks = test_host(
@@ -64,13 +64,9 @@ async fn guest_wasi_client_is_serviced_by_host_adapter() -> Result<(), Box<dyn s
     wasi.stderr(stderr.clone());
     wasi.env("AIODUCT_WASI_DEMO_URL", origin);
 
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    config.wasm_backtrace_details(::wasmtime::WasmBacktraceDetails::Enable);
-    let engine = Engine::new(&config)?;
-    let component = Component::from_file(&engine, component)?;
+    let engine = component.engine();
     let mut store = Store::new(
-        &engine,
+        engine,
         HostState {
             table: ResourceTable::new(),
             wasi: wasi.build(),
@@ -79,7 +75,7 @@ async fn guest_wasi_client_is_serviced_by_host_adapter() -> Result<(), Box<dyn s
         },
     );
 
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     ::wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     ::wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
     let command = WasiCommand::instantiate_async(&mut store, &component, &linker).await?;
@@ -152,7 +148,17 @@ where
     }
 }
 
-fn build_wasi_demo_component() -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn load_wasi_demo_component() -> ::wasmtime::Result<Component> {
+    let path = build_wasi_demo_component()?;
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.wasm_backtrace_details(::wasmtime::WasmBacktraceDetails::Enable);
+    // The demo runs once per test. Skip optimizing guest code for repeated execution.
+    config.cranelift_opt_level(OptLevel::None);
+    Component::from_file(&Engine::new(&config)?, path)
+}
+
+fn build_wasi_demo_component() -> std::io::Result<PathBuf> {
     let root = workspace_root();
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = std::process::Command::new(cargo);
@@ -201,8 +207,7 @@ fn build_wasi_demo_component() -> Result<PathBuf, Box<dyn std::error::Error>> {
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        ))
-        .into());
+        )));
     }
 
     let target = std::env::var_os("CARGO_TARGET_DIR")
@@ -304,7 +309,7 @@ async fn guest_wasi_client_reports_host_observer_events() -> Result<(), Box<dyn 
 {
     use aioduct_test_support::observation::TestObserver;
 
-    let component = build_wasi_demo_component()?;
+    let component = tokio::task::spawn_blocking(load_wasi_demo_component).await??;
     let (addr, server) = demo_server().await?;
     let origin = format!("http://{addr}");
     let observer = TestObserver::default();
@@ -325,13 +330,9 @@ async fn guest_wasi_client_reports_host_observer_events() -> Result<(), Box<dyn 
     wasi.stderr(stderr.clone());
     wasi.env("AIODUCT_WASI_DEMO_URL", origin);
 
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    config.wasm_backtrace_details(::wasmtime::WasmBacktraceDetails::Enable);
-    let engine = Engine::new(&config)?;
-    let component = Component::from_file(&engine, component)?;
+    let engine = component.engine();
     let mut store = Store::new(
-        &engine,
+        engine,
         HostState {
             table: ResourceTable::new(),
             wasi: wasi.build(),
@@ -340,7 +341,7 @@ async fn guest_wasi_client_reports_host_observer_events() -> Result<(), Box<dyn 
         },
     );
 
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     ::wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     ::wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
     let command = WasiCommand::instantiate_async(&mut store, &component, &linker).await?;
