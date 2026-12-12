@@ -159,6 +159,7 @@ async fn different_origins_on_client_clones_share_the_ipv4_source_socket() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .resolve("a.test", first.local_addr().unwrap())
         .resolve("b.test", second.local_addr().unwrap())
         .build()

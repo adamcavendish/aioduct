@@ -133,6 +133,7 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = crate::TokioClient::builder()
+            .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
             .resolver(DialAddresses {
                 first: Mutex::new(Some(vec![a.local_addr().unwrap(), b.local_addr().unwrap()])),
                 fresh: server,
@@ -198,6 +199,7 @@ async fn cancel_dial_at_cap_one(already_waiting: bool) {
         let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = crate::TokioClient::builder()
             .local_address(server.ip())
+            .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
             .resolver(DialAddresses {
                 first: Mutex::new(Some(vec![stalled.local_addr().unwrap()])),
                 fresh: server,

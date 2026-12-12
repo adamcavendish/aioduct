@@ -9,8 +9,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::UdpSocket;
 
+// Keep Quinn's actual disposal ordering with a loopback RTT for the
+// abandoned candidate, whether it shares a socket or owns one.
+const INITIAL_RTT: Duration = Duration::from_millis(25);
+
 fn build_quinn_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> ClientEndpoint {
-    let Endpoints::Shared(endpoints) = Endpoints::new(tls, Some(local), false).unwrap() else {
+    let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);
+    let Endpoints::Shared(endpoints) =
+        Endpoints::new_with(tls, Some(local), false, Some(&config), None).unwrap()
+    else {
         unreachable!()
     };
     endpoints.for_addr((local, 0).into()).unwrap().clone()
@@ -78,7 +85,11 @@ fn exclusive_endpoint(
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
     let mut ep = ClientEndpoint::new(None, socket.clone(), None, runtime).unwrap();
-    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(INITIAL_RTT);
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    ep.set_default_client_config(config);
     (ep, socket)
 }
 

@@ -535,6 +535,7 @@ async fn change_between_quic_candidates(limit: usize, change: CandidateChange) {
     };
     let client = HttpEngineSend::<TokioRuntime, tokio_rt::TcpConnector>::builder()
         .local_address([127, 0, 0, 1].into())
+        .http3_config(super::loopback_quic_config())
         .resolve_to_addrs("old.test", &addrs)
         .resolve_to_addrs("localhost", direct)
         .tls(RustlsConnector::with_extra_roots(&[

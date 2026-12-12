@@ -5,6 +5,7 @@ use tokio::net::UdpSocket;
 fn client(addrs: &[SocketAddr], limit: usize) -> HttpEngineSend<TokioRuntime, TcpConnector> {
     HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .local_address("127.0.0.1".parse().unwrap())
+        .http3_config(super::loopback_quic_config())
         .resolve_to_addrs("candidates.test", addrs)
         .pool_max_connections_per_key(limit)
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
