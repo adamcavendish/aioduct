@@ -515,6 +515,7 @@ async fn check_one_shot_fallback(capped: bool) {
     let h3_attempts = Arc::new(AtomicUsize::new(0));
     let builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3_config(super::loopback_quic_config())
         .resolver(H3AttemptResolver {
             h3_port,
             attempts: h3_attempts.clone(),

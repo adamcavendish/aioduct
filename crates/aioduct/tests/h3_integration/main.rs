@@ -24,6 +24,12 @@ mod retry_evidence;
 mod socket_factory;
 mod transport_progress;
 
+// Abandoned handshakes drain for multiple probe timeouts. Use a loopback
+// RTT while still waiting for the real driver and socket disposal signals.
+fn loopback_quic_config() -> aioduct::Http3Config {
+    aioduct::Http3Config::new().initial_rtt(Duration::from_millis(25))
+}
+
 #[tokio::test]
 async fn h3_basic_get() {
     let (addr, _cert, _counter) = aioduct_test_server::h3::h3_server().await;
