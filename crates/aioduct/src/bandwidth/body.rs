@@ -49,51 +49,38 @@ where
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
 
-        if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
-            if sleep.poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            this.sleep.set(None);
-        }
-
-        if let Some(data) = this.pending.as_ref() {
-            let n = data.len() as u64;
-            let wait = this.limiter.wait_duration(n);
-            if wait.is_zero() {
-                let _ = this.limiter.try_consume(n);
-                if let Some(data) = this.pending.take() {
-                    return Poll::Ready(Some(Ok(Frame::data(data))));
-                }
-            }
-            this.sleep.set(Some(S::sleep(wait)));
+        loop {
             if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
-                let _ = sleep.poll(cx);
+                std::task::ready!(sleep.poll(cx));
+                this.sleep.set(None);
             }
-            return Poll::Pending;
-        }
 
-        match this.inner.poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => {
-                    let n = data.len() as u64;
-                    if this.limiter.wait_duration(n).is_zero() {
-                        let _ = this.limiter.try_consume(n);
-                        Poll::Ready(Some(Ok(Frame::data(data))))
-                    } else {
-                        let wait = this.limiter.wait_duration(n);
-                        *this.pending = Some(data);
-                        this.sleep.set(Some(S::sleep(wait)));
-                        if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
-                            let _ = sleep.poll(cx);
-                        }
-                        Poll::Pending
-                    }
-                }
-                Err(frame) => Poll::Ready(Some(Ok(frame))),
-            },
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            let mut data = match this.pending.take() {
+                Some(data) => data,
+                None => match this.inner.as_mut().poll_frame(cx) {
+                    Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                        Ok(data) => data,
+                        Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+                    },
+                    other => return other,
+                },
+            };
+
+            // Another response can use the same bucket between polls. Only
+            // release bytes granted by this atomic withdrawal.
+            let granted = this.limiter.try_consume(data.len() as u64) as usize;
+            if granted == data.len() {
+                return Poll::Ready(Some(Ok(Frame::data(data))));
+            }
+            // A fast reader can earn a few more bytes on every poll. Also
+            // schedule the next refill after a partial grant so it yields.
+            let chunk = (granted != 0).then(|| data.split_to(granted));
+            let wait = this.limiter.body_refill_delay(data.len() as u64);
+            *this.pending = Some(data);
+            this.sleep.set(Some(S::sleep(wait)));
+            if let Some(chunk) = chunk {
+                return Poll::Ready(Some(Ok(Frame::data(chunk))));
+            }
         }
     }
 
@@ -102,19 +89,82 @@ where
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
+        let mut hint = self.inner.size_hint();
+        if let Some(data) = &self.pending {
+            let buffered = data.len() as u64;
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(buffered));
+            }
+            hint.set_lower(hint.lower().saturating_add(buffered));
+        }
+        hint
+    }
+}
+
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
+mod tests {
+    use std::pin::pin;
+
+    use http_body_util::{BodyExt, Full};
+
+    use crate::runtime::RuntimeCompletion;
+
+    use super::*;
+
+    fn oversized_frame_finishes_in_order<R: RuntimeCompletion>() {
+        R::block_on(async {
+            let data = Bytes::from((0..120).collect::<Vec<u8>>());
+            let inner = Full::new(data.clone()).map_err(|never| match never {});
+            let mut body = pin!(BandwidthBody::<_, R>::new(
+                inner,
+                BandwidthLimiter::new(100),
+            ));
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first, data[..100]);
+            assert_eq!(body.size_hint().exact(), Some(20));
+            assert!(!body.is_end_stream());
+            let rest = body.as_mut().collect().await.unwrap().to_bytes();
+            assert_eq!(rest, data[100..]);
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.is_end_stream());
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_oversized_frame_finishes_in_order() {
+        oversized_frame_finishes_in_order::<crate::runtime::TokioRuntime>();
+    }
+
+    #[cfg(feature = "smol")]
+    #[test]
+    fn smol_oversized_frame_finishes_in_order() {
+        oversized_frame_finishes_in_order::<crate::runtime::SmolRuntime>();
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn compio_oversized_frame_finishes_in_order() {
+        oversized_frame_finishes_in_order::<crate::runtime::CompioRuntime>();
     }
 }
 
 #[cfg(all(test, feature = "tokio"))]
-mod tests {
-    use super::*;
+mod tokio_tests {
+    use std::pin::pin;
+    use std::sync::atomic::Ordering;
+    use std::task::Waker;
+    use std::time::Duration;
+
+    use http::HeaderMap;
+    use http_body_util::BodyExt;
+    use tokio::time;
+
     use crate::body::RequestBodySend;
     use crate::runtime::tokio_rt::TokioRuntime;
-    use http_body::Body;
-    use http_body_util::BodyExt;
-    use std::pin::Pin;
-    use std::task::Context;
+
+    use super::*;
 
     struct OneChunkBody {
         data: Option<Bytes>,
@@ -149,6 +199,51 @@ mod tests {
 
     fn local_body(chunk: Bytes) -> crate::body::ResponseBodyLocal {
         crate::body::ResponseBodyLocal::from_inner(Box::pin(OneChunkBody { data: Some(chunk) }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_grants_wait_for_a_batch_and_recheck_shared_credit() {
+        // Tokio's paused clock drives sleeps. Supply tokens explicitly so
+        // the test is independent of the resolution of the limiter clock.
+        let limiter = BandwidthLimiter::new(4096);
+        limiter
+            .inner
+            .last_refill_ns
+            .store(u64::MAX, Ordering::Relaxed);
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-end", "done".parse().unwrap());
+        let inner =
+            boxed_body(Bytes::from(vec![42; 8193])).with_trailers(async { Some(Ok(trailers)) });
+        let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
+            inner,
+            limiter.clone()
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), 4096);
+        assert_eq!(body.size_hint().exact(), Some(4097));
+
+        // A byte accrued between successive polls must not trigger a tiny frame.
+        limiter.inner.tokens.store(1, Ordering::Relaxed);
+        assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+        assert_eq!(limiter.try_consume(1), 1);
+        time::advance(Duration::from_millis(50)).await;
+        // A competing reader got that byte. The timer grants no credit.
+        assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+        limiter.inner.tokens.store(4096, Ordering::Relaxed);
+        let next = time::timeout(Duration::from_millis(50), body.frame())
+            .await
+            .expect("the next batch must not wait for an entire bucket");
+        assert_eq!(next.unwrap().unwrap().into_data().unwrap().len(), 4096);
+        assert_eq!(body.size_hint().exact(), Some(1));
+        limiter.inner.tokens.store(1, Ordering::Relaxed);
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &[42][..]
+        );
+        let end = body.frame().await.unwrap().unwrap();
+        assert_eq!(end.into_trailers().unwrap()["x-end"], "done");
+        assert!(body.frame().await.is_none());
     }
 
     #[test]
@@ -191,6 +286,7 @@ mod tests {
     async fn body_buffers_when_tokens_insufficient() {
         let body = boxed_body(Bytes::from("hello"));
         let bw = BandwidthLimiter::new(1);
+        assert_eq!(bw.try_consume(1), 1);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -206,6 +302,7 @@ mod tests {
     fn body_passes_zero_length_frame() {
         let body = boxed_body(Bytes::new());
         let bw = BandwidthLimiter::new(1);
+        assert_eq!(bw.try_consume(1), 1);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -276,6 +373,7 @@ mod tests {
     async fn is_end_stream_false_when_pending_data() {
         let body = boxed_body(Bytes::from("hello"));
         let bw = BandwidthLimiter::new(1);
+        assert_eq!(bw.try_consume(1), 1);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -375,6 +473,7 @@ mod tests {
     async fn local_body_buffers_when_tokens_insufficient() {
         let body = local_body(Bytes::from("throttled"));
         let bw = BandwidthLimiter::new(1);
+        assert_eq!(bw.try_consume(1), 1);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
 

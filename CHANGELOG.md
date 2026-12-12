@@ -279,6 +279,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native clients select DNS through `RuntimeCompletion::default_resolver()`.
   Enabling Tokio alongside smol or compio no longer makes hostname lookups
   require a Tokio context. This also covers blocking calls and static misses.
+- Let bandwidth-limited downloads finish when a response frame exceeds the
+  token bucket capacity. Each read returns only the bytes granted by the
+  shared bucket and retains the remainder across refills.
 - Update the locked smol executor dependency to async-executor 1.14.1, which
   fixes a use-after-free when a Waker fires during executor destruction.
 - Supply a timer for HTTP/2 keep-alive on all native clients. Setting a

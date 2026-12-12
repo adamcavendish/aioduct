@@ -71,6 +71,17 @@ impl BandwidthLimiter {
         Duration::from_nanos(nanos)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn body_refill_delay(&self, remaining: u64) -> Duration {
+        // A short grant drained the bucket. Aim for 10 ms of data, or the
+        // rest of this frame if smaller. Even at 1 B/s a batch fits the bucket.
+        const BATCHES_PER_SECOND: u64 = 100;
+        let rate = self.inner.bytes_per_sec;
+        let batch = remaining.min(rate.div_ceil(BATCHES_PER_SECOND));
+        let nanos = (u128::from(batch) * 1_000_000_000).div_ceil(u128::from(rate));
+        Duration::from_nanos(nanos as u64)
+    }
+
     fn refill(&self) {
         let inner = &self.inner;
         let now = crate::clock::monotonic_nanos();
@@ -121,6 +132,22 @@ impl std::fmt::Debug for BandwidthLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn body_refill_delay_bounds_batches_and_rounds_up() {
+        let limiter = BandwidthLimiter::new(1_000);
+        assert_eq!(limiter.body_refill_delay(2_000), Duration::from_millis(10));
+        assert_eq!(limiter.body_refill_delay(3), Duration::from_millis(3));
+        assert_eq!(
+            BandwidthLimiter::new(1).body_refill_delay(2),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            BandwidthLimiter::new(u64::MAX).body_refill_delay(1),
+            Duration::from_nanos(1)
+        );
+    }
 
     #[test]
     fn new_starts_with_full_bandwidth() {

@@ -21,13 +21,20 @@ let resp = client
 
 ## How It Works
 
-When `max_download_speed` is set on the client, aioduct automatically wraps every response body in a `BandwidthBody` that gates data frames through the token bucket:
+The bucket starts full and holds up to one second of the configured rate.
+Each read consumes tokens for the bytes it delivers. If a data frame exceeds
+the available tokens, the client delivers the portion covered by the bucket
+and keeps the remaining bytes for subsequent reads.
 
-1. The bucket starts full — capacity equals `bytes_per_sec`.
-2. When the response body is read, each data frame is checked against the bucket.
-3. If enough tokens are available, the frame is emitted immediately and tokens are consumed.
-4. If the bucket is empty, the frame is buffered and the read yields until tokens refill (the executor re-polls; tokens refill continuously based on wall-clock elapsed time).
-5. Non-data frames (trailers) pass through without consuming tokens.
+If the bucket runs out before the frame is complete, the client waits for
+enough tokens to deliver the next small batch. This avoids returning a
+stream of tiny fragments at high rates. The client checks the shared bucket
+again when it wakes up, since another download may have used the tokens.
+Trailers follow the final data bytes without consuming tokens.
+
+For example, a client limited to 4 KiB/s can deliver the first 4 KiB of a
+5 KiB frame immediately from a full bucket. The last 1 KiB arrives in
+batches over about 250 ms when no other request is using the bucket.
 
 ## API
 
