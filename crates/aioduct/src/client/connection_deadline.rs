@@ -222,17 +222,6 @@ impl ConnectionDeadline {
             .await?
     }
 
-    pub(crate) async fn sleep<R>(self, duration: Duration) -> Result<(), AioductError>
-    where
-        R: RuntimeCompletion,
-    {
-        self.run::<R, _, _>(async move {
-            R::sleep(duration).await;
-            Ok(())
-        })
-        .await
-    }
-
     /// Keep target/endpoint failure classification inside a proxy attempt,
     /// while expiry of the shared connection budget remains a fatal timeout.
     pub(super) async fn run_proxy<R, F, T>(

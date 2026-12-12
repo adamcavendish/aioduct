@@ -28,6 +28,19 @@ mod tests {
     }
 
     #[test]
+    fn compio_validates_final_http2_expansion_limit() {
+        let builder =
+            || HttpEngineLocal::<CompioRuntime, TcpConnector>::builder().pool_http2_expand_to(0);
+        assert!(matches!(
+            builder().build_local(),
+            Err(crate::AioductError::ZeroLimit {
+                field: "pool_http2_expand_to"
+            })
+        ));
+        builder().pool_http2_expand_to(2).build_local().unwrap();
+    }
+
+    #[test]
     fn get_local_valid_url() {
         let client = test_client();
         assert!(client.get_local("http://example.com").is_ok());

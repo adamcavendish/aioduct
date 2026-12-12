@@ -8,6 +8,7 @@ use crate::pool::{PooledConnection, ProtocolHint};
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
 use super::HttpEngineSend;
+use super::h2_peer_settings::{H2PeerSettingsRequirement, observe_h2_frames};
 
 impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
 where
@@ -179,14 +180,20 @@ where
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
-        self.handshake_h2(stream, observation, None, group).await
+        self.handshake_h2(
+            stream,
+            observation,
+            H2PeerSettingsRequirement::NotRequired,
+            group,
+        )
+        .await
     }
 
     async fn handshake_h2<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
-        confirmation: Option<super::h2_peer_settings::H2PeerSettingsConfirmation>,
+        settings: H2PeerSettingsRequirement,
         group: crate::runtime::task_group::TaskGroup,
     ) -> Result<PooledConnection<RequestBodySend>, AioductError>
     where
@@ -199,6 +206,9 @@ where
         if let Some(ref h2) = self.core.http2 {
             h2.apply(&mut builder);
         }
+        let exit = group.register_h2_driver();
+        let (stream, confirmation) =
+            observe_h2_frames(stream, self.core.http2.as_ref(), settings, exit.state());
         let (sender, mut conn) = match builder.handshake(stream).await {
             Ok(value) => value,
             Err(error) => {
@@ -229,7 +239,6 @@ where
         let mut pooled = PooledConnection::new_h2_with_observation(sender, observation);
         pooled.observe_established();
         let metrics = std::sync::Arc::clone(&pooled.metrics);
-        let exit = group.register_h2_driver();
         let driver = group.track(async move {
             let error = (&mut conn)
                 .await
@@ -254,18 +263,13 @@ where
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
-        let receive_max_frame_size = self
-            .core
-            .http2
-            .as_ref()
-            .and_then(|config| config.max_frame_size)
-            .map_or(crate::http2::Http2Config::DEFAULT_MAX_FRAME_SIZE, |size| {
-                size as usize
-            });
-        let (stream, confirmation) =
-            super::h2_peer_settings::observe_h2_peer_settings(stream, receive_max_frame_size);
-        self.handshake_h2(stream, observation, Some(confirmation), group)
-            .await
+        self.handshake_h2(
+            stream,
+            observation,
+            H2PeerSettingsRequirement::Required,
+            group,
+        )
+        .await
     }
 
     #[cfg(all(feature = "rustls", feature = "tokio", test))]
@@ -456,7 +460,12 @@ where
                     None
                 };
                 let mut pooled = self
-                    .handshake_h2(tls_stream, observation, None, group)
+                    .handshake_h2(
+                        tls_stream,
+                        observation,
+                        H2PeerSettingsRequirement::NotRequired,
+                        group,
+                    )
                     .await?;
                 pooled.peer_chain = chain;
                 pooled.tls_info = Some(tls_info);

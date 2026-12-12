@@ -172,8 +172,6 @@ async fn h1_connection_close_should_not_be_pooled() {
     // not return the connection to the pool, otherwise it wastes a pool slot.
 }
 
-// ── H2 multiplex-wait timeout race (#183) ─────────────────────────────
-
 // ── #208: AdaptiveH2c fallback socket configuration ───────────────────
 
 /// Connector wrapper that counts `set_keepalive` calls on its streams.
@@ -407,8 +405,6 @@ async fn adaptive_h2c_fallback_reports_correct_remote_addr() {
 }
 
 /// Connector that adds a delay only for the first N connections.
-/// This forces concurrent tasks into the multiplex-wait timeout path
-/// on the first connection, but subsequent connects are fast.
 #[derive(Clone)]
 pub struct SlowFirstConnector {
     inner: TcpConnector,
@@ -517,70 +513,136 @@ async fn h1_lifetime_includes_the_first_dial() {
     }
 }
 
-/// Exercises the H2 multiplex-wait timeout path and verifies that new tasks
-/// arriving after timeout still see the connecting_h2 mark.
-///
-/// The fix for #183 removes the `unmark` before `mark` sequence, ensuring
-/// the mark is never cleared between timeout and reconnect. This means
-/// late-arriving tasks still enter the wait loop instead of all racing to
-/// connect independently.
-#[tokio::test]
-async fn h2_multiplex_wait_timeout_mark_stays_set() {
-    let (addr, _counter) = aioduct_test_server::h2::h2_server().await;
+/// Hold the transport before any socket is created. The connector counts
+/// actual attempts independently of the pool's reservation statistics.
+#[derive(Clone)]
+struct GatedConnector {
+    calls: Arc<AtomicU32>,
+    gate: tokio::sync::watch::Receiver<bool>,
+}
 
-    // First connection takes 150ms. connect_timeout = 200ms so it succeeds.
-    // Wait budget = 200ms = 40 polls. Phase-1 tasks will wait up to 200ms,
-    // the first connector finishes at 150ms, so they should find the pooled
-    // connection before timeout.
-    //
-    // We set connect_timeout to 80ms to force phase-1 waiters to time out
-    // (wait budget = 80ms = 16 polls), while the first task's connect also
-    // has 80ms to complete. First connect takes 150ms > 80ms so it will
-    // time out... we need a different approach.
-    //
-    // Strategy: Don't use connect_timeout to create the timeout. Instead,
-    // use a longer connect_timeout (so connects succeed) and just verify
-    // that the late wave sees the mark via connection count.
-    let connector = SlowFirstConnector::new(Duration::from_millis(100), 1);
-    let connector_ref = connector.clone();
-    let client =
-        HttpEngineSend::<TokioRuntime, SlowFirstConnector>::builder_with_connector(connector)
-            .timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap();
+impl ConnectorSend for GatedConnector {
+    type Stream = <TcpConnector as ConnectorSend>::Stream;
 
-    // All tasks arrive at once. First task marks and connects (100ms delay).
-    // Other tasks see mark, enter wait loop (default budget=5s, poll=5ms).
-    // At ~100ms, first task finishes and checks in connection.
-    // At ~105ms, waiters find it in pool — pool hit.
-    // Result: only 1 connection.
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let client = client.clone();
-        let url = format!("http://{addr}/");
-        handles.push(tokio::spawn(async move {
-            client.get(&url).unwrap().h2c_prior_knowledge().send().await
-        }));
-    }
-
-    let mut successes = 0;
-    for h in handles {
-        if let Ok(Ok(resp)) = h.await {
-            assert_eq!(resp.status(), 200);
-            let _ = resp.text().await;
-            successes += 1;
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: aioduct::runtime::TransportLifetime,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut gate = self.gate.clone();
+        async move {
+            gate.wait_for(|open| *open).await.unwrap();
+            TcpConnector.connect(addr, lifetime).await
         }
     }
-    assert_eq!(successes, 5, "all requests should succeed");
+}
 
-    // With the multiplex-wait working correctly (mark stays set), waiters
-    // poll until the first connection appears. Only 1 TCP connection is made.
-    let conns = connector_ref.connections();
-    assert_eq!(
-        conns, 1,
-        "expected 1 TCP connection (all others should multiplex via wait), got {conns}"
-    );
+#[tokio::test]
+async fn cold_h2_burst_shares_setup_without_an_implicit_timeout() {
+    let run = async |expand: bool| {
+        let (addr, counter) = aioduct_test_server::h2::h2_server().await;
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut builder =
+            HttpEngineSend::<TokioRuntime, _>::builder_with_connector(GatedConnector {
+                calls: calls.clone(),
+                gate,
+            });
+        if expand {
+            builder = builder.pool_http2_expand_to(4);
+        }
+        let client = builder.build().unwrap();
+        let mut requests = tokio::task::JoinSet::new();
+        for i in 0..100 {
+            let client = client.clone();
+            requests.spawn(async move {
+                let request = client
+                    .get(&format!("http://{addr}/{i}"))
+                    .unwrap()
+                    .h2c_prior_knowledge();
+                request.send().await.unwrap().bytes().await.unwrap()
+            });
+        }
+        while client.pool_stats().waiters != 99 {
+            tokio::task::yield_now().await;
+        }
+        // Cross the previous 200 x 5 ms escape while the connector is blocked.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.pool_stats().waiters, 99);
+        open.send(true).unwrap();
+        while let Some(response) = requests.join_next().await {
+            response.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!((counter.connections(), counter.requests()), (1, 100));
+        assert_eq!(client.pool_stats().waiters, 0);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run(false), run(true));
+    })
+    .await
+    .expect("cold H2 burst did not finish on the shared connection");
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn automatic_h1_negotiation_releases_followers_to_dial_concurrently() {
+    tokio::time::timeout(Duration::from_secs(5), h1_burst())
+        .await
+        .expect("H1 followers did not reach the response barrier concurrently");
+}
+
+#[cfg(feature = "rustls")]
+async fn h1_burst() {
+    let (respond, gate) = tokio::sync::watch::channel(false);
+    let (addr, cert, counter) =
+        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |req| {
+            let mut gate = gate.clone();
+            async move {
+                assert_eq!(req.version(), http::Version::HTTP_11);
+                gate.wait_for(|open| *open).await.unwrap();
+                Ok(Response::new(Full::new(Bytes::new())))
+            }
+        })
+        .await;
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let calls = Arc::new(AtomicU32::new(0));
+    let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(GatedConnector {
+        calls: calls.clone(),
+        gate,
+    })
+    .tls(aioduct::tls::RustlsConnector::new(
+        aioduct_test_server::tls::make_client_config(&cert),
+    ))
+    .resolve_to_addrs("localhost", &[addr])
+    .build()
+    .unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..100 {
+        let client = client.clone();
+        requests.spawn(async move {
+            let request = client
+                .get(&format!("https://localhost:{}/{i}", addr.port()))
+                .unwrap();
+            request.send().await.unwrap().bytes().await.unwrap()
+        });
+    }
+    while client.pool_stats().waiters != 99 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    open.send(true).unwrap();
+    while counter.requests() != 100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 100);
+    assert_eq!(client.pool_stats().waiters, 0);
+    respond.send(true).unwrap();
+    while let Some(response) = requests.join_next().await {
+        response.unwrap();
+    }
 }
 
 /// Deferred check-in timeout: when a response body is dropped without being

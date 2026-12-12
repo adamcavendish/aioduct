@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased — 0.3
 
 ### Added
+- Add `pool_http2_expand_to(n)` to allow on-demand HTTP/2 expansion when
+  long-lived requests exhaust the local exchange budget. The total includes
+  the first connection and defaults to one. A final value of zero returns
+  `AioductError::ZeroLimit` at build time.
 - Add `ContentRange` with strict RFC 9110 §§14.4, 15.3.7, and 15.5.17 byte-range
   parsing, invariant-preserving formatting, and accessors (`byte_range()`,
   `byte_len()`, `complete_length()`, `is_unsatisfied()`), exposed via
@@ -32,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Native HTTP/2 requests now share setup and wait in FIFO order
+  by default, even without a physical connection cap. Omitted pool wait has
+  no separate deadline. Set `pool_connection_wait_timeout(Duration::ZERO)`
+  to fail fast. `PoolLimitKind::Http2Busy` distinguishes a busy HTTP/2 route
+  from a full physical cap. Existing connection and request deadlines apply.
+  GOAWAY allows a replacement as soon as physical capacity permits, even
+  while all local exchanges on the retiring connection are occupied.
 - **Breaking** Both chunk download builders reject a final part count, part
   size or concurrency of zero. `download()` and `download_into()` return
   `AioductError::ZeroLimit { field }` before sending the probe. The last call

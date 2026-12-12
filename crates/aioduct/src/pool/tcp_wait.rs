@@ -1,7 +1,8 @@
 //! Native acquisition for physical dials, exclusive H1 senders and multiplexed
-//! exchanges. Lock the idle cache before the physical registry and run user
-//! callbacks and wakers after unlocking both.
+//! exchanges. Lock pool metadata before scheduler state. Dispatch callbacks,
+//! disposals and wakers after releasing both locks.
 
+use super::h2_exchange::ExchangeUnavailable;
 use super::scheduler::{AcquireError, Acquired, Effects};
 use super::*;
 use crate::client::ConnectionDeadline;
@@ -58,52 +59,59 @@ impl<B: 'static> ConnectionPool<B> {
 
     pub(crate) fn with_tcp_wait(
         mut self,
-        timeout: Duration,
+        timeout: Option<Duration>,
+        expand_to: usize,
         waiters: usize,
         start_reaper: fn(&Self),
-    ) -> Self {
+    ) -> Result<Self, AioductError> {
+        let expand_to = NonZeroUsize::new(expand_to).ok_or(AioductError::ZeroLimit {
+            field: "pool_http2_expand_to",
+        })?;
         self.max_waiters = waiters;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.wait_timeout = inner.max_active_per_host.map(|_| timeout);
-        inner.tcp_wait = self.wait_timeout.is_some_and(|wait| !wait.is_zero());
-        if inner.tcp_wait {
-            self.start_wait_reaper = Some(start_reaper);
-            inner.physical.configure_tcp(
-                waiters,
-                inner.idle_timeout,
-                inner.max_lifetime,
-                PooledConnection::is_ready,
-                |conn, key, since| {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_timeout = timeout;
+        self.has_physical_limit = inner.max_active_per_host.is_some();
+        self.start_wait_reaper = Some(start_reaper);
+        inner.physical.configure_tcp(
+            waiters,
+            expand_to,
+            inner.idle_timeout,
+            inner.max_lifetime,
+            scheduler::NativeAdmission {
+                queue_h1: self.has_physical_limit && timeout.is_some_and(|wait| !wait.is_zero()),
+                ready: PooledConnection::is_ready,
+                put: |conn, key, since| {
                     if let Some(pool) = conn.pool.upgrade() {
                         Self::checkin_at(&pool, key, conn, Some(since));
                     } else if let Some(group) = &conn.task_group {
                         group.close();
                     }
                 },
-                |source, ticket| {
-                    source.clone_multiplex_sender(Some(
-                        source.exchange_budget.as_ref()?.reserve(ticket)?,
-                    ))
+                stream: |source, ticket| {
+                    let budget = source
+                        .exchange_budget
+                        .as_ref()
+                        .ok_or(ExchangeUnavailable::Ineligible)?;
+                    source
+                        .clone_multiplex_sender(Some(budget.reserve(ticket)?))
+                        .ok_or(ExchangeUnavailable::Ineligible)
                 },
-            );
-        }
+            },
+        );
         drop(inner);
-        self
+        Ok(self)
     }
 
     pub(crate) fn h1_wait_enabled(&self, key: &PoolKey) -> bool {
-        self.wait_timeout.is_some_and(|wait| !wait.is_zero())
+        self.has_physical_limit
+            && self.wait_timeout.is_some_and(|wait| !wait.is_zero())
             && (key.protocol == ProtocolHint::Http1
                 || (key.protocol == ProtocolHint::Auto && key.origin.scheme == Scheme::HTTP))
     }
 
-    pub(crate) fn bounded_h2_admission(&self, key: &PoolKey) -> bool {
-        self.wait_timeout.is_some() && key.allows_tcp_h2()
-    }
-
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn has_physical_limit(&self) -> bool {
-        self.wait_timeout.is_some()
+        self.has_physical_limit
     }
 
     /// A recovered request must dial fresh, even if another H1 is returned
@@ -163,14 +171,18 @@ impl<B: 'static> ConnectionPool<B> {
             )
         };
         let wait = self.wait_timeout.unwrap_or_default();
-        let queue = !wait.is_zero();
+        let lookup = reuse.into();
+        let reuse = !matches!(lookup, TcpReuse::Fresh);
+        let queue = if reuse && key.allows_tcp_h2() {
+            self.wait_timeout != Some(Duration::ZERO)
+        } else {
+            self.has_physical_limit && !wait.is_zero()
+        };
         // The FIFO must be able to expire a ticket while its caller is unpolled.
         // Use the attempt's absolute deadline for queued and unclaimed assignments.
         let pool_end = connection.pool_wait_deadline(wait);
         let admission = connection.admission_deadline(pool_end);
         let deadline = admission.end;
-        let lookup = reuse.into();
-        let reuse = !matches!(lookup, TcpReuse::Fresh);
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         #[cfg(feature = "rustls")]
         let mut alias_dns = Some(std::pin::pin!(alias_dns));
@@ -208,7 +220,11 @@ impl<B: 'static> ConnectionPool<B> {
                     // DNS completes before this ticket is granted a dial.
                     connection.pool_wait_end = pool_end;
                 }
-                if initial && result.is_pending() {
+                if initial
+                    && result.is_pending()
+                    && limit.is_some()
+                    && physical.lock().pending_at_cap(key, None)
+                {
                     // Protocol hints share a physical cap. An idle H1 under
                     // another hint (or any idle H1 for fresh-only acquisition)
                     // cannot satisfy this request. Retire at most one.
@@ -239,7 +255,7 @@ impl<B: 'static> ConnectionPool<B> {
                         *inner.active.entry(key.clone()).or_default() += 1;
                         let mut active =
                             ActiveReservation::new(Arc::downgrade(&self.inner), key.clone());
-                        if queue && reuse && key.allows_tcp_h2() {
+                        if reuse && key.allows_tcp_h2() && !reservation.h1_only {
                             active.negotiation = Some((key.clone(), reservation.id));
                         }
                         TcpAdmission::Dial(physical.dial_candidates(key, Some(reservation)), active)
@@ -259,7 +275,7 @@ impl<B: 'static> ConnectionPool<B> {
                     }
                 })
             };
-            // Check and subscribe under the same idle lock used to publish a
+            // Check and subscribe under the same metadata lock used to publish a
             // sender. Until a candidate appears this ticket only waits by name.
             #[cfg(feature = "rustls")]
             if result.is_pending()
@@ -322,7 +338,7 @@ impl<B: 'static> ConnectionPool<B> {
                     .await
                     .unwrap_or(Err(AcquireError::Timeout))
                 } else {
-                    // Duration exceeds the range of this platform's clock.
+                    // No separate pool or acquisition deadline.
                     acquire.await
                 }
             }
@@ -331,6 +347,10 @@ impl<B: 'static> ConnectionPool<B> {
             AcquireError::Capacity => AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxConnectionsPerKey,
                 limit,
+            },
+            AcquireError::Http2Busy => AioductError::PoolLimit {
+                kind: PoolLimitKind::Http2Busy,
+                limit: None,
             },
             AcquireError::QueueFull => AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxWaiters,

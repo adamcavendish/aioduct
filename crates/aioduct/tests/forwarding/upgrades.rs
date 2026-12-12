@@ -988,6 +988,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .pool_http2_expand_to(2)
         .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();

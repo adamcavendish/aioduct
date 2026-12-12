@@ -158,7 +158,8 @@ fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<RequestBodySend>) {
     let start = ConnectionPool::ensure_reaper::<TestRuntime>;
     let pool = pool
         .with_max_active_per_host(Some(NonZeroUsize::MIN))
-        .with_tcp_wait(Duration::from_secs(60), 1, start);
+        .with_tcp_wait(Some(Duration::from_secs(60)), 1, 1, start)
+        .unwrap();
     // An outstanding dial can keep the physical registry alive after the client.
     let _dials = pool
         .inner

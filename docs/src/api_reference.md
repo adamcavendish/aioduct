@@ -80,7 +80,8 @@ All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>
 | `pool_max_idle_connections_per_key(usize)` | 10 | Idle connections per lookup key (0 disables idle retention)      |
 | `pool_max_connections_per_key(usize)` | Unlimited | Physical dial candidates and transports per capacity key, including disposal (0 is unlimited) |
 | `pool_max_in_flight_requests_per_connection(usize)` | H2 256, H3 1,024 | Positive local exchange budget per connection for both protocols. Zero fails at build time. |
-| `pool_connection_wait_timeout(Duration)` | Zero | Maximum time in the native pool queue at a finite physical cap |
+| `pool_http2_expand_to(usize)` | 1 | Maximum eligible HTTP/2 connections per route, including the first. Zero returns `AioductError::ZeroLimit` at build time. |
+| `pool_connection_wait_timeout(Duration)` | Unset | H2 waits without a separate deadline. Zero fails fast. HTTP/1 and HTTP/3 queue only with a positive wait and a physical cap. |
 | `pool_max_waiters(usize)` | 256 | Global bound on queued and assigned tickets awaiting claim |
 | `default_headers(HeaderMap)` | User-Agent | Headers applied to every request |
 | `no_default_headers()`  | —           | Remove all default headers           |
@@ -136,12 +137,24 @@ limits. Retry remains disabled unless configured.
 
 ### Timeout Boundaries
 
+All request and connection timeouts are unset by default. For ordinary H2
+requests, use the default single connection. Use `.timeout(Duration::from_secs(30))`
+to bound an attempt through `send()`, or `.pool_http2_expand_to(4)` to allow
+additional connections when long-lived exchanges fill the local budget.
+Neither requires setting a physical cap. See [HTTP/2 configuration](connection_pool.md#choosing-an-http2-policy).
+
 | Timeout | Phase covered | Phase not covered |
 |---------|---------------|-------------------|
 | `timeout(Duration)` | One request attempt until `send()` returns, including redirects, response headers, and body upload | Retry backoff, later retry attempts, and response body reads after `send()` returns |
 | `connect_timeout(Duration)` | Pool coordination, DNS, TCP or QUIC setup, every proxy hop, TLS, and HTTP/2 or HTTP/3 establishment on a pool miss | Pooled request dispatch, request upload, response headers after dispatch, and response body reads |
+| `pool_connection_wait_timeout(Duration)` | Time queued for a negotiation, exchange, sender or dial slot, including assigned but unclaimed resources | DNS and establishment after claiming a dial |
 | `read_timeout(Duration)` | Gaps between response body chunks | Waiting for response headers and request upload |
 | `write_timeout(Duration)` | Gaps while uploading request body chunks | Waiting for response headers and response body reads |
+
+A queued request uses the earliest applicable request, connection, pool or
+already-running first-byte deadline. Taking over a failed dial preserves the
+remaining connection budget. A stalled negotiation can block followers
+indefinitely when no deadline applies.
 
 Per-request timeout setters override client defaults. `no_timeout()` disables a
 client-level overall request timeout for one request, while phase-specific

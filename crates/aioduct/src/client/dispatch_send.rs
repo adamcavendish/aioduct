@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http::Uri;
 use std::time::Duration;
 
-use super::connection_lifecycle::{DispatchOutcome, H2ConnectGuard, H2Recovery, PooledSendError};
+use super::connection_lifecycle::{DispatchOutcome, H2Recovery, PooledSendError};
 use super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
 use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 use super::{BodyReplayability, FreshConnectionRequired, HttpEngineCore, HttpEngineSend};
@@ -327,7 +327,6 @@ where
             effective_protocol,
             ProtocolHint::Http2 | ProtocolHint::H2c | ProtocolHint::AdaptiveH2c
         );
-        let force_h1 = effective_protocol == ProtocolHint::Http1;
 
         let mut pool_key = crate::pool::PoolKey::with_hint_and_route(
             scheme.clone(),
@@ -503,6 +502,10 @@ where
             }
             resolved
         };
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let wait_h3 = h3_dispatch_selected && self.core.pool.has_physical_limit();
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let wait_h3 = false;
         let admit =
             async |key: &PoolKey,
                    alternate: bool,
@@ -512,7 +515,13 @@ where
                    deadline: &mut ConnectionDeadline|
                    -> Result<Option<TcpAdmission<RequestBodySend>>, AioductError> {
                 #[cfg(feature = "rustls")]
-                if reuse && let Some(tls) = alias_tls {
+                // A failed shared QUIC alternative falls back to the exact TCP
+                // origin. Only a bounded H3 route already participates in the
+                // cross-origin FIFO on fallback.
+                if reuse
+                    && (!h3_dispatch_selected || key.h3_endpoint.is_some() || wait_h3)
+                    && let Some(tls) = alias_tls
+                {
                     let route = crate::pool::AliasRoute {
                         target: key,
                         tls,
@@ -545,17 +554,6 @@ where
                 }
             };
 
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let wait_h3 = h3_dispatch_selected && self.core.pool.has_physical_limit();
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let wait_h3 = false;
-        let bounded_h2 = |key: &PoolKey| {
-            #[cfg(unix)]
-            if self.core.unix_socket.is_some() {
-                return false;
-            }
-            self.core.pool.bounded_h2_admission(key)
-        };
         let pooled_connection = if pooled_connection.is_none() {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             let resolved = if h3_dispatch_selected {
@@ -569,7 +567,7 @@ where
                 &pool_key,
                 alternate,
                 can_use_pooled_connection,
-                wait_h1 || wait_h3 || bounded_h2(&pool_key),
+                wait_h1 || wait_h3 || pool_key.allows_tcp_h2(),
                 resolved,
                 &mut connection_deadline,
             )
@@ -951,16 +949,11 @@ where
                 self.core
                     .pool
                     .attach_active_reservation(&mut pooled, &mut active_reservation);
-                let (first, notify) = self.core.share_multiplex(
-                    &pool_key,
-                    pooled,
-                    !self.core.no_connection_reuse,
-                    false,
-                );
+                let (first, notify) =
+                    self.core
+                        .share_multiplex(&pool_key, pooled, !self.core.no_connection_reuse);
                 pooled = first;
-                if let Some(notify) = notify {
-                    R::spawn_send(notify);
-                }
+                R::spawn_send(notify);
                 if !self.core.no_connection_reuse {
                     self.core.pool.ensure_reaper::<R>();
                 }
@@ -1053,14 +1046,8 @@ where
             pool_key.h3_endpoint = None;
         }
 
-        // H2/H3 multiplexing: if another task is already establishing an H2
-        // connection for this key, wait briefly and retry checkout instead of
-        // opening a redundant connection.
-        let may_h2 = !force_h1 && (force_h2c || is_https);
-        let bounded_h2 = bounded_h2(&pool_key);
-        let mut owns_h2_mark = false;
-        let mut joined_existing_setup = false;
-        let waited = if bounded_h2 && admitted_dial.is_none() {
+        let admit_h2 = pool_key.allows_tcp_h2();
+        let waited = if admit_h2 && admitted_dial.is_none() {
             // A stale pooled sender or an H3 fallback needs a new TCP admission.
             match admit(
                 &pool_key,
@@ -1078,20 +1065,6 @@ where
                     None
                 }
                 None => unreachable!("bounded TCP admission always supplies a stream or dial"),
-            }
-        } else if !bounded_h2 && may_h2 && can_use_pooled_connection {
-            owns_h2_mark = !self.core.pool.mark_connecting_h2(&pool_key);
-            joined_existing_setup = !owns_h2_mark;
-            if joined_existing_setup {
-                self.core
-                    .wait_for_connecting_h2::<R, _>(
-                        &pool_key,
-                        connection_deadline,
-                        attempt_observer,
-                    )
-                    .await?
-            } else {
-                None
             }
         } else {
             None
@@ -1213,16 +1186,6 @@ where
                 }
             }
         }
-        if joined_existing_setup {
-            owns_h2_mark = !self.core.pool.mark_connecting_h2(&pool_key);
-        }
-
-        let mut h2_guard = H2ConnectGuard {
-            pool: &self.core.pool,
-            key: &pool_key,
-            active: may_h2 && owns_h2_mark,
-        };
-
         let mut active_reservation;
         let record_admission = |deadline: ConnectionDeadline| -> Result<(), AioductError> {
             deadline.check()?;
@@ -1237,7 +1200,10 @@ where
             let _ = unix_path;
             #[cfg(unix)]
             {
-                let (dials, active) = self.core.pool.reserve_tcp(&pool_key)?;
+                let (dials, active) = match admitted_dial {
+                    Some(dial) => dial,
+                    None => self.core.pool.reserve_tcp(&pool_key)?,
+                };
                 active_reservation = active;
                 record_admission(connection_deadline)?;
                 let observation = self.begin_connection_observation();
@@ -1302,7 +1268,7 @@ where
         } else {
             let (dials, active) = match admitted_dial {
                 Some(dial) => dial,
-                None if wait_h1 || bounded_h2 => {
+                None if wait_h1 || admit_h2 => {
                     self.core
                         .pool
                         .acquire_fresh_dial::<R, _>(
@@ -1316,6 +1282,15 @@ where
             };
             active_reservation = active;
             record_admission(connection_deadline)?;
+            let (effective_protocol, proxy_establishment_plan) = if dials.h1_only {
+                let h1 = ProtocolHint::Http1;
+                (
+                    h1,
+                    proxy_dispatch_route.establishment_plan_with_protocol(h1)?,
+                )
+            } else {
+                (effective_protocol, proxy_establishment_plan)
+            };
             if let Some(plan) = proxy_establishment_plan.as_ref() {
                 let connect_fut = async {
                     if effective_protocol == ProtocolHint::AdaptiveH2c {
@@ -1618,21 +1593,9 @@ where
             .pool
             .attach_active_reservation(&mut pooled, &mut active_reservation);
 
-        // Connection succeeded — deactivate the H2 guard so it won't unmark on
-        // drop. The explicit unmark calls below handle the success path.
-        h2_guard.active = false;
-        drop(h2_guard);
-
-        // Adjust pool key if adaptive probe fell back to h1.
-        // Unmark the H2c key BEFORE mutating so the guard state is cleaned
-        // up under the original key — not the mutated Auto key.
         if matches!(protocol, ProtocolHint::AdaptiveH2c)
             && matches!(pooled.conn, HttpConnection::H1(_))
         {
-            if owns_h2_mark {
-                self.core.pool.unmark_connecting_h2(&pool_key);
-                owns_h2_mark = false;
-            }
             // Move the active reservation from the H2c key to the Auto key
             // so check-in/drop decrements the correct counter and subsequent
             // Auto-key requests respect the cap.
@@ -1649,27 +1612,17 @@ where
 
         // For H2/H3, check in the original connection immediately so concurrent
         // requests can multiplex onto it, and use a clone for this request.
-        // Also, if another concurrent task already established an H2 connection
-        // for this key, prefer that (discard the redundant new connection).
         if pooled.is_h2_or_h3() {
             if can_use_pooled_connection {
                 self.core.pool.ensure_reaper::<R>();
             }
-            let (first, notify) = self.core.share_multiplex(
-                &pool_key,
-                pooled,
-                can_use_pooled_connection,
-                !bounded_h2 && body_replayability.can_replace_fresh_connection(),
-            );
+            let (first, notify) =
+                self.core
+                    .share_multiplex(&pool_key, pooled, can_use_pooled_connection);
             pooled = first;
-            if let Some(notify) = notify {
-                R::spawn_send(notify);
-            }
+            R::spawn_send(notify);
         }
-        active_reservation.negotiated();
-        if owns_h2_mark {
-            self.core.pool.unmark_connecting_h2(&pool_key);
-        }
+        active_reservation.negotiated(pooled.is_h1());
 
         let req_method = request.method().clone();
         if let Some(observer) = attempt_observer.as_ref()

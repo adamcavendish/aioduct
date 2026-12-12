@@ -249,14 +249,12 @@ pub(super) async fn drain<R, B, T>(
         let trigger = get("/goaway").await;
         assert_eq!(trigger.headers()["x-test-connection"], "1");
         assert!(trigger.bytes().await.unwrap().is_empty());
-    } else {
-        until::<R>(|| pool.snapshot().draining_connections == 1).await;
     }
+    until::<R>(|| pool.snapshot().draining_connections == 1).await;
     let before = peer.count.requests();
     let (body, owner) = upload();
     let mut c = Box::pin(post(body));
-    // Hyper may discover GOAWAY when it next polls a submitted request. Drive C
-    // through exact recovery if needed, until it is waiting for a replacement.
+    // C waits for physical capacity without being submitted on the draining sender.
     let waiting = Box::pin(until::<R>(|| pool.snapshot().waiters == 1));
     assert!(matches!(
         select(c.as_mut(), waiting).await,

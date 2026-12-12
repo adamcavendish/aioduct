@@ -13,13 +13,18 @@ pub(in crate::pool) struct Inventory {
 
 impl<B> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn attach_h1(&self, id: PhysicalId, key: &PoolKey) {
-        if let Some(record) = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .physical
-            .get_mut(&id)
-        {
+        let mut state = self.lock();
+        let State {
+            physical, counts, ..
+        } = &mut *state;
+        if let Some(record) = physical.get_mut(&id) {
+            // Adaptive h2c fallback can rekey the same H1 transport.
+            if matches!(record.http, HttpUse::Establishing) {
+                counts
+                    .get_mut(&record.capacity)
+                    .unwrap_or_else(|| unreachable!("attached H1 owns a physical slot"))
+                    .http1 += 1;
+            }
             record.lookup = key.clone();
             record.http = HttpUse::H1;
         }
@@ -58,8 +63,8 @@ impl<B> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn inventory(&self, pool: &PoolInner<B>) -> HashMap<PoolKey, Inventory> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let cached: HashMap<_, _> = pool
-            .idle
+        let cached: HashMap<_, _> = state
+            .cached
             .values()
             .flatten()
             .filter_map(|entry| Some((entry.connection.physical_id?, entry)))

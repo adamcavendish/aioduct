@@ -529,6 +529,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            .pool_http2_expand_to(2)
             .pool_max_in_flight_requests_per_connection(1)
             .build_local()
             .unwrap();

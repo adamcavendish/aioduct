@@ -330,39 +330,6 @@ fn key_https(host: &str) -> PoolKey {
 mod connection_coalescing;
 
 #[test]
-fn mark_connecting_h2_returns_false_first_time() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k = key("example.com:80");
-    assert!(!pool.mark_connecting_h2(&k));
-}
-
-#[test]
-fn mark_connecting_h2_returns_true_when_already_present() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k = key("example.com:80");
-    assert!(!pool.mark_connecting_h2(&k));
-    assert!(pool.mark_connecting_h2(&k));
-}
-
-#[test]
-fn unmark_connecting_h2_allows_re_mark() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k = key("example.com:80");
-    assert!(!pool.mark_connecting_h2(&k));
-    pool.unmark_connecting_h2(&k);
-    assert!(!pool.mark_connecting_h2(&k));
-}
-
-#[test]
 fn pool_key_new_vs_with_hint_default() {
     let k1 = PoolKey::new(Scheme::HTTP, "example.com:80".parse().unwrap());
     let k2 = PoolKey::with_hint(
@@ -773,30 +740,6 @@ async fn checkout_coalesced_multiple_sans_finds_any() {
         )
         .is_some()
     );
-}
-
-// --- mark/unmark connecting_h2 with different keys ---
-
-#[test]
-fn mark_connecting_h2_independent_keys() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
-        .without_reaper()
-        .with_max_idle_per_host(8)
-        .with_idle_timeout(Duration::from_secs(30));
-    let k1 = key("a.example.com:80");
-    let k2 = key("b.example.com:80");
-
-    assert!(!pool.mark_connecting_h2(&k1));
-    assert!(!pool.mark_connecting_h2(&k2));
-    // k1 is already marked
-    assert!(pool.mark_connecting_h2(&k1));
-    // k2 is also already marked
-    assert!(pool.mark_connecting_h2(&k2));
-
-    pool.unmark_connecting_h2(&k1);
-    assert!(!pool.mark_connecting_h2(&k1));
-    // k2 is still marked
-    assert!(pool.mark_connecting_h2(&k2));
 }
 
 #[tokio::test]

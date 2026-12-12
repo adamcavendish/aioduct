@@ -1094,6 +1094,7 @@ async fn zero_wait_alias<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer
         .builder::<R, C>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
+        .pool_connection_wait_timeout(Duration::ZERO)
         .pool_max_in_flight_requests_per_connection(2)
         .retry(RetryConfig::default().max_retries(0))
         .build()

@@ -142,10 +142,12 @@ impl<B> PoolInner<B> {
         let target = route.target;
         let Self {
             san_index,
-            idle,
+            physical,
             rejected_aliases,
             ..
         } = self;
+        let cache = physical.lock();
+        let idle = &cache.cached;
         let mut eligible = |san: &str| {
             san_index.get(san).is_some_and(|keys| {
                 keys.keys().any(|key| {
@@ -271,7 +273,7 @@ impl<B: 'static> ConnectionPool<B> {
                 if !key.matches_alias_route(target, alternate) {
                     continue;
                 }
-                for entry in inner.idle[key].iter().rev() {
+                for entry in inner.physical.lock().cached[key].iter().rev() {
                     let conn = &entry.connection;
                     if !conn.matches_alias(target, addrs, alternate, excluded)
                         || !conn.sans.iter().any(|name| name == san)
@@ -310,13 +312,13 @@ impl<B: 'static> ConnectionPool<B> {
                 .max_active_per_host
                 .is_some_and(|max| inner.active.get(key).copied().unwrap_or(0) >= max.get());
             let physical = inner.physical.clone();
-            let tcp_wait = inner.tcp_wait;
             let now = Instant::now();
             let lifetime = inner.max_lifetime;
             let idle_timeout = inner.idle_timeout;
-            let Some(entry) = inner.idle.get_mut(key).and_then(|queue| {
+            let mut state = physical.lock();
+            let Some(entry) = state.cached.get(key).and_then(|queue| {
                 queue
-                    .iter_mut()
+                    .iter()
                     .find(|entry| entry.connection.metrics.association() == candidate.connection)
             }) else {
                 continue;
@@ -329,19 +331,27 @@ impl<B: 'static> ConnectionPool<B> {
                 continue;
             }
             let mut effects = scheduler::Effects::default();
-            let stream = if tcp_wait && conn.exchange_budget.is_some() {
-                physical.checkout_stream(key, Some(target), conn.physical_id, conn, &mut effects)
-            } else {
-                conn.clone_for_multiplex_with_limit(self.exchange_limit(conn.version()))
-            };
-            let stream = stream.map(|mut stream| {
-                stream.pool = Arc::downgrade(&self.inner);
-                stream.key = Some(key.clone());
-                entry.connection.pool = Weak::new();
-                entry.connection.key = None;
-                entry.idle_since = now;
-                stream
-            });
+            let id = conn.physical_id;
+            let allowed = state.prioritize_waiters(key, Some(target), id, &mut effects);
+            let stream = state
+                .cached
+                .get_mut(key)
+                .and_then(|queue| {
+                    queue.iter_mut().find(|entry| {
+                        entry.connection.metrics.association() == candidate.connection
+                    })
+                })
+                .filter(|_| allowed)
+                .and_then(|entry| {
+                    let conn = &entry.connection;
+                    let mut stream =
+                        conn.clone_for_multiplex_with_limit(self.exchange_limit(conn.version()))?;
+                    stream.pool = Arc::downgrade(&self.inner);
+                    stream.key = Some(key.clone());
+                    entry.idle_since = now;
+                    Some(stream)
+                });
+            drop(state);
             if stream.is_some() {
                 *inner.active.entry(key.clone()).or_default() += 1;
             }
@@ -515,10 +525,12 @@ mod tests {
             .with_max_active_per_host(Some(one))
             .with_max_active_streams_per_connection(Some(one))
             .with_tcp_wait(
-                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+                1,
                 4,
                 ConnectionPool::ensure_reaper::<TokioRuntime>,
-            );
+            )
+            .unwrap();
         let owner = key("a.example");
         let invalid = key("wrong.example");
         let valid = key("b.example");

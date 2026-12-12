@@ -237,6 +237,22 @@ impl PoolKey {
         (host.unwrap_or_else(|| authority.host()), port)
     }
 
+    // Negotiated H2 is compatible across protocol hints, but an H1 sender
+    // under Auto never satisfies a request requiring HTTP/2.
+    fn stream_hints(&self) -> impl Iterator<Item = ProtocolHint> {
+        let alternatives = [ProtocolHint::Http2, ProtocolHint::Auto, ProtocolHint::H2c];
+        std::iter::once(self.protocol).chain(alternatives.into_iter().filter(|&hint| {
+            hint != self.protocol
+                && self.allows_tcp_h2()
+                && (hint != ProtocolHint::Auto || self.origin.scheme == Scheme::HTTPS)
+        }))
+    }
+
+    // Callers already matched the physical capacity key.
+    fn shares_streams_with(&self, other: &Self) -> bool {
+        self.stream_hints().any(|hint| hint == other.protocol)
+    }
+
     fn allows_multiplex(&self) -> bool {
         self.h3_endpoint.is_some() || self.allows_tcp_h2()
     }
@@ -418,8 +434,9 @@ pub struct PoolHostStats {
 // Count the SAN entries of cached H2/H3 base senders under each lookup key.
 type SanIndex = HashMap<String, HashMap<PoolKey, usize>>;
 
-struct IdleConnection<B> {
-    connection: PooledConnection<B>,
+struct IdleConnection<T> {
+    connection: T,
+    stream_id: Option<PhysicalId>,
     idle_since: Instant,
 }
 
@@ -438,7 +455,7 @@ impl Expiry {
     }
 }
 
-impl<B> IdleConnection<B> {
+impl<B> IdleConnection<PooledConnection<B>> {
     fn idle_since(&self) -> Option<Instant> {
         match &self.connection.exchange_budget {
             Some(budget) => budget.idle_since(),
@@ -501,7 +518,7 @@ impl<B> IdleConnection<B> {
     }
 }
 
-/// Removal commits under the idle-queue lock. Closing the driver, notifying
+/// Removal commits under the scheduler lock. Closing the driver, notifying
 /// observers and dropping the sender can all run user code after unlock.
 struct RetiredIdle<B> {
     connection: PooledConnection<B>,
@@ -543,14 +560,10 @@ pub(crate) struct PoolInner<B> {
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
     next_expiry: Option<Instant>,
-    tcp_wait: bool,
     counters: Arc<PoolCounters>,
     physical: scheduler::Scheduler<PooledConnection<B>>,
-    idle: HashMap<PoolKey, VecDeque<IdleConnection<B>>>,
     san_index: SanIndex,
     rejected_aliases: coalescing::Rejections,
-    /// Pool keys with an in-progress H2/H3 connection attempt.
-    connecting_h2: HashSet<PoolKey>,
     max_idle_per_host: usize,
     max_active_per_host: Option<NonZeroUsize>,
     idle_timeout: Duration,
@@ -579,7 +592,8 @@ impl<B> PoolInner<B> {
         key: &PoolKey,
         connection: &PooledConnection<B>,
     ) -> Option<RetiredIdle<B>> {
-        let queue = self.idle.get_mut(key)?;
+        let mut state = self.physical.lock();
+        let queue = state.cached.get_mut(key)?;
         let index = queue
             .iter()
             .position(|entry| match connection.physical_id {
@@ -588,7 +602,7 @@ impl<B> PoolInner<B> {
             })?;
         let entry = queue.remove(index)?;
         if queue.is_empty() {
-            self.idle.remove(key);
+            state.cached.remove(key);
         }
         Some(entry.retire(key, &mut self.san_index, &self.physical))
     }
@@ -598,7 +612,8 @@ impl<B> Drop for PoolInner<B> {
     fn drop(&mut self) {
         // A dial may retain the physical registry after the last client drops.
         self.physical.stop_deadline_watch();
-        for entry in self.idle.values().flatten() {
+        let cached = std::mem::take(&mut self.physical.lock().cached);
+        for entry in cached.values().flatten() {
             if let Some(budget) = &entry.connection.exchange_budget {
                 budget.withdraw();
                 budget.close_if_unused();
@@ -626,7 +641,7 @@ impl<B> ActiveReservation<B> {
         }
     }
 
-    pub(crate) fn negotiated(&mut self) {
+    pub(crate) fn negotiated(&mut self, h1: bool) {
         if let Some((key, id)) = self.negotiation.take()
             && let Some(pool) = self.inner.upgrade()
         {
@@ -635,7 +650,7 @@ impl<B> ActiveReservation<B> {
                 .unwrap_or_else(|e| e.into_inner())
                 .physical
                 .clone();
-            physical.negotiated(&key, id);
+            physical.negotiated(&key, id, h1);
         }
     }
 
@@ -646,7 +661,7 @@ impl<B> ActiveReservation<B> {
 
 impl<B> Drop for ActiveReservation<B> {
     fn drop(&mut self) {
-        self.negotiated();
+        self.negotiated(false);
         if let Some(ref key) = self.key
             && let Some(pool_inner) = self.inner.upgrade()
             && let Ok(mut inner) = pool_inner.lock()
@@ -667,7 +682,8 @@ pub(crate) fn decrement_active<B>(inner: &mut PoolInner<B>, key: &PoolKey) {
 
 /// Thread-safe pool of idle HTTP connections keyed by origin.
 pub(crate) struct ConnectionPool<B> {
-    // None means there is no physical cap. Some(ZERO) is bounded and fail-fast.
+    has_physical_limit: bool,
+    // Omitted waits indefinitely for H2. Explicit zero always fails fast.
     wait_timeout: Option<Duration>,
     max_waiters: usize,
     exchange_limit_override: Option<NonZeroUsize>,
@@ -683,6 +699,7 @@ pub(crate) struct ConnectionPool<B> {
 impl<B> Clone for ConnectionPool<B> {
     fn clone(&self) -> Self {
         Self {
+            has_physical_limit: self.has_physical_limit,
             wait_timeout: self.wait_timeout,
             max_waiters: self.max_waiters,
             exchange_limit_override: self.exchange_limit_override,
@@ -700,11 +717,11 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn new() -> Self {
         let counters = Arc::new(PoolCounters::new());
         Self {
+            has_physical_limit: false,
             wait_timeout: None,
             max_waiters: DEFAULT_MAX_WAITERS,
             exchange_limit_override: None,
             inner: Arc::new(Mutex::new(PoolInner {
-                tcp_wait: false,
                 next_expiry: None,
                 counters: counters.clone(),
                 physical: scheduler::Scheduler::new(scheduler::Limits {
@@ -714,10 +731,8 @@ impl<B: 'static> ConnectionPool<B> {
                     idle_timeout: DEFAULT_IDLE_TIMEOUT,
                     lifetime: None,
                 }),
-                idle: HashMap::new(),
                 san_index: HashMap::new(),
                 rejected_aliases: Default::default(),
-                connecting_h2: HashSet::new(),
                 max_idle_per_host: DEFAULT_MAX_IDLE_PER_HOST,
                 max_active_per_host: None,
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -781,7 +796,7 @@ impl<B: 'static> ConnectionPool<B> {
     {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         // begin_tcp only reserves metadata. Dialing and retirement effects
-        // run after releasing the idle-queue lock.
+        // run after releasing the pool locks.
         let dials = inner.physical.begin_tcp(key)?;
         *inner.active.entry(key.clone()).or_default() += 1;
         Ok((
@@ -949,18 +964,19 @@ impl<B: 'static> ConnectionPool<B> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut scheduler::Effects<PooledConnection<B>>,
     ) {
-        if !inner.tcp_wait {
+        let mut state = inner.physical.lock();
+        if !state.has_h1_waiter(key) {
             return;
         }
-        let Some(queue) = inner.idle.get_mut(key) else {
+        let Some(len) = state.cached.get(key).map(VecDeque::len) else {
             return;
         };
         let now = Instant::now();
-        if !inner.physical.has_h1_waiter(key) {
-            return;
-        }
         let mut handoff_deadline = None;
-        for index in (0..queue.len()).rev() {
+        for index in (0..len).rev() {
+            let Some(queue) = state.cached.get_mut(key) else {
+                break;
+            };
             let entry = &queue[index];
             let Some(id) = entry
                 .connection
@@ -986,10 +1002,7 @@ impl<B: 'static> ConnectionPool<B> {
                 continue;
             }
             let since = entry.idle_since;
-            match inner
-                .physical
-                .offer_h1(id, key, entry.connection, since, now, effects)
-            {
+            match state.offer_h1(id, key, entry.connection, since, now, effects) {
                 scheduler::H1Offer::Transferred(end) => {
                     handoff_deadline = handoff_deadline.into_iter().chain(end).min();
                 }
@@ -997,9 +1010,10 @@ impl<B: 'static> ConnectionPool<B> {
                     retired.push(RetiredIdle::new(conn, &inner.physical))
                 }
                 scheduler::H1Offer::Idle(connection) => {
-                    queue.insert(
+                    state.cached.entry(key.clone()).or_default().insert(
                         index,
                         IdleConnection {
+                            stream_id: None,
                             connection,
                             idle_since: since,
                         },
@@ -1008,9 +1022,10 @@ impl<B: 'static> ConnectionPool<B> {
                 }
             }
         }
-        if queue.is_empty() {
-            inner.idle.remove(key);
+        if state.cached.get(key).is_some_and(VecDeque::is_empty) {
+            state.cached.remove(key);
         }
+        drop(state);
         inner.schedule_expiry(handoff_deadline, effects);
     }
 
@@ -1022,7 +1037,12 @@ impl<B: 'static> ConnectionPool<B> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut scheduler::Effects<PooledConnection<B>>,
     ) -> Option<PooledConnection<B>> {
-        Self::offer_cached_h1(inner, key, retired, effects);
+        let mut state = inner.physical.lock();
+        if state.has_h1_waiter(key) {
+            drop(state);
+            Self::offer_cached_h1(inner, key, retired, effects);
+            state = inner.physical.lock();
+        }
         let pool_weak = Arc::downgrade(&self.inner);
 
         let legacy_at_capacity = inner
@@ -1032,15 +1052,20 @@ impl<B: 'static> ConnectionPool<B> {
         let idle_timeout = inner.idle_timeout;
         let max_lifetime = inner.max_lifetime;
 
-        // Scope queue borrow so inner can be accessed afterwards.
+        let allow_stream = if key.allows_multiplex() {
+            state.prioritize_waiters(key, None, None, effects)
+        } else {
+            true
+        };
         let (result, remove_idle_key) = {
-            let queue = inner.idle.get_mut(key)?;
+            let queue = state.cached.get_mut(key)?;
             let mut retained_unavailable = Vec::new();
             let mut result = None;
             let mut remove_idle_key = false;
 
             while let Some(entry) = queue.pop_back() {
-                let matched = matches(&entry.connection)
+                let matched = (allow_stream || entry.connection.is_h1())
+                    && matches(&entry.connection)
                     && !(legacy_at_capacity && entry.connection.physical_id.is_none());
                 let ready = matched && entry.connection.is_ready();
                 // Readiness can observe the budget's deadline. Sample expiry afterwards
@@ -1058,19 +1083,8 @@ impl<B: 'static> ConnectionPool<B> {
                 if ready {
                     if entry.connection.is_h2_or_h3() {
                         let mut entry = entry;
-                        let stream = if inner.tcp_wait && entry.connection.exchange_budget.is_some()
-                        {
-                            inner.physical.checkout_stream(
-                                key,
-                                None,
-                                entry.connection.physical_id,
-                                &entry.connection,
-                                effects,
-                            )
-                        } else {
-                            let limit = self.exchange_limit(entry.connection.version());
-                            entry.connection.clone_for_multiplex_with_limit(limit)
-                        };
+                        let limit = self.exchange_limit(entry.connection.version());
+                        let stream = entry.connection.clone_for_multiplex_with_limit(limit);
                         if let Some(mut cloned) = stream {
                             cloned.pool = pool_weak.clone();
                             cloned.key = Some(key.clone());
@@ -1109,9 +1123,8 @@ impl<B: 'static> ConnectionPool<B> {
             (result, remove_idle_key)
         };
 
-        // Queue borrow released — safe to mutate inner again.
         if remove_idle_key {
-            inner.idle.remove(key);
+            state.cached.remove(key);
         }
         if result.is_some() {
             *inner.active.entry(key.clone()).or_insert(0) += 1;
@@ -1157,7 +1170,7 @@ impl<B: 'static> ConnectionPool<B> {
             .is_some_and(|end| now >= end);
         if expired || unavailable {
             // Busy multiplexed senders and FIFO handoffs allow reuse at idle limit zero.
-            if expired && (max != 0 || multiplexed || inner.tcp_wait) {
+            if expired && (max != 0 || multiplexed || connection.physical_id.is_some()) {
                 Expiry::Lifetime.record(&inner.counters);
             }
             let retired = RetiredIdle::new(connection, &inner.physical);
@@ -1175,15 +1188,16 @@ impl<B: 'static> ConnectionPool<B> {
             return;
         }
         let mut effects = scheduler::Effects::default();
-        if inner.tcp_wait
-            && connection.is_h1()
+        if connection.is_h1()
             && let Some(id) = connection.physical_id
         {
             connection.pool = Arc::downgrade(pool);
-            match inner
-                .physical
-                .offer_h1(id, &key, connection, since, now, &mut effects)
-            {
+            let offer =
+                inner
+                    .physical
+                    .lock()
+                    .offer_h1(id, &key, connection, since, now, &mut effects);
+            match offer {
                 scheduler::H1Offer::Transferred(end) => {
                     inner.schedule_expiry(end, &mut effects);
                     drop(guard);
@@ -1199,22 +1213,6 @@ impl<B: 'static> ConnectionPool<B> {
                 }
                 scheduler::H1Offer::Idle(idle) => connection = idle,
             }
-        }
-        if inner.tcp_wait
-            && let Some(id) = connection.physical_id
-            && connection.exchange_budget.is_some()
-        {
-            let source = connection
-                .clone_multiplex_sender(None)
-                .unwrap_or_else(|| unreachable!("managed multiplexed sender"));
-            inner.physical.publish_streams(
-                &key,
-                id,
-                source,
-                #[cfg(feature = "rustls")]
-                &mut inner.rejected_aliases,
-                &mut effects,
-            );
         }
         if max == 0 && connection.exchange_budget.is_none() {
             let retired = RetiredIdle::new(connection, &inner.physical);
@@ -1237,7 +1235,9 @@ impl<B: 'static> ConnectionPool<B> {
 
         let admitted = connection.metrics.reserve_eligibility(true);
         let can_multiplex = key.allows_multiplex();
+        let stream_id = connection.physical_id.filter(|_| multiplexed);
         let entry = IdleConnection {
+            stream_id,
             connection,
             idle_since: since,
         };
@@ -1245,7 +1245,9 @@ impl<B: 'static> ConnectionPool<B> {
             entry.deadline(inner.idle_timeout, inner.max_lifetime),
             &mut effects,
         );
-        let mut slot = match inner.idle.entry(key) {
+        let mut state = inner.physical.lock();
+        let publish = stream_id.map(|id| (key.clone(), id));
+        let mut slot = match state.cached.entry(key) {
             std::collections::hash_map::Entry::Occupied(slot) => slot,
             std::collections::hash_map::Entry::Vacant(slot) => slot.insert_entry(VecDeque::new()),
         };
@@ -1274,6 +1276,16 @@ impl<B: 'static> ConnectionPool<B> {
         if slot.get().is_empty() {
             slot.remove();
         }
+        if let Some((key, id)) = publish {
+            state.publish_streams(
+                &key,
+                id,
+                #[cfg(feature = "rustls")]
+                &mut inner.rejected_aliases,
+                &mut effects,
+            );
+        }
+        drop(state);
         drop(guard);
         effects.run();
         if let Some(change) = admitted {
@@ -1287,7 +1299,9 @@ impl<B: 'static> ConnectionPool<B> {
     // A fresh-only or differently keyed waiter can use a fully idle
     // transport's physical slot after disposal. Never close a Live exchange.
     fn take_spare_multiplex(inner: &mut PoolInner<B>, key: &PoolKey) -> Option<RetiredIdle<B>> {
-        if !inner.tcp_wait || !inner.physical.pending_at_cap(key, None) {
+        inner.max_active_per_host?;
+        let mut state = inner.physical.lock();
+        if !state.pending_at_cap(key, None) {
             return None;
         }
         let mut source_key = key.clone();
@@ -1298,20 +1312,18 @@ impl<B: 'static> ConnectionPool<B> {
             ProtocolHint::Http3,
         ] {
             source_key.protocol = hint;
-            let Some(queue) = inner.idle.get_mut(&source_key) else {
+            if source_key.h3_endpoint.is_some() && !state.pending_at_cap(key, Some(&source_key)) {
+                continue;
+            }
+            let Some(queue) = state.cached.get_mut(&source_key) else {
                 continue;
             };
             if let Some(i) = queue.iter().position(|entry| {
                 entry.connection.exchange_budget.is_some() && entry.idle_since().is_some()
             }) {
-                if source_key.h3_endpoint.is_some()
-                    && !inner.physical.pending_at_cap(key, Some(&source_key))
-                {
-                    continue;
-                }
                 let entry = queue.remove(i)?;
                 if queue.is_empty() {
-                    inner.idle.remove(&source_key);
+                    state.cached.remove(&source_key);
                 }
                 return Some(entry.retire(&source_key, &mut inner.san_index, &inner.physical));
             }
@@ -1321,7 +1333,10 @@ impl<B: 'static> ConnectionPool<B> {
 
     // Busy multiplexed senders stay available even at idle limit zero.
     // The common not-full case performs no queue scan.
-    fn trim_idle(queue: &mut VecDeque<IdleConnection<B>>, max: usize) -> Option<IdleConnection<B>> {
+    fn trim_idle(
+        queue: &mut VecDeque<IdleConnection<PooledConnection<B>>>,
+        max: usize,
+    ) -> Option<IdleConnection<PooledConnection<B>>> {
         if queue.len() <= max {
             return None;
         }
@@ -1361,7 +1376,6 @@ impl<B: 'static> ConnectionPool<B> {
             self.exchange_limit(version),
             base.lifetime_deadline(inner.max_lifetime),
             inner.idle_timeout,
-            inner.tcp_wait,
             (inner.max_idle_per_host == 0).then(|| inner.physical.latest_ticket()),
         );
         if !reusable {
@@ -1383,6 +1397,12 @@ impl<B: 'static> ConnectionPool<B> {
         async move {
             // GOAWAY can stop admission while the driver is still serving live streams.
             let mut stopped = std::pin::pin!(async {
+                if let Some(driver) = &budget.h2_driver {
+                    let _ =
+                        crate::timeout::race_deadline(group.drained(), driver.admission_closed())
+                            .await;
+                    return;
+                }
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 if let Some(closed) = h3_closed {
                     let _ = crate::timeout::race_deadline(group.drained(), closed).await;
@@ -1403,15 +1423,11 @@ impl<B: 'static> ConnectionPool<B> {
                 let mut effects = scheduler::Effects::default();
                 let retired = {
                     let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
-                    if inner.tcp_wait {
-                        inner.physical.schedule_key(&key, id, &mut effects);
-                    }
                     let inner = &mut *inner;
-                    if !withdraw && let Some(since) = budget.idle_since() {
-                        inner.schedule_expiry(since.checked_add(inner.idle_timeout), &mut effects);
-                    }
                     let max = inner.max_idle_per_host;
-                    let entry = inner.idle.get_mut(&key).and_then(|queue| {
+                    let mut state = inner.physical.lock();
+                    state.schedule_key(&key, id, &mut effects);
+                    let entry = state.cached.get_mut(&key).and_then(|queue| {
                         if withdraw
                             && let Some(i) = queue.iter().position(|e| {
                                 e.connection
@@ -1435,8 +1451,12 @@ impl<B: 'static> ConnectionPool<B> {
                             .fetch_add(1, Ordering::Relaxed);
                         Some(evicted)
                     });
-                    if inner.idle.get(&key).is_some_and(VecDeque::is_empty) {
-                        inner.idle.remove(&key);
+                    if state.cached.get(&key).is_some_and(VecDeque::is_empty) {
+                        state.cached.remove(&key);
+                    }
+                    drop(state);
+                    if !withdraw && let Some(since) = budget.idle_since() {
+                        inner.schedule_expiry(since.checked_add(inner.idle_timeout), &mut effects);
                     }
                     entry
                         .map(|entry| entry.retire(&key, &mut inner.san_index, &inner.physical))
@@ -1537,11 +1557,11 @@ impl<B: 'static> ConnectionPool<B> {
         let removed: Vec<_> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let inner = &mut *guard;
-            if inner.tcp_wait {
-                inner.physical.evict_handoffs(key, &mut effects);
-            }
+            inner.physical.evict_handoffs(key, &mut effects);
             inner
-                .idle
+                .physical
+                .lock()
+                .cached
                 .remove(key)
                 .into_iter()
                 .flatten()
@@ -1551,34 +1571,6 @@ impl<B: 'static> ConnectionPool<B> {
         effects.run();
         for entry in removed {
             entry.dispose();
-        }
-    }
-
-    /// Returns true if there is an in-progress H2/H3 connection for this key.
-    /// If so, returns true to let the caller wait and retry checkout.
-    /// If not, marks the key as connecting and returns false.
-    pub(crate) fn mark_connecting_h2(&self, key: &PoolKey) -> bool {
-        let Ok(mut inner) = self.inner.lock() else {
-            return false;
-        };
-        if inner.connecting_h2.contains(key) {
-            true
-        } else {
-            inner.connecting_h2.insert(key.clone());
-            false
-        }
-    }
-
-    pub(crate) fn is_connecting_h2(&self, key: &PoolKey) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|inner| inner.connecting_h2.contains(key))
-    }
-
-    /// Remove the connecting-in-progress mark for an H2/H3 key.
-    pub(crate) fn unmark_connecting_h2(&self, key: &PoolKey) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.connecting_h2.remove(key);
         }
     }
 
@@ -1602,7 +1594,8 @@ impl<B: 'static> ConnectionPool<B> {
         let idle_timeout = inner.idle_timeout;
         let max_lifetime = inner.max_lifetime;
         inner.next_expiry = None;
-        for (key, queue) in &mut inner.idle {
+        let mut state = inner.physical.lock();
+        for (key, queue) in &mut state.cached {
             // Rotate each entry once, preserving order with linear pruning.
             let count = queue.len();
             for _ in 0..count {
@@ -1622,7 +1615,7 @@ impl<B: 'static> ConnectionPool<B> {
                 }
             }
         }
-        inner.idle.retain(|_, queue| !queue.is_empty());
+        state.cached.retain(|_, queue| !queue.is_empty());
     }
 
     fn reaper<R: crate::runtime::RuntimeCompletion>(
@@ -1679,10 +1672,8 @@ impl<B: 'static> ConnectionPool<B> {
                     let Ok(mut guard) = inner.lock() else { return };
                     last_sweep = Some(Instant::now());
                     Self::prune_expired(&mut guard, &counters, &mut retired);
-                    if guard.tcp_wait {
-                        let next = guard.physical.expire_handoffs(Instant::now(), &mut effects);
-                        guard.next_expiry = guard.next_expiry.into_iter().chain(next).min();
-                    }
+                    let next = guard.physical.expire_handoffs(Instant::now(), &mut effects);
+                    guard.next_expiry = guard.next_expiry.into_iter().chain(next).min();
                 } else if watch_waiters {
                     let physical = inner
                         .lock()
@@ -1766,74 +1757,6 @@ mod tests_sync {
             result.is_none(),
             "checkout on poisoned mutex should return None"
         );
-    }
-
-    /// When the mutex is poisoned, checkin should silently return.
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn checkin_returns_on_poisoned_mutex() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
-            .without_reaper()
-            .with_max_idle_per_host(8)
-            .with_idle_timeout(Duration::from_secs(30));
-
-        // Poison the mutex
-        let inner = Arc::clone(&pool.inner);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = inner.lock().unwrap();
-            panic!("intentional panic to poison the mutex");
-        }));
-
-        // Verify the mutex is actually poisoned
-        assert!(pool.inner.lock().is_err());
-
-        // checkin should not panic even with a poisoned mutex.
-        // We can't easily create a PooledConnection without a runtime handshake,
-        // but we can verify that mark_connecting_h2 also handles it (tested below).
-    }
-
-    /// When the mutex is poisoned, mark_connecting_h2 should return false.
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn mark_connecting_h2_returns_false_on_poisoned_mutex() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
-            .without_reaper()
-            .with_max_idle_per_host(8)
-            .with_idle_timeout(Duration::from_secs(30));
-        let k = key("example.com:80");
-
-        // Poison the mutex
-        let inner = Arc::clone(&pool.inner);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = inner.lock().unwrap();
-            panic!("intentional panic to poison the mutex");
-        }));
-
-        assert!(pool.inner.lock().is_err(), "mutex should be poisoned");
-        // mark_connecting_h2 should return false (not panic)
-        assert!(!pool.mark_connecting_h2(&k));
-    }
-
-    /// When the mutex is poisoned, unmark_connecting_h2 should not panic.
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn unmark_connecting_h2_no_panic_on_poisoned_mutex() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
-            .without_reaper()
-            .with_max_idle_per_host(8)
-            .with_idle_timeout(Duration::from_secs(30));
-        let k = key("example.com:80");
-
-        // Poison the mutex
-        let inner = Arc::clone(&pool.inner);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = inner.lock().unwrap();
-            panic!("intentional panic to poison the mutex");
-        }));
-
-        assert!(pool.inner.lock().is_err(), "mutex should be poisoned");
-        // Should not panic
-        pool.unmark_connecting_h2(&k);
     }
 
     /// When the mutex is poisoned, checkout_coalesced should return None.

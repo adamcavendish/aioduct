@@ -564,6 +564,7 @@ async fn assert_converted_h2_response_closes_tunnel(expected_protocol: Option<&'
     let upstream = server.address;
     let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
+        .pool_http2_expand_to(2)
         .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();

@@ -132,10 +132,11 @@ async fn exercise<R: RuntimeCompletion, B: 'static>(
         held = Some(cleanup.await.unwrap());
     }
 
-    until::<R>(|| !pool.inner.lock().unwrap().idle.is_empty()).await;
+    until::<R>(|| !pool.inner.lock().unwrap().physical.lock().cached.is_empty()).await;
     let (key, winner) = {
         let inner = pool.inner.lock().unwrap();
-        let (key, entries) = inner.idle.iter().next().unwrap();
+        let cache = inner.physical.lock();
+        let (key, entries) = cache.cached.iter().next().unwrap();
         (key.clone(), entries[0].connection.physical_id.unwrap())
     };
     assert_eq!(charged(&physical), limit);
@@ -150,9 +151,12 @@ async fn exercise<R: RuntimeCompletion, B: 'static>(
     if let Some(failed) = held {
         finish(failed, &listener);
     }
-    until::<R>(|| charged(&physical) == 1 && !pool.inner.lock().unwrap().idle.is_empty()).await;
+    until::<R>(|| {
+        charged(&physical) == 1 && !pool.inner.lock().unwrap().physical.lock().cached.is_empty()
+    })
+    .await;
     assert_eq!(
-        pool.inner.lock().unwrap().idle[&key][0]
+        pool.inner.lock().unwrap().physical.lock().cached[&key][0]
             .connection
             .physical_id,
         Some(winner)
@@ -283,7 +287,8 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             Some(response.upgrade().await.unwrap().into_inner())
         } else {
             assert_eq!(request.send().await.unwrap().text().await.unwrap(), "ok");
-            until::<TokioRuntime>(|| !pool.inner.lock().unwrap().idle.is_empty()).await;
+            until::<TokioRuntime>(|| !pool.inner.lock().unwrap().physical.lock().cached.is_empty())
+                .await;
             None
         };
         let (socket, mut lifetime) = cleanup.await.unwrap();

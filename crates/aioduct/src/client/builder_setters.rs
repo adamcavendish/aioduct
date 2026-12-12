@@ -84,12 +84,30 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         self
     }
 
-    /// Maximum time to wait for a native TCP or direct QUIC dial, a ready HTTP/1
-    /// sender, or an exchange on a managed HTTP/2 or stream-limited HTTP/3 connection.
-    /// Requires a physical connection cap. The default is `Duration::ZERO`.
-    /// A shorter request or connection deadline still applies.
+    /// Allow up to `max` reusable HTTP/2 connections on a route, including the first.
+    ///
+    /// The default is one. For long-lived responses such as SSE, use
+    /// `.pool_http2_expand_to(4)` to open another connection only when all
+    /// existing connections have exhausted their local exchange budgets.
+    /// Waiting for peer stream credit alone does not trigger expansion.
+    /// The physical connection cap still applies. A final value of zero makes
+    /// `build()` or `build_local()` return
+    /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
+    pub fn pool_http2_expand_to(mut self, max: usize) -> Self {
+        self.pool_http2_expand_to = max;
+        self
+    }
+
+    /// Limit how long a request can wait for pool admission.
+    ///
+    /// By default, reusable HTTP/2 requests wait in FIFO order for negotiation,
+    /// a local exchange or a dial slot, with no separate pool deadline. Set
+    /// `Duration::ZERO` to fail immediately if none is available. A positive
+    /// duration bounds this wait even without a physical connection cap.
+    /// HTTP/1 and HTTP/3 queue only with both a physical cap and a positive wait.
+    /// Request and connection deadlines still apply. This timer ends at admission.
     pub fn pool_connection_wait_timeout(mut self, timeout: Duration) -> Self {
-        self.pool_wait_timeout = timeout;
+        self.pool_wait_timeout = Some(timeout);
         self
     }
 
@@ -135,7 +153,8 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         self
     }
 
-    /// Set a timeout for establishing connections (TCP + TLS handshake).
+    /// Bound connection acquisition, including pool waiting, DNS, transport,
+    /// proxy, TLS and protocol setup. By default there is no connection deadline.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
