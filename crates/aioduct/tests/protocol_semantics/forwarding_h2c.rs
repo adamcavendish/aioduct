@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;

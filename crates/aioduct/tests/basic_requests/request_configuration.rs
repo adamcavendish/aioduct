@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use aioduct::{Netrc, RetryConfig, TokioClient};
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;

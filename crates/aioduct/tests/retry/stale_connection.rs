@@ -1,4 +1,3 @@
-#![cfg(feature = "tokio")]
 //! Tests for transparent retry on stale pool connections.
 //!
 //! These reproduce the TOCTOU race where `is_ready()` passes at checkout but

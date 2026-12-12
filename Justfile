@@ -9,9 +9,13 @@ wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
 
 # ---------- Build ----------
 
-# Build with the tokio runtime feature
+# Build the aioduct library with Tokio, smol, compio, and blocking support
 build:
-    cargo build --features tokio
+    cargo build -p aioduct --lib --features tokio,smol,compio,blocking
+
+# Build all workspace members, including the CLI and examples
+build-workspace:
+    cargo build --workspace --features tokio
 
 # Build with every compatible all-feature provider set
 build-all:
@@ -65,7 +69,8 @@ fmt:
 test:
     cargo nextest run --features tokio,json
 
-# Run tests with every compatible all-feature provider set
+# Run the full test matrix without keeping incremental state for each feature set
+[env('CARGO_INCREMENTAL', '0')]
 test-all:
     cargo nextest run -p aioduct --features {{ all_features_ring }}
     cargo nextest run -p aioduct --features {{ all_features_aws_lc_rs }}

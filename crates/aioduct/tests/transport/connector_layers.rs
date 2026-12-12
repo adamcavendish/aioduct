@@ -1,5 +1,3 @@
-#![cfg(all(feature = "tokio", feature = "tower"))]
-
 use std::time::Duration;
 
 use aioduct::HttpEngineSend;

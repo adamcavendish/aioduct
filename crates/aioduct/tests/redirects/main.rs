@@ -9,6 +9,7 @@ mod https_only;
 mod method_replay;
 mod origin_referer;
 mod policy_limits;
+mod redirect_drain;
 mod scheme_safety;
 mod streaming_body;
 

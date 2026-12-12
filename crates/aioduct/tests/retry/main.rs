@@ -1,5 +1,8 @@
 #![cfg(feature = "tokio")]
 
+mod error_resilience;
+mod stale_connection;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

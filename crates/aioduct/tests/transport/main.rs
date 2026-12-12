@@ -1,5 +1,10 @@
 #![cfg(feature = "tokio")]
 
+mod address_family;
+#[cfg(feature = "tower")]
+mod connector_layers;
+mod dns_tests;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;

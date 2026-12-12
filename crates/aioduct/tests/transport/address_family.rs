@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

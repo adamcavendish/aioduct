@@ -1,5 +1,3 @@
-#![cfg(all(feature = "tokio", feature = "rustls"))]
-
 use std::convert::Infallible;
 use std::time::Duration;
 

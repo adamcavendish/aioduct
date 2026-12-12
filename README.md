@@ -538,6 +538,24 @@ pub trait Resolve: Send + Sync + 'static {
 | HTTP/3 0-RTT | No | Unsupported |
 | Request forwarding | No | Built-in |
 
+## Local development
+
+Run `just build` to build only the aioduct library with Tokio, smol, compio,
+and their blocking wrappers. Use `just build-workspace` to include the CLI,
+companion crates, and examples. Browser WASM and WASI-P2 have separate test
+commands, `just test-wasm` and `just test-wasi-p2`.
+
+`just test-all` runs the four native test configurations without keeping a
+separate incremental cache for each one.
+Regular Cargo builds and focused test runs keep their usual incremental settings.
+
+Related integration tests share an executable. For example, run the DNS tests
+in [the transport suite](crates/aioduct/tests/transport/dns_tests.rs) with
+`cargo nextest run -p aioduct --features tokio --test transport dns_tests::`.
+
+For a fresh build with limited disk space, `CARGO_PROFILE_TEST_STRIP=symbols just test-all`
+also strips test binaries. Leave symbols enabled for readable backtraces.
+
 ## MSRV
 
 The minimum supported Rust version is **1.97.0** (edition 2024).
