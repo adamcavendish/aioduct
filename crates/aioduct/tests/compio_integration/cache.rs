@@ -105,7 +105,7 @@ fn test_compio_cache_stale_if_error_on_network_error() {
                 tokio::select! {
                     accept_result = listener.accept() => {
                         let (stream, _) = accept_result.unwrap();
-                        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                        let io = aioduct_test_server::TokioIo::new(stream);
                         tokio::spawn(async move {
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(

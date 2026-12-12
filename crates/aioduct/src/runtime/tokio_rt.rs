@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -9,7 +10,9 @@ use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
 use super::tcp_transport::TcpTransport;
-use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimePoll, TransportLifetime};
+use super::{
+    BlockingRuntime, ConnectorLocal, Resolve, RuntimeCompletion, RuntimePoll, TransportLifetime,
+};
 
 /// Tokio async runtime implementation.
 pub struct TokioRuntime;
@@ -27,6 +30,10 @@ impl RuntimeCompletion for TokioRuntime {
         TokioSleep {
             inner: tokio::time::sleep(duration),
         }
+    }
+
+    fn default_resolver() -> Option<Arc<dyn Resolve>> {
+        Some(Arc::new(DefaultResolver))
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {

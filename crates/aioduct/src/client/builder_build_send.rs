@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::pool::ConnectionPool;
-use crate::runtime::{ConnectorSend, Resolve, RuntimePoll};
+use crate::runtime::{ConnectorSend, RuntimePoll};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -137,23 +137,6 @@ where
         Ok(())
     }
 
-    #[allow(unreachable_code)]
-    fn default_resolver() -> Option<Arc<dyn crate::runtime::Resolve>> {
-        #[cfg(feature = "tokio")]
-        {
-            return Some(Arc::new(crate::runtime::tokio_rt::DefaultResolver));
-        }
-        #[cfg(feature = "smol")]
-        {
-            return Some(Arc::new(crate::runtime::smol_rt::DefaultResolver));
-        }
-        #[cfg(feature = "compio")]
-        {
-            return Some(Arc::new(crate::runtime::compio_rt::DefaultResolver));
-        }
-        None
-    }
-
     /// Build the configured [`HttpEngineSend`].
     pub fn build(self) -> Result<HttpEngineSend<R, C, O>, crate::error::AioductError> {
         let mut this = self;
@@ -167,6 +150,7 @@ where
                     .to_owned(),
             ));
         }
+        let resolver = this.build_resolver();
         let self_ = this;
 
         let exchange_limit = self_.pool_exchange_limit()?;
@@ -328,18 +312,7 @@ where
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,
                 proxy_chain: self_.proxy_chain,
-                resolver: {
-                    if let Some(overrides) = self_.static_resolves {
-                        let fallback = self_.resolver.or_else(|| Self::default_resolver());
-                        let mut sr = crate::runtime::StaticResolver::new(fallback);
-                        for (host, addrs) in overrides {
-                            sr.add(host, addrs);
-                        }
-                        Some(Arc::new(sr) as Arc<dyn Resolve>)
-                    } else {
-                        self_.resolver.or_else(|| Self::default_resolver())
-                    }
-                },
+                resolver,
                 auto_tune: self_.auto_tune,
                 http2: self_.http2,
                 netrc: self_.netrc,

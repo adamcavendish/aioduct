@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::ConnectionCounter;
@@ -196,4 +196,112 @@ where
         });
     });
     rx.recv().unwrap()
+}
+
+/// A loopback server whose Tokio context stays on a dedicated thread.
+/// Dropping the handle stops the listener and joins the thread.
+pub struct H1Server {
+    pub addr: SocketAddr,
+    pub counter: ConnectionCounter,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl H1Server {
+    pub fn spawn<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+        Fut: Future<Output = HandlerResult> + Send + 'static,
+    {
+        Self::start(async move {
+            let (addr, counter) = h1_server_with(handler).await;
+            (addr, (), counter)
+        })
+        .0
+    }
+
+    /// Serve HTTPS for localhost and return the certificate to trust.
+    #[cfg(feature = "rustls")]
+    pub fn spawn_tls<F, Fut>(handler: F) -> (Self, rustls::pki_types::CertificateDer<'static>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+        Fut: Future<Output = HandlerResult> + Send + 'static,
+    {
+        Self::start(crate::tls::tls_server_with(&[b"http/1.1"], handler))
+    }
+
+    /// Forward one authenticated CONNECT to a fixed loopback origin.
+    pub fn connect_proxy(target: SocketAddr, authorization: String) -> Self {
+        assert!(target.ip().is_loopback());
+        Self::start(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let counter = ConnectionCounter::new();
+            let observed = counter.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                observed.inc_connections();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(request, format!("CONNECT {target} HTTP/1.1"));
+                let mut authenticated = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        authenticated = value.trim() == authorization;
+                    }
+                }
+                assert!(authenticated, "missing or incorrect proxy credentials");
+                observed.inc_requests();
+                let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            });
+            (addr, (), counter)
+        })
+        .0
+    }
+
+    fn start<T: Send + 'static>(
+        server: impl Future<Output = (SocketAddr, T, ConnectionCounter)> + Send + 'static,
+    ) -> (Self, T) {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    ready.send(server.await).unwrap();
+                    let _ = stopped.await;
+                });
+        });
+        let (addr, info, counter) = started.recv().unwrap();
+        (
+            Self {
+                addr,
+                counter,
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            info,
+        )
+    }
+}
+
+impl Drop for H1Server {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

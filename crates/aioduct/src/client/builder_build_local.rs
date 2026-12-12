@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::pool::ConnectionPool;
-use crate::runtime::{ConnectorLocal, Resolve, RuntimeLocal};
+use crate::runtime::{ConnectorLocal, RuntimeLocal};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -56,15 +56,6 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         self
     }
 
-    #[allow(unreachable_code)]
-    fn default_local_resolver() -> Option<Arc<dyn crate::runtime::Resolve>> {
-        #[cfg(feature = "compio")]
-        {
-            return Some(Arc::new(crate::runtime::compio_rt::DefaultResolver));
-        }
-        None
-    }
-
     /// Build the configured [`HttpEngineLocal`] for a completion-based runtime.
     pub fn build_local(mut self) -> Result<HttpEngineLocal<R, C, O>, crate::error::AioductError> {
         if let Some(error) = self.builder_error.take() {
@@ -78,6 +69,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             ));
         }
 
+        let resolver = self.build_resolver();
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
             ConnectionPool::new().without_connection_reuse()
@@ -215,18 +207,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 cookie_jar: self.cookie_jar,
                 proxy: self.proxy,
                 proxy_chain: self.proxy_chain,
-                resolver: {
-                    if let Some(overrides) = self.static_resolves {
-                        let fallback = self.resolver.or_else(|| Self::default_local_resolver());
-                        let mut sr = crate::runtime::StaticResolver::new(fallback);
-                        for (host, addrs) in overrides {
-                            sr.add(host, addrs);
-                        }
-                        Some(Arc::new(sr) as Arc<dyn Resolve>)
-                    } else {
-                        self.resolver.or_else(|| Self::default_local_resolver())
-                    }
-                },
+                resolver,
                 auto_tune: self.auto_tune,
                 http2: self.http2,
                 netrc: self.netrc,

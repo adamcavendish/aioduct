@@ -84,7 +84,7 @@ fn test_compio_h2_prior_knowledge() {
 
                 loop {
                     let (stream, _) = listener.accept().await.unwrap();
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                    let io = aioduct_test_server::TokioIo::new(stream);
                     tokio::spawn(async move {
                         let _ = server_http2::Builder::new(TokioExec)
                             .serve_connection(

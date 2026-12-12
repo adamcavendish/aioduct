@@ -12,6 +12,8 @@ pub trait RuntimeCompletion: 'static {
     type Sleep: Future<Output = ()>;
 
     fn sleep(duration: Duration) -> Self::Sleep;
+    // Provided by the trait. Custom runtimes may override it.
+    fn default_resolver() -> Option<std::sync::Arc<dyn aioduct::Resolve>>;
     fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 
@@ -34,6 +36,27 @@ The foundation trait. It defines the runtime's sleep future and provides
 `block_on` to drive a future to completion on a new runtime instance. Runtime
 construction can fail, so `block_on` returns `Result`. Every native runtime
 implements this trait.
+
+### Native DNS resolution
+
+Each client uses its runtime's `default_resolver()`, including blocking clients.
+Enabling another runtime feature leaves that selection unchanged. Tokio uses
+`tokio::net::lookup_host`, smol uses `smol::net::resolve`, and compio runs the
+OS lookup through `compio_runtime::spawn_blocking`.
+
+A matching `.resolve()` or `.resolve_to_addrs()` entry takes priority. For
+other names, `.resolver(...)` replaces the runtime default. A lookup error
+from a custom resolver propagates to the caller. Use `FallbackResolver` to
+opt into a second lookup. IP literals and requests with `.force_addr()`
+bypass hostname resolution.
+
+`SystemResolver` is now a distinct type. It works on any native executor,
+including inside `StaticResolver` and `FallbackResolver`. It submits OS
+lookups to the shared worker pool of the `blocking` crate. Its worker limit
+is independent of the client's executor. Dropping a lookup cannot stop an
+OS call already in progress. Custom runtimes inherit this resolver when
+a native runtime feature is enabled and can override `default_resolver()`
+to supply their own adapter or return `None`.
 
 ### RuntimePoll (Send-capable runtimes)
 

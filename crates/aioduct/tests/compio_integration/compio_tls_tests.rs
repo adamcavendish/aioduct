@@ -108,7 +108,7 @@ fn start_tls_h1_server_raw(config: Arc<rustls::ServerConfig>, body: &'static str
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -166,7 +166,7 @@ fn start_mtls_h1_server(
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                    let io = aioduct_test_server::TokioIo::new(tls_stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
@@ -471,7 +471,7 @@ fn test_compio_tls_hsts_store_from_https_response() {
                             Ok(s) => s,
                             Err(_) => return,
                         };
-                        let io = aioduct::runtime::tokio_rt::TokioIo::new(tls_stream);
+                        let io = aioduct_test_server::TokioIo::new(tls_stream);
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(
                                 io,

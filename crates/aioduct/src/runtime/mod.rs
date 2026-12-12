@@ -1,7 +1,7 @@
 mod endpoint_resolution;
 pub(crate) mod executor;
 mod fallback_resolver;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod system_resolver;
 pub(crate) mod task_group;
 #[cfg(any(test, feature = "tokio", feature = "smol"))]

@@ -1,5 +1,7 @@
 use super::*;
 
+// The replacement hook takes a Send response produced by a Tokio client.
+#[cfg(feature = "tokio")]
 mod connect_validation;
 
 fn start_stale_multipart_server_with_tokio()
@@ -40,7 +42,7 @@ fn start_stale_multipart_server_with_tokio()
                         return;
                     }
 
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                    let io = aioduct_test_server::TokioIo::new(stream);
                     let _ = server_http1::Builder::new()
                         .serve_connection(
                             io,
@@ -853,6 +855,8 @@ compio-file-bytes\r\n\
 
 // ── Forward: on_response hook ─────────────────────────────────────────
 
+// A Tokio client supplies the replacement Send response.
+#[cfg(feature = "tokio")]
 #[test]
 fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
     let upstream_addr = start_server_with_tokio(|request| async move {

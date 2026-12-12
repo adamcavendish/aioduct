@@ -1,25 +1,67 @@
-/// System DNS resolver backed by the OS resolver (`getaddrinfo` / `ToSocketAddrs`).
+use std::future::Future;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
+
+use blocking::unblock;
+
+use super::{EndpointAnswers, EndpointQuery, Resolve, endpoint_resolution};
+
+/// An OS DNS resolver that can run on any native executor.
 ///
-/// This is the default resolver when no custom resolver is configured.
-/// It can also be used explicitly in resolver chains:
+/// Explicit system lookups use the shared worker pool of the `blocking` crate.
+/// Clients without an explicit resolver use their runtime's own DNS adapter.
 ///
-/// ```ignore
-/// use aioduct::{SystemResolver, StaticResolver};
+/// ```
+/// use aioduct::{StaticResolver, SystemResolver};
 /// let mut resolver = StaticResolver::with_fallback(SystemResolver);
 /// resolver.add("my-svc.local".into(), vec!["10.0.0.1:8080".parse().unwrap()]);
 /// ```
-///
-/// On tokio, uses `tokio::net::lookup_host`.
-/// On smol, uses `smol::net::resolve`.
-/// On compio, uses `compio_runtime::spawn_blocking` with `std::net::ToSocketAddrs`.
-///
-/// When multiple runtimes are enabled, tokio takes precedence, then smol,
-/// then compio.
-#[cfg(feature = "tokio")]
-pub use crate::runtime::tokio_rt::DefaultResolver as SystemResolver;
+pub struct SystemResolver;
 
-#[cfg(all(feature = "smol", not(feature = "tokio")))]
-pub use crate::runtime::smol_rt::DefaultResolver as SystemResolver;
+fn no_addresses() -> io::Error {
+    io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
+}
 
-#[cfg(all(feature = "compio", not(any(feature = "tokio", feature = "smol"))))]
-pub use crate::runtime::compio_rt::DefaultResolver as SystemResolver;
+fn lookup_all(addr: impl ToSocketAddrs) -> io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<_> = addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(no_addresses());
+    }
+    Ok(addrs)
+}
+
+impl Resolve for SystemResolver {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+        let host = host.to_owned();
+        Box::pin(async move {
+            unblock(move || {
+                (host.as_str(), port)
+                    .to_socket_addrs()?
+                    .next()
+                    .ok_or_else(no_addresses)
+            })
+            .await
+        })
+    }
+
+    fn resolve_all(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+        let host = host.to_owned();
+        Box::pin(async move { unblock(move || lookup_all((host.as_str(), port))).await })
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        endpoint_resolution::system_endpoint_answers(self.resolve_all(&query.host, query.port))
+    }
+}
+
+#[cfg(test)]
+mod tests;

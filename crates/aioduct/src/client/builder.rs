@@ -17,7 +17,7 @@ use crate::http2::Http2Config;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
-use crate::runtime::Resolve;
+use crate::runtime::{Resolve, RuntimeCompletion, StaticResolver};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -205,6 +205,21 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
 }
 
 impl<R, C, O> HttpEngineBuilder<R, C, O> {
+    pub(super) fn build_resolver(&mut self) -> Option<Arc<dyn Resolve>>
+    where
+        R: RuntimeCompletion,
+    {
+        let fallback = self.resolver.take().or_else(R::default_resolver);
+        let Some(overrides) = self.static_resolves.take() else {
+            return fallback;
+        };
+        let mut resolver = StaticResolver::new(fallback);
+        for (host, addrs) in overrides {
+            resolver.add(host, addrs);
+        }
+        Some(Arc::new(resolver))
+    }
+
     pub(super) fn pool_exchange_limit(&self) -> Result<Option<NonZeroUsize>, AioductError> {
         self.pool_max_in_flight_requests_per_connection
             .map(|max| {

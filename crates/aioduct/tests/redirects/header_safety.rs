@@ -1,745 +1,92 @@
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use aioduct::HttpEngineSend;
-use aioduct::runtime::TokioRuntime;
-use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct_test_server::h1::spawn_h1_server_with;
+use aioduct::{HttpClient, RequestBuilderExt, ResponseExt};
+use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
+use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION};
+use http::{Response, StatusCode};
 use http_body_util::Full;
-use hyper::Response;
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 2. redirect_cross_origin_strips_authorization
-//    Cross-origin redirect (different port) must strip Authorization header.
-// ═══════════════════════════════════════════════════════════════════════════
+aioduct_test_support::native_client_tests!(
+    cross_origin_strips_authorization,
+    cross_origin_strips_cookie,
+    cross_origin_strips_proxy_authorization,
+    cross_origin_strips_sensitive_value,
+    cross_origin_preserves_unregistered_header,
+);
 
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn redirect_cross_origin_strips_authorization_tokio() {
-    let captured_auth = Arc::new(Mutex::new(None::<String>));
-    let cap = captured_auth.clone();
-
-    // Server B (target): captures Authorization header
-    let target_addr = spawn_h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let auth = req
-                .headers()
-                .get("authorization")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            *cap.lock().unwrap() = auth;
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-        }
+async fn redirected_header<C: HttpClient>(
+    client: C,
+    name: HeaderName,
+    configure: impl FnOnce(C::RequestBuilder) -> C::RequestBuilder,
+) -> String {
+    let original_name = name.clone();
+    let target = H1Server::spawn(move |req| {
+        let header = req
+            .headers()
+            .get(&name)
+            .map(|value| Bytes::copy_from_slice(value.as_bytes()))
+            .unwrap_or_else(|| Bytes::from_static(b"absent"));
+        async move { Ok(Response::new(Full::new(header))) }
     });
-
-    // Server A (origin): redirects to Server B
-    let origin_addr = spawn_h1_server_with(move |_req| {
-        let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(307)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/start"))
-        .unwrap()
-        .bearer_auth("secret-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    let auth = captured_auth.lock().unwrap().clone();
-    assert!(
-        auth.is_none(),
-        "Authorization should be stripped on cross-origin redirect, got: {}",
-        auth.unwrap_or_default()
-    );
-}
-
-#[cfg(feature = "smol")]
-#[test]
-fn redirect_cross_origin_strips_authorization_smol() {
-    smol::block_on(async {
-        let captured_auth = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_auth.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let auth = req
-                    .headers()
-                    .get("authorization")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = auth;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: HttpEngineSend<
-            aioduct::runtime::smol_rt::SmolRuntime,
-            aioduct::runtime::smol_rt::TcpConnector,
-        > = HttpEngineSend::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .bearer_auth("secret-token")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let auth = captured_auth.lock().unwrap().clone();
+    let location = format!("http://{}/final", target.addr);
+    let origin = H1Server::spawn(move |req| {
         assert!(
-            auth.is_none(),
-            "Authorization should be stripped on cross-origin redirect, got: {}",
-            auth.unwrap_or_default()
+            req.headers().contains_key(&original_name),
+            "missing {original_name} on the original request"
         );
-    });
-}
-
-#[cfg(feature = "compio")]
-#[test]
-fn redirect_cross_origin_strips_authorization_compio() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let captured_auth = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_auth.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let auth = req
-                    .headers()
-                    .get("authorization")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = auth;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: aioduct::HttpEngineLocal<
-            aioduct::runtime::compio_rt::CompioRuntime,
-            aioduct::runtime::compio_rt::TcpConnector,
-        > = aioduct::HttpEngineLocal::builder()
-            .timeout(Duration::from_secs(5))
-            .build_local()
+        let response = Response::builder()
+            .status(StatusCode::TEMPORARY_REDIRECT)
+            .header(LOCATION, location.as_str())
+            .body(Full::new(Bytes::new()))
             .unwrap();
-
-        let resp = client
-            .get_local(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .bearer_auth("secret-token")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let auth = captured_auth.lock().unwrap().clone();
-        assert!(
-            auth.is_none(),
-            "Authorization should be stripped on cross-origin redirect, got: {}",
-            auth.unwrap_or_default()
-        );
+        async move { Ok(response) }
     });
-}
-
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn redirect_cross_origin_strips_header_value_marked_sensitive_tokio() {
-    let captured_secret = Arc::new(Mutex::new(None::<String>));
-    let cap = captured_secret.clone();
-
-    let target_addr = spawn_h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let secret = req
-                .headers()
-                .get("x-secret")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            *cap.lock().unwrap() = secret;
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-        }
-    });
-
-    let origin_addr = spawn_h1_server_with(move |_req| {
-        let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(307)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
+    let request = client
+        .get(&format!("http://{}/start", origin.addr))
         .unwrap();
-    let mut secret = http::HeaderValue::from_static("do-not-forward");
+    let response = configure(request).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(target.counter.requests(), 1);
+    response.text().await.unwrap()
+}
+
+async fn cross_origin_strips_authorization(client: impl HttpClient) {
+    let value =
+        redirected_header(client, AUTHORIZATION, |req| req.bearer_auth("secret-token")).await;
+    assert_eq!(value, "absent");
+}
+
+async fn cross_origin_strips_cookie(client: impl HttpClient) {
+    let value = redirected_header(client, COOKIE, |req| {
+        req.header(COOKIE, HeaderValue::from_static("session=abc"))
+    })
+    .await;
+    assert_eq!(value, "absent");
+}
+
+async fn cross_origin_strips_proxy_authorization(client: impl HttpClient) {
+    let value = redirected_header(client, PROXY_AUTHORIZATION, |req| {
+        req.header(
+            PROXY_AUTHORIZATION,
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        )
+    })
+    .await;
+    assert_eq!(value, "absent");
+}
+
+async fn cross_origin_strips_sensitive_value(client: impl HttpClient) {
+    let mut secret = HeaderValue::from_static("secret");
     secret.set_sensitive(true);
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/start"))
-        .unwrap()
-        .header(http::HeaderName::from_static("x-secret"), secret)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    let secret = captured_secret.lock().unwrap().clone();
-    assert!(
-        secret.is_none(),
-        "sensitive HeaderValue should be stripped on cross-origin redirect, got: {}",
-        secret.unwrap_or_default()
-    );
+    let name = HeaderName::from_static("x-secret");
+    let value = redirected_header(client, name.clone(), |req| req.header(name, secret)).await;
+    assert_eq!(value, "absent");
 }
 
-#[cfg(feature = "compio")]
-#[test]
-fn redirect_cross_origin_strips_header_value_marked_sensitive_compio() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let captured_secret = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_secret.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let secret = req
-                    .headers()
-                    .get("x-secret")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = secret;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: aioduct::HttpEngineLocal<
-            aioduct::runtime::compio_rt::CompioRuntime,
-            aioduct::runtime::compio_rt::TcpConnector,
-        > = aioduct::HttpEngineLocal::builder()
-            .timeout(Duration::from_secs(5))
-            .build_local()
-            .unwrap();
-        let mut secret = http::HeaderValue::from_static("do-not-forward");
-        secret.set_sensitive(true);
-
-        let resp = client
-            .get_local(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .header(http::HeaderName::from_static("x-secret"), secret)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let secret = captured_secret.lock().unwrap().clone();
-        assert!(
-            secret.is_none(),
-            "sensitive HeaderValue should be stripped on cross-origin redirect, got: {}",
-            secret.unwrap_or_default()
-        );
-    });
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 3. redirect_cross_origin_strips_cookie
-//    Cross-origin redirect must strip Cookie header.
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn redirect_cross_origin_strips_cookie_tokio() {
-    let captured_cookie = Arc::new(Mutex::new(None::<String>));
-    let cap = captured_cookie.clone();
-
-    let target_addr = spawn_h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let cookie = req
-                .headers()
-                .get("cookie")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            *cap.lock().unwrap() = cookie;
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-        }
-    });
-
-    let origin_addr = spawn_h1_server_with(move |_req| {
-        let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(307)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/start"))
-        .unwrap()
-        .header(
-            http::header::COOKIE,
-            http::header::HeaderValue::from_static("session=abc"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    let cookie = captured_cookie.lock().unwrap().clone();
-    assert!(
-        cookie.is_none(),
-        "Cookie should be stripped on cross-origin redirect, got: {}",
-        cookie.unwrap_or_default()
-    );
-}
-
-#[cfg(feature = "smol")]
-#[test]
-fn redirect_cross_origin_strips_cookie_smol() {
-    smol::block_on(async {
-        let captured_cookie = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_cookie.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let cookie = req
-                    .headers()
-                    .get("cookie")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = cookie;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: HttpEngineSend<
-            aioduct::runtime::smol_rt::SmolRuntime,
-            aioduct::runtime::smol_rt::TcpConnector,
-        > = HttpEngineSend::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .header(
-                http::header::COOKIE,
-                http::header::HeaderValue::from_static("session=abc"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let cookie = captured_cookie.lock().unwrap().clone();
-        assert!(
-            cookie.is_none(),
-            "Cookie should be stripped on cross-origin redirect, got: {}",
-            cookie.unwrap_or_default()
-        );
-    });
-}
-
-#[cfg(feature = "compio")]
-#[test]
-fn redirect_cross_origin_strips_cookie_compio() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let captured_cookie = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_cookie.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let cookie = req
-                    .headers()
-                    .get("cookie")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = cookie;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: aioduct::HttpEngineLocal<
-            aioduct::runtime::compio_rt::CompioRuntime,
-            aioduct::runtime::compio_rt::TcpConnector,
-        > = aioduct::HttpEngineLocal::builder()
-            .timeout(Duration::from_secs(5))
-            .build_local()
-            .unwrap();
-
-        let resp = client
-            .get_local(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .header(
-                http::header::COOKIE,
-                http::header::HeaderValue::from_static("session=abc"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let cookie = captured_cookie.lock().unwrap().clone();
-        assert!(
-            cookie.is_none(),
-            "Cookie should be stripped on cross-origin redirect, got: {}",
-            cookie.unwrap_or_default()
-        );
-    });
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 4. redirect_cross_origin_strips_proxy_authorization
-//    Cross-origin redirect must strip Proxy-Authorization header.
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn redirect_cross_origin_strips_proxy_authorization_tokio() {
-    let captured_proxy_auth = Arc::new(Mutex::new(None::<String>));
-    let cap = captured_proxy_auth.clone();
-
-    let target_addr = spawn_h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let pa = req
-                .headers()
-                .get("proxy-authorization")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            *cap.lock().unwrap() = pa;
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-        }
-    });
-
-    let origin_addr = spawn_h1_server_with(move |_req| {
-        let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(307)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/start"))
-        .unwrap()
-        .header(
-            http::header::PROXY_AUTHORIZATION,
-            http::header::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    let pa = captured_proxy_auth.lock().unwrap().clone();
-    assert!(
-        pa.is_none(),
-        "Proxy-Authorization should be stripped on cross-origin redirect, got: {}",
-        pa.unwrap_or_default()
-    );
-}
-
-#[cfg(feature = "smol")]
-#[test]
-fn redirect_cross_origin_strips_proxy_authorization_smol() {
-    smol::block_on(async {
-        let captured_proxy_auth = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_proxy_auth.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let pa = req
-                    .headers()
-                    .get("proxy-authorization")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = pa;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: HttpEngineSend<
-            aioduct::runtime::smol_rt::SmolRuntime,
-            aioduct::runtime::smol_rt::TcpConnector,
-        > = HttpEngineSend::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .header(
-                http::header::PROXY_AUTHORIZATION,
-                http::header::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let pa = captured_proxy_auth.lock().unwrap().clone();
-        assert!(
-            pa.is_none(),
-            "Proxy-Authorization should be stripped on cross-origin redirect, got: {}",
-            pa.unwrap_or_default()
-        );
-    });
-}
-
-#[cfg(feature = "compio")]
-#[test]
-fn redirect_cross_origin_strips_proxy_authorization_compio() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let captured_proxy_auth = Arc::new(Mutex::new(None::<String>));
-        let cap = captured_proxy_auth.clone();
-
-        let target_addr = spawn_h1_server_with(move |req| {
-            let cap = cap.clone();
-            async move {
-                let pa = req
-                    .headers()
-                    .get("proxy-authorization")
-                    .map(|v| v.to_str().unwrap_or("").to_string());
-                *cap.lock().unwrap() = pa;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-            }
-        });
-
-        let origin_addr = spawn_h1_server_with(move |_req| {
-            let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(307)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let client: aioduct::HttpEngineLocal<
-            aioduct::runtime::compio_rt::CompioRuntime,
-            aioduct::runtime::compio_rt::TcpConnector,
-        > = aioduct::HttpEngineLocal::builder()
-            .timeout(Duration::from_secs(5))
-            .build_local()
-            .unwrap();
-
-        let resp = client
-            .get_local(&format!("http://{origin_addr}/start"))
-            .unwrap()
-            .header(
-                http::header::PROXY_AUTHORIZATION,
-                http::header::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-
-        let pa = captured_proxy_auth.lock().unwrap().clone();
-        assert!(
-            pa.is_none(),
-            "Proxy-Authorization should be stripped on cross-origin redirect, got: {}",
-            pa.unwrap_or_default()
-        );
-    });
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 5. redirect_cross_origin_preserves_custom_header_when_not_registered
-//    Custom headers not registered as sensitive should survive cross-origin
-//    redirects. Only Authorization, Cookie, Proxy-Authorization, and
-//    explicitly registered sensitive headers are stripped.
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn redirect_cross_origin_preserves_custom_header_when_not_registered_tokio() {
-    let captured_custom = Arc::new(Mutex::new(None::<String>));
-    let cap = captured_custom.clone();
-
-    let target_addr = spawn_h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let custom = req
-                .headers()
-                .get("x-custom-header")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            *cap.lock().unwrap() = custom;
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("target"))))
-        }
-    });
-
-    let origin_addr = spawn_h1_server_with(move |_req| {
-        let target = format!("http://127.0.0.1:{}/final", target_addr.port());
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(307)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    // NOT registering x-custom-header as sensitive — it should be forwarded
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/start"))
-        .unwrap()
-        .header(
-            http::header::HeaderName::from_static("x-custom-header"),
-            http::header::HeaderValue::from_static("custom-value"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    let custom = captured_custom.lock().unwrap().clone();
-    assert_eq!(
-        custom.as_deref(),
-        Some("custom-value"),
-        "Custom headers (not registered as sensitive) should be forwarded \
-         across cross-origin redirects"
-    );
+async fn cross_origin_preserves_unregistered_header(client: impl HttpClient) {
+    let name = HeaderName::from_static("x-custom-header");
+    let value = redirected_header(client, name.clone(), |req| {
+        req.header(name, HeaderValue::from_static("custom-value"))
+    })
+    .await;
+    assert_eq!(value, "custom-value");
 }

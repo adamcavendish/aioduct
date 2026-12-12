@@ -653,6 +653,39 @@ fn builder_tls_danger_invalid_hostnames_with_identity() {
 }
 
 #[test]
+fn custom_runtime_supplies_the_default_and_static_fallback() {
+    struct CustomRuntime;
+
+    impl crate::RuntimeCompletion for CustomRuntime {
+        type Sleep = std::future::Ready<()>;
+
+        fn sleep(_: std::time::Duration) -> Self::Sleep {
+            std::future::ready(())
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
+            Ok(smol::block_on(future))
+        }
+
+        fn default_resolver() -> Option<Arc<dyn Resolve>> {
+            let mut resolver = crate::StaticResolver::new(None);
+            resolver.add("runtime.test".into(), vec!["127.0.0.1:81".parse().unwrap()]);
+            Some(Arc::new(resolver))
+        }
+    }
+
+    let builder = HttpEngineBuilder::<CustomRuntime, ()>::new;
+    for mut config in [
+        builder(()),
+        builder(()).resolve("other.test", "127.0.0.1:82".parse().unwrap()),
+    ] {
+        let resolver = config.build_resolver().unwrap();
+        let address = smol::block_on(resolver.resolve("runtime.test", 80)).unwrap();
+        assert_eq!(address.port(), 81);
+    }
+}
+
+#[test]
 fn builder_static_resolver_setup() {
     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()

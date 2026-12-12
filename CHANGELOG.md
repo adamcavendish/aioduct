@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** `SystemResolver` is a distinct type that works on any native
+  executor. Code that relied on its type identity with a runtime's
+  `DefaultResolver` should name that adapter explicitly. Existing
+  `.resolver(SystemResolver)` calls keep their syntax.
 - **Breaking** Native HTTP/2 requests now share setup and wait in FIFO order
   by default, even without a physical connection cap. Omitted pool wait has
   no separate deadline. Set `pool_connection_wait_timeout(Duration::ZERO)`
@@ -262,6 +266,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
+- Native clients select DNS through `RuntimeCompletion::default_resolver()`.
+  Enabling Tokio alongside smol or compio no longer makes hostname lookups
+  require a Tokio context. This also covers blocking calls and static misses.
 - Update the locked smol executor dependency to async-executor 1.14.1, which
   fixes a use-after-free when a Waker fires during executor destruction.
 - Native HTTP/2 clients can recover once from a peer's `REFUSED_STREAM` on
