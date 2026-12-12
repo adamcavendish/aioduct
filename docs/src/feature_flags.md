@@ -4,32 +4,36 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 
 ## Available Features
 
-| Feature  | Dependencies                      | Stability    | Description                          |
-|----------|-----------------------------------|--------------|--------------------------------------|
-| `tokio`  | tokio                             | Stable       | Tokio async runtime                  |
-| `smol`   | smol, async-io, futures-io        | Stable       | Smol async runtime                   |
-| `compio` | compio-runtime, async-io          | Experimental | Compio runtime (io_uring / IOCP)     |
-| `wasm`   | wasm-bindgen, web-sys, js-sys     | Experimental | Compatible browser/worker Fetch runtime |
-| `wasi-p2` | wasi                             | Experimental | WASI Preview 2 guest HTTP client     |
-| `wasmtime` | wasmtime, wasmtime-wasi, wasmtime-wasi-http | Experimental | Wasmtime host-side WASI HTTP adapter |
-| `rustls` | rustls, webpki-roots, rustls-pemfile | Stable | TLS backend via rustls; requires exactly one rustls provider |
-| `rustls-ring` | rustls ring provider        | Stable       | Ring crypto provider for rustls      |
-| `rustls-aws-lc-rs` | rustls AWS-LC provider | Stable       | AWS-LC crypto provider for rustls    |
-| `rustls-native-roots` | rustls-native-certs | Stable | Use OS certificate store with either rustls provider |
-| `json`   | serde, serde_json, serde_urlencoded | Stable    | JSON request/response helpers        |
-| `charset`| encoding_rs, mime                 | Stable       | Charset decoding for response text   |
-| `gzip`   | flate2                            | Stable       | Gzip response decompression          |
-| `deflate`| flate2                            | Stable       | Deflate response decompression       |
-| `brotli` | brotli                            | Stable       | Brotli response decompression        |
-| `zstd`   | zstd                              | Stable       | Zstd response decompression          |
-| `blocking`| selected native runtime          | Stable       | Synchronous wrapper for Tokio, smol, or compio clients |
-| `hickory-dns` | hickory-resolver, tokio      | Stable       | DNS resolution via hickory           |
-| `doh`   | hickory-resolver (https)            | Stable       | DNS-over-HTTPS (implies `hickory-dns`) |
-| `dot`   | hickory-resolver (tls)              | Stable       | DNS-over-TLS (implies `hickory-dns`)   |
-| `tower`  | tower-service, tower-layer        | Stable       | Tower Service/Layer integration      |
-| `tracing`| tracing                           | Stable       | Transport tracing diagnostics      |
-| `precise-timing` | none                       | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
-| `http3`  | [h3](https://crates.io/crates/h3), quinn | Experimental | HTTP/3 transport; currently requires Tokio, `rustls`, and one rustls provider |
+| Feature               | Dependencies                                | Stability    | Description                                                                                                        |
+|-----------------------|---------------------------------------------|--------------|--------------------------------------------------------------------------------------------------------------------|
+| `tokio`               | tokio, blocking                             | Stable       | Tokio async runtime                                                                                                |
+| `smol`                | smol, async-io, futures-io, blocking        | Stable       | Smol async runtime                                                                                                 |
+| `compio`              | compio-runtime, async-io, blocking          | Experimental | Compio runtime (io_uring / IOCP)                                                                                   |
+| `wasm`                | wasm-bindgen, web-sys, js-sys               | Experimental | Compatible browser/worker Fetch runtime                                                                            |
+| `wasi-p2`             | wasi                                        | Experimental | WASI Preview 2 guest HTTP client                                                                                   |
+| `wasmtime`            | wasmtime, wasmtime-wasi, wasmtime-wasi-http | Experimental | Wasmtime host-side WASI HTTP adapter                                                                               |
+| `rustls`              | rustls, webpki-roots, rustls-pemfile        | Stable       | TLS backend via rustls; requires exactly one rustls provider                                                       |
+| `rustls-ring`         | rustls ring provider                        | Stable       | Ring crypto provider for rustls                                                                                    |
+| `rustls-aws-lc-rs`    | rustls AWS-LC provider                      | Stable       | AWS-LC crypto provider for rustls                                                                                  |
+| `rustls-native-roots` | rustls-native-certs                         | Stable       | Use OS certificate store with either rustls provider                                                               |
+| `json`                | serde, serde_json, serde_urlencoded         | Stable       | JSON request/response helpers                                                                                      |
+| `charset`             | encoding_rs, mime                           | Stable       | Charset decoding for response text                                                                                 |
+| `gzip`                | flate2                                      | Stable       | Gzip response decompression                                                                                        |
+| `deflate`             | flate2                                      | Stable       | Deflate response decompression                                                                                     |
+| `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |
+| `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
+| `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
+| `hickory-dns`         | hickory-resolver, tokio                     | Stable       | DNS resolution via hickory                                                                                         |
+| `doh`                 | hickory-resolver (https)                    | Stable       | DNS-over-HTTPS (implies `hickory-dns`)                                                                             |
+| `dot`                 | hickory-resolver (tls)                      | Stable       | DNS-over-TLS (implies `hickory-dns`)                                                                               |
+| `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
+| `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
+| `precise-timing`      | none                                        | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
+| `http3`               | [h3](https://crates.io/crates/h3), quinn    | Experimental | HTTP/3 transport; currently requires Tokio, `rustls`, and one rustls provider                                      |
+
+The native runtimes depend on the `blocking` crate for explicit
+[`SystemResolver` lookups](runtime.md#native-dns-resolution). Enable the
+separate `blocking` feature to use a synchronous client.
 
 ## TLS Provider Features
 

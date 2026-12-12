@@ -309,23 +309,6 @@ async fn redirect_limited_policy_stops_at_limit() {
     }
 }
 
-// ── HTTPS-Only Tests ───────────────────────────────────────────────────
-
-#[tokio::test]
-async fn https_only_rejects_http() {
-    let (addr, _) = aioduct_test_server::h1::h1_server().await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let result = client.get(&format!("http://{addr}/")).unwrap().send().await;
-
-    assert!(result.is_err(), "https_only should reject http:// URLs");
-}
-
 // ── Cookie Jar Tests ───────────────────────────────────────────────────
 
 #[tokio::test]

@@ -109,7 +109,7 @@ fn start_silent_h2c_then_h1_origin_tokio() -> std::net::SocketAddr {
                         std::future::pending::<()>().await;
                     }
 
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                    let io = aioduct_test_server::TokioIo::new(stream);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, hyper::service::service_fn(super::hello))
                         .await;

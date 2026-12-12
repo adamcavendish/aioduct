@@ -7,6 +7,7 @@ pub mod raw;
 pub mod stale;
 #[cfg(feature = "rustls")]
 pub mod tls;
+pub mod upgrade;
 
 pub use counting::ConnectionCounter;
 

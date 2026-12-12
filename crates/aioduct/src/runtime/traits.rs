@@ -1,21 +1,37 @@
-use super::TransportLifetime;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// Base async scheduling — timer support for all runtimes.
+use super::{Resolve, TransportLifetime};
+
+/// Scheduling and default DNS resolution for native runtimes.
 ///
-/// This is the foundation for all runtimes. Every runtime (tokio, smol, compio,
-/// wasm) implements this trait. It provides only the `sleep` primitive; spawning
-/// is split into [`RuntimeLocal`] (completion-based) and [`RuntimePoll`]
-/// (work-stealing) to prevent runtime-inappropriate spawn calls from compiling.
+/// Spawning is split into [`RuntimeLocal`] and [`RuntimePoll`] to prevent
+/// runtime-inappropriate spawn calls from compiling.
 pub trait RuntimeCompletion: 'static {
     /// A sleep future returned by the runtime.
     type Sleep: Future<Output = ()>;
 
     /// Sleep for the given duration.
     fn sleep(duration: Duration) -> Self::Sleep;
+
+    /// Return the resolver used when the builder has no explicit resolver.
+    ///
+    /// Built-in runtimes use their own DNS adapters. Custom runtimes inherit
+    /// the executor-independent system resolver when a native runtime feature
+    /// is enabled. Return `None` to require an explicit resolver for hostnames.
+    fn default_resolver() -> Option<Arc<dyn Resolve>> {
+        #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+        {
+            Some(Arc::new(super::SystemResolver))
+        }
+        #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+        {
+            None
+        }
+    }
 
     /// Run a future to completion on a new runtime instance.
     ///

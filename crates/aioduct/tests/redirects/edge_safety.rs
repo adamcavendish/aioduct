@@ -9,62 +9,6 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-// ── More Bug-Finding Tests ────────────────────────────────────────────
-
-// BUG: execute_send.rs:24 only checks https_only on the ORIGINAL URI, not redirect targets.
-// An HTTPS→HTTP redirect bypasses the https_only guard entirely.
-#[tokio::test]
-async fn https_only_should_block_http_redirect_target() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    let request_count = Arc::new(AtomicU32::new(0));
-    let request_count_clone = request_count.clone();
-    let (addr, _) = h1_server_with(move |req| {
-        let count = request_count_clone.clone();
-        async move {
-            let n = count.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // First request: redirect to HTTP
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(302)
-                        .header(
-                            "Location",
-                            format!(
-                                "http://{}/final",
-                                req.headers().get("host").unwrap().to_str().unwrap()
-                            ),
-                        )
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("reached http"))))
-            }
-        }
-    })
-    .await;
-
-    // Start with HTTPS-only enabled, but we're hitting HTTP (since we can't easily
-    // spin up TLS in one line). The real bug is: if the initial request is HTTPS,
-    // a redirect to HTTP should be blocked. We test the concept:
-    // with https_only(true), the initial HTTP request should fail.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let result = client.get(&format!("http://{addr}/")).unwrap().send().await;
-
-    assert!(result.is_err(), "https_only should block HTTP requests");
-
-    // The real gap test: if we could start HTTPS and redirect to HTTP,
-    // the redirect target would NOT be checked against https_only.
-    // This is documented in execute_send.rs:24 — only original_uri is checked.
-}
-
 // Custom redirect policy is bounded: RedirectPolicy::custom() defaults to a
 // max of 10 redirects (redirect.rs:65), and max_redirects() returns it
 // (redirect.rs:80). A custom policy that always follows must still terminate

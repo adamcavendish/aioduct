@@ -545,13 +545,15 @@ and their blocking wrappers. Use `just build-workspace` to include the CLI,
 companion crates, and examples. Browser WASM and WASI-P2 have separate test
 commands, `just test-wasm` and `just test-wasi-p2`.
 
-`just test-all` runs the four native test configurations without keeping a
-separate incremental cache for each one.
+`just test-all` runs the three native runtimes together with each rustls
+provider. It also runs the full Wasmtime suites with smol and compio
+separately, with aioduct's Tokio feature disabled. These four configurations
+run without keeping a separate incremental cache for each one.
 Regular Cargo builds and focused test runs keep their usual incremental settings.
 
-Related integration tests share an executable. For example, run the DNS tests
-in [the transport suite](crates/aioduct/tests/transport/dns_tests.rs) with
-`cargo nextest run -p aioduct --features tokio --test transport dns_tests::`.
+Related integration tests share an executable. To exercise [DNS resolution](crates/aioduct/tests/transport/dns_tests.rs)
+on all three native runtimes and their blocking wrappers, run
+`cargo nextest run -p aioduct --features tokio,smol,compio,blocking --test transport dns_tests::`.
 
 For a fresh build with limited disk space, `CARGO_PROFILE_TEST_STRIP=symbols just test-all`
 also strips test binaries. Leave symbols enabled for readable backtraces.

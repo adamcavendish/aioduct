@@ -5,7 +5,7 @@ use std::time::Duration;
 use aioduct::HttpEngineSend;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct_test_server::h1::spawn_h1_server_with;
+use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
@@ -28,7 +28,7 @@ async fn redirect_same_origin_different_port_preserves_auth_tokio() {
 
     // Single server that redirects to itself (same host:port) but a
     // different path. Auth should be preserved because it's same-origin.
-    let addr = spawn_h1_server_with(move |req| {
+    let server = H1Server::spawn(move |req| {
         let ap = ap.clone();
         async move {
             if req.uri().path() == "/step1" {
@@ -61,7 +61,7 @@ async fn redirect_same_origin_different_port_preserves_auth_tokio() {
         .unwrap();
 
     let resp = client
-        .get(&format!("http://{addr}/step1"))
+        .get(&format!("http://{}/step1", server.addr))
         .unwrap()
         .bearer_auth("my-token")
         .send()
@@ -91,7 +91,7 @@ async fn redirect_referer_set_on_http_to_http_cross_origin() {
     let cap = captured_referer.clone();
 
     // Server B (target): captures Referer header
-    let target_addr = spawn_h1_server_with(move |req| {
+    let target = H1Server::spawn(move |req| {
         let cap = cap.clone();
         async move {
             let referer = req
@@ -104,7 +104,8 @@ async fn redirect_referer_set_on_http_to_http_cross_origin() {
     });
 
     // Server A (origin): redirects to Server B on a different port
-    let origin_addr = spawn_h1_server_with(move |_req| {
+    let target_addr = target.addr;
+    let origin = H1Server::spawn(move |_req| {
         let target = format!("http://127.0.0.1:{}/final", target_addr.port());
         async move {
             Ok::<_, Infallible>(
@@ -125,7 +126,7 @@ async fn redirect_referer_set_on_http_to_http_cross_origin() {
 
     // HTTP→HTTP cross-origin redirect: Referer IS set (curl default behavior).
     let resp = client
-        .get(&format!("http://{origin_addr}/secret-path"))
+        .get(&format!("http://{}/secret-path", origin.addr))
         .unwrap()
         .send()
         .await

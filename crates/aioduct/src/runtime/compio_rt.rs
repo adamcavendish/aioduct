@@ -2,13 +2,16 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::{BlockingRuntime, ConnectorLocal, RuntimeCompletion, RuntimeLocal, TransportLifetime};
+use super::{
+    BlockingRuntime, ConnectorLocal, Resolve, RuntimeCompletion, RuntimeLocal, TransportLifetime,
+};
 use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
 
@@ -28,6 +31,10 @@ impl RuntimeCompletion for CompioRuntime {
 
     fn sleep(duration: Duration) -> Self::Sleep {
         CompioSleep::new(async_io::Timer::after(duration))
+    }
+
+    fn default_resolver() -> Option<Arc<dyn Resolve>> {
+        Some(Arc::new(DefaultResolver))
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {

@@ -126,6 +126,20 @@ async fn assert_system_list(resolver: &dyn Resolve) {
         if !addrs.is_empty() && addrs.iter().all(|addr| addr.port() == 80)));
 }
 
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+#[test]
+fn explicit_system_resolver_preserves_os_scope_outside_the_client_runtime() {
+    smol::block_on(async {
+        let address = crate::SystemResolver
+            .resolve("localhost", 80)
+            .await
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        assert_eq!(address.port(), 80);
+        assert_system_list(&crate::SystemResolver).await;
+    });
+}
+
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_os_scope_is_opaque() {

@@ -1,4 +1,13 @@
-use super::*;
+use std::convert::Infallible;
+use std::time::Duration;
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::{h1_server, h1_server_with};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
 
 #[tokio::test]
 async fn redirect_cross_origin_strips_auth() {
@@ -129,28 +138,6 @@ async fn redirect_chain_url_reflects_final() {
     assert!(
         url.contains("/final"),
         "URL should reflect final destination, got: {url}"
-    );
-}
-
-#[tokio::test]
-async fn redirect_to_invalid_scheme_returns_error() {
-    let (addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(302)
-                .header("location", "ftp://invalid.example.com/")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let result = client.get(&format!("http://{addr}/")).unwrap().send().await;
-
-    assert!(
-        result.is_err(),
-        "redirect to ftp:// should produce an error"
     );
 }
 

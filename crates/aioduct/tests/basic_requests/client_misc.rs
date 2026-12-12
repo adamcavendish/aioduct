@@ -99,42 +99,6 @@ async fn test_no_connection_reuse() {
     assert_eq!(request_count.load(Ordering::SeqCst), 3);
 }
 #[tokio::test]
-async fn test_remote_addr_is_set() {
-    let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let remote = resp.remote_addr();
-    assert!(remote.is_some(), "remote_addr should be set");
-    assert_eq!(remote.unwrap().port(), addr.port());
-}
-#[tokio::test]
-async fn test_response_content_length() {
-    let body = "x".repeat(42);
-    let body_clone = body.clone();
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let body = body_clone.clone();
-        async move { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body)))) }
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.content_length(), Some(42));
-}
-#[tokio::test]
 async fn test_response_version() {
     let (addr, _counter) = h1_server().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
@@ -147,30 +111,6 @@ async fn test_response_version() {
         .unwrap();
 
     assert_eq!(resp.version(), http::Version::HTTP_11);
-}
-#[tokio::test]
-async fn test_error_for_status_integration() {
-    let (addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(404)
-                .body(Full::new(Bytes::from("not found")))
-                .unwrap(),
-        )
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/missing"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
-    let result = resp.error_for_status();
-    assert!(result.is_err());
 }
 #[tokio::test]
 async fn test_response_url_after_redirect() {
@@ -292,22 +232,6 @@ async fn test_bandwidth_limiter_download() {
     let body = resp.text().await.unwrap();
     assert_eq!(body.len(), 500);
 }
-#[tokio::test]
-async fn test_https_only_rejects_http() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .https_only(true)
-        .build()
-        .unwrap();
-
-    let result = client.get("http://example.com/").unwrap().send().await;
-    assert!(result.is_err());
-    let err = format!("{:?}", result.unwrap_err());
-    assert!(
-        err.contains("HttpsOnly") || err.contains("http"),
-        "expected https-only error, got: {err}"
-    );
-}
-
 #[tokio::test]
 async fn overridden_dns_resolution() {
     use std::pin::Pin;
@@ -528,101 +452,6 @@ async fn send_error_display_includes_url_for_connection_error() {
         display.contains("/test-path"),
         "the error display should include the URL, got: {display}"
     );
-}
-
-#[tokio::test]
-async fn user_agent_builder() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let ua = req
-            .headers()
-            .get("user-agent")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(ua))))
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .user_agent("aioduct-test/1.0")
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.text().await.unwrap(), "aioduct-test/1.0");
-}
-
-#[tokio::test]
-async fn default_headers_applied() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let val = req
-            .headers()
-            .get("x-custom-default")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(val))))
-    })
-    .await;
-
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::HeaderName::from_static("x-custom-default"),
-        http::header::HeaderValue::from_static("default-value"),
-    );
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.text().await.unwrap(), "default-value");
-}
-
-#[tokio::test]
-async fn request_header_overrides_default_header() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let val = req
-            .headers()
-            .get("authorization")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(val))))
-    })
-    .await;
-
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        http::header::HeaderValue::from_static("default-token"),
-    );
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .header(
-            http::header::AUTHORIZATION,
-            http::header::HeaderValue::from_static("override-token"),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.text().await.unwrap(), "override-token");
 }
 
 #[tokio::test]

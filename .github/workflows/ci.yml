@@ -101,16 +101,14 @@ jobs:
         include:
           - crypto: ring
             features: "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
-            filter: ""
           - crypto: aws-lc-rs
             features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
-            filter: ""
           - crypto: wasmtime-smol-ring
+            runtime: smol
             features: "wasmtime,smol,rustls,rustls-ring"
-            filter: "wasmtime guest_wasi_client"
           - crypto: wasmtime-compio-ring
+            runtime: compio
             features: "wasmtime,compio,rustls,rustls-ring"
-            filter: "wasmtime guest_wasi_client"
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -120,7 +118,20 @@ jobs:
         with:
           shared-key: all-features
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run -p aioduct --features "${{ matrix.features }}" ${{ matrix.filter }}
+      - name: Check isolated runtime test suites
+        if: matrix.runtime != ''
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          # Check the shared client, DNS and TLS modules before running the full suites.
+          cargo nextest list -p aioduct --features "${{ matrix.features }}" --message-format json \
+            --test basic_requests --test transport --test redirects --test "${RUNTIME}_integration" \
+            -- multi_runtime:: "dns_tests::${RUNTIME}::" "${RUNTIME}_tls_tests::" |
+            jq -er '
+              .["rust-suites"] | to_entries[] |
+              if any(.value.testcases[]; .["filter-match"].status == "matches" and .ignored == false)
+              then .key else error("No runnable tests in \(.key)") end'
+      - run: cargo nextest run -p aioduct --features "${{ matrix.features }}"
 
   coverage:
     name: Coverage

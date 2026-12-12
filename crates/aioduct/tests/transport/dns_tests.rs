@@ -1,98 +1,254 @@
-use aioduct::HttpEngineSend;
-use aioduct::SystemResolver;
-use aioduct::runtime::TokioRuntime;
-use aioduct::runtime::tokio_rt::TcpConnector;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use aioduct_test_server::h1::{h1_server, h1_server_with};
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::Response;
+use aioduct::{
+    AddressFamily, FallbackResolver, HttpClient, RequestBuilderExt, Resolve, ResponseExt,
+    RuntimeCompletion, StaticResolver, SystemResolver,
+};
+use aioduct_test_server::h1::{H1Server, hello};
 
-#[tokio::test]
-async fn test_force_addr_skips_dns() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://127.0.0.1:{}/", addr.port()))
-        .unwrap()
-        .force_addr(addr)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "hello aioduct");
+fn localhost(server: &H1Server) -> String {
+    format!("http://localhost:{}/", server.addr.port())
 }
 
-#[tokio::test]
-async fn test_force_addr_with_resolve_all_workflow() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let addrs = client.resolve_all("127.0.0.1", addr.port()).await.unwrap();
-    let chosen = addrs.into_iter().next().unwrap();
-
-    let resp = client
-        .get(&format!("http://127.0.0.1:{}/", addr.port()))
-        .unwrap()
-        .force_addr(chosen)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "hello aioduct");
-}
-
-#[tokio::test]
-async fn forced_connections_do_not_satisfy_ordinary_pool_checkouts() {
-    let (forced_addr, _) = h1_server_with(|_request| async {
-        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(b"forced"))))
-    })
-    .await;
-    let (resolved_addr, _) = h1_server_with(|_request| async {
-        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(b"resolved"))))
-    })
-    .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .resolve("pool-route.test", resolved_addr)
-        .build()
-        .unwrap();
-    let url = format!("http://pool-route.test:{}/", resolved_addr.port());
-
-    let forced = client
-        .get(&url)
-        .unwrap()
-        .force_addr(forced_addr)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forced.text().await.unwrap(), "forced");
-
-    let ordinary = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(ordinary.text().await.unwrap(), "resolved");
-}
-
-#[tokio::test]
-async fn test_system_resolver_resolves_localhost() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .resolver(SystemResolver)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://127.0.0.1:{}/", addr.port()))
+async fn fetch_localhost(client: impl HttpClient) {
+    let server = H1Server::spawn(hello);
+    let response = client
+        .get(&localhost(&server))
         .unwrap()
         .send()
         .await
         .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "hello aioduct");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "hello aioduct");
 }
+
+fn counting_resolver(addr: SocketAddr) -> (impl Resolve, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let resolver =
+        move |_: &str, _: u16| -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(addr) })
+        };
+    (resolver, calls)
+}
+
+macro_rules! dns_cases {
+    ($name:ident, $runtime:ident, $client:ident, $build:ident, $get:ident, $blocking:ident) => {
+        mod $name {
+            use super::*;
+            use aioduct::runtime::$runtime;
+            use aioduct::$client;
+
+            #[test]
+            fn default_resolver_reaches_localhost() {
+                $runtime::block_on(async {
+                    let client = $client::builder()
+                        .address_family(AddressFamily::Ipv4Only)
+                        .timeout(Duration::from_secs(3))
+                        .$build()
+                        .unwrap();
+                    fetch_localhost(client).await;
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn static_miss_uses_runtime_default() {
+                $runtime::block_on(async {
+                    let client = $client::builder()
+                        .resolve("other.test", "127.0.0.1:1".parse().unwrap())
+                        .address_family(AddressFamily::Ipv4Only)
+                        .$build()
+                        .unwrap();
+                    fetch_localhost(client).await;
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn explicit_system_resolver_reaches_localhost() {
+                $runtime::block_on(async {
+                    let client = $client::builder()
+                        .resolver(SystemResolver)
+                        .address_family(AddressFamily::Ipv4Only)
+                        .$build()
+                        .unwrap();
+                    fetch_localhost(client).await;
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn nested_system_resolver_reaches_localhost() {
+                $runtime::block_on(async {
+                    let resolver = StaticResolver::with_fallback(FallbackResolver::new(
+                        StaticResolver::new(None),
+                        SystemResolver,
+                    ));
+                    let client = $client::builder()
+                        .resolver(resolver)
+                        .address_family(AddressFamily::Ipv4Only)
+                        .$build()
+                        .unwrap();
+                    fetch_localhost(client).await;
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn literal_and_forced_routes_skip_dns() {
+                $runtime::block_on(async {
+                    let server = H1Server::spawn(hello);
+                    let (resolver, calls) = counting_resolver(server.addr);
+                    let client = $client::builder().resolver(resolver).$build().unwrap();
+                    let literal = client
+                        .$get(&format!("http://{}/", server.addr))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(literal.text().await.unwrap(), "hello aioduct");
+                    let forced = client
+                        .$get("http://forced.test/")
+                        .unwrap()
+                        .force_addr(server.addr)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(forced.status(), http::StatusCode::OK);
+                    assert_eq!(forced.text().await.unwrap(), "hello aioduct");
+                    assert_eq!(calls.load(Ordering::Relaxed), 0);
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn resolve_all_then_force_chosen_address() {
+                $runtime::block_on(async {
+                    let server = H1Server::spawn(hello);
+                    let client = $client::builder()
+                        .address_family(AddressFamily::Ipv4Only)
+                        .$build()
+                        .unwrap();
+                    let addresses = client
+                        .resolve_all("localhost", server.addr.port())
+                        .await
+                        .unwrap();
+                    assert!(addresses.contains(&server.addr));
+                    let response = client
+                        .$get(&localhost(&server))
+                        .unwrap()
+                        .force_addr(addresses[0])
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), http::StatusCode::OK);
+                    assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn static_override_precedes_custom_resolver_and_misses_delegate_to_it() {
+                $runtime::block_on(async {
+                    let server = H1Server::spawn(hello);
+                    let (resolver, calls) = counting_resolver(server.addr);
+                    let client = $client::builder()
+                        .resolver(resolver)
+                        .resolve("static.test", server.addr)
+                        .$build()
+                        .unwrap();
+                    for (host, expected) in [("static.test", 0), ("custom.test", 1)] {
+                        let response = client
+                            .$get(&format!("http://{host}/"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        assert_eq!(calls.load(Ordering::Relaxed), expected);
+                    }
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn forced_connections_do_not_satisfy_ordinary_pool_checkouts() {
+                $runtime::block_on(async {
+                    let forced = H1Server::spawn(|_| async {
+                        Ok(hyper::Response::new(http_body_util::Full::new(
+                            bytes::Bytes::from("forced"),
+                        )))
+                    });
+                    let resolved = H1Server::spawn(hello);
+                    let client = $client::builder()
+                        .resolve("pool-route.test", resolved.addr)
+                        .$build()
+                        .unwrap();
+                    let url = format!("http://pool-route.test:{}/", resolved.addr.port());
+                    let first = client
+                        .$get(&url)
+                        .unwrap()
+                        .force_addr(forced.addr)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(first.text().await.unwrap(), "forced");
+                    let next = client.$get(&url).unwrap().send().await.unwrap();
+                    assert_eq!(next.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+            }
+
+            #[cfg(feature = "blocking")]
+            #[test]
+            fn blocking_default_resolver_reaches_localhost() {
+                let server = H1Server::spawn(hello);
+                let client = $client::builder()
+                    .address_family(AddressFamily::Ipv4Only)
+                    .timeout(Duration::from_secs(3))
+                    .$build()
+                    .unwrap();
+                let client = aioduct::$blocking::new(client).unwrap();
+                let response = client.get(&localhost(&server)).unwrap().send().unwrap();
+                assert_eq!(response.status(), http::StatusCode::OK);
+                assert_eq!(response.text().unwrap(), "hello aioduct");
+            }
+        }
+    };
+}
+
+#[cfg(feature = "tokio")]
+dns_cases!(
+    tokio,
+    TokioRuntime,
+    TokioClient,
+    build,
+    get,
+    BlockingTokioClient
+);
+#[cfg(feature = "smol")]
+dns_cases!(
+    smol,
+    SmolRuntime,
+    SmolClient,
+    build,
+    get,
+    BlockingSmolClient
+);
+#[cfg(feature = "compio")]
+dns_cases!(
+    compio,
+    CompioRuntime,
+    CompioClient,
+    build_local,
+    get_local,
+    BlockingCompioClient
+);

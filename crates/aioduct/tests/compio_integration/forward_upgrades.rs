@@ -1,4 +1,5 @@
 use super::*;
+use aioduct_test_server::upgrade::{hyper_read, hyper_write_all};
 
 fn start_reusable_upgrade_server() -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -15,7 +16,7 @@ fn start_reusable_upgrade_server() -> (SocketAddr, std::sync::Arc<std::sync::ato
                     let (stream, _) = listener.accept().await.unwrap();
                     server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     tokio::spawn(async move {
-                        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                        let io = aioduct_test_server::TokioIo::new(stream);
                         let connection = server_http1::Builder::new()
                             .serve_connection(
                                 io,
@@ -28,18 +29,18 @@ fn start_reusable_upgrade_server() -> (SocketAddr, std::sync::Arc<std::sync::ato
                                         }
 
                                         tokio::spawn(async move {
-                                            if let Ok(upgraded) =
+                                            if let Ok(mut upgraded) =
                                                 hyper::upgrade::on(&mut request).await
                                             {
-                                                use tokio::io::{
-                                                    AsyncReadExt as _, AsyncWriteExt as _,
-                                                };
-                                                let mut upgraded =
-                                                    aioduct::UpgradedSend::from(upgraded);
                                                 let mut buffer = [0; 64];
-                                                if let Ok(size) = upgraded.read(&mut buffer).await {
-                                                    let _ =
-                                                        upgraded.write_all(&buffer[..size]).await;
+                                                if let Ok(size) =
+                                                    hyper_read(&mut upgraded, &mut buffer).await
+                                                {
+                                                    let _ = hyper_write_all(
+                                                        &mut upgraded,
+                                                        &buffer[..size],
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                         });
@@ -78,17 +79,17 @@ async fn h2_connect_echo_response(
         expected_protocol
     );
     tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        if let Ok(upgraded) = hyper::upgrade::on(&mut request).await {
-            let mut upgraded = aioduct::UpgradedSend::from(upgraded);
+        if let Ok(mut upgraded) = hyper::upgrade::on(&mut request).await {
             let mut buffer = [0_u8; 64];
             loop {
-                let read = match upgraded.read(&mut buffer).await {
+                let read = match hyper_read(&mut upgraded, &mut buffer).await {
                     Ok(0) | Err(_) => return,
                     Ok(read) => read,
                 };
-                if upgraded.write_all(&buffer[..read]).await.is_err() {
+                if hyper_write_all(&mut upgraded, &buffer[..read])
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -189,7 +190,7 @@ fn start_h2_connect_echo_server(
                     let (stream, _) = listener.accept().await.unwrap();
                     server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     tokio::spawn(async move {
-                        let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                        let io = aioduct_test_server::TokioIo::new(stream);
                         let _ = hyper::server::conn::http2::Builder::new(
                             aioduct_test_server::TokioExec,
                         )

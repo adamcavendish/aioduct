@@ -74,8 +74,8 @@ test:
 test-all:
     cargo nextest run -p aioduct --features {{ all_features_ring }}
     cargo nextest run -p aioduct --features {{ all_features_aws_lc_rs }}
-    cargo nextest run -p aioduct --features {{ wasmtime_features_smol_ring }} wasmtime guest_wasi_client
-    cargo nextest run -p aioduct --features {{ wasmtime_features_compio_ring }} wasmtime guest_wasi_client
+    cargo nextest run -p aioduct --features {{ wasmtime_features_smol_ring }}
+    cargo nextest run -p aioduct --features {{ wasmtime_features_compio_ring }}
 
 # Run tests with a specific feature set
 test-features features:

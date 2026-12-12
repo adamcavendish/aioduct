@@ -26,9 +26,9 @@ hickory-dns = ["dep:hickory-resolver", "tokio"]
 doh = ["hickory-dns", "hickory-resolver/https-ring", "hickory-resolver/webpki-roots"]
 dot = ["hickory-dns", "hickory-resolver/tls-ring", "hickory-resolver/webpki-roots"]
 blocking = []
-tokio = ["dep:tokio", "quinn?/runtime-tokio"]
-smol = ["dep:smol", "dep:async-io", "dep:futures-io"]
-compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:async-io", "dep:futures-io"]
+tokio = ["dep:blocking", "dep:tokio", "quinn?/runtime-tokio"]
+smol = ["dep:blocking", "dep:smol", "dep:async-io", "dep:futures-io"]
+compio = ["dep:blocking", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:async-io", "dep:futures-io"]
 http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru", "dep:windows-sys"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
@@ -109,6 +109,7 @@ zstd = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-io = { workspace = true, optional = true }
 atomic-waker.workspace = true
+blocking = { workspace = true, optional = true }
 event-listener.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
@@ -139,7 +140,6 @@ futures-io.workspace = true
 futures-util.workspace = true
 h3-quinn.workspace = true
 hyper = { workspace = true, features = ["server"] }
-paste.workspace = true
 # Explicitly injected endpoints exercise H3 ownership on both test runtimes.
 quinn = { workspace = true, features = ["runtime-tokio", "runtime-smol"] }
 rcgen.workspace = true

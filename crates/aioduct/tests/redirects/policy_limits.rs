@@ -1,27 +1,12 @@
-use super::*;
+use std::convert::Infallible;
 
-#[tokio::test]
-async fn test_redirect_max_exceeded() {
-    let (addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(302)
-                .header("location", "/loop")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .max_redirects(3)
-        .build()
-        .unwrap();
-
-    let result = client.get(&format!("http://{addr}/")).unwrap().send().await;
-
-    assert!(result.is_err());
-}
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::{h1_server, h1_server_with};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
 
 #[tokio::test]
 async fn test_redirect_policy_none() {

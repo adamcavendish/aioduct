@@ -1,4 +1,4 @@
-#![cfg(all(feature = "compio", feature = "tokio"))]
+#![cfg(feature = "compio")]
 
 mod cache;
 mod chunk_download;
@@ -11,7 +11,6 @@ mod forward_upgrades;
 mod forwarding;
 mod proxy_local;
 mod request_builder;
-mod resolver;
 mod retry_local;
 mod sse;
 mod streaming;
@@ -73,7 +72,7 @@ fn start_counting_h1_server_tokio() -> (SocketAddr, std::sync::Arc<std::sync::at
                 let (stream, _) = listener.accept().await.unwrap();
                 server_connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                    let io = aioduct_test_server::TokioIo::new(stream);
                     let _ = server_http1::Builder::new()
                         .serve_connection(io, service_fn(hello))
                         .await;
@@ -119,7 +118,7 @@ where
 
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                let io = aioduct_test_server::TokioIo::new(stream);
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let _ = server_http1::Builder::new()
@@ -130,24 +129,6 @@ where
         });
     });
     rx.recv().unwrap()
-}
-
-#[test]
-fn test_compio_get_request() {
-    let addr = start_server_tokio();
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .get_local(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "hello aioduct");
-    });
 }
 
 #[test]
@@ -337,91 +318,9 @@ fn test_compio_per_request_no_decompression() {
     });
 }
 
-#[test]
-fn test_compio_post_request() {
-    let addr = start_server_tokio();
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .post_local(&format!("http://{addr}/"))
-            .unwrap()
-            .body("request body")
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-    });
-}
-
-#[test]
-fn test_compio_connection_reuse() {
-    let addr = start_server_tokio();
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let url = format!("http://{addr}/");
-
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp1.status(), http::StatusCode::OK);
-        let _ = resp1.text().await.unwrap();
-
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp2.status(), http::StatusCode::OK);
-        let body = resp2.text().await.unwrap();
-        assert_eq!(body, "hello aioduct");
-    });
-}
-
-#[test]
-fn test_compio_redirect_302() {
-    let final_addr = start_server_tokio();
-    let redirect_addr = start_server_with_tokio(move |_req| {
-        let target = format!("http://{final_addr}/");
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(302)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .get_local(&format!("http://{redirect_addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "hello aioduct");
-    });
-}
-
 // ── Compio TLS integration tests ─────────────────────────────────────
-#[cfg(all(feature = "compio", feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 mod compio_tls_tests;
-
-#[test]
-fn test_compio_https_only_rejects_http() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .https_only(true)
-            .build_local()
-            .unwrap();
-        let result = client
-            .get_local("http://example.com/")
-            .unwrap()
-            .send()
-            .await;
-        assert!(result.is_err());
-    });
-}
 
 #[test]
 fn test_compio_no_connection_reuse() {
@@ -596,31 +495,6 @@ fn test_compio_rate_limiter() {
 }
 
 #[test]
-fn test_compio_error_for_status() {
-    let addr = start_server_with_tokio(|_req| async {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(404)
-                .body(Full::new(Bytes::from("not found")))
-                .unwrap(),
-        )
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .get_local(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
-        let err = resp.error_for_status();
-        assert!(err.is_err());
-    });
-}
-
-#[test]
 fn test_compio_decompression_disabled() {
     let addr = start_server_with_tokio(|req| async move {
         let accept = req
@@ -662,25 +536,6 @@ fn test_compio_tcp_keepalive() {
             .await
             .unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
-    });
-}
-
-#[test]
-fn test_compio_resolve_override() {
-    let addr = start_server_tokio();
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .resolve("custom-host.local", addr)
-            .build_local()
-            .unwrap();
-        let resp = client
-            .get_local(&format!("http://custom-host.local:{}/", addr.port()))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
     });
 }
 
@@ -752,65 +607,6 @@ fn test_compio_observer() {
 
         let recorded = phases.lock().unwrap();
         assert!(!recorded.is_empty(), "observer should have recorded phases");
-    });
-}
-
-#[test]
-fn test_compio_redirect_with_method_change() {
-    let final_addr = start_server_with_tokio(|req| async move {
-        let method = req.method().to_string();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(method))))
-    });
-    let redirect_addr = start_server_with_tokio(move |_req| {
-        let target = format!("http://{final_addr}/");
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(303)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .post_local(&format!("http://{redirect_addr}/"))
-            .unwrap()
-            .body("some body")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "GET");
-    });
-}
-
-#[test]
-fn test_compio_too_many_redirects() {
-    let addr = start_server_with_tokio(|_req| async {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(302)
-                .header("location", "/loop")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .max_redirects(3)
-            .build_local()
-            .unwrap();
-        let result = client
-            .get_local(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await;
-        assert!(result.is_err());
     });
 }
 
@@ -1210,51 +1006,6 @@ fn test_compio_hsts_store_from_response_header() {
     });
 }
 
-// ── 304 revalidation in execute_local ─────────────────────────────────
-
-#[test]
-fn test_compio_304_not_modified_not_redirect() {
-    let addr = start_server_with_tokio(|_req| async move {
-        Ok::<_, Infallible>(
-            Response::builder()
-                .status(304)
-                .header("etag", "\"test\"")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
-        let resp = client
-            .get_local(&format!("http://{addr}/resource"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        // 304 should not be followed as redirect
-        assert_eq!(resp.status(), http::StatusCode::NOT_MODIFIED);
-    });
-}
-
-// ── HSTS store from HTTPS response local ──────────────────────────────
-
-#[test]
-fn test_compio_https_only_rejects_http_execute_local_path() {
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .https_only(true)
-            .build_local()
-            .unwrap();
-        let result = client
-            .get_local("http://example.com/")
-            .unwrap()
-            .send()
-            .await;
-        assert!(result.is_err(), "https_only should reject http://");
-    });
-}
-
 #[test]
 fn test_compio_h2_multiplexing_reuses_connection() {
     use hyper::server::conn::http2 as server_http2;
@@ -1288,7 +1039,7 @@ fn test_compio_h2_multiplexing_reuses_connection() {
 
                 loop {
                     let (stream, _) = listener.accept().await.unwrap();
-                    let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+                    let io = aioduct_test_server::TokioIo::new(stream);
                     let count = count.clone();
                     tokio::spawn(async move {
                         let _ = server_http2::Builder::new(TokioExec)
