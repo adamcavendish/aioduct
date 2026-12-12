@@ -281,6 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   require a Tokio context. This also covers blocking calls and static misses.
 - Update the locked smol executor dependency to async-executor 1.14.1, which
   fixes a use-after-free when a Waker fires during executor destruction.
+- Supply a timer for HTTP/2 keep-alive on all native clients. Setting a
+  PING interval no longer panics during the HTTP/2 handshake.
 - Native HTTP/2 clients can recover once from a peer's `REFUSED_STREAM` on
   the first request or a reused connection. A reproducible POST can retry on
   a new stream alongside a live response, including with a one-connection

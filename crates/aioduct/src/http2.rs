@@ -1,5 +1,8 @@
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod timer;
+
 /// Configuration for HTTP/2 connections.
 ///
 /// These settings are applied during the HTTP/2 handshake when the client
@@ -135,7 +138,7 @@ impl Http2Config {
             builder.adaptive_window(v);
         }
         if let Some(v) = self.keep_alive_interval {
-            builder.keep_alive_interval(v);
+            builder.timer(timer::KeepAliveTimer).keep_alive_interval(v);
         }
         if let Some(v) = self.keep_alive_timeout {
             builder.keep_alive_timeout(v);
