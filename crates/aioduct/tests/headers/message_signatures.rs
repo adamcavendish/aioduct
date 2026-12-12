@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

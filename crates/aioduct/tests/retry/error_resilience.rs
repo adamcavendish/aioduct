@@ -1,4 +1,3 @@
-#![cfg(feature = "tokio")]
 //! Tests for graceful handling of server misbehavior.
 //!
 //! These verify that aioduct properly reports errors (timeouts, connection

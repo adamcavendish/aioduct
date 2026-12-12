@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use aioduct::HttpEngineSend;
 use aioduct::SystemResolver;
 use aioduct::runtime::TokioRuntime;

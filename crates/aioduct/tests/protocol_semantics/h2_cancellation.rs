@@ -1,8 +1,7 @@
-#![cfg(all(feature = "tokio", feature = "rustls"))]
 //! H2 stream cancellation tests: RST_STREAM mid-body, selective RST among
 //! concurrent streams, and GOAWAY during concurrent requests.
 //!
-//! Run: cargo test -p aioduct --features "tokio,rustls,rustls-ring" --test h2_cancellation
+//! Run: cargo test -p aioduct --features "tokio,rustls,rustls-ring" --test protocol_semantics h2_cancellation::
 
 use std::convert::Infallible;
 use std::future::Future;

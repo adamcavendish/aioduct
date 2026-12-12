@@ -2,6 +2,12 @@
 //! Tests verifying HTTP protocol-specific behavior differences between HTTP/1.1
 //! and HTTP/2, as well as TLS-related semantics.
 
+mod auto_tune;
+mod forwarding_h2c;
+#[cfg(feature = "rustls")]
+mod h2_cancellation;
+mod upgrade;
+
 use std::time::Duration;
 
 use aioduct::HttpEngineSend;

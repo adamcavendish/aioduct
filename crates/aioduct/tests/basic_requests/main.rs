@@ -1,5 +1,11 @@
 #![cfg(feature = "tokio")]
 
+mod client_misc;
+mod execute_integration;
+mod multi_runtime;
+mod new_traits;
+mod request_configuration;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -3,7 +3,6 @@
 //! The server always runs on a background tokio thread, so `tokio` feature is
 //! required. The macro additionally stamps out `_smol` variants when `smol` is
 //! enabled.
-#![cfg(feature = "tokio")]
 
 use aioduct_test_server::h1::{spawn_h1_server, spawn_h1_server_with};
 

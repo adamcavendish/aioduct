@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{AutoTuneConfig, HttpEngineSend};
