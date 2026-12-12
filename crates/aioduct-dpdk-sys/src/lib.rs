@@ -1,4 +1,4 @@
-//! Minimal DPDK 24.11 LTS FFI layer for `aioduct-dpdk`.
+//! Minimal FFI layer for DPDK 24.11.2 and later.
 //!
 //! Native C compilation and `libdpdk` linking are gated behind the Linux-only
 //! `dpdk` Cargo feature so workspace checks stay portable on macOS, Windows,
@@ -206,7 +206,7 @@ pub struct AioductDpdkStats {
     pub mempool_in_use: u32,
 }
 
-/// Returns `true` when compiled on Linux with native DPDK 24.11 LTS linking enabled.
+/// Returns `true` when compiled on Linux with native DPDK linking enabled.
 #[must_use]
 pub const fn is_dpdk_linked() -> bool {
     cfg!(all(target_os = "linux", feature = "dpdk"))

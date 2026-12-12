@@ -6,11 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "DPDK 24.11 LTS dual-mode transport runtime and hybrid HTTP/3 adapter for aioduct"
+description = "DPDK dual-mode transport runtime and hybrid HTTP/3 adapter for aioduct"
 
 [features]
 default = ["rustls-ring"]
-# Enable native Linux DPDK 24.11 LTS PMD linking via aioduct-dpdk-sys.
+# Link native Linux PMDs through aioduct-dpdk-sys with DPDK 24.11.2 or later.
 dpdk = ["aioduct-dpdk-sys/dpdk"]
 # Enable the `dpdk-h3-probe` binary and its HTTP/3 benchmark/TLS dependencies (implies `dpdk`).
 probe = [

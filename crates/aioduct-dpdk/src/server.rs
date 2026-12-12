@@ -7,7 +7,7 @@ use aioduct_dpdk_net::DpdkUdpSocket;
 /// Server-side QUIC / HTTP/3 endpoint backed by a user-space [`DpdkUdpSocket`].
 ///
 /// Allows symmetric dual-side DPDK HTTP/3 deployments where both the `aioduct`
-/// client and the remote server Pod run over DPDK 24.11 LTS.
+/// client and the remote server Pod run over DPDK.
 pub struct DpdkH3ServerEndpoint {
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,

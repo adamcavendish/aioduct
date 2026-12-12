@@ -582,8 +582,12 @@ pass it to `HttpEngineBuilder::h3_udp_socket_factory(...)`.
 
 ### DPDK UDP sockets
 
-The workspace's unpublished `aioduct-dpdk` adapter uses DPDK **24.11.x**
-on Linux. Give each worker its queue and the matching
+The `dpdk` feature of the workspace's unpublished `aioduct-dpdk` adapter
+requires Linux and **DPDK 24.11.2 or later**. Point `pkg-config` at the
+target installation's `libdpdk.pc` and rebuild the adapter when switching
+DPDK ABI versions. Builds without this feature do not require DPDK.
+
+Give each worker its queue and the matching
 `port.udp_flow_hook(queue_id, local_ip)`. Dedicated multi-queue ports use
 bounded software forwarding for packets delivered to a different queue by
 RSS. Shared ports require exact hardware rules and keep ARP on the kernel

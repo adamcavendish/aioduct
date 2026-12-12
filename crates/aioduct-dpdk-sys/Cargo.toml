@@ -6,13 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Minimal DPDK 24.11 LTS FFI bindings for aioduct-dpdk"
+description = "Minimal DPDK FFI bindings for aioduct-dpdk"
 
 [features]
 default = []
-# Enable native Linux linking against DPDK 24.11 LTS via pkg-config (`libdpdk`).
+# Enable native Linux linking against DPDK 24.11.2 or later via pkg-config (`libdpdk`).
 dpdk = []
 
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
+shlex = "2"

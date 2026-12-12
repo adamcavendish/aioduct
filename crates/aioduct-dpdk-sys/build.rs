@@ -1,5 +1,10 @@
 use std::env;
+use std::error::Error;
+use std::ffi::OsStr;
 use std::process::{Command, exit};
+
+use cc::Build;
+use pkg_config::Config;
 
 fn fail(msg: &str) -> ! {
     eprintln!("error: {msg}");
@@ -7,77 +12,73 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=csrc/dpdk_shim.c");
-    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo::rerun-if-changed=csrc/dpdk_shim.c");
 
-    let dpdk_enabled = env::var_os("CARGO_FEATURE_DPDK").is_some();
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-
-    if !dpdk_enabled {
+    if env::var_os("CARGO_FEATURE_DPDK").is_none() {
         return;
     }
-
-    if target_os != "linux" {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         fail("aioduct-dpdk-sys `dpdk` feature is only supported on Linux");
     }
 
-    let mut cfg = pkg_config::Config::new();
-    cfg.range_version("24.11".."24.12");
-    let lib = match cfg.probe("libdpdk") {
-        Ok(lib) => lib,
-        Err(err) => fail(&format!(
-            "failed to locate DPDK 24.11 LTS via pkg-config (`libdpdk`); set PKG_CONFIG_PATH: {err}"
-        )),
-    };
+    let lib = Config::new()
+        .atleast_version("24.11.2")
+        .probe("libdpdk")
+        .unwrap_or_else(|err| {
+            fail(&format!(
+                "DPDK 24.11.2 or later is required. Check PKG_CONFIG_PATH for libdpdk.pc: {err}"
+            ))
+        });
+    let flags = dpdk_cflags()
+        .unwrap_or_else(|err| fail(&format!("failed to read libdpdk compiler flags: {err}")));
 
-    let mut build = cc::Build::new();
-    build.file("csrc/dpdk_shim.c");
-    build.flag("-std=gnu11");
-    build.flag("-O2");
-    build.flag("-Wall");
-    build.flag("-Wextra");
-    build.flag("-Wno-unused-parameter");
+    Build::new()
+        .file("csrc/dpdk_shim.c")
+        .std("gnu11")
+        .opt_level(2)
+        .warnings(true)
+        .extra_warnings(true)
+        .flag("-Wno-unused-parameter")
+        .includes(lib.include_paths)
+        .flags(flags)
+        .compile("aioduct_dpdk_shim");
+}
 
-    // Forward full `pkg-config --cflags libdpdk` (including `-include rte_config.h`
-    // and `-march=...` matching the installed DPDK 24.11 LTS build).
-    let cflags_out = match Command::new("pkg-config")
-        .args(["--cflags", "libdpdk"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) => fail(&format!(
-            "failed to execute `pkg-config --cflags libdpdk`: {err}"
-        )),
+// pkg_config::Library omits DPDK's forced include (-include rte_config.h)
+// and the ISA flags required by its inline functions.
+fn dpdk_cflags() -> Result<Vec<String>, Box<dyn Error>> {
+    // Match the probe's target-specific wrapper and search paths.
+    let target = env::var("TARGET")?;
+    let kind = if env::var("HOST")? == target {
+        "HOST"
+    } else {
+        "TARGET"
     };
-    if !cflags_out.status.success() {
-        fail(&format!(
-            "`pkg-config --cflags libdpdk` failed: {}",
-            String::from_utf8_lossy(&cflags_out.stderr)
-        ));
-    }
-    let cflags_str = String::from_utf8_lossy(&cflags_out.stdout);
-    let mut tokens = cflags_str.split_whitespace();
-    while let Some(tok) = tokens.next() {
-        if tok == "-include" {
-            if let Some(hdr) = tokens.next() {
-                build.flag("-include");
-                build.flag(hdr);
+    let target_env = |name: &str| {
+        env::var_os(format!("{name}_{target}"))
+            .or_else(|| env::var_os(format!("{name}_{}", target.replace('-', "_"))))
+            .or_else(|| env::var_os(format!("{kind}_{name}")))
+            .or_else(|| env::var_os(name))
+    };
+    let query = |program: &OsStr| {
+        let mut cmd = Command::new(program);
+        for name in [
+            "PKG_CONFIG_PATH",
+            "PKG_CONFIG_LIBDIR",
+            "PKG_CONFIG_SYSROOT_DIR",
+        ] {
+            if let Some(value) = target_env(name) {
+                cmd.env(name, value);
             }
-        } else {
-            build.flag(tok);
         }
+        cmd.args(["--cflags-only-other", "libdpdk"]).output()
+    };
+    let output = match target_env("PKG_CONFIG") {
+        Some(program) => query(&program),
+        None => query(OsStr::new("pkg-config")).or_else(|_| query(OsStr::new("pkgconf"))),
+    }?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
-    build.compile("aioduct_dpdk_shim");
-
-    for path in &lib.link_paths {
-        println!("cargo:rustc-link-search=native={}", path.display());
-    }
-    for name in &lib.libs {
-        println!("cargo:rustc-link-lib={name}");
-    }
-    for arg in &lib.ld_args {
-        for flag in arg {
-            println!("cargo:rustc-link-arg={flag}");
-        }
-    }
+    shlex::split(str::from_utf8(&output.stdout)?).ok_or_else(|| "invalid quoting in Cflags".into())
 }

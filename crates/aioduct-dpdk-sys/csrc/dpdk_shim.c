@@ -15,8 +15,9 @@
 #include <rte_thread.h>
 #include <rte_version.h>
 
-#if RTE_VER_YEAR != 24 || RTE_VER_MONTH != 11
-#error "aioduct-dpdk-sys requires DPDK 24.11 LTS"
+/* DPDK uses release number 99 for a final release, after all release candidates. */
+#if RTE_VERSION < RTE_VERSION_NUM(24, 11, 2, 99)
+#error "aioduct-dpdk-sys requires DPDK 24.11.2 or later"
 #endif
 
 #define AIODUCT_DPDK_MODE_DEDICATED_VF 0

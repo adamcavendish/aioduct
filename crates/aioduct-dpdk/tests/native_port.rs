@@ -4,6 +4,7 @@
 use std::sync::Barrier;
 
 use aioduct_dpdk::{DpdkEalConfig, DpdkError, DpdkPortConfig, DpdkRuntime, MemoryMode};
+use aioduct_dpdk_net::{PacketDevice, TxPacket};
 
 #[test]
 #[ignore = "requires a DPDK installation with the net_null virtual PMD"]
@@ -28,6 +29,18 @@ fn concurrent_open_claims_one_port_and_eal_cleanup_is_terminal() {
             .iter()
             .any(|r| matches!(r, Err(DpdkError::InvalidConfig(_))))
     );
+
+    // Exercise the inline mbuf and burst APIs and the port counters across DPDK ABIs.
+    let port = results.iter().flatten().next().unwrap();
+    let mut queue = port.queue_device(0).unwrap();
+    let mut frames = vec![TxPacket {
+        data: vec![0; 64],
+        meta: Default::default(),
+    }];
+    assert_eq!(queue.tx_burst(&mut frames), 1);
+    assert_eq!(port.stats().unwrap().opackets, 1);
+    drop(queue);
+
     drop(runtime);
     drop(results);
     assert!(matches!(
