@@ -4,7 +4,7 @@
 
 use super::connection::ActiveStreamPermit;
 use crate::response::ResponseBodySend;
-use crate::runtime::task_group::TaskGroup;
+use crate::runtime::task_group::{H2DriverState, TaskGroup};
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 pub(crate) struct ExchangeBudget {
     protocol: http::Version,
     group: TaskGroup,
+    pub(super) h2_driver: Option<Arc<H2DriverState>>,
     limit: NonZeroUsize,
     expires: Option<Instant>,
     idle_timeout: Duration,
-    waiters_enabled: bool,
     // With idle retention disabled, only tickets registered before the last
     // live owner finished may receive a handoff from an otherwise idle sender.
     handoff_only: Option<Arc<AtomicU64>>,
@@ -43,6 +43,12 @@ struct Counts {
     last_handoff: u64,
 }
 
+/// Only a full, accepting sender counts toward the HTTP/2 expansion limit.
+pub(super) enum ExchangeUnavailable {
+    Full,
+    Ineligible,
+}
+
 enum Release {
     Reusable,
     Abandoned,
@@ -57,16 +63,15 @@ impl ExchangeBudget {
         limit: NonZeroUsize,
         expires: Option<Instant>,
         idle_timeout: Duration,
-        waiters_enabled: bool,
         handoff_only: Option<Arc<AtomicU64>>,
     ) -> (Arc<Self>, ActiveStreamPermit) {
         let budget = Arc::new(Self {
             protocol,
+            h2_driver: group.h2_driver(),
             group,
             limit,
             expires,
             idle_timeout,
-            waiters_enabled,
             handoff_only,
             state: Mutex::new(Counts {
                 live: 1,
@@ -83,19 +88,24 @@ impl ExchangeBudget {
         (budget, permit)
     }
 
-    pub(super) fn reserve(self: &Arc<Self>, ticket: Option<u64>) -> Option<ActiveStreamPermit> {
+    pub(super) fn reserve(
+        self: &Arc<Self>,
+        ticket: Option<u64>,
+    ) -> Result<ActiveStreamPermit, ExchangeUnavailable> {
         let mut state = self.state.lock();
         if !self.eligible(&state)
-            || state.charged >= self.limit.get()
             || (state.live == 0
                 && self.handoff_only.is_some()
                 && ticket.is_none_or(|id| id > state.last_handoff))
         {
-            return None;
+            return Err(ExchangeUnavailable::Ineligible);
+        }
+        if state.charged >= self.limit.get() {
+            return Err(ExchangeUnavailable::Full);
         }
         state.charged += 1;
         state.live += 1;
-        Some(self.lease())
+        Ok(self.lease())
     }
 
     fn lease(self: &Arc<Self>) -> ActiveStreamPermit {
@@ -138,6 +148,10 @@ impl ExchangeBudget {
     fn eligible(&self, state: &Counts) -> bool {
         let now = Instant::now();
         state.accepting
+            && !self
+                .h2_driver
+                .as_ref()
+                .is_some_and(|driver| driver.is_draining())
             && self.expires.is_none_or(|end| now < end)
             && (state.live != 0
                 || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
@@ -159,6 +173,7 @@ impl ExchangeBudget {
 
     fn finish(&self, release: Release) {
         let mut state = self.state.lock();
+        let was_full = state.charged == self.limit.get();
         state.live -= 1;
         match release {
             Release::Reusable => state.charged -= 1,
@@ -176,9 +191,9 @@ impl ExchangeBudget {
         // After the last live owner leaves, waiting cannot recover a full budget.
         let exhausted = self.protocol == http::Version::HTTP_3 && state.charged == self.limit.get();
         let close = state.live == 0 && (!state.accepting || state.abandoned || exhausted);
-        // Without a FIFO, a busy connection needs attention only when it
-        // becomes idle or retires. Checkout observes free slots directly.
-        let notify = self.waiters_enabled || state.live == 0 || close;
+        // Only a full budget can have requests waiting for local credit.
+        // A wake covers all slots released before the scheduler runs.
+        let notify = state.live == 0 || (was_full && state.charged < self.limit.get());
         if close {
             state.accepting = false;
         }

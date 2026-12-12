@@ -21,7 +21,7 @@ async fn zero_idle_timeout_retires_h1_at_return_and_h2_after_its_last_exchange()
         .await
         .unwrap();
     assert!(group.is_closing());
-    assert!(pool.inner.lock().unwrap().idle.is_empty());
+    assert!(pool.inner.lock().unwrap().physical.lock().cached.is_empty());
     assert_eq!(pool.snapshot().idle_timeout_evictions, 2);
 }
 
@@ -39,7 +39,16 @@ async fn reaper_removes_expired_connections() {
 
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    assert!(!pool.inner.lock().unwrap().idle.contains_key(&k));
+    assert!(
+        !pool
+            .inner
+            .lock()
+            .unwrap()
+            .physical
+            .lock()
+            .cached
+            .contains_key(&k)
+    );
     assert!(
         group.is_closing(),
         "the reaper must close idle H1 without a checkout"
@@ -78,7 +87,15 @@ async fn exchange_watcher_counts_lifetime_eviction_once() {
     let watch = pool.track_exchanges(&key, &mut conn, true);
     let first = conn.take_active_stream_permit().unwrap();
     pool.checkin(key.clone(), conn);
-    assert!(pool.inner.lock().unwrap().idle.contains_key(&key));
+    assert!(
+        pool.inner
+            .lock()
+            .unwrap()
+            .physical
+            .lock()
+            .cached
+            .contains_key(&key)
+    );
 
     // Returning the exchange wakes the watcher before any checkout or sweep.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -151,7 +168,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
     let mut retired = Vec::new();
     {
         let mut inner = pool.inner.lock().unwrap();
-        assert_eq!(inner.idle[&key].len(), 2);
+        assert_eq!(inner.physical.lock().cached[&key].len(), 2);
         ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
         assert_eq!(inner.san_index.len(), 4);
         assert_eq!(inner.san_index["origin.example"][&key], 2);
@@ -161,7 +178,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
         assert!(retired.is_empty());
 
         let expired = Instant::now() - inner.idle_timeout;
-        inner.idle.get_mut(&key).unwrap()[0].idle_since = expired;
+        inner.physical.lock().cached.get_mut(&key).unwrap()[0].idle_since = expired;
         ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
         assert!(!inner.san_index.contains_key("cert-22.example"));
         assert_eq!(inner.san_index["shared.example"][&key], 1);
@@ -226,11 +243,14 @@ async fn h2_becoming_idle_records_the_capacity_eviction_once() {
         permits.push(conn.take_active_stream_permit().unwrap());
         pool.checkin(key.clone(), conn);
     }
-    assert_eq!(pool.inner.lock().unwrap().idle[&key].len(), 2);
+    assert_eq!(
+        pool.inner.lock().unwrap().physical.lock().cached[&key].len(),
+        2
+    );
     assert_eq!(pool.snapshot().capacity_evictions, 0);
     drop(permits);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while pool.inner.lock().unwrap().idle[&key].len() != 1 {
+        while pool.inner.lock().unwrap().physical.lock().cached[&key].len() != 1 {
             tokio::task::yield_now().await;
         }
     })

@@ -344,7 +344,7 @@ fn compio_idle_h1_peer_eof_releases_capacity() {
             let inner = pool.inner.lock().unwrap();
             (
                 inner.physical.clone(),
-                inner.idle.keys().next().unwrap().clone(),
+                inner.physical.lock().cached.keys().next().unwrap().clone(),
             )
         };
         assert!(pool.reserve_tcp(&key).is_err());

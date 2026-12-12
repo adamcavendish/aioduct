@@ -59,7 +59,7 @@ fn finish<T>(completion: &Completion<T>) {
 
 fn charged<T>(pool: &Scheduler<T>) -> usize {
     let state = pool.0.lock().unwrap();
-    let charged = state.counts.values().sum();
+    let charged = state.counts.values().map(|usage| usage.total).sum();
     assert_eq!(state.physical.len(), charged);
     charged
 }

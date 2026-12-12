@@ -1,9 +1,13 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_channel::oneshot;
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
+
+use crate::http2::Http2Config;
+use crate::runtime::task_group::H2DriverState;
 
 const FRAME_HEADER_LEN: usize = 9;
 const SETTING_LEN: usize = 6;
@@ -14,7 +18,7 @@ const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
 const SETTINGS_MAX_FRAME_SIZE: u16 = 0x05;
 const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
 const MAX_FLOW_CONTROL_WINDOW: u32 = 0x7fff_ffff;
-const OBSERVATION_BUFFER_SIZE: usize = 8_192;
+const GOAWAY_FRAME_TYPE: u8 = 0x07;
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,110 +93,144 @@ impl H2PeerSettingsConfirmation {
     }
 }
 
-pub(crate) fn observe_h2_peer_settings<S>(
+pub(super) fn observe_h2_frames<S>(
     stream: S,
-    receive_max_frame_size: usize,
-) -> (H2PeerSettingsIo<S>, H2PeerSettingsConfirmation) {
-    let (sender, receiver) = oneshot::channel();
+    config: Option<&Http2Config>,
+    requirement: H2PeerSettingsRequirement,
+    driver: Arc<H2DriverState>,
+) -> (H2PeerIo<S>, Option<H2PeerSettingsConfirmation>) {
+    let max_frame_size = config
+        .and_then(|config| config.max_frame_size)
+        .map_or(Http2Config::DEFAULT_MAX_FRAME_SIZE, |size| size as usize);
+    let (settings, confirmation) = if requirement.is_required() {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Some((SettingsFrameDetector::new(max_frame_size), sender)),
+            Some(H2PeerSettingsConfirmation { receiver }),
+        )
+    } else {
+        (None, None)
+    };
     (
-        H2PeerSettingsIo {
+        H2PeerIo {
             stream,
-            detector: SettingsFrameDetector::new(receive_max_frame_size),
-            sender: Some(sender),
-            scratch: Some(vec![0; OBSERVATION_BUFFER_SIZE].into_boxed_slice()),
+            settings,
+            frames: GoAwayDetector::default(),
+            max_frame_size,
+            driver: Some(driver),
         },
-        H2PeerSettingsConfirmation { receiver },
+        confirmation,
     )
 }
 
-pub(crate) struct H2PeerSettingsIo<S> {
+/// Hyper may leave its request dispatcher idle while h2 drains existing
+/// streams. Observe the frame boundary even when the pool cannot submit a
+/// request. Hyper remains responsible for stream errors and replay evidence.
+pub(super) struct H2PeerIo<S> {
     stream: S,
-    detector: SettingsFrameDetector,
-    sender: Option<oneshot::Sender<bool>>,
-    scratch: Option<Box<[u8]>>,
+    settings: Option<(SettingsFrameDetector, oneshot::Sender<bool>)>,
+    frames: GoAwayDetector,
+    max_frame_size: usize,
+    driver: Option<Arc<H2DriverState>>,
 }
 
-impl<S> H2PeerSettingsIo<S> {
-    fn finish_observation(&mut self, confirmed: bool) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(confirmed);
-        }
-        self.scratch = None;
-    }
-}
-
-impl<S> Drop for H2PeerSettingsIo<S> {
-    fn drop(&mut self) {
-        self.finish_observation(false);
-    }
-}
-
-impl<S> Read for H2PeerSettingsIo<S>
-where
-    S: Read + Unpin,
-{
+impl<S: Read + Unpin> Read for H2PeerIo<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         mut destination: ReadBufCursor<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
+    ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.sender.is_none() {
+        if this.driver.is_none() {
             return Pin::new(&mut this.stream).poll_read(cx, destination);
         }
-
-        let Some(scratch_len) = this.scratch.as_ref().map(|scratch| scratch.len()) else {
-            return Pin::new(&mut this.stream).poll_read(cx, destination);
-        };
-        let capacity = destination.remaining().min(scratch_len);
-        if capacity == 0 {
+        if destination.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
 
-        let poll = {
-            let Some(scratch) = this.scratch.as_mut() else {
-                return Pin::new(&mut this.stream).poll_read(cx, destination);
-            };
-            let mut source = ReadBuf::new(&mut scratch[..capacity]);
-            match Pin::new(&mut this.stream).poll_read(cx, source.unfilled()) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(source.filled().len())),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Pending => Poll::Pending,
-            }
-        };
-
-        match poll {
-            Poll::Ready(Ok(0)) => {
-                this.finish_observation(false);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(length)) => {
-                let Some(scratch) = this.scratch.as_ref() else {
-                    this.finish_observation(false);
-                    return Poll::Ready(Err(std::io::Error::other(
-                        "HTTP/2 SETTINGS observation buffer was lost",
-                    )));
-                };
-                let outcome = {
-                    let bytes = &scratch[..length];
-                    destination.put_slice(bytes);
-                    this.detector.observe(bytes)
-                };
-                if let Some(confirmed) = outcome {
-                    this.finish_observation(confirmed);
-                }
-                Poll::Ready(Ok(()))
-            }
+        // SAFETY: reborrow only the unfilled region. Hyper's Read contract
+        // preserves initialized bytes, and we inspect only the filled prefix.
+        let mut source = ReadBuf::uninit(unsafe { destination.as_mut() });
+        match Pin::new(&mut this.stream).poll_read(cx, source.unfilled()) {
+            Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
-                this.finish_observation(false);
-                Poll::Ready(Err(error))
+                this.settings.take();
+                return Poll::Ready(Err(error));
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {}
         }
+        let bytes = source.filled();
+        let len = bytes.len();
+        if len == 0 {
+            this.settings.take();
+            return Poll::Ready(Ok(()));
+        }
+        if let Some((detector, _)) = &mut this.settings
+            && let Some(confirmed) = detector.observe(bytes)
+            && let Some((_, sender)) = this.settings.take()
+        {
+            let _ = sender.send(confirmed);
+        }
+        if this.frames.observe(bytes, this.max_frame_size)
+            && let Some(driver) = this.driver.take()
+        {
+            driver.stop_admission();
+        }
+        // SAFETY: source.filled() reports exactly the initialized bytes the
+        // inner reader supplied at the current position of this cursor.
+        unsafe { destination.advance(len) };
+        Poll::Ready(Ok(()))
     }
 }
 
-impl<S> Write for H2PeerSettingsIo<S>
+/// RFC 9113 sections 4.1 and 6.8. Only retain the nine-byte header, skip
+/// payloads by length and signal once the complete GOAWAY has arrived.
+#[derive(Default)]
+struct GoAwayDetector {
+    header: [u8; FRAME_HEADER_LEN],
+    header_len: usize,
+    remaining: usize,
+    goaway: bool,
+}
+
+impl GoAwayDetector {
+    fn observe(&mut self, mut bytes: &[u8], max_frame_size: usize) -> bool {
+        while !bytes.is_empty() {
+            if self.remaining == 0 {
+                let copied = bytes.len().min(FRAME_HEADER_LEN - self.header_len);
+                self.header[self.header_len..self.header_len + copied]
+                    .copy_from_slice(&bytes[..copied]);
+                self.header_len += copied;
+                if self.header_len < FRAME_HEADER_LEN {
+                    return false;
+                }
+                bytes = &bytes[copied..];
+                self.header_len = 0;
+                self.remaining = frame_length(&self.header);
+                self.goaway = self.header[3] == GOAWAY_FRAME_TYPE
+                    && (8..=max_frame_size).contains(&self.remaining)
+                    && stream_id(&self.header) == 0;
+            }
+            let consumed = bytes.len().min(self.remaining);
+            self.remaining -= consumed;
+            bytes = &bytes[consumed..];
+            if self.goaway && self.remaining == 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn frame_length(header: &[u8; FRAME_HEADER_LEN]) -> usize {
+    u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize
+}
+
+fn stream_id(header: &[u8; FRAME_HEADER_LEN]) -> u32 {
+    u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff
+}
+
+impl<S> Write for H2PeerIo<S>
 where
     S: Write + Unpin,
 {
@@ -263,15 +301,8 @@ impl SettingsFrameDetector {
                 return None;
             }
 
-            let payload_len = usize::from(self.header[0]) << 16
-                | usize::from(self.header[1]) << 8
-                | usize::from(self.header[2]);
-            let stream_id = u32::from_be_bytes([
-                self.header[5],
-                self.header[6],
-                self.header[7],
-                self.header[8],
-            ]) & 0x7fff_ffff;
+            let payload_len = frame_length(&self.header);
+            let stream_id = stream_id(&self.header);
             let valid = self.header[3] == SETTINGS_FRAME_TYPE
                 && self.header[4] & SETTINGS_ACK_FLAG == 0
                 && stream_id == 0
@@ -344,7 +375,86 @@ impl SettingsFrameDetector {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsFrameDetector;
+    use std::mem::MaybeUninit;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use futures_util::FutureExt;
+    use hyper::rt::{Read, ReadBuf, ReadBufCursor};
+
+    use super::{
+        GoAwayDetector, H2PeerSettingsRequirement, SettingsFrameDetector, observe_h2_frames,
+    };
+    use crate::runtime::task_group::H2DriverState;
+
+    const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+    #[test]
+    fn goaway_requires_a_complete_connection_frame() {
+        let mut frames = GoAwayDetector::default();
+        // A DATA payload can contain what looks exactly like a GOAWAY.
+        let data = [0, 0, 17, 0, 0, 0, 0, 0, 1];
+        let mut stream_scoped = GOAWAY;
+        stream_scoped[8] = 1;
+        let short = [0, 0, 1, 7, 0, 0, 0, 0, 0, 0];
+        let mut padded = GOAWAY.to_vec();
+        padded[2] += 1;
+        padded[5] = 0x80; // The reserved bit does not form part of the stream ID.
+        for frame in [&data[..], &GOAWAY, &stream_scoped, &short, &padded] {
+            for byte in frame {
+                assert!(!frames.observe(std::slice::from_ref(byte), 16_384));
+            }
+        }
+        assert!(frames.observe(&[42], 16_384));
+    }
+
+    #[test]
+    fn peer_read_preserves_in_place_data_and_separates_goaway_from_driver_exit() {
+        struct Input<'a>(&'a [u8]);
+        impl Read for Input<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                mut buf: ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let n = self.0.len().min(buf.remaining());
+                buf.put_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let wire = [settings_frame(&[]), GOAWAY.to_vec(), vec![1, 2, 3]].concat();
+        for split in 1..=wire.len() {
+            let driver = Arc::new(H2DriverState::default());
+            let (mut io, confirmation) = observe_h2_frames(
+                Input(&wire),
+                None,
+                H2PeerSettingsRequirement::Required,
+                driver.clone(),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut observed = 0;
+            for chunk in wire.chunks(split) {
+                let mut storage = [MaybeUninit::uninit(); 48];
+                let mut buf = ReadBuf::uninit(&mut storage[..chunk.len() + 1]);
+                buf.unfilled().put_slice(&[99]);
+                assert!(matches!(
+                    Pin::new(&mut io).poll_read(&mut cx, buf.unfilled()),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(buf.filled()[0], 99);
+                assert_eq!(&buf.filled()[1..], chunk);
+                observed += chunk.len();
+                assert_eq!(driver.is_draining(), observed >= 9 + GOAWAY.len());
+            }
+            assert_eq!(confirmation.unwrap().confirmed().now_or_never(), Some(true));
+            assert!(driver.admission_closed().now_or_never().is_some());
+            assert!(!driver.remote_goaway());
+            assert!(driver.wait().now_or_never().is_none());
+        }
+    }
 
     fn settings_frame(settings: &[(u16, u32)]) -> Vec<u8> {
         let payload_len = settings.len() * 6;

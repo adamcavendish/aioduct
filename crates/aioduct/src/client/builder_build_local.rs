@@ -95,9 +95,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         .with_max_active_per_host(self.pool_max_connections_per_key)
         .with_tcp_wait(
             self.pool_wait_timeout,
+            self.pool_http2_expand_to,
             self.pool_max_waiters,
             ConnectionPool::ensure_reaper_local::<R>,
-        );
+        )?;
 
         #[cfg(feature = "rustls")]
         let tls = {

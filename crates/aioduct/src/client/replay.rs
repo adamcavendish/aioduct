@@ -522,14 +522,6 @@ impl BodyReplayability {
         }
     }
 
-    /// Once a fresh connection has already been acquired, replacing it with a
-    /// pooled connection is safe only when a later dispatch failure can rebuild
-    /// the request. The post-connect race path does not own Hyper's exact
-    /// unsent-request recovery boundary.
-    pub(crate) fn can_replace_fresh_connection(self) -> bool {
-        self.can_reproduce()
-    }
-
     pub(crate) fn can_reproduce(self) -> bool {
         matches!(self, Self::Empty | Self::Replayable)
     }
@@ -1010,12 +1002,5 @@ mod tests {
             RequestReplayPolicy::new(&Method::POST, BodyReplayability::Replayable),
             ReplayReason::ProvenUnprocessed,
         ));
-    }
-
-    #[test]
-    fn one_shot_request_keeps_an_already_acquired_fresh_connection() {
-        assert!(BodyReplayability::Empty.can_replace_fresh_connection());
-        assert!(BodyReplayability::Replayable.can_replace_fresh_connection());
-        assert!(!BodyReplayability::OneShot.can_replace_fresh_connection());
     }
 }

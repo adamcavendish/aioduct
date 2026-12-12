@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -19,7 +20,7 @@ pub(crate) struct TaskGroup(Arc<Mutex<State>>);
 struct State {
     closing: Option<CloseReason>,
     transport: Option<super::transport::TransportControl>,
-    h2_driver: Option<Arc<H2DriverExit>>,
+    h2_driver: Option<Arc<H2DriverState>>,
     next_id: u64,
     tasks: HashMap<u64, Option<oneshot::Sender<CloseReason>>>,
     observers: HashMap<u64, oneshot::Sender<()>>,
@@ -28,12 +29,32 @@ struct State {
 /// Hyper's socket task can drop TCP before its dispatcher reports the peer's
 /// terminal error. Allow that dispatcher to finish publishing its result first.
 #[derive(Default)]
-pub(crate) struct H2DriverExit {
+pub(crate) struct H2DriverState {
+    // The read side can see GOAWAY long before the dispatcher exits. Only
+    // the dispatcher's terminal result is evidence for request recovery.
+    draining: AtomicBool,
+    admission_changed: event_listener::Event,
     goaway: std::sync::OnceLock<bool>,
     finished: event_listener::Event,
 }
 
-impl H2DriverExit {
+impl H2DriverState {
+    pub(crate) fn stop_admission(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.admission_changed.notify(usize::MAX);
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn admission_closed(&self) {
+        let listener = self.admission_changed.listen();
+        if !self.is_draining() {
+            listener.await;
+        }
+    }
+
     pub(crate) fn remote_goaway(&self) -> bool {
         self.goaway.get() == Some(&true)
     }
@@ -54,9 +75,13 @@ impl H2DriverExit {
     }
 }
 
-pub(crate) struct H2DriverGuard(Arc<H2DriverExit>);
+pub(crate) struct H2DriverGuard(Arc<H2DriverState>);
 
 impl H2DriverGuard {
+    pub(crate) fn state(&self) -> Arc<H2DriverState> {
+        self.0.clone()
+    }
+
     pub(crate) fn finish(self, goaway: bool) {
         self.0.finish(goaway);
     }
@@ -92,12 +117,12 @@ impl State {
 
 impl TaskGroup {
     pub(crate) fn register_h2_driver(&self) -> H2DriverGuard {
-        let exit = Arc::<H2DriverExit>::default();
+        let exit = Arc::<H2DriverState>::default();
         self.0.lock().unwrap_or_else(|e| e.into_inner()).h2_driver = Some(exit.clone());
         H2DriverGuard(exit)
     }
 
-    pub(crate) fn h2_driver(&self) -> Option<Arc<H2DriverExit>> {
+    pub(crate) fn h2_driver(&self) -> Option<Arc<H2DriverState>> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())

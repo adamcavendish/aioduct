@@ -1,7 +1,8 @@
 //! Native dial candidate admission and TCP sender handoff.
 
 use super::{
-    Candidate, CapacityKey, Effects, Lease, NativeCache, Phase, PhysicalId, Reservation, Scheduler,
+    Candidate, CapacityKey, Effects, Lease, NativeAdmission, Phase, PhysicalId, Reservation,
+    Scheduler, State,
 };
 use crate::error::PoolLimitKind;
 use crate::pool::{PoolKey, PooledConnection};
@@ -37,6 +38,7 @@ impl<T> Scheduler<T> {
         Ok(self.dial_candidates(
             key,
             Some(Reservation {
+                h1_only: false,
                 pool: Arc::downgrade(&self.0),
                 id,
                 armed: true,
@@ -63,6 +65,7 @@ impl<T> Scheduler<T> {
         first: Option<Reservation<T>>,
     ) -> DialCandidates<T> {
         DialCandidates {
+            h1_only: first.as_ref().is_some_and(|r| r.h1_only),
             pool: self.clone(),
             key: key.clone(),
             first: parking_lot::Mutex::new(first),
@@ -72,17 +75,17 @@ impl<T> Scheduler<T> {
     pub(in crate::pool) fn configure_tcp(
         &self,
         waiters: usize,
+        expand_to: std::num::NonZeroUsize,
         idle_timeout: std::time::Duration,
         lifetime: Option<std::time::Duration>,
-        ready: fn(&T) -> bool,
-        put: fn(T, PoolKey, Instant),
-        stream: fn(&T, Option<u64>) -> Option<T>,
+        native: NativeAdmission<T>,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         state.limits.waiters = waiters;
+        state.h2_limit = expand_to;
         state.limits.idle_timeout = idle_timeout;
         state.limits.lifetime = lifetime;
-        state.cache = Some(NativeCache { ready, put, stream });
+        state.native = Some(native);
     }
 
     pub(in crate::pool) fn latest_ticket(&self) -> Arc<std::sync::atomic::AtomicU64> {
@@ -94,43 +97,41 @@ impl<T> Scheduler<T> {
     }
 }
 
-impl<B> Scheduler<PooledConnection<B>> {
+impl<B> State<PooledConnection<B>> {
     pub(in crate::pool) fn publish_streams(
-        &self,
+        &mut self,
         key: &PoolKey,
         id: PhysicalId,
-        source: PooledConnection<B>,
         #[cfg(feature = "rustls")] rejections: &mut crate::pool::coalescing::Rejections,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = state.physical.get_mut(&id)
-            && record.phase == Phase::Attached
+        if !self
+            .physical
+            .get(&id)
+            .is_some_and(|r| r.phase == Phase::Attached)
         {
-            debug_assert!(record.value.is_none());
-            record.lookup = key.clone();
-            record.value = Some(source);
-            state.multiplex.entry(key.clone()).or_default().push(id);
-            #[cfg(feature = "rustls")]
-            {
-                let super::State {
-                    aliases,
-                    physical,
-                    waiters,
-                    ..
-                } = &mut *state;
-                let source = physical[&id]
-                    .value
-                    .as_ref()
-                    .unwrap_or_else(|| unreachable!("published sender"));
-                aliases.match_published(key, source, rejections, waiters, effects);
-                state.offer_alias_streams(id, None, Instant::now(), effects);
-            }
-            effects.changed.insert(CapacityKey::from(key));
-            state.schedule(Instant::now(), effects);
-        } else {
-            effects.dispose.push(source);
+            return;
         }
+        #[cfg(feature = "rustls")]
+        {
+            let Some(source) = self
+                .cached
+                .get(key)
+                .and_then(|queue| queue.iter().find(|entry| entry.stream_id == Some(id)))
+            else {
+                return;
+            };
+            self.aliases.match_published(
+                key,
+                &source.connection,
+                rejections,
+                &mut self.waiters,
+                effects,
+            );
+            self.offer_alias_streams(id, None, Instant::now(), effects);
+        }
+        effects.changed.insert(CapacityKey::from(key));
+        self.schedule(Instant::now(), effects);
     }
 }
 
@@ -148,22 +149,29 @@ impl<T> Scheduler<T> {
         }
         effects.run();
     }
+}
 
+impl<T> State<T> {
     /// Service older compatible tickets before a fast checkout. A new alias
     /// also respects the target FIFO while an older ticket awaits routing evidence.
-    pub(in crate::pool) fn checkout_stream(
-        &self,
+    pub(in crate::pool) fn prioritize_waiters(
+        &mut self,
         owner: &PoolKey,
         alias: Option<&PoolKey>,
         physical: Option<PhysicalId>,
-        source: &T,
         effects: &mut Effects<T>,
-    ) -> Option<T> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    ) -> bool {
+        let state = self;
         if !state.waiting.is_empty() {
             #[cfg(feature = "rustls")]
             if let Some(id) = physical {
                 state.offer_alias_streams(id, None, Instant::now(), effects);
+            } else if let Some(len) = state.cached.get(owner).map(std::collections::VecDeque::len) {
+                for index in (0..len).rev() {
+                    if let Some(id) = state.cached[owner][index].stream_id {
+                        state.offer_alias_streams(id, None, Instant::now(), effects);
+                    }
+                }
             }
             #[cfg(not(feature = "rustls"))]
             let _ = physical;
@@ -175,7 +183,7 @@ impl<T> Scheduler<T> {
             }
             state.schedule(Instant::now(), effects);
             if state.awaits_reuse(owner) {
-                return None;
+                return false;
             }
             if let Some(target) = alias
                 && state
@@ -192,14 +200,14 @@ impl<T> Scheduler<T> {
                         })
                     })
             {
-                return None;
+                return false;
             }
         }
-        (state.cache.as_ref()?.stream)(source, None)
+        true
     }
 
     pub(in crate::pool) fn has_h1_waiter(&self, key: &PoolKey) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self;
         !state.waiting.is_empty()
             && state
                 .waiting
@@ -217,13 +225,13 @@ impl<T> Scheduler<T> {
         key: &PoolKey,
         keep_for_reuse: Option<&PoolKey>,
     ) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self;
         let cap = CapacityKey::from(key);
         state.limits.connections != 0
             && state
                 .counts
                 .get(&cap)
-                .is_some_and(|n| *n >= state.limits.connections)
+                .is_some_and(|usage| usage.total >= state.limits.connections)
             && state.waiting.get(&cap).is_some_and(|tickets| {
                 tickets.iter().any(|id| {
                     let waiter = &state.waiters[id];
@@ -234,30 +242,56 @@ impl<T> Scheduler<T> {
     }
 
     pub(in crate::pool) fn schedule_key(
-        &self,
+        &mut self,
         key: &PoolKey,
         _id: Option<PhysicalId>,
         effects: &mut Effects<T>,
     ) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.waiting.is_empty() {
+            return;
+        }
+        let now = Instant::now();
         #[cfg(feature = "rustls")]
         if let Some(id) = _id {
-            state.offer_alias_streams(id, None, Instant::now(), effects);
+            self.offer_alias_streams(id, None, now, effects);
         }
         let capacity = CapacityKey::from(key);
-        if state.waiting.contains_key(&capacity) {
+        if self.waiting.contains_key(&capacity) {
             effects.changed.insert(capacity);
-            state.schedule(Instant::now(), effects);
+            self.schedule(now, effects);
         }
     }
+}
 
-    pub(in crate::pool) fn negotiated(&self, key: &PoolKey, id: PhysicalId) {
+impl<T> Scheduler<T> {
+    pub(in crate::pool) fn negotiated(&self, key: &PoolKey, id: PhysicalId, h1: bool) {
         let mut effects = Effects::default();
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if state.negotiating.get(key) == Some(&id) {
-                state.negotiating.remove(key);
-                effects.changed.insert(CapacityKey::from(key));
+            let capacity = CapacityKey::from(key);
+            if state.negotiating.get(&capacity) == Some(&id) {
+                state.negotiating.remove(&capacity);
+                if h1 && key.protocol == crate::pool::ProtocolHint::Auto {
+                    let queue_h1 = state.native.as_ref().is_some_and(|native| native.queue_h1);
+                    let State {
+                        waiting, waiters, ..
+                    } = &mut *state;
+                    for ticket in waiting.get(&capacity).into_iter().flatten() {
+                        if let Some(waiter) = waiters.get_mut(ticket)
+                            && waiter.reuse
+                            && waiter.key == *key
+                            && waiter.assignment.is_none()
+                        {
+                            waiter.h1_only = true;
+                            // A follower can now fail at the physical cap even
+                            // when there is no assignment to wake it.
+                            if !queue_h1 && let Some(waker) = waiter.waker.take() {
+                                effects.wake.push(waker);
+                            }
+                        }
+                    }
+                }
+                effects.changed.insert(capacity);
                 state.schedule(Instant::now(), &mut effects);
             }
         }
@@ -286,12 +320,14 @@ impl<T> Scheduler<T> {
         }
         state.schedule(Instant::now(), effects);
     }
+}
 
-    /// Called under the ordinary idle lock before insertion or idle trimming.
+impl<T> State<T> {
+    /// Called under the scheduler lock before insertion or idle trimming.
     /// The caller has checked the physical lifetime at `now`. A sender either
     /// moves to one waiter, stays with the caller, or retires.
     pub(in crate::pool) fn offer_h1(
-        &self,
+        &mut self,
         id: PhysicalId,
         key: &PoolKey,
         value: T,
@@ -299,7 +335,7 @@ impl<T> Scheduler<T> {
         now: Instant,
         effects: &mut Effects<T>,
     ) -> H1Offer<T> {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self;
         let Some(record) = state.physical.get(&id) else {
             return H1Offer::Retire(value);
         };
@@ -378,6 +414,7 @@ impl<T> Lease<T> {
 /// candidate is charged separately, while a full cap only postpones the next
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
+    pub(crate) h1_only: bool,
     pool: Scheduler<T>,
     key: super::super::PoolKey,
     first: parking_lot::Mutex<Option<Reservation<T>>>,
@@ -401,6 +438,7 @@ impl<T> DialCandidates<T> {
                 }
                 if let Some(id) = state.reserve(&self.key, Instant::now()) {
                     return Ok(Reservation {
+                        h1_only: false,
                         pool: Arc::downgrade(&self.pool.0),
                         id,
                         armed: true,

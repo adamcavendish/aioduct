@@ -61,7 +61,7 @@ async fn wait_for_ready(pool: &ConnectionPool<RequestBodyLocal>, k: &PoolKey) ->
     for _ in 0..10 {
         CompioRuntime::sleep(Duration::from_millis(5)).await;
         let inner = pool.inner.lock().unwrap();
-        if let Some(queue) = inner.idle.get(k)
+        if let Some(queue) = inner.physical.lock().cached.get(k)
             && queue.back().is_some_and(|e| e.connection.is_ready())
         {
             return true;
@@ -247,7 +247,14 @@ fn local_reaper_removes_expired_connections() {
         CompioRuntime::sleep(Duration::from_millis(150)).await;
 
         assert!(
-            !pool.inner.lock().unwrap().idle.contains_key(&k),
+            !pool
+                .inner
+                .lock()
+                .unwrap()
+                .physical
+                .lock()
+                .cached
+                .contains_key(&k),
             "the local reaper should evict expired connections without checkout"
         );
         assert!(group.is_closing());

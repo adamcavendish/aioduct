@@ -240,7 +240,7 @@ async fn start_negotiated_tls_server() -> (
 
 #[cfg(feature = "rustls")]
 #[tokio::test]
-async fn forward_exact_tls_protocols_use_distinct_pools_and_alpn() {
+async fn forward_exact_tls_protocols_reuse_only_compatible_negotiated_connections() {
     aioduct_test_server::tls::install_crypto_provider();
     let (addr, cert, connections) = start_negotiated_tls_server().await;
     let connector =
@@ -285,7 +285,8 @@ async fn forward_exact_tls_protocols_use_distinct_pools_and_alpn() {
         assert_eq!(exact_h2.text().await.unwrap(), "HTTP/2.0");
     }
 
-    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    // Both explicit H2 requests can use the H2 connection negotiated by Auto.
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
 #[cfg(feature = "rustls")]

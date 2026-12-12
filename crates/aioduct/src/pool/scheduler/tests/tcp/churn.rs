@@ -120,7 +120,7 @@ async fn burst<R, B, T, E>(
     let held: Vec<_> = held.into_iter().collect::<Result<_, _>>().unwrap();
     let physical = {
         let inner = pool.inner.lock().unwrap();
-        assert_eq!(inner.idle.len(), HOSTS);
+        assert_eq!(inner.physical.lock().cached.len(), HOSTS);
         if coalescing {
             assert_eq!(inner.san_index["*.churn.test"].len(), HOSTS);
         }
@@ -172,14 +172,15 @@ async fn burst<R, B, T, E>(
     until::<R>(|| charged(&physical) == 0 && closed.load(Ordering::Acquire) == HOSTS).await;
     {
         let inner = pool.inner.lock().unwrap();
-        assert!(inner.active.is_empty() && inner.idle.is_empty() && inner.san_index.is_empty());
-        assert!(inner.connecting_h2.is_empty());
+        assert!(
+            inner.active.is_empty()
+                && inner.physical.lock().cached.is_empty()
+                && inner.san_index.is_empty()
+        );
         let state = physical.0.lock().unwrap();
         assert!(state.counts.is_empty() && state.waiting.is_empty() && state.waiters.is_empty());
         assert!(state.waiter_deadlines.is_empty());
-        assert!(
-            state.idle.is_empty() && state.multiplex.is_empty() && state.negotiating.is_empty()
-        );
+        assert!(state.idle.is_empty() && state.cached.is_empty() && state.negotiating.is_empty());
         assert!(state.dial_capacity.is_empty());
         assert!(state.aliases.is_empty());
     }

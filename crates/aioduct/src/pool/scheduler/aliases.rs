@@ -218,16 +218,18 @@ impl<B> Scheduler<PooledConnection<B>> {
                 .into_iter()
                 .flat_map(HashMap::keys)
             {
-                for entry in inner.idle.get(key).into_iter().flatten() {
+                let super::State {
+                    aliases,
+                    cached,
+                    physical,
+                    ..
+                } = &mut *state;
+                for entry in cached.get(key).into_iter().flatten() {
                     let conn = &entry.connection;
                     if conn.sans.contains(&name)
-                        && conn.physical_id.is_some_and(|id| {
-                            state.physical.get(&id).is_some_and(|r| r.value.is_some())
-                        })
+                        && entry.stream_id.is_some_and(|id| physical.contains_key(&id))
                     {
-                        state
-                            .aliases
-                            .link(ticket, key, conn, &mut inner.rejected_aliases);
+                        aliases.link(ticket, key, conn, &mut inner.rejected_aliases);
                     }
                 }
             }
@@ -354,10 +356,15 @@ impl<T> State<T> {
         let Some(record) = self.physical.get(&id) else {
             return;
         };
-        let Some(source) = record.value.as_ref() else {
+        let Some(source) = self
+            .cached
+            .get(&record.lookup)
+            .and_then(|queue| queue.iter().find(|entry| entry.stream_id == Some(id)))
+            .map(|entry| &entry.connection)
+        else {
             return;
         };
-        let Some(cache) = &self.cache else { return };
+        let Some(cache) = &self.native else { return };
         if !(cache.ready)(source) {
             return;
         }
@@ -389,14 +396,14 @@ impl<T> State<T> {
                 .waiters
                 .get_mut(&ticket)
                 .unwrap_or_else(|| unreachable!("stream index references a registered waiter"));
-            if (!is_alias && waiter.key != record.lookup)
+            if (!is_alias && !waiter.key.shares_streams_with(&record.lookup))
                 || !waiter.reuse
                 || waiter.assignment.is_some()
                 || waiter.deadline.is_some_and(|end| now >= end)
             {
                 continue;
             }
-            let Some(stream) = (cache.stream)(source, Some(ticket)) else {
+            let Ok(stream) = (cache.stream)(source, Some(ticket)) else {
                 break;
             };
             waiter.assignment = Some(Assignment::Stream(id, stream));

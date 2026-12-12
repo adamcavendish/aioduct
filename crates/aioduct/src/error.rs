@@ -231,6 +231,8 @@ impl BuilderError {
 pub enum PoolLimitKind {
     /// The `pool_max_connections_per_key` cap was reached for the target pool key.
     MaxConnectionsPerKey,
+    /// HTTP/2 negotiation is in progress or all allowed connections are busy.
+    Http2Busy,
     /// The global `pool_max_waiters` bound was reached.
     MaxWaiters,
 }
@@ -239,6 +241,7 @@ impl std::fmt::Display for PoolLimitKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let description = match self {
             Self::MaxConnectionsPerKey => "max physical connections per key reached",
+            Self::Http2Busy => "no HTTP/2 exchange or negotiation available immediately",
             Self::MaxWaiters => "max pool waiters reached",
         };
         f.write_str(description)

@@ -449,7 +449,7 @@ impl<B> PooledConnection<B> {
 
     fn acquire_multiplex_permit(&self, max_active: NonZeroUsize) -> Option<ActiveStreamPermit> {
         if let Some(budget) = &self.exchange_budget {
-            return budget.reserve(None);
+            return budget.reserve(None).ok();
         }
         let active = self.active_streams.as_ref()?;
         active

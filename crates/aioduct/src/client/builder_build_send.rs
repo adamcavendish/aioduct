@@ -186,9 +186,10 @@ where
         .with_max_active_per_host(self_.pool_max_connections_per_key)
         .with_tcp_wait(
             self_.pool_wait_timeout,
+            self_.pool_http2_expand_to,
             self_.pool_max_waiters,
             ConnectionPool::ensure_reaper::<R>,
-        );
+        )?;
 
         #[cfg(feature = "rustls")]
         let tls = {

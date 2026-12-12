@@ -3,7 +3,7 @@ use http::Uri;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::connection_lifecycle::{DispatchOutcome, H2ConnectGuard, H2Recovery, PooledSendError};
+use super::connection_lifecycle::{DispatchOutcome, H2Recovery, PooledSendError};
 use super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
 use super::request_replay::{ReplayableRequestHead, replay_request_local};
 use super::{AttemptTimeouts, DispatchDeadline};
@@ -229,7 +229,6 @@ where
                 | crate::pool::ProtocolHint::H2c
                 | crate::pool::ProtocolHint::AdaptiveH2c
         );
-        let force_h1 = effective_hint == crate::pool::ProtocolHint::Http1;
 
         let mut pool_key = crate::pool::PoolKey::with_hint_and_route(
             scheme.clone(),
@@ -252,7 +251,6 @@ where
                 key.protocol = crate::pool::ProtocolHint::Auto;
                 key
             });
-        let may_h2 = !force_h1 && (is_https || force_h2c);
 
         let fresh_connection_required = request
             .extensions()
@@ -300,10 +298,10 @@ where
                 observer::PoolLookupResult::Miss
             });
         }
-        let wait_h1 = self.core.pool.h1_wait_enabled(&pool_key);
+        let admit_tcp = self.core.pool.h1_wait_enabled(&pool_key) || pool_key.allows_tcp_h2();
         let pooled_connection = pooled_connection.flatten();
         let mut preselected_dial = None;
-        let pooled_connection = if wait_h1 && pooled_connection.is_none() {
+        let pooled_connection = if admit_tcp && pooled_connection.is_none() {
             let mut deadline = timeouts.start_connection_for(recovery);
             match self
                 .core
@@ -325,7 +323,6 @@ where
         } else {
             pooled_connection
         };
-        let mut recovered_direct = false;
         if let Some(mut conn) = pooled_connection {
             pool_key = checked_out_pool_key;
             self.core.pool.record_checkout_hit();
@@ -433,170 +430,15 @@ where
                     return Err(e);
                 }
             }
-            recovered_direct = true;
         }
 
-        let (mut connection_deadline, mut admitted_dial) = match preselected_dial {
+        let (mut connection_deadline, admitted_dial) = match preselected_dial {
             Some((deadline, dial)) => (deadline, Some(dial)),
             None => (timeouts.start_connection_for(recovery), None),
         };
-        let bounded_h2 = self.core.pool.bounded_h2_admission(&pool_key);
-        let mut owns_h2_mark = false;
-        let mut joined_existing_setup = false;
-        let waited = if bounded_h2 {
-            match self
-                .core
-                .pool
-                .acquire_tcp::<R, _>(
-                    &pool_key,
-                    can_use_pooled_connection && !recovered_direct,
-                    &mut connection_deadline,
-                    attempt_observer.as_ref(),
-                )
-                .await?
-            {
-                crate::pool::TcpAdmission::Reuse(connection) => Some(connection),
-                crate::pool::TcpAdmission::Dial(dials, active) => {
-                    admitted_dial = Some((dials, active));
-                    None
-                }
-            }
-        } else if may_h2 && can_use_pooled_connection {
-            owns_h2_mark = !self.core.pool.mark_connecting_h2(&pool_key);
-            joined_existing_setup = !owns_h2_mark;
-            if joined_existing_setup {
-                self.core
-                    .wait_for_connecting_h2::<R, _>(
-                        &pool_key,
-                        connection_deadline,
-                        attempt_observer.as_ref(),
-                    )
-                    .await?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(mut conn) = waited {
-            self.core.pool.record_checkout_hit();
-            let saved_request = if can_stale_retry {
-                Some(ReplayableRequestHead::capture(&request))
-            } else {
-                None
-            };
-            let req_method = request.method().clone();
-            if let Some(observer) = attempt_observer.as_ref()
-                && observer.acquisition_enabled()
-            {
-                observer.acquisition_acquired(
-                    if conn.is_h2_or_h3() {
-                        observer::ConnectionAcquisitionResource::Stream
-                    } else {
-                        observer::ConnectionAcquisitionResource::Connection
-                    },
-                    conn.metrics.association(),
-                    conn.version(),
-                );
-            }
-            recovery.check()?;
-            match Self::try_send_on_pooled_connection_with_first_byte_timeout(
-                &mut conn,
-                request,
-                original_uri.clone(),
-                first_byte_timeout,
-                attempt_observer.clone(),
-            )
-            .await
-            {
-                Ok(mut resp) => {
-                    resp.set_remote_addr(conn.remote_addr);
-                    resp.set_tls_info(conn.tls_info.clone());
-                    return Ok(DispatchOutcome::Response(self.finish_response_local(
-                        pool_key,
-                        conn,
-                        resp,
-                        &req_method,
-                    )));
-                }
-                Err(PooledSendError::Recovered {
-                    error,
-                    request: recovered,
-                }) if budget.claim_returned(replay_policy, conn.version()) => {
-                    HttpEngineCore::withdraw_rejected_sender(&conn, original_uri, &error);
-                    recovery = timeouts.recovery_deadline(first_byte_timeout);
-                    recovery.check()?;
-                    self.core.pool.record_stale_reuse_retry();
-                    if matches!(conn.conn, crate::pool::HttpConnection::H2(_)) {
-                        return Ok(DispatchOutcome::Retry(*recovered));
-                    }
-                    request = *recovered;
-                    connection_deadline = timeouts.start_connection_for(recovery);
-                }
-                Err(PooledSendError::Failed(error))
-                    if HttpEngineCore::is_h2_refusal(&conn, &error) =>
-                {
-                    return H2Recovery::dispatch(
-                        error,
-                        saved_request,
-                        ReplayReason::ProvenUnprocessed,
-                    );
-                }
-                Err(PooledSendError::Failed(e))
-                    if saved_request.is_some()
-                        && HttpEngineCore::<RequestBodyLocal>::stale_replay_reason(&conn, &e)
-                            .is_some_and(|reason| budget.claim(replay_policy, reason)) =>
-                {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        host = authority.host(),
-                        error = %e,
-                        "connection.pool.stale (h2 wait path) — retrying on fresh connection"
-                    );
-                    conn.retire_multiplex_transport();
-                    recovery = timeouts.recovery_deadline(first_byte_timeout);
-                    recovery.check()?;
-                    self.core.pool.record_stale_reuse_retry();
-                    if let Some(observer) = attempt_observer.as_ref() {
-                        observer.transport_retry(&e, observer::RetryReason::StaleConnection);
-                    }
-                    let Some(saved_request) = saved_request else {
-                        return Err(e);
-                    };
-                    request = self
-                        .rebuild_request_local(
-                            saved_request,
-                            replay_body,
-                            original_uri,
-                            attempt_observer,
-                            sign_stale_retries,
-                            recovery,
-                        )
-                        .await?;
-                    connection_deadline = timeouts.start_connection_for(recovery);
-                }
-                Err(error) => {
-                    let e = error.into_error();
-                    if HttpEngineCore::should_evict_after_send_failure(&conn, &e) {
-                        conn.retire_multiplex_transport();
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        if joined_existing_setup {
-            owns_h2_mark = !self.core.pool.mark_connecting_h2(&pool_key);
-        }
-
-        let mut h2_guard = H2ConnectGuard {
-            pool: &self.core.pool,
-            key: &pool_key,
-            active: may_h2 && owns_h2_mark,
-        };
-
         let (dials, mut active_reservation) = match admitted_dial {
             Some(dial) => dial,
-            None if wait_h1 || bounded_h2 => {
+            None if admit_tcp => {
                 self.core
                     .pool
                     .acquire_fresh_dial::<R, _>(
@@ -612,6 +454,15 @@ where
 
         self.core.pool.record_checkout_miss();
 
+        let (effective_hint, proxy_establishment_plan) = if dials.h1_only {
+            let h1 = crate::pool::ProtocolHint::Http1;
+            (
+                h1,
+                proxy_dispatch_route.establishment_plan_with_protocol(h1)?,
+            )
+        } else {
+            (effective_hint, proxy_establishment_plan)
+        };
         let (mut pooled, pending_h1_probe) = if let Some(plan) = proxy_establishment_plan.as_ref() {
             let connect_fut = async {
                 if effective_hint == crate::pool::ProtocolHint::AdaptiveH2c {
@@ -884,20 +735,9 @@ where
             .pool
             .attach_active_reservation(&mut pooled, &mut active_reservation);
 
-        // H2 multiplexing: deactivate the guard and handle connection sharing
-        h2_guard.active = false;
-        drop(h2_guard);
-
-        // Adjust pool key if adaptive probe fell back to h1.
-        // Unmark the H2c key BEFORE mutating so the guard state is cleaned
-        // up under the original key — not the mutated Auto key.
         if matches!(protocol_hint, crate::pool::ProtocolHint::AdaptiveH2c)
             && matches!(pooled.conn, crate::pool::HttpConnection::H1(_))
         {
-            if owns_h2_mark {
-                self.core.pool.unmark_connecting_h2(&pool_key);
-                owns_h2_mark = false;
-            }
             // Move the active reservation from the H2c key to the Auto key
             // so check-in/drop decrements the correct counter and subsequent
             // Auto-key requests respect the cap.
@@ -916,21 +756,13 @@ where
             if can_use_pooled_connection {
                 self.core.pool.ensure_reaper_local::<R>();
             }
-            let (first, notify) = self.core.share_multiplex(
-                &pool_key,
-                pooled,
-                can_use_pooled_connection,
-                !bounded_h2 && body_replayability.can_replace_fresh_connection(),
-            );
+            let (first, notify) =
+                self.core
+                    .share_multiplex(&pool_key, pooled, can_use_pooled_connection);
             pooled = first;
-            if let Some(notify) = notify {
-                R::spawn_local(notify);
-            }
+            R::spawn_local(notify);
         }
-        active_reservation.negotiated();
-        if owns_h2_mark {
-            self.core.pool.unmark_connecting_h2(&pool_key);
-        }
+        active_reservation.negotiated(pooled.is_h1());
 
         let req_method = request.method().clone();
         if let Some(observer) = attempt_observer.as_ref()

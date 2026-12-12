@@ -200,7 +200,13 @@ mod tests {
     }
 
     fn charged<T>(pool: &super::super::Scheduler<T>) -> usize {
-        pool.0.lock().unwrap().counts.values().sum()
+        pool.0
+            .lock()
+            .unwrap()
+            .counts
+            .values()
+            .map(|usage| usage.total)
+            .sum()
     }
 
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]

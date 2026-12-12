@@ -2,6 +2,32 @@
 
 aioduct maintains a connection pool to reuse TCP (and TLS) connections across requests to the same origin, avoiding the overhead of repeated handshakes.
 
+## Choosing an HTTP/2 policy
+
+For ordinary requests, the defaults share one HTTP/2 connection per route.
+Choose one of these starting points. Each example is independent.
+
+```rust,no_run
+use aioduct::TokioClient;
+use std::time::Duration;
+
+// Ordinary requests. Up to 256 local exchanges share the connection.
+let client = TokioClient::new();
+
+// Bound one attempt through send(), including any time in the queue.
+let client = TokioClient::builder().timeout(Duration::from_secs(30)).build()?;
+
+// Long-lived responses such as SSE can occupy every local exchange.
+// Allow up to four connections in total, opened only as needed.
+let client = TokioClient::builder().pool_http2_expand_to(4).build()?;
+```
+
+The 30 seconds above is an example. By default there is no request,
+connection or pool deadline for reusable HTTP/2 requests. If the first dial
+stalls or long-lived exchanges occupy every slot, followers can wait until
+capacity returns, the caller cancels or the pool closes. Reading an SSE body
+after `send()` returns falls outside the request timeout.
+
 ## How It Works
 
 ### Pool Key
@@ -9,7 +35,10 @@ aioduct maintains a connection pool to reuse TCP (and TLS) connections across re
 Connections are keyed by `(scheme, authority, protocol hint, proxy route,
 forced transport address, effective HTTP/3 endpoint)` -- for example,
 `(https, api.example.com:443, Auto, direct, none, none)`. Two requests share a
-pooled connection when all six fields match. The HTTP/2 and HTTP/3 coalescing
+pooled connection when all six fields match. On the same route, automatic
+HTTPS and explicit HTTP/2 requests also share a negotiated H2 sender and its
+connection limit. An HTTP/1.1 sender cannot serve an explicit H2 request.
+The HTTP/2 and HTTP/3 coalescing
 rules below also permit verified cross-origin reuse. A retry after
 `H3_VERSION_FALLBACK` can use an idle HTTP/1.1 connection negotiated under
 `Auto` on the same route, including the same forced address. It returns that
@@ -28,7 +57,7 @@ from the request.
 ### Lifecycle
 
 1. **Checkout**: When a request is made, the pool checks for an existing idle connection to the target pool key. It uses LIFO ordering (most recently returned first) to prefer the freshest connections. Each candidate is checked for readiness and maximum lifetime — if a connection is stale, closed, too old, or saturated by the active stream cap, it's skipped or discarded and the next one is tried.
-2. **Reserve**: If no reusable connection is available and `pool_max_connections_per_key` is configured, a fresh native TCP or direct QUIC establishment reserves a physical slot before creating a socket. Every live Happy Eyeballs or adaptive-fallback candidate reserves its own slot. By default, the first reservation fails immediately with a typed [`PoolLimitKind::MaxConnectionsPerKey`][pool-limit] error when the cap is full. A later candidate waits for its own slot while already-started candidates continue progressing.
+2. **Reserve** a physical slot before creating a socket. Each Happy Eyeballs or adaptive-fallback candidate holds its own slot until disposal. A later candidate can wait for a slot while other candidates continue. The [waiting policy](#waiting-for-a-connection-or-exchange) determines what happens when the first reservation cannot proceed.
 3. **Send**: The request is sent on the connection (either reused or freshly established).
 4. **Checkin.** HTTP/2 and HTTP/3 can share their sender while a response is still open. On native TCP, each pooled H2 request retains its own exchange slot as described below. HTTP/1.1 returns an exclusive sender after the body drains and Hyper reports readiness. The pool retires connections that have exhausted their lifetime and evicts the oldest idle connection when the per-key idle limit is exceeded.
 
@@ -73,6 +102,33 @@ Dropping the last pool owner wakes a parked reaper on both Send and Local runtim
 
 ### Limits
 
+`pool_http2_expand_to(n)` sets the total number of HTTP/2 connections accepting
+new requests on a route. The default is one. If the final value is zero,
+`build()` and `build_local()` return
+`AioductError::ZeroLimit { field: "pool_http2_expand_to" }`.
+Concurrent requests share the first negotiation. The initiating request takes
+the first local exchange, then queued requests receive the remaining capacity
+in FIFO order. If HTTPS negotiates HTTP/1.1, automatic followers can establish
+HTTP/1.1 connections concurrently. At the physical cap they follow the
+HTTP/1.1 wait policy below. The same policy applies to later automatic
+requests while HTTP/1.1 connections occupy every physical slot. If setup
+fails or is cancelled, only the oldest eligible follower takes over.
+
+With expansion enabled, the pool starts one additional negotiation when demand
+remains and every eligible H2 connection has exhausted its local exchanges.
+It checks demand and capacity again after each negotiation. If a local slot
+opens before a queued request claims its dial, the request reuses that slot.
+Waiting for the peer's stream credit alone never starts an expansion.
+After GOAWAY, the pool can replace the old connection while its streams
+finish. The old connection keeps its physical slot until disposal, so a
+physical cap of one delays replacement.
+Increasing the physical cap alone never enables expansion.
+
+[RFC 9113 §9.1](https://www.rfc-editor.org/rfc/rfc9113#section-9.1) recommends
+one HTTP/2 connection per host and port. Opt in to extra connections when
+long-lived exchanges would otherwise block unrelated requests. Each additional
+connection costs another handshake and competes for network capacity.
+
 `pool_max_idle_connections_per_key(n)` controls how many idle handles are retained per pool key after requests complete. It does not limit the number of in-flight requests by itself.
 
 `pool_max_connections_per_key(n)` covers every live native TCP candidate for the same origin, proxy route, forced address and endpoint across protocol hints. A candidate stays charged while dialing, during setup, while idle or in use, and through disposal. A failed or losing candidate releases its slot after the connector confirms disposal and protocol tasks finish. With one slot, a second address waits for the first candidate's cleanup. Direct QUIC candidates also count individually under their effective HTTP/3 endpoint. A value of `0` disables the physical cap.
@@ -81,17 +137,24 @@ Dropping the last pool owner wakes a parked reaper on both Send and Local runtim
 
 ### Waiting for a connection or exchange
 
-With a physical cap and a positive `pool_connection_wait_timeout`, a native
-TCP request can queue for an eligible H1 sender, H2 exchange slot or dial
-reservation. This covers native HTTP/1, automatic HTTPS negotiating H1 or H2,
-explicit H2 over TLS and cleartext H2 prior knowledge. An H2 connection can
-serve several eligible waiters in FIFO order. If the connection is withdrawn
-before a waiter claims its slot, the waiter keeps its place and deadline through
-the next establishment. Direct QUIC requests can queue for a fresh physical
-dial. With a finite H3 stream limit, an eligible waiter can also claim a free
-exchange on an established connection. A request requiring a fresh connection
-can only claim a dial. Unix sockets have a separate acquisition path.
+For reusable H2 requests, the same waiting policy covers a shared negotiation,
+a local exchange and a physical dial slot. It applies with or without a
+physical cap, including explicit H2, automatic HTTPS and h2c prior knowledge.
 
+| `pool_connection_wait_timeout` | HTTP/2 behavior when immediate admission is unavailable |
+| --- | --- |
+| Omitted | Wait in FIFO order with no separate pool deadline. |
+| `Duration::ZERO` | Fail immediately. A permitted expansion can still start immediately. |
+| Positive duration | Wait up to this long, then return `AioductError::PoolWaitTimeout`. |
+
+With zero wait, a full physical cap yields
+[`PoolLimitKind::MaxConnectionsPerKey`][pool-limit]. If the H2 policy blocks
+admission with spare physical capacity, the error is `PoolLimitKind::Http2Busy`.
+When an assigned sender is withdrawn before claim, the request keeps its
+ticket and original deadline. Cancelling a follower leaves setup running.
+
+HTTP/1 and direct HTTP/3 queue only with a finite physical cap and a positive
+wait. A request requiring a fresh connection can only claim a dial.
 HTTP/1.0 persistence requires an explicit keep-alive option. After a
 nonpersistent final response ends, the client closes the connection even
 if the upload is still pending. Its physical slot becomes available after
@@ -108,6 +171,7 @@ also applies with `no_connection_reuse()`.
 `pool_max_waiters` bounds queued and assigned-but-unclaimed requests across
 the client. Its default is 256. A full queue, including a configured bound
 of zero, returns `PoolLimitKind::MaxWaiters` with the configured limit.
+Immediately available resources can be claimed without a ticket.
 Each FIFO ticket carries the earliest of the total request, connection and
 pool wait deadlines. When a transport returns a forwarded request intact
 before submission, its replacement ticket also carries any first-byte
@@ -124,12 +188,11 @@ Claiming a dial slot ends the pool wait. Replacement DNS, dialing and proxy
 negotiation still count toward the applicable request, connect and first-byte
 deadlines, including time the caller spends unpolled.
 
-The default wait timeout is zero. At a configured physical cap, a request
-with no eligible sender, exchange or dial slot then gets
-`PoolLimitKind::MaxConnectionsPerKey` immediately. With spare physical capacity
-it can dial. Without a physical cap, concurrent requests can join an
-in-progress H2 setup. If that setup publishes a full connection, another
-dial can proceed.
+**Migration.** Previously, omitting the wait could fail immediately at the
+physical cap or open another H2 connection with spare capacity. Explicitly
+set zero to fail fast. Set `pool_http2_expand_to(n)` to allow more connections
+on saturation. There is no longer an implicit retry dial after roughly a
+second of waiting for setup.
 
 ### HTTP/2 Multiplexing
 
@@ -213,23 +276,10 @@ Forwarded requests with streaming bodies keep their fresh-connection policy.
 
 ## Configuration
 
-```rust,no_run
-use std::time::Duration;
-use aioduct::TokioClient;
-
-let client = TokioClient::builder()
-    .pool_idle_timeout(Duration::from_secs(90))  // default: 90s
-    .pool_max_lifetime(Duration::from_secs(600)) // default: none
-    .pool_max_idle_connections_per_key(10)       // default: 10
-    .pool_max_connections_per_key(64)            // default: unlimited
-    .pool_connection_wait_timeout(Duration::from_millis(200))
-    .pool_max_waiters(128)
-    .pool_max_in_flight_requests_per_connection(100)
-    .build()?;
-```
-
-The builder methods compose fluently and are applied to the underlying
-`ConnectionPool` before the client is built.
+To bound only time spent waiting in the pool, set
+`.pool_connection_wait_timeout(Duration::from_secs(5))`. A request admitted
+after four seconds can still use its remaining request and connection budgets
+for DNS and transport setup.
 
 ### Options
 
@@ -239,7 +289,8 @@ The builder methods compose fluently and are applied to the underlying
 | `pool_max_lifetime`                       | none      | Maximum connection age before it stops being reused   |
 | `pool_max_idle_connections_per_key`                  | 10        | Maximum idle connections per full pool key            |
 | `pool_max_connections_per_key`                | unlimited | Maximum live native TCP or direct QUIC candidates and transports per capacity key (0 disables the cap) |
-| `pool_connection_wait_timeout`            | zero      | Maximum wait for a ready H1 sender, an eligible H2/H3 exchange, or a TCP/QUIC dial slot |
+| `pool_http2_expand_to` | 1 | Total eligible HTTP/2 connections per route, including the first |
+| `pool_connection_wait_timeout` | Unset | H2 waits without a separate deadline. H1 and H3 fail fast by default. |
 | `pool_max_waiters`                        | 256       | Maximum queued and assigned, unclaimed waiters across the pool |
 | `pool_max_in_flight_requests_per_connection`  | H2 256, H3 1,024 | Charged local exchanges per connection. An explicit value applies to both protocols. |
 
@@ -303,7 +354,12 @@ for host in &stats.hosts {
 
 A live multiplexed connection can have both spare capacity and several charged requests. Reaching its exchange limit makes it temporarily unavailable. Draining begins when it stops accepting future exchanges. A completed H3 response can still occupy an exchange slot until its physical connection retires. An HTTP/1 upgrade ends the HTTP exchange and keeps its physical slot occupied for the tunnel.
 
-For HTTP/2, `reusable_connections` follows the readiness of Hyper's request sender. After the peer sends GOAWAY, an entry can still count as reusable until the next checkout. Withdrawing that sender preserves other connections for the same origin, including streams already reserved for waiting requests. Streams the peer already accepted on the retiring sender can finish. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
+When aioduct reads a complete HTTP/2 GOAWAY frame, the connection counts as
+draining and the pool rechecks queued requests, even if every local exchange
+is occupied. Streams the peer already accepted can finish. The old connection
+keeps its physical slot until disposal. Other connections for the same origin
+retain their reservations. GOAWAY alone does not establish whether a submitted
+request is safe to replay. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
 Coalesced exchanges count against the physical owner's row. A waiter counts against its requested key until claim. An alternate DNS address being considered for a dial counts when it obtains its own reservation. Browser and WASI transports manage their own connections.
 

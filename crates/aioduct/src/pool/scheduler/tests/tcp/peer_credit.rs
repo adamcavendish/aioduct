@@ -66,20 +66,28 @@ async fn peer(max_streams: u32) -> Peer {
                                 .unwrap();
                             stream.send_data(payload.into(), true).unwrap();
                         });
-                    } else if matches!(request.uri().path(), "/goaway" | "/gated-goaway") {
-                        if request.uri().path() == "/gated-goaway" {
+                    } else if matches!(
+                        request.uri().path(),
+                        "/goaway" | "/gated-goaway" | "/held-goaway"
+                    ) {
+                        if request.uri().path() != "/goaway" {
                             let (resume, wait) = oneshot::channel();
                             gates.send(resume).await.unwrap();
                             wait.await.unwrap();
                         }
                         conn.graceful_shutdown();
                         let mut ping = conn.ping_pong().unwrap();
+                        let events = events.clone();
                         tokio::spawn(async move {
                             // h2 flushes GOAWAY before the user PING. Reply only after its ACK.
                             ping.ping(h2::Ping::opaque()).await.unwrap();
-                            respond
-                                .send_response(response.body(()).unwrap(), true)
+                            let held = request.uri().path() == "/held-goaway";
+                            let stream = respond
+                                .send_response(response.body(()).unwrap(), !held)
                                 .unwrap();
+                            if held {
+                                events.try_send((request.into_body(), stream)).unwrap();
+                            }
                         });
                     } else {
                         // An abandoned request can race a reset once A returns peer credit.
@@ -308,7 +316,7 @@ async fn late_goaway<R, B, T, E>(
 }
 
 macro_rules! peer_credit_case {
-    ($test:ident, $spare:ident, $drain:ident, $lifetime:ident, $late:ident, $rt:ident, $module:ident, $client:ident, $build:ident, $get:ident, $post:ident, $forward:ident) => {
+    ($test:ident, $spare:ident, $drain:ident, $lifetime:ident, $late:ident, $full:ident, $rt:ident, $module:ident, $client:ident, $build:ident, $get:ident, $post:ident, $forward:ident) => {
         #[test]
         fn $test() {
             use crate::runtime::{$rt, $module::TcpConnector};
@@ -492,6 +500,65 @@ macro_rules! peer_credit_case {
         }
 
         #[test]
+        fn $full() {
+            use crate::runtime::{$rt, $module::TcpConnector};
+            for (queued, cap) in [(true, 0), (false, 0), (true, 1)] {
+                let (_server, mut peer) = start_peer(8);
+                $rt::block_on(async {
+                    let client = crate::$client::<$rt, TcpConnector>::builder()
+                        .pool_max_connections_per_key(cap)
+                        .pool_max_in_flight_requests_per_connection(1)
+                        .$build().unwrap();
+                    let addr = peer.addr;
+                    let get = async |path: &str| client.$get(&format!("http://{addr}{path}")).unwrap()
+                        .h2c_prior_knowledge().send().await.unwrap();
+                    let work = async {
+                        let mut first = Box::pin(get("/held-goaway"));
+                        let resume = match select(first.as_mut(), Box::pin(peer.goaway_gate.recv())).await {
+                            Either::Right((Some(gate), _)) => gate,
+                            _ => panic!("expected a paused first stream"),
+                        };
+                        let mut next = Box::pin(get("/next"));
+                        if queued {
+                            assert!(poll(&mut next).is_pending());
+                            assert_eq!(client.pool_stats().waiters, 1);
+                        }
+                        resume.send(()).unwrap();
+                        let held = first.await;
+                        let (_, mut body) = peer.events.recv().await.unwrap();
+                        // No local exchange is released, and no request is available
+                        // to probe Hyper's dispatch channel for the shutdown.
+                        until::<$rt>(|| client.pool_stats().draining_connections == 1).await;
+                        if queued && cap == 0 {
+                            // The notifier must assign a replacement before we poll the
+                            // waiter again. A new checkout could otherwise mask a lost wake.
+                            until::<$rt>(|| client.pool_stats().connections == 2).await;
+                            assert_eq!(client.pool_stats().waiters, 1);
+                            assert_eq!(peer.count.connections(), 1);
+                        }
+                        if cap == 1 {
+                            assert!(poll(&mut next).is_pending());
+                            assert_eq!(peer.count.connections(), 1);
+                        } else {
+                            let response = next.as_mut().await;
+                            assert_eq!(response.headers()["x-test-connection"], "2");
+                            assert_eq!(client.pool_stats().connections, 2);
+                        }
+                        body.send_data(Bytes::from_static(b"still live"), true).unwrap();
+                        assert_eq!(held.bytes().await.unwrap(), "still live");
+                        if cap == 1 {
+                            assert_eq!(next.await.headers()["x-test-connection"], "2");
+                        }
+                        assert_eq!((peer.count.connections(), peer.count.requests()), (2, 2));
+                        assert_eq!(client.pool_stats().waiters, 0);
+                    };
+                    crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(4)))
+                        .await.expect("GOAWAY failed to retire a saturated H2 sender");
+                }).unwrap();
+            }
+        }
+
+        #[test]
         fn $late() {
             use crate::runtime::{$rt, $module::TcpConnector};
             let (_server, peer) = start_peer(2);
@@ -546,6 +613,7 @@ peer_credit_case!(
     tokio_draining_spare_capacity,
     tokio_claimed_at_lifetime,
     tokio_late_goaway_preserves_replacement,
+    tokio_goaway_replaces_full_connection,
     TokioRuntime,
     tokio_rt,
     HttpEngineSend,
@@ -561,6 +629,7 @@ peer_credit_case!(
     smol_draining_spare_capacity,
     smol_claimed_at_lifetime,
     smol_late_goaway_preserves_replacement,
+    smol_goaway_replaces_full_connection,
     SmolRuntime,
     smol_rt,
     HttpEngineSend,
@@ -576,6 +645,7 @@ peer_credit_case!(
     compio_draining_spare_capacity,
     compio_claimed_at_lifetime,
     compio_late_goaway_preserves_replacement,
+    compio_goaway_replaces_full_connection,
     CompioRuntime,
     compio_rt,
     HttpEngineLocal,
@@ -584,3 +654,35 @@ peer_credit_case!(
     post_local,
     forward_local
 );
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn waiting_for_peer_credit_alone_never_expands_the_pool() {
+    let mut peer = peer(1).await;
+    let client = crate::TokioClient::builder()
+        .pool_http2_expand_to(4)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap();
+    let get = |path: &str| {
+        client
+            .get(&format!("http://{}{path}", peer.addr))
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+    };
+    let first = get("/events").await.unwrap();
+    let (_, mut stream) = peer.events.recv().await.unwrap();
+    let mut second = Box::pin(get("/next"));
+    assert!(poll(&mut second).is_pending());
+    let stats = client.pool_stats();
+    assert_eq!(
+        (stats.connections, stats.in_flight_requests, stats.waiters),
+        (1, 2, 0)
+    );
+    assert_eq!((peer.count.connections(), peer.count.requests()), (1, 1));
+    stream.send_data(Bytes::new(), true).unwrap();
+    first.bytes().await.unwrap();
+    assert_eq!(second.await.unwrap().headers()["x-test-connection"], "1");
+    assert_eq!((peer.count.connections(), peer.count.requests()), (1, 2));
+}

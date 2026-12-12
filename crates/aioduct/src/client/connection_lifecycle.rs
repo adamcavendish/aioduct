@@ -79,20 +79,6 @@ pub(super) use h1::LocalH1Returns;
 #[derive(Clone)]
 pub(super) struct AutomaticHost(http::HeaderValue);
 
-pub(super) struct H2ConnectGuard<'a, B: 'static> {
-    pub(super) pool: &'a crate::pool::ConnectionPool<B>,
-    pub(super) key: &'a crate::pool::PoolKey,
-    pub(super) active: bool,
-}
-
-impl<B: 'static> Drop for H2ConnectGuard<'_, B> {
-    fn drop(&mut self) {
-        if self.active {
-            self.pool.unmark_connecting_h2(self.key);
-        }
-    }
-}
-
 pub(super) enum PooledSendError<B> {
     Recovered {
         error: AioductError,
@@ -171,55 +157,6 @@ use super::HttpEngineCore;
 struct ObservationAttemptStarted;
 
 impl<B: 'static> HttpEngineCore<B> {
-    /// Compatibility path for routes still using the original provisional H2
-    /// connection mark. Bounded H2-capable TCP routes use physical admission.
-    pub(super) async fn wait_for_connecting_h2<
-        R: crate::runtime::RuntimeCompletion,
-        O: crate::observer::AttemptDiagnostics,
-    >(
-        &self,
-        key: &PoolKey,
-        deadline: super::connection_deadline::ConnectionDeadline,
-        observer: Option<&O>,
-    ) -> Result<Option<PooledConnection<B>>, AioductError> {
-        let mut phase = observer.and_then(|o| {
-            o.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::PoolWait)
-        });
-        let polls = if deadline.remaining()?.is_some() {
-            usize::MAX
-        } else {
-            200
-        };
-        for _ in 0..polls {
-            if let Err(error) = deadline
-                .sleep::<R>(std::time::Duration::from_millis(5))
-                .await
-            {
-                if let Some(phase) = &mut phase {
-                    phase.failed(&error);
-                }
-                return Err(error);
-            }
-            // Read the mark before checkout so a finished setup is visible.
-            // A published sender may already be full. At that point another
-            // uncapped dial can proceed without waiting for a body to finish.
-            let connecting = self.pool.is_connecting_h2(key);
-            if let Some(connection) = self.pool.checkout(key) {
-                if let Some(phase) = &mut phase {
-                    phase.complete();
-                }
-                return Ok(Some(connection));
-            }
-            if !connecting {
-                break;
-            }
-        }
-        if let Some(phase) = &mut phase {
-            phase.complete();
-        }
-        Ok(None)
-    }
-
     pub(crate) fn start_observed_attempt(
         request: &mut http::Request<B>,
         uri: &http::Uri,
@@ -382,26 +319,12 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 
     /// Reserve the initiating exchange before publishing a multiplexed sender.
-    /// An uncapped establishment race can still reuse a sender published first.
     pub(super) fn share_multiplex(
         &self,
         key: &PoolKey,
         mut conn: PooledConnection<B>,
         reuse: bool,
-        prefer_existing: bool,
-    ) -> (
-        PooledConnection<B>,
-        Option<impl Future<Output = ()> + use<B>>,
-    ) {
-        if reuse
-            && prefer_existing
-            && let Some(existing) = self.pool.checkout(key)
-        {
-            if let Some(group) = &conn.task_group {
-                group.close();
-            }
-            return (existing, None);
-        }
+    ) -> (PooledConnection<B>, impl Future<Output = ()> + use<B>) {
         let notify = self
             .pool
             .track_exchanges(key, &mut conn, !self.no_connection_reuse);
@@ -413,9 +336,9 @@ impl<B: 'static> HttpEngineCore<B> {
             conn.pool = std::sync::Weak::new();
             conn.key = None;
             self.checkin_connection(key.clone(), conn);
-            return (first, Some(notify));
+            return (first, notify);
         }
-        (conn, Some(notify))
+        (conn, notify)
     }
 
     pub(super) fn checkin_connection(
@@ -1088,7 +1011,7 @@ fn h2_disconnect_driver(
     error: &hyper::Error,
     closed: bool,
     group: Option<&crate::runtime::task_group::TaskGroup>,
-) -> Option<std::sync::Arc<crate::runtime::task_group::H2DriverExit>> {
+) -> Option<std::sync::Arc<crate::runtime::task_group::H2DriverState>> {
     if h2_disconnect(error, closed) {
         group?.h2_driver()
     } else {
