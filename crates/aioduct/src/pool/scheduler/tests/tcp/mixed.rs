@@ -247,7 +247,7 @@ macro_rules! mixed {
                 let client = crate::$client::<$rt, TcpConnector>::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr])
                     .pool_max_connections_per_key(2).pool_max_idle_connections_per_key(0)
-                    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+                    .pool_max_in_flight_requests_per_connection(3)
                     .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
                 let get = || client.$get(&url).unwrap().send();
@@ -293,7 +293,7 @@ macro_rules! mixed {
             $rt::block_on(async {
                 let client = crate::$client::<$rt, TcpConnector>::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr]).pool_max_connections_per_key(1)
-                    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+                    .pool_max_in_flight_requests_per_connection(2)
                     .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
                 let get = || client.$get(&url).unwrap().send();
@@ -339,7 +339,7 @@ macro_rules! mixed {
             $rt::block_on(async {
                 let client = crate::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
-                    .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+                    .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(3)
                     .pool_connection_wait_timeout(Duration::from_secs(2)).$build().unwrap();
                 let url = |path: &str| format!("https://localhost:{}/{path}", peer.addr.port());
                 let start = async |path: &str| client.$get(&url(path)).unwrap().send().await;
@@ -386,7 +386,7 @@ macro_rules! mixed {
                             .resolve_to_addrs("localhost", &[peer.addr])
                             .pool_max_connections_per_key(1)
                             .pool_max_idle_connections_per_key(0)
-                            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+                            .pool_max_in_flight_requests_per_connection(2)
                             .pool_connection_wait_timeout(Duration::from_secs(2))
                             .$build().unwrap();
                         let url = format!("https://localhost:{}", peer.addr.port());
@@ -447,7 +447,7 @@ macro_rules! mixed {
             $rt::block_on(async {
                 let client = crate::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
-                    .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+                    .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(1)
                     .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
                 let url = format!("https://localhost:{}/", peer.addr.port());
                 let get = || client.$get(&url).unwrap().send();
@@ -555,7 +555,7 @@ async fn tokio_h2_connect_claim_or_convert() {
             .tls(crate::tls::RustlsConnector::new(make_client_config(&cert)))
             .resolve_to_addrs("localhost", &[addr])
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .pool_connection_wait_timeout(timeout);
         let client = if reuse {
             builder

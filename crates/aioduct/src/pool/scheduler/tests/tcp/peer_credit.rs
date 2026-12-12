@@ -117,7 +117,7 @@ fn settings<R, C>(
     builder
         .observer(ObserveAcquisition)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+        .pool_max_in_flight_requests_per_connection(3)
         .pool_connection_wait_timeout(Duration::from_secs(6))
         .pool_max_waiters(2)
 }
@@ -497,7 +497,7 @@ macro_rules! peer_credit_case {
             let (_server, peer) = start_peer(2);
             $rt::block_on(async {
                 let client = settings(crate::$client::<$rt, TcpConnector>::builder())
-                    .pool_max_in_flight_requests_per_connection(5.try_into().unwrap())
+                    .pool_max_in_flight_requests_per_connection(5)
                     .pool_max_waiters(6)
                     .retry(crate::RetryConfig::default().max_retries(0))
                     .$build().unwrap();

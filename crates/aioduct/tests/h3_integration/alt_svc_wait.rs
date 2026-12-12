@@ -2,7 +2,6 @@ use std::convert::Infallible;
 use std::fmt::Write;
 use std::io;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -157,7 +156,7 @@ impl Peers {
             .alt_svc_h3(true)
             .unwrap()
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .pool_max_waiters(4)
             .pool_connection_wait_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(10))
@@ -319,7 +318,7 @@ async fn queued_stream_can_use_an_established_connection_after_replacement() {
     let (allow_dns, gate) = tokio::sync::watch::channel(false);
     let client = p
         .builder::<TokioRuntime, tokio_rt::TcpConnector>()
-        .pool_max_in_flight_requests_per_connection(NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .resolver(
             move |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
                 let started = started.clone();

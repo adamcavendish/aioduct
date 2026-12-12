@@ -240,7 +240,7 @@ let client = TokioClient::builder()
     .pool_idle_timeout(Duration::from_secs(90))
     .pool_max_lifetime(Duration::from_secs(600))
     .pool_max_idle_connections_per_key(10)
-    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(100).unwrap())
+    .pool_max_in_flight_requests_per_connection(100)
     .tcp_keepalive(Duration::from_secs(60))
     .local_address("192.168.1.100".parse().unwrap())
     .build()?;

@@ -95,7 +95,7 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
         .unwrap()
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(physical)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(streams).unwrap())
+        .pool_max_in_flight_requests_per_connection(streams)
         .pool_connection_wait_timeout(Duration::from_secs(4))
         .pool_max_waiters(2);
     if let Some(lifetime) = lifetime {

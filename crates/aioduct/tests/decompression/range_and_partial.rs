@@ -1,10 +1,4 @@
-use std::num::NonZeroUsize;
-
 use super::*;
-
-fn nz_usize(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
-}
 
 fn sample_payload() -> Vec<u8> {
     b"AIODUCT-RANGE-PAYLOAD-".repeat(40)
@@ -89,7 +83,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -152,7 +146,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap();
@@ -211,7 +205,7 @@ async fn chunk_download_decodes_content_encoded_206_zstd() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -300,7 +294,7 @@ async fn chunk_download_negotiates_identity_on_dynamic_gzip_origin() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download()
         .await
         .unwrap();
@@ -367,7 +361,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
     // Ranged path with per-download no_decompression: returns raw gzip bytes.
     let raw_ranged = client
         .chunk_download(&format!("http://{addr}/ranged"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .no_decompression()
         .download()
         .await
@@ -388,7 +382,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
     // Same client without per-download opt-out still decodes plain GET and chunk_download.
     let decoded = client
         .chunk_download(&format!("http://{addr}/ranged"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -441,7 +435,7 @@ async fn chunk_download_client_no_decompression_returns_raw_bytes() {
 
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -495,7 +489,7 @@ async fn chunk_download_enforces_max_decoded_size() {
 
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();
@@ -549,7 +543,7 @@ async fn chunk_download_rejects_mismatched_chunk_content_encoding() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();
@@ -742,7 +736,7 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -840,7 +834,7 @@ async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
     let url = format!("http://{addr}/file");
     let err = client
         .chunk_download(&url)
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();

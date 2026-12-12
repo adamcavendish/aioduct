@@ -1,7 +1,6 @@
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -154,7 +153,8 @@ where
     /// Replaces any prior [`Self::chunk_bytes`] setting. When
     /// [`Self::concurrency`] is not set explicitly, up to `n` parts run in
     /// parallel.
-    pub fn chunks(mut self, n: NonZeroUsize) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn chunks(mut self, n: usize) -> Self {
         self.config.sizing = PartSizing::Chunks(n);
         self
     }
@@ -163,7 +163,8 @@ where
     ///
     /// Replaces any prior [`Self::chunks`] setting. When [`Self::concurrency`]
     /// is not set explicitly, up to 4 parts run in parallel.
-    pub fn chunk_bytes(mut self, size: NonZeroU64) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn chunk_bytes(mut self, size: u64) -> Self {
         self.config.sizing = PartSizing::ChunkBytes(size);
         self
     }
@@ -172,7 +173,8 @@ where
     ///
     /// When omitted, defaults to the chunk count in [`Self::chunks`] mode or 4
     /// in [`Self::chunk_bytes`] mode.
-    pub fn concurrency(mut self, max: NonZeroUsize) -> Self {
+    /// Zero is rejected when the download starts.
+    pub fn concurrency(mut self, max: usize) -> Self {
         self.config.concurrency = Some(max);
         self
     }
@@ -219,6 +221,9 @@ where
 
     /// Execute the download and append the complete representation into `out`,
     /// returning the number of bytes appended.
+    ///
+    /// Returns [`AioductError::ZeroLimit`] before sending a request if the
+    /// selected part count, part size or concurrency is zero.
     ///
     /// Writes ranged parts directly into disjoint slices of one preallocated
     /// buffer. Scheduling state scales with concurrency. Decompression needs
@@ -269,37 +274,29 @@ mod tests {
     use crate::runtime::TokioRuntime;
     use crate::runtime::tokio_rt::TcpConnector;
 
-    fn nz_usize(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).unwrap()
-    }
-
-    fn nz_u64(n: u64) -> NonZeroU64 {
-        NonZeroU64::new(n).unwrap()
-    }
-
     #[test]
     fn builder_setters_update_config() {
         let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
         let dl = client
             .chunk_download("http://example.com/file")
             .probe(Probe::Get)
-            .chunk_bytes(nz_u64(16 << 20))
-            .concurrency(nz_usize(3))
+            .chunk_bytes(16 << 20)
+            .concurrency(3)
             .max_bytes(300 << 20)
             .if_range(Validator::StrongEtag)
             .retry(RetryConfig::default().max_retries(2))
             .no_decompression();
 
         assert_eq!(dl.config.probe, Probe::Get);
-        assert_eq!(dl.config.sizing, PartSizing::ChunkBytes(nz_u64(16 << 20)));
-        assert_eq!(dl.config.concurrency, Some(nz_usize(3)));
+        assert_eq!(dl.config.sizing, PartSizing::ChunkBytes(16 << 20));
+        assert_eq!(dl.config.concurrency, Some(3));
         assert_eq!(dl.config.max_bytes, Some(300 << 20));
         assert_eq!(dl.config.validator, Validator::StrongEtag);
         assert_eq!(dl.config.retry.as_ref().map(|r| r.max_retries), Some(2));
         assert!(dl.config.no_decompression);
 
-        let switched = dl.chunks(nz_usize(8));
-        assert_eq!(switched.config.sizing, PartSizing::Chunks(nz_usize(8)));
+        let switched = dl.chunks(8);
+        assert_eq!(switched.config.sizing, PartSizing::Chunks(8));
     }
 
     #[test]

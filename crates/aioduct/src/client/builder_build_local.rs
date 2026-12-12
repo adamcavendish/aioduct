@@ -78,6 +78,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             ));
         }
 
+        let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
             ConnectionPool::new().without_connection_reuse()
         } else {
@@ -90,7 +91,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 pool
             }
         }
-        .with_max_active_streams_per_connection(self.pool_max_in_flight_requests_per_connection)
+        .with_max_active_streams_per_connection(exchange_limit)
         .with_max_active_per_host(self.pool_max_connections_per_key)
         .with_tcp_wait(
             self.pool_wait_timeout,

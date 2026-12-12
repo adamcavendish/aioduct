@@ -5,7 +5,6 @@ mod forwarding_upgrades;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -1078,7 +1077,7 @@ fn smol_chunk_download_decodes_content_encoded_206_gzip() {
 
         let result = client
             .chunk_download(&url)
-            .chunks(NonZeroUsize::new(2).unwrap())
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -1087,7 +1086,7 @@ fn smol_chunk_download_decodes_content_encoded_206_gzip() {
 
         let raw = client
             .chunk_download(&url)
-            .chunks(NonZeroUsize::new(2).unwrap())
+            .chunks(2)
             .no_decompression()
             .download()
             .await
@@ -1120,7 +1119,7 @@ fn smol_chunk_download_head_403_falls_back_to_get() {
         let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
         let result = client
             .chunk_download(&format!("http://{addr}/file"))
-            .chunks(NonZeroUsize::new(2).unwrap())
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -1159,7 +1158,7 @@ fn smol_chunk_download_rejects_mismatched_content_range() {
         let url = format!("http://{addr}/file");
         let err = client
             .chunk_download(&url)
-            .chunks(NonZeroUsize::new(3).unwrap())
+            .chunks(3)
             .download()
             .await
             .unwrap_err();
@@ -1222,8 +1221,8 @@ fn smol_chunk_download_probe_get_download_into_and_cancellation() {
         let written = client
             .chunk_download(&format!("http://{addr}/file"))
             .probe(Probe::Get)
-            .chunk_bytes(NonZeroU64::new(256).unwrap())
-            .concurrency(NonZeroUsize::new(2).unwrap())
+            .chunk_bytes(256)
+            .concurrency(2)
             .if_range(Validator::StrongEtag)
             .download_into(&mut out)
             .await
@@ -1288,7 +1287,7 @@ fn smol_chunk_download_probe_get_download_into_and_cancellation() {
             let mut dl = std::pin::pin!(
                 client
                     .chunk_download(&format!("http://{cancel_addr}/slow"))
-                    .chunks(NonZeroUsize::new(3).unwrap())
+                    .chunks(3)
                     .download_into(&mut cancel_buf)
             );
             let deadline = std::time::Instant::now() + Duration::from_secs(3);

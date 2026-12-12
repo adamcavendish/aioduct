@@ -1,7 +1,6 @@
 #![cfg(feature = "tokio")]
 
 use std::convert::Infallible;
-use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -13,10 +12,6 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 
 use aioduct_test_server::h1::h1_server_with;
 use aioduct_test_server::raw::raw_server;
-
-fn nz_usize(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
-}
 
 #[cfg(feature = "json")]
 #[tokio::test]
@@ -461,7 +456,7 @@ async fn test_chunk_download() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download()
         .await
         .unwrap();
@@ -482,7 +477,7 @@ async fn test_chunk_download_fallback_no_range() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
-        .chunks(nz_usize(4))
+        .chunks(4)
         .download()
         .await
         .unwrap();
@@ -593,7 +588,7 @@ async fn test_chunk_download_head_403_405_501_falls_back_to_get() {
 
         let result = client
             .chunk_download(&url)
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -826,7 +821,7 @@ async fn test_chunk_download_with_custom_chunks() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -859,7 +854,7 @@ async fn test_chunk_download_range_request_fails() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap_err();
@@ -893,7 +888,7 @@ async fn test_chunk_download_consumes_200_to_range_request_once() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(nz_usize(2))
+        .chunks(2)
         .download()
         .await
         .unwrap();
@@ -948,7 +943,7 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
 
     let err = client
         .chunk_download(&url)
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap_err();
@@ -1030,7 +1025,7 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
         let url = format!("http://{addr}{path}");
         let err = client
             .chunk_download(&url)
-            .chunks(nz_usize(3))
+            .chunks(3)
             .download()
             .await
             .unwrap_err();
@@ -1079,7 +1074,7 @@ async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/wildcard-total"))
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap();
@@ -1121,7 +1116,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
     let short_url = format!("http://{short_addr}/short");
     let err = client
         .chunk_download(&short_url)
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap_err();
@@ -1136,7 +1131,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
     let over_url = format!("http://{over_addr}/oversized");
     let err = client
         .chunk_download(&over_url)
-        .chunks(nz_usize(3))
+        .chunks(3)
         .download()
         .await
         .unwrap_err();

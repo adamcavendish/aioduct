@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unsatisfied `416 Range Not Satisfiable` responses.
 - Add parallel chunk-download controls on both `ChunkDownloadSend` and
   `ChunkDownloadLocal`: `Probe` (`Head`, `Get`), `Validator` (`Strong`,
-  `StrongEtag`, `None`), `.probe(Probe)`, `.chunk_bytes(NonZeroU64)`,
-  `.concurrency(NonZeroUsize)`, `.max_bytes(u64)`, `.if_range(Validator)`,
+  `StrongEtag`, `None`), `.probe(Probe)`, `.chunk_bytes(u64)`,
+  `.concurrency(usize)`, `.max_bytes(u64)`, `.if_range(Validator)`,
   `.retry(RetryConfig)`, and `.download_into(&mut Vec<u8>) -> Result<u64, AioductError>`,
   with direct writes to one payload buffer, lazy range scheduling,
   RFC 9110 §15.3.7 prefix continuation, and synchronous cancellation and
@@ -32,8 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
-- **Breaking** Change `ChunkDownloadSend::chunks` and
-  `ChunkDownloadLocal::chunks` to take `NonZeroUsize` instead of `usize`.
+- **Breaking** Both chunk download builders reject a final part count, part
+  size or concurrency of zero. `download()` and `download_into()` return
+  `AioductError::ZeroLimit { field }` before sending the probe. The last call
+  to `chunks(usize)` or `chunk_bytes(u64)` selects the sizing mode.
 - **Breaking** Parallel range downloads now enforce RFC 9110 §§8.8.2.2, 8.8.3,
   13.1.5, and 15.3.7.3 strong validators by default (`Validator::Strong`),
   falling back to a single `GET` when the probe lacks a strong `ETag` (or, with
@@ -68,8 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Replace `pool_max_idle_per_host(n)` with `pool_max_idle_connections_per_key(n)`.
   Zero disables idle retention. Ready connections can still pass to waiting requests.
 - **Breaking** Replace `pool_max_active_streams_per_connection(n)` with
-  `pool_max_in_flight_requests_per_connection(NonZeroUsize::new(n).unwrap())`
-  for known-positive values. Validate user-supplied values with `NonZeroUsize::new`.
+  `pool_max_in_flight_requests_per_connection(n)`. The setter takes a `usize`.
+  `build()` and `build_local()` return `AioductError::ZeroLimit { field }`
+  if the final value is zero.
   The local budget defaults to 256 for HTTP/2 and 1,024 for HTTP/3.
   An explicit value applies to both protocols. On HTTP/3 the current Quinn pin
   retains opened stream charges through disposal, including after a successful response.

@@ -988,7 +988,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();
 
@@ -1095,7 +1095,7 @@ async fn forward_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .build()
         .unwrap();
     let request = Request::builder()
@@ -1158,7 +1158,7 @@ async fn converting_the_last_h2_connect_response_retires_its_transport() {
     )
     .await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();
     let request = Request::builder()

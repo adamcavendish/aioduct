@@ -476,7 +476,7 @@ async fn pooled_goaway(action: AfterGoaway) {
         .unwrap()
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_max_waiters(if action == AfterGoaway::FullQueue {
             1
         } else {
@@ -660,7 +660,7 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
             .unwrap()
             .retry(crate::RetryConfig::default().max_retries(0))
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(3).unwrap())
+            .pool_max_in_flight_requests_per_connection(3)
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();

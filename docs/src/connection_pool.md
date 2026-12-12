@@ -77,7 +77,7 @@ Dropping the last pool owner wakes a parked reaper on both Send and Local runtim
 
 `pool_max_connections_per_key(n)` covers every live native TCP candidate for the same origin, proxy route, forced address and endpoint across protocol hints. A candidate stays charged while dialing, during setup, while idle or in use, and through disposal. A failed or losing candidate releases its slot after the connector confirms disposal and protocol tasks finish. With one slot, a second address waits for the first candidate's cleanup. Direct QUIC candidates also count individually under their effective HTTP/3 endpoint. A value of `0` disables the physical cap.
 
-`pool_max_in_flight_requests_per_connection(n)` limits local exchanges on native TCP H2 and direct H3 connections, including their first request. By default, the established protocol selects the limit, 256 for H2 and 1,024 for H3. An explicit `NonZeroUsize` applies to both, including after protocol fallback. An adaptive h2c probe that establishes H2 uses the H2 limit. The limit applies even with zero pool wait or unlimited physical connections. The same local exchange budget applies to HTTP/2 over a Unix socket.
+`pool_max_in_flight_requests_per_connection(n)` limits local exchanges on native TCP H2 and direct H3 connections, including their first request. By default, the established protocol selects the limit, 256 for H2 and 1,024 for H3. An explicit positive `usize` applies to both, including after protocol fallback. If the final value is zero, `build()` and `build_local()` return `AioductError::ZeroLimit { field }`. Omit the setting to use the protocol defaults. An adaptive h2c probe that establishes H2 uses the H2 limit. The limit applies even with zero pool wait or unlimited physical connections. The same local exchange budget applies to HTTP/2 over a Unix socket.
 
 ### Waiting for a connection or exchange
 
@@ -224,7 +224,7 @@ let client = TokioClient::builder()
     .pool_max_connections_per_key(64)            // default: unlimited
     .pool_connection_wait_timeout(Duration::from_millis(200))
     .pool_max_waiters(128)
-    .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(100).unwrap())
+    .pool_max_in_flight_requests_per_connection(100)
     .build()?;
 ```
 

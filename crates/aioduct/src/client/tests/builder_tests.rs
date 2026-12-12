@@ -191,10 +191,26 @@ async fn builder_pool_max_lifetime() {
     );
 }
 
+#[test]
+fn builder_rejects_zero_exchange_limit_at_build() {
+    let err = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .pool_max_in_flight_requests_per_connection(4)
+        .pool_max_in_flight_requests_per_connection(0)
+        .build()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AioductError::ZeroLimit {
+            field: "pool_max_in_flight_requests_per_connection"
+        }
+    ));
+}
+
 #[tokio::test]
 async fn builder_pool_max_in_flight_requests_per_connection() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(4).unwrap())
+        .pool_max_in_flight_requests_per_connection(0)
+        .pool_max_in_flight_requests_per_connection(4)
         .build()
         .unwrap();
     for version in [http::Version::HTTP_2, http::Version::HTTP_3] {

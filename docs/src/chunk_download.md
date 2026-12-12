@@ -5,8 +5,6 @@ aioduct downloads large files with concurrent HTTP `Range` requests. Each part w
 ## Basic Usage
 
 ```rust,no_run
-use std::num::{NonZeroU64, NonZeroUsize};
-
 use aioduct::{Probe, RetryConfig, TokioClient, Validator};
 
 #[tokio::main]
@@ -17,8 +15,8 @@ async fn main() -> Result<(), aioduct::AioductError> {
     let written = client
         .chunk_download("http://example.com/large-file.bin")
         .probe(Probe::Get)
-        .chunk_bytes(NonZeroU64::new(16 << 20).unwrap())
-        .concurrency(NonZeroUsize::new(3).unwrap())
+        .chunk_bytes(16 << 20)
+        .concurrency(3)
         .max_bytes(300 << 20)
         .if_range(Validator::StrongEtag)
         .retry(RetryConfig::default().max_retries(2))
@@ -33,8 +31,6 @@ async fn main() -> Result<(), aioduct::AioductError> {
 Or use `.download()` to receive a `ChunkDownloadResult` directly:
 
 ```rust,no_run
-use std::num::NonZeroUsize;
-
 use aioduct::TokioClient;
 
 #[tokio::main]
@@ -43,7 +39,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
     let result = client
         .chunk_download("http://example.com/large-file.bin")
-        .chunks(NonZeroUsize::new(8).unwrap())
+        .chunks(8)
         .download()
         .await?;
 
@@ -92,9 +88,9 @@ Available on both `ChunkDownloadSend` (`tokio`, `smol`) and `ChunkDownloadLocal`
 | Method | Default | Description |
 |---|---|---|
 | `.probe(Probe)` | `Probe::Head` | Choose `Probe::Head` or `Probe::Get` (ranged `GET` probe) |
-| `.chunks(NonZeroUsize)` | `4` | Split into at most `n` nonempty logical parts (replaces `.chunk_bytes`) |
-| `.chunk_bytes(NonZeroU64)` | — | Split into fixed-size parts of at most `size` bytes (replaces `.chunks`) |
-| `.concurrency(NonZeroUsize)` | `chunks` count, or `4` in `.chunk_bytes` mode | Maximum in-flight range requests |
+| `.chunks(usize)` | `4` | Split into at most `n` nonempty logical parts (replaces `.chunk_bytes`) |
+| `.chunk_bytes(u64)` | — | Split into fixed-size parts of at most `size` bytes (replaces `.chunks`) |
+| `.concurrency(usize)` | `chunks` count, or `4` in `.chunk_bytes` mode | Maximum in-flight range requests |
 | `.max_bytes(u64)` | unlimited | Maximum size of each of the encoded representation and decoded output |
 | `.if_range(Validator)` | `Validator::Strong` | Strong-validator and `If-Range` policy (`Strong`, `StrongEtag`, `None`) |
 | `.retry(RetryConfig)` | client default | Per-download retry policy covering probe, fallback, and per-part send/body errors |
@@ -102,8 +98,11 @@ Available on both `ChunkDownloadSend` (`tokio`, `smol`) and `ChunkDownloadLocal`
 | `.download()` | — | Download into a fresh buffer and return `ChunkDownloadResult` |
 | `.download_into(&mut Vec<u8>)` | — | Append downloaded bytes into a caller-owned buffer and return appended byte count |
 
+The last call to `.chunks(n)` or `.chunk_bytes(size)` selects the sizing mode. The selected value and any explicit concurrency must be positive. For example, `.chunks(0).chunk_bytes(4096)` uses 4 KiB parts. A byte limit of `.max_bytes(0)` is valid and allows only empty downloads.
+
 ## Errors
 
+- `AioductError::ZeroLimit { field }` — the final `chunks`, `chunk_bytes` or `concurrency` value was zero. Both download methods reject it before sending a request or modifying the output buffer.
 - `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }` (`err.is_download_too_large()`) — download exceeded `.max_bytes(limit)`.
 - `AioductError::Redirect` — a `206` targets a different final URI than the probe.
 - `AioductError::ValidatorMismatch { expected, actual }` (`err.is_validator_mismatch()`) — a `206` part returned a mismatched validator or omitted the expected strong `ETag`.

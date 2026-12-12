@@ -1,20 +1,27 @@
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aioduct::{HttpCache, Probe, RetryBudget, RetryConfig, Validator};
+use aioduct::{AioductError, HttpCache, Probe, RetryBudget, RetryConfig, Validator};
 use aioduct_test_server::raw::{raw_server, raw_streaming_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 
-fn nz_usize(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
-}
-
-fn nz_u64(n: u64) -> NonZeroU64 {
-    NonZeroU64::new(n).unwrap()
+#[test]
+fn compio_zero_download_limits_fail_before_url_parsing() {
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let download = || client.chunk_download_local("invalid url").probe(Probe::Get);
+        for (builder, expected) in [
+            (download().chunks(0), "chunks"),
+            (download().chunk_bytes(0), "chunk_bytes"),
+            (download().concurrency(0), "concurrency"),
+        ] {
+            let err = builder.download().await.unwrap_err();
+            assert!(matches!(err, AioductError::ZeroLimit { field } if field == expected));
+        }
+    });
 }
 
 #[test]
@@ -58,7 +65,7 @@ fn test_compio_chunk_download_with_ranges() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/"))
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -115,7 +122,7 @@ fn test_compio_chunk_download_local_fallback_no_ranges() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
-            .chunks(nz_usize(4))
+            .chunks(4)
             .download()
             .await
             .unwrap();
@@ -173,7 +180,7 @@ fn test_compio_chunk_download_local_with_ranges() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
-            .chunks(nz_usize(4))
+            .chunks(4)
             .download()
             .await
             .unwrap();
@@ -235,7 +242,7 @@ fn compio_chunk_download_head_403_falls_back_to_get() {
 
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -345,7 +352,7 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
 
         let result = client
             .chunk_download_local(&url)
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -354,7 +361,7 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
 
         let raw = client
             .chunk_download_local(&url)
-            .chunks(nz_usize(2))
+            .chunks(2)
             .no_decompression()
             .download()
             .await
@@ -440,7 +447,7 @@ fn compio_chunk_download_decodes_content_encoded_206_zstd() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();
@@ -477,7 +484,7 @@ fn compio_chunk_download_rejects_mismatched_content_range() {
         let url = format!("http://{addr}/file");
         let err = client
             .chunk_download_local(&url)
-            .chunks(nz_usize(3))
+            .chunks(3)
             .download()
             .await
             .unwrap_err();
@@ -524,7 +531,7 @@ fn compio_chunk_download_rejects_short_chunk_body_without_content_length() {
         let url = format!("http://{addr}/short");
         let err = client
             .chunk_download_local(&url)
-            .chunks(nz_usize(3))
+            .chunks(3)
             .download()
             .await
             .unwrap_err();
@@ -605,8 +612,8 @@ fn compio_chunk_download_probe_get_retry_download_into_and_max_bytes() {
         let written = client
             .chunk_download_local(&url)
             .probe(Probe::Get)
-            .chunk_bytes(nz_u64(4096))
-            .concurrency(nz_usize(3))
+            .chunk_bytes(4096)
+            .concurrency(3)
             .max_bytes(32 * 1024)
             .if_range(Validator::StrongEtag)
             .retry(
@@ -629,7 +636,7 @@ fn compio_chunk_download_probe_get_retry_download_into_and_max_bytes() {
         let err = client
             .chunk_download_local(&url)
             .probe(Probe::Get)
-            .chunk_bytes(nz_u64(4096))
+            .chunk_bytes(4096)
             .max_bytes(1024)
             .download_into(&mut capped_buf)
             .await
@@ -684,7 +691,7 @@ fn compio_get_probe_digest_replay_counts_towards_the_first_part_retry_limit() {
         let err = client
             .chunk_download_local(&format!("http://{addr}/file"))
             .probe(Probe::Get)
-            .chunks(NonZeroUsize::MIN)
+            .chunks(1)
             .download_into(&mut buf)
             .await
             .unwrap_err();
@@ -757,7 +764,7 @@ fn compio_chunk_download_local_cancellation_closes_in_flight_parts() {
             let mut dl = std::pin::pin!(
                 client
                     .chunk_download_local(&format!("http://{addr}/slow"))
-                    .chunks(nz_usize(3))
+                    .chunks(3)
                     .download_into(&mut buf)
             );
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -898,7 +905,7 @@ fn compio_chunk_download_local_streaming_max_bytes_and_if_range_omitted_encoding
 
         let res = client
             .chunk_download_local(&format!("http://{addr}/omit-ce"))
-            .chunks(nz_usize(2))
+            .chunks(2)
             .download()
             .await
             .unwrap();

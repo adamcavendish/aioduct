@@ -526,7 +526,7 @@ async fn check_one_shot_fallback(capped: bool) {
     let builder = if capped {
         builder
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .pool_connection_wait_timeout(Duration::from_secs(2))
     } else {
         builder

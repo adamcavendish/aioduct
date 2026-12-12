@@ -279,7 +279,7 @@ async fn forward_send_on_response_cannot_demote_h2_connect_or_interrupt_a_siblin
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(CLEANUP_TIMEOUT)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .build()
         .unwrap();
     let replacement = client

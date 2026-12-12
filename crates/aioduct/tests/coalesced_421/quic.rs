@@ -127,7 +127,7 @@ async fn new_h3_connection_hands_spare_stream_to_queued_alias() {
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -161,7 +161,7 @@ async fn publication_wakes_dns_and_an_exact_h3_request_can_take_the_last_slot() 
         .builder::<TokioRuntime, TcpConnector>()
         .resolver(resolver)
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_max_waiters(1)
         .pool_connection_wait_timeout(Duration::from_millis(600))
         .build()
@@ -220,7 +220,7 @@ async fn cancelling_an_unopened_h3_alias_hands_its_only_credit_to_the_next_ticke
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -275,7 +275,7 @@ async fn queued_h3_alias_requires_the_same_advertised_service() {
             },
         )
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::new(2).unwrap())
+        .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(3))
         .build()
         .unwrap();
@@ -522,7 +522,7 @@ async fn equivalent_ipv6_spellings_share_the_h3_physical_limit() {
         let client = peer
             .builder::<TokioRuntime, TcpConnector>()
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+            .pool_max_in_flight_requests_per_connection(1)
             .pool_connection_wait_timeout(wait)
             .build()
             .unwrap();
@@ -678,7 +678,7 @@ async fn queued_service_dns(alias_published_first: bool, dns: QueuedServiceDns) 
             },
         )
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
+        .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .build()
         .unwrap();

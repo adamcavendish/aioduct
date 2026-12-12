@@ -765,6 +765,7 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
     config: &DownloadConfig,
     out: &mut Vec<u8>,
 ) -> Result<u64, AioductError> {
+    config.validate()?;
     let mut guard = OutputGuard::new(out);
     let effective_retry = config.retry.clone().or_else(|| transport.default_retry());
     let ctx = DownloadCtx {

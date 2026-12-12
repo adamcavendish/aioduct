@@ -182,7 +182,7 @@ macro_rules! client {
     ($ty:ty, $build:ident) => {
         <$ty>::builder()
             .pool_max_connections_per_key(1)
-            .pool_max_in_flight_requests_per_connection(8.try_into().unwrap())
+            .pool_max_in_flight_requests_per_connection(8)
             .pool_connection_wait_timeout(Duration::from_millis(500))
             .retry(aioduct::RetryConfig::default().max_retries(0))
             .timeout(Duration::from_secs(5))
@@ -345,7 +345,7 @@ async fn a_refused_post_reenters_behind_an_existing_waiter() {
     let peer = Peer::start().await;
     let client = aioduct::TokioClient::builder()
         .pool_max_connections_per_key(1)
-        .pool_max_in_flight_requests_per_connection(3.try_into().unwrap())
+        .pool_max_in_flight_requests_per_connection(3)
         .pool_connection_wait_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build()
