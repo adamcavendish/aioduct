@@ -1,10 +1,15 @@
 //! Keep the engine and listener alive while an entire burst of origins expires.
-use super::super::poll;
-use super::*;
+use std::mem;
+use std::time::Instant;
+
 use bytes::Bytes;
 use futures_util::future::join_all;
 
+use super::super::{Effects, Scheduler, poll};
+use super::*;
+
 const HOSTS: usize = 48;
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn peer() -> (
     SocketAddr,
@@ -77,6 +82,27 @@ fn sample(_phase: &str) {
     }
 }
 
+// Registering 48 requests can take longer than a short pool wait timeout.
+// Once the queue assertions are complete, bring the remaining deadlines
+// forward together. The real reaper must remove the tickets without help
+// from the parked callers.
+fn make_waiters_due<T>(physical: &Scheduler<T>) {
+    {
+        let mut state = physical.0.lock().unwrap();
+        assert_eq!(state.waiter_deadlines.len(), state.waiters.len());
+        let now = Instant::now();
+        for (deadline, id) in mem::take(&mut state.waiter_deadlines) {
+            let waiter = state.waiters.get_mut(&id).unwrap();
+            assert_eq!(waiter.deadline, Some(deadline));
+            waiter.deadline = Some(now);
+            state.waiter_deadlines.insert((now, id));
+        }
+    }
+    let mut effects = Effects::default();
+    physical.wake_reaper(&mut effects);
+    effects.run();
+}
+
 async fn burst<R, B, T, E>(
     pool: &ConnectionPool<B>,
     send: impl AsyncFn(usize) -> Result<crate::Response<T>, E>,
@@ -129,7 +155,7 @@ async fn burst<R, B, T, E>(
     assert_eq!(full.pool_limit_value(), Some(HOSTS));
     waiters.truncate(HOSTS / 2);
     assert_eq!(physical.0.lock().unwrap().waiters.len(), HOSTS / 2);
-    // Keep all remaining callers parked until the pool has reclaimed their tickets.
+    make_waiters_due(&physical);
     until::<R>(|| physical.0.lock().unwrap().waiters.is_empty()).await;
     assert_eq!(pool.snapshot().in_flight_requests, HOSTS);
     for result in join_all(waiters).await {
@@ -178,7 +204,7 @@ macro_rules! churn_case {
                     .pool_max_connections_per_key(1)
                     .pool_max_in_flight_requests_per_connection(std::num::NonZeroUsize::MIN)
                     .pool_max_waiters(HOSTS)
-                    .pool_connection_wait_timeout(Duration::from_millis(400))
+                    .pool_connection_wait_timeout(TEST_TIMEOUT)
                     .pool_idle_timeout(Duration::from_millis(80));
                 for host in 0..HOSTS {
                     builder = builder.resolve_to_addrs(&format!("h{host}.churn.test"), &[addr]);
@@ -193,7 +219,7 @@ macro_rules! churn_case {
                 };
                 crate::timeout::race_deadline(
                     burst::<$rt, _, _, _>(&client.core.pool, send, release, &closed, $coalescing),
-                    $rt::sleep(Duration::from_secs(15)),
+                    $rt::sleep(TEST_TIMEOUT),
                 )
                 .await
                 .expect("timed out waiting for pool or peer retirement");

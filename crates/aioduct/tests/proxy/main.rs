@@ -969,11 +969,37 @@ async fn test_http_proxy_preserves_host_header() {
     assert!(body.contains("host="), "expected host in body, got: {body}");
 }
 
-#[tokio::test]
-async fn test_connect_tunnel_includes_proxy_auth() {
-    let captured_connects = captured_connects();
-    let (proxy_addr, _) = connect_proxy_with_capture(Some(Arc::clone(&captured_connects))).await;
+// Reject the tunnel locally so inspecting CONNECT never needs origin DNS or TLS.
+async fn rejecting_connect_proxy() -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<http::request::Parts>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, _) = h1_server_with(move |req| {
+        tx.send(req.into_parts().0).unwrap();
+        async {
+            Ok(Response::builder()
+                .status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                .body(Full::new(Bytes::new()))
+                .unwrap())
+        }
+    })
+    .await;
+    (addr, rx)
+}
 
+const CONNECT_TARGETS: &[(&str, &str)] = &[
+    ("http://origin.test/path", "origin.test:80"),
+    ("http://origin.test:8080/path", "origin.test:8080"),
+    #[cfg(feature = "rustls")]
+    ("https://origin.test/path", "origin.test:443"),
+    #[cfg(feature = "rustls")]
+    ("https://origin.test:8443/path", "origin.test:8443"),
+];
+
+#[tokio::test]
+async fn connect_tunnel_sends_target_authority_and_proxy_auth() {
+    let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
@@ -983,51 +1009,52 @@ async fn test_connect_tunnel_includes_proxy_auth() {
         .build()
         .unwrap();
 
-    // HTTPS request triggers CONNECT tunnel
-    let result = client
-        .get("https://hyper.rs.local/prox")
-        .unwrap()
-        .send()
-        .await;
-
-    // The request should fail because our mock proxy returns 400
-    assert!(result.is_err(), "expected tunnel error, got success");
-
-    assert_connect_for_target_has_auth(&captured_connects, "hyper.rs.local:443");
+    for &(url, target) in CONNECT_TARGETS {
+        client.get(url).unwrap().send().await.unwrap_err();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.method, http::Method::CONNECT);
+        assert_eq!(request.uri, target);
+        assert_eq!(
+            request.headers[http::header::PROXY_AUTHORIZATION],
+            EXPECTED_PROXY_AUTH
+        );
+    }
 }
 
 #[tokio::test]
 async fn test_connect_tunnel_detects_auth_required() {
-    let proxy_addr = raw_server(|req_bytes| async move {
-        let req_str = String::from_utf8_lossy(&req_bytes);
-
-        if req_str.starts_with("CONNECT") {
-            // Return 407 Proxy Authentication Required
-            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".to_vec()
-        } else {
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()
-        }
-    })
-    .await;
-
+    let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
 
-    // HTTPS request triggers CONNECT tunnel, which should fail with 407
+    for &(url, _) in CONNECT_TARGETS {
+        let err = client.get(url).unwrap().send().await.unwrap_err();
+        assert_eq!(requests.try_recv().unwrap().method, http::Method::CONNECT);
+        assert!(err.to_string().contains("407"), "{err:?}");
+    }
+}
+
+#[cfg(not(feature = "rustls"))]
+#[tokio::test]
+async fn https_without_tls_fails_before_dialing_the_proxy() {
+    let (proxy_addr, counter) = h1_server().await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
+        .build()
+        .unwrap();
     let err = client
-        .get("https://hyper.rs.local/prox")
+        .get("https://origin.test/")
         .unwrap()
         .send()
-        .await;
-
-    assert!(err.is_err(), "expected error from 407 proxy response");
-    let err_msg = format!("{}", err.unwrap_err());
+        .await
+        .unwrap_err();
     assert!(
-        err_msg.contains("407") || err_msg.contains("CONNECT tunnel failed"),
-        "expected tunnel failure message, got: {err_msg}"
+        matches!(err.inner().unwrap_or(&err), aioduct::AioductError::Tls(_)),
+        "{err:?}"
     );
+    assert_eq!(counter.connections(), 0);
 }
 
 #[cfg(feature = "rustls")]
@@ -1108,83 +1135,6 @@ async fn test_proxy_settings_routes_http_and_https_separately() {
     );
 }
 
-#[tokio::test]
-async fn test_connect_tunnel_target_authority() {
-    // Verify the CONNECT request targets the correct host:port
-    let connect_target = Arc::new(std::sync::Mutex::new(String::new()));
-    let connect_target_clone = connect_target.clone();
-
-    let proxy_addr = raw_server(move |req_bytes| {
-        let connect_target = connect_target_clone.clone();
-        async move {
-            let req_str = String::from_utf8_lossy(&req_bytes);
-            if req_str.starts_with("CONNECT") {
-                // Parse "CONNECT host:port HTTP/1.1"
-                if let Some(target) = req_str.split_whitespace().nth(1) {
-                    *connect_target.lock().unwrap() = target.to_string();
-                }
-            }
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()
-        }
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let _ = client
-        .get("https://hyper.rs.local:8443/path")
-        .unwrap()
-        .send()
-        .await;
-
-    let target = connect_target.lock().unwrap().clone();
-    assert_eq!(
-        target, "hyper.rs.local:8443",
-        "CONNECT should target the original host:port"
-    );
-}
-
-#[tokio::test]
-async fn test_connect_tunnel_default_port() {
-    // When no explicit port is given, CONNECT should include :443 for HTTPS.
-    let connect_target = Arc::new(std::sync::Mutex::new(String::new()));
-    let connect_target_clone = connect_target.clone();
-
-    let proxy_addr = raw_server(move |req_bytes| {
-        let connect_target = connect_target_clone.clone();
-        async move {
-            let req_str = String::from_utf8_lossy(&req_bytes);
-            if req_str.starts_with("CONNECT")
-                && let Some(target) = req_str.split_whitespace().nth(1)
-            {
-                *connect_target.lock().unwrap() = target.to_string();
-            }
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()
-        }
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let _ = client
-        .get("https://hyper.rs.local/path")
-        .unwrap()
-        .send()
-        .await;
-
-    let target = connect_target.lock().unwrap().clone();
-    assert_eq!(
-        target, "hyper.rs.local:443",
-        "CONNECT should include port 443 for HTTPS when not explicit in the URL"
-    );
-}
-
 #[test]
 fn test_socks5h_constructor() {
     assert!(
@@ -1238,47 +1188,42 @@ static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 async fn system_proxy_integration() {
-    let _env_guard = ENV_MUTEX.lock().await;
-    let captured_connects = captured_connects();
-    let (proxy_addr, _) = connect_proxy_with_capture(Some(Arc::clone(&captured_connects))).await;
-
-    let proxy_url = format!("http://{proxy_addr}");
-
-    unsafe {
-        std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::set_var("HTTPS_PROXY", &proxy_url);
-        std::env::remove_var("NO_PROXY");
-        std::env::remove_var("no_proxy");
+    // Run the client with its own proxy environment. Other tests may read
+    // process-wide variables concurrently, even while this test holds a lock.
+    const CHILD: &str = "AIODUCT_TEST_SYSTEM_PROXY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            .system_proxy()
+            .build()
+            .unwrap();
+        for &(url, _) in CONNECT_TARGETS {
+            let err = client.get(url).unwrap().send().await.unwrap_err();
+            assert!(err.to_string().contains("407"), "{err:?}");
+        }
+        return;
     }
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .system_proxy()
-        .build()
-        .unwrap();
-
-    let result = client
-        .get("https://hyper.rs.local/prox")
-        .unwrap()
-        .send()
-        .await;
-
-    unsafe {
-        std::env::remove_var("HTTP_PROXY");
-        std::env::remove_var("http_proxy");
-        std::env::remove_var("HTTPS_PROXY");
-        std::env::remove_var("https_proxy");
+    let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
+    let status = tokio::task::spawn_blocking(move || {
+        let proxy_url = format!("http://{proxy_addr}");
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "system_proxy_integration", "--nocapture"])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    for &(_, target) in CONNECT_TARGETS {
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.method, http::Method::CONNECT);
+        assert_eq!(request.uri, target);
     }
-
-    // HTTPS request should trigger a CONNECT tunnel through the proxy
-    let connect_reqs = captured_connects.lock().unwrap();
-    assert!(
-        connect_reqs
-            .iter()
-            .any(|req| req.starts_with("CONNECT hyper.rs.local:443 ")),
-        "system_proxy should route HTTPS request through proxy CONNECT, got {connect_reqs:?}"
-    );
-    // The request itself should fail because our raw server returns 400
-    assert!(result.is_err(), "expected tunnel to fail with 400");
 }
 
 #[tokio::test]
