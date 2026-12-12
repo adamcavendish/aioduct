@@ -297,6 +297,13 @@ impl FinalizedRequestState {
         }
     }
 
+    /// Continue a download part after a prefix or a retried body read.
+    /// Previously spent retries count against this request's limit too.
+    pub(crate) fn with_retry_attempt(mut self, attempt: u32) -> Self {
+        self.retry_attempt = attempt;
+        self
+    }
+
     pub(crate) fn record_finalized(
         &mut self,
         method: Method,

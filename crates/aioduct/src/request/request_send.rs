@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::time::Duration;
 
@@ -68,6 +69,8 @@ pub struct RequestBuilderSend<
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     no_decompression: bool,
+    bypass_cache: bool,
+    max_download_bytes: Option<u64>,
     force_no_timeout: bool,
     retry: Option<RetryConfig>,
     force_addr: Option<std::net::SocketAddr>,
@@ -119,6 +122,8 @@ where
             read_timeout: None,
             write_timeout: None,
             no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
             force_no_timeout: false,
             retry: None,
             force_addr: None,
@@ -150,6 +155,8 @@ where
             read_timeout: None,
             write_timeout: None,
             no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
             force_no_timeout: false,
             retry: None,
             force_addr: None,
@@ -485,6 +492,16 @@ where
         self
     }
 
+    pub(crate) fn max_download_bytes(mut self, limit: u64) -> Self {
+        self.max_download_bytes = Some(limit);
+        self
+    }
+
+    pub(crate) fn bypass_cache(mut self) -> Self {
+        self.bypass_cache = true;
+        self
+    }
+
     /// Disable the overall request timeout for this specific request.
     ///
     /// Use when the client has a default timeout but this request
@@ -606,6 +623,8 @@ where
             read_timeout: self.read_timeout,
             write_timeout: self.write_timeout,
             no_decompression: self.no_decompression,
+            bypass_cache: self.bypass_cache,
+            max_download_bytes: self.max_download_bytes,
             force_no_timeout: self.force_no_timeout,
             retry: self.retry.clone(),
             force_addr: self.force_addr,
@@ -622,11 +641,19 @@ where
     /// On failure, returns [`AioductError`] with the URL that was being
     /// requested. Read it with [`AioductError::url()`], or call classifiers
     /// such as [`AioductError::is_timeout()`] directly.
-    #[allow(
-        clippy::result_large_err,
-        reason = "Keep the public error return type without adding an allocation on failure"
-    )]
-    pub async fn send(self) -> Result<Response, AioductError> {
+    pub fn send(self) -> impl Future<Output = Result<Response, AioductError>> {
+        // Return the dispatch future directly so an outer async block does
+        // not retain another builder-sized slot in every request future.
+        self.send_inner(None)
+    }
+
+    // Download GETs carry one attempt count through dispatch, authentication,
+    // prefix continuation and body retries. Only the download knows when
+    // the body has succeeded and can credit the shared retry budget.
+    pub(crate) async fn send_inner(
+        self,
+        part_attempt: Option<&mut u32>,
+    ) -> Result<Response, AioductError> {
         let mut this = self;
         let url = this.uri.clone();
         if let Some(error) = this.builder_error.take() {
@@ -646,6 +673,7 @@ where
             )
         };
         let self_ = this;
+        let max_download_bytes = self_.max_download_bytes;
         let effective_retry = self_
             .retry
             .as_ref()
@@ -664,7 +692,8 @@ where
             .and_then(|observation| observation.attempt_observer());
         let result = match effective_retry {
             Some(config) => {
-                Box::pin(self_.send_with_retry(config, counter, attempt_observer)).await
+                Box::pin(self_.send_with_retry(config, counter, attempt_observer, part_attempt))
+                    .await
             }
             None => Box::pin(self_.send_once(counter, attempt_observer)).await,
         };
@@ -688,11 +717,8 @@ where
                             client
                                 .finalize_response_send(
                                     pending.response,
-                                    &processing.method,
-                                    processing.uri,
-                                    &processing.request_headers,
-                                    processing.read_timeout,
-                                    processing.no_decompression,
+                                    processing,
+                                    max_download_bytes,
                                 )
                                 .await
                         }
@@ -761,6 +787,7 @@ where
             effective_write_timeout,
             effective_read_timeout,
             self.no_decompression,
+            self.bypass_cache,
             self.force_addr,
             self.protocol_hint,
             automatic_content_digest,
@@ -801,6 +828,7 @@ where
         config: RetryConfig,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::SendAttemptObserver>,
+        mut part_attempt: Option<&mut u32>,
     ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
@@ -822,19 +850,23 @@ where
         };
         let mut body = self.body;
         let mut retry_after_delay: Option<Duration> = None;
-        let finalized_request = std::sync::Mutex::new(FinalizedRequestState::new(
-            self.method.clone(),
-            body_replayability,
-            config.max_retries,
-            config.budget.clone(),
-        ));
-        let mut attempt = 0;
+        let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
+        let finalized_request = std::sync::Mutex::new(
+            FinalizedRequestState::new(
+                self.method.clone(),
+                body_replayability,
+                config.max_retries,
+                config.budget.clone(),
+            )
+            .with_retry_attempt(first_attempt),
+        );
+        let mut attempt = first_attempt;
         // A coalesced 421 recovery keeps the first attempt's absolute timeout,
         // including backoff. Other configured retries retain their per-attempt timeout.
         let mut recovery_timeouts: Option<AttemptTimeouts> = None;
 
         loop {
-            if attempt > 0 {
+            if attempt > first_attempt {
                 let delay = retry_after_delay
                     .take()
                     .unwrap_or_else(|| config.delay_for_attempt(attempt - 1));
@@ -878,6 +910,7 @@ where
                 effective_write_timeout,
                 effective_read_timeout,
                 self.no_decompression,
+                self.bypass_cache,
                 self.force_addr,
                 self.protocol_hint,
                 automatic_content_digest,
@@ -923,6 +956,9 @@ where
                 )
             };
             attempt = current_attempt;
+            if let Some(spent) = part_attempt.as_deref_mut() {
+                *spent = attempt;
+            }
 
             let result = result.map(|pending| pending.with_remaining_timeout(timeouts));
             match result {
@@ -1015,7 +1051,9 @@ where
                     {
                         return Ok(resp);
                     }
-                    if let Some(ref budget) = config.budget {
+                    if part_attempt.is_none()
+                        && let Some(ref budget) = config.budget
+                    {
                         budget.deposit();
                     }
                     return Ok(resp);

@@ -32,6 +32,7 @@ where
         write_timeout: Option<Duration>,
         read_timeout: Option<Duration>,
         no_decompression: bool,
+        bypass_cache: bool,
         force_addr: Option<std::net::SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
         automatic_content_digest: bool,
@@ -252,9 +253,12 @@ where
                     &digest_body,
                 )?;
 
-                let (cache_state, stale_if_error) =
+                let (cache_state, stale_if_error) = if bypass_cache {
+                    (CacheLookupOutcome::Miss, None)
+                } else {
                     self.core
-                        .cache_lookup(&current_method, &current_uri, request.headers_mut());
+                        .cache_lookup(&current_method, &current_uri, request.headers_mut())
+                };
                 let cache_entry = match cache_state {
                     CacheLookupOutcome::Fresh(response) => {
                         let mut response = *response;
@@ -398,7 +402,7 @@ where
                                 counter.map_or(0, crate::observer::RequestAttemptCounter::current),
                             )
                         });
-                        let result = resp.bytes().await;
+                        let result = resp.discard_body().await;
                         if let Some(cleanup) = cleanup {
                             cleanup.drained(&result);
                         }
@@ -519,6 +523,7 @@ where
                             request_headers: cache_request_headers,
                             read_timeout,
                             no_decompression,
+                            bypass_cache,
                         }),
                     });
                 }
@@ -544,7 +549,7 @@ where
                             counter.map_or(0, crate::observer::RequestAttemptCounter::current),
                         )
                     });
-                    let result = resp.bytes().await;
+                    let result = resp.discard_body().await;
                     if let Some(cleanup) = cleanup {
                         cleanup.drained(&result);
                     }
@@ -624,7 +629,7 @@ where
             observer.cleanup(counter.map_or(0, crate::observer::RequestAttemptCounter::current))
         });
         let drained = deadline
-            .before_dispatch(resp.bytes())
+            .before_dispatch(resp.discard_body())
             .await
             .and_then(|body| body);
         if let Some(cleanup) = cleanup {
@@ -710,22 +715,26 @@ where
     pub(crate) async fn finalize_response_send(
         &self,
         resp: Response,
-        method: &Method,
-        uri: Uri,
-        request_headers: &HeaderMap,
-        read_timeout: Option<Duration>,
-        no_decompression: bool,
+        processing: ResponseProcessing,
+        max_download_bytes: Option<u64>,
     ) -> Result<(Response, bool), AioductError> {
+        let ResponseProcessing {
+            method,
+            uri,
+            request_headers,
+            read_timeout,
+            no_decompression,
+            bypass_cache,
+        } = processing;
         // RFC 9110 §9.3.2: HEAD responses carry representation metadata without a body;
         // do not strip Content-Encoding or Content-Length by running decompression.
-        let resp = if !no_decompression
-            && !self.core.accept_encoding.is_empty()
-            && *method != Method::HEAD
-        {
-            resp.decompress(&self.core.accept_encoding)
-        } else {
-            resp
-        };
+        let resp =
+            if !no_decompression && !self.core.accept_encoding.is_empty() && method != Method::HEAD
+            {
+                resp.decompress(&self.core.accept_encoding, max_download_bytes)?
+            } else {
+                resp
+            };
 
         let resp = if let Some(read_timeout) = read_timeout {
             resp.apply_read_timeout::<R>(read_timeout)
@@ -739,13 +748,20 @@ where
             resp
         };
 
-        if let Some(ref cache) = self.core.cache {
+        if !bypass_cache && let Some(ref cache) = self.core.cache {
             let status = resp.status();
             let headers = resp.headers().clone();
             if crate::cache::is_response_cacheable(status, &headers) {
                 let fragment = resp.fragment().map(str::to_owned);
                 let body_bytes = resp.bytes().await?;
-                cache.store(method, &uri, status, &headers, &body_bytes, request_headers);
+                cache.store(
+                    &method,
+                    &uri,
+                    status,
+                    &headers,
+                    &body_bytes,
+                    &request_headers,
+                );
                 let cached_resp = super::boxed_response_from_bytes(status, &headers, body_bytes);
                 let mut response = Response::from_boxed(cached_resp, uri);
                 response.set_fragment(fragment);

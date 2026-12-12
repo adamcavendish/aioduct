@@ -1,21 +1,47 @@
 mod chunk_download_local;
 mod chunk_download_send;
+mod engine;
+mod validator;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use std::num::{NonZeroU64, NonZeroUsize};
+
+use bytes::Bytes;
 use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use http_body_util::BodyExt;
+use http_body::Body;
 
 use crate::content_range::{ContentRange, is_multipart_byteranges};
-use crate::decompress::{AcceptEncoding, decompress_bytes, parse_content_encodings};
+use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
 use crate::response::Response;
+use crate::retry::RetryConfig;
 
 pub use chunk_download_local::ChunkDownloadLocal;
 pub use chunk_download_send::ChunkDownloadSend;
+pub use validator::Validator;
 
-const MAX_INITIAL_CHUNK_CAPACITY: usize = 64 * 1024;
+use validator::{SelectedValidator, extract_validator};
+
+const DEFAULT_CHUNKS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// Initial probe method used by a parallel chunk download to discover range
+/// support, representation length, and validators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Probe {
+    /// Send a `HEAD` request first (default), falling back to a single `GET`
+    /// when range requests cannot be safely used.
+    #[default]
+    Head,
+    /// Start with a ranged `GET`, including for `GET`-only presigned URLs.
+    ///
+    /// With `chunk_bytes`, the probe requests up to the first part. With
+    /// `chunks`, it requests byte zero to discover the length. That byte is
+    /// reused in the first logical part, which may need another request.
+    Get,
+}
 
 /// Result of a parallel chunk download.
 #[derive(Debug)]
@@ -26,17 +52,79 @@ pub struct ChunkDownloadResult {
     pub data: Bytes,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartSizing {
+    Chunks(NonZeroUsize),
+    ChunkBytes(NonZeroU64),
+}
+
+#[derive(Clone, Debug)]
+struct DownloadConfig {
+    probe: Probe,
+    sizing: PartSizing,
+    concurrency: Option<NonZeroUsize>,
+    max_bytes: Option<u64>,
+    validator: Validator,
+    retry: Option<RetryConfig>,
+    no_decompression: bool,
+}
+
+impl Default for DownloadConfig {
+    fn default() -> Self {
+        Self {
+            probe: Probe::Head,
+            sizing: PartSizing::Chunks(DEFAULT_CHUNKS),
+            concurrency: None,
+            max_bytes: None,
+            validator: Validator::Strong,
+            retry: None,
+            no_decompression: false,
+        }
+    }
+}
+
+impl DownloadConfig {
+    fn effective_concurrency(&self) -> usize {
+        if let Some(c) = self.concurrency {
+            return c.get();
+        }
+        match self.sizing {
+            PartSizing::Chunks(n) => n.get(),
+            PartSizing::ChunkBytes(_) => DEFAULT_CONCURRENCY.get(),
+        }
+    }
+
+    /// Inclusive end offset for the initial `Probe::Get` `Range: bytes=0-{end}`
+    /// header.
+    fn probe_get_end(&self) -> u64 {
+        match self.sizing {
+            PartSizing::Chunks(_) => 0,
+            PartSizing::ChunkBytes(size) => {
+                let desired_end = size.get() - 1;
+                match self.max_bytes {
+                    Some(0) => 0,
+                    Some(limit) => desired_end.min(limit - 1),
+                    None => desired_end,
+                }
+            }
+        }
+    }
+}
+
 /// Outcome of probing a target URL with `HEAD` to choose between parallel
 /// byte-range requests and a single-`GET` fallback.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum HeadProbe {
-    /// Target advertised `Accept-Ranges: bytes` with a positive `Content-Length`.
+enum HeadProbe {
+    /// Target advertised `Accept-Ranges: bytes` with a positive `Content-Length`
+    /// and a qualifying validator.
     Ranged {
         total_size: u64,
         encodings: Vec<String>,
+        validator: SelectedValidator,
     },
-    /// Fall back to a single `GET` request (non-2xx `HEAD`, missing
-    /// `Accept-Ranges: bytes`, or missing/zero `Content-Length`).
+    /// Fall back to a single `GET` request (non-200/203 `HEAD`, missing
+    /// `Accept-Ranges: bytes`, missing/zero `Content-Length`, or missing
+    /// qualifying strong validator).
     FallbackGet,
 }
 
@@ -45,17 +133,36 @@ pub(super) enum HeadProbe {
 /// Only `200 OK` and `203 Non-Authoritative Information` carry complete
 /// representation metadata suitable for ranged splitting (RFC 9110 §§15.3.1,
 /// 15.3.4; `206` carries a partial `Content-Length`, and `204`/`205` have no
-/// representation body). Any other status (such as `403`, `405`, or `501` on
-/// `GET`-only signed URLs), `Accept-Ranges: none` (RFC 9110 §14.3), or a
-/// missing, zero, non-digit, or conflicting `Content-Length` (RFC 9110 §8.6)
-/// falls back to a single `GET` so `chunk_download` is never less capable than
-/// a plain `GET`.
-pub(super) fn classify_head_probe(status: StatusCode, headers: &HeaderMap) -> HeadProbe {
+/// representation body). If `max_bytes` is configured and a `200`/`203` `HEAD`
+/// advertises a `Content-Length` exceeding `max_bytes`, fails immediately with
+/// [`AioductError::DownloadTooLarge`]. Otherwise, any non-200/203 status,
+/// missing `Accept-Ranges: bytes` or `none` (RFC 9110 §14.3), missing/zero/
+/// conflicting `Content-Length` (RFC 9110 §8.6), or missing qualifying strong
+/// validator (RFC 9110 §§8.8.1, 13.1.5, 15.3.7.3) falls back to a single `GET`.
+fn classify_head_probe(
+    status: StatusCode,
+    headers: &HeaderMap,
+    validator_policy: Validator,
+    max_bytes: Option<u64>,
+) -> Result<HeadProbe, AioductError> {
     if !matches!(
         status,
         StatusCode::OK | StatusCode::NON_AUTHORITATIVE_INFORMATION
     ) {
-        return HeadProbe::FallbackGet;
+        return Ok(HeadProbe::FallbackGet);
+    }
+
+    let content_length = parse_content_length(headers, "HEAD response")
+        .ok()
+        .flatten();
+
+    if let (Some(len), Some(limit)) = (content_length, max_bytes)
+        && len > limit
+    {
+        return Err(AioductError::DownloadTooLarge {
+            limit_bytes: limit,
+            actual_bytes: Some(len),
+        });
     }
 
     let mut has_bytes = false;
@@ -67,7 +174,7 @@ pub(super) fn classify_head_probe(status: StatusCode, headers: &HeaderMap) -> He
         .map(str::trim)
     {
         if token.eq_ignore_ascii_case("none") {
-            return HeadProbe::FallbackGet;
+            return Ok(HeadProbe::FallbackGet);
         }
         if token.eq_ignore_ascii_case("bytes") {
             has_bytes = true;
@@ -75,66 +182,58 @@ pub(super) fn classify_head_probe(status: StatusCode, headers: &HeaderMap) -> He
     }
 
     if !has_bytes {
-        return HeadProbe::FallbackGet;
+        return Ok(HeadProbe::FallbackGet);
     }
 
-    let content_length = parse_content_length(headers, "HEAD response")
-        .ok()
-        .flatten();
+    let Some(total_size) = content_length.filter(|&len| len > 0) else {
+        return Ok(HeadProbe::FallbackGet);
+    };
 
-    match content_length {
-        Some(len) if len > 0 => HeadProbe::Ranged {
-            total_size: len,
-            encodings: parse_content_encodings(headers),
-        },
-        _ => HeadProbe::FallbackGet,
-    }
+    let Some(validator) = extract_validator(headers, validator_policy) else {
+        return Ok(HeadProbe::FallbackGet);
+    };
+
+    Ok(HeadProbe::Ranged {
+        total_size,
+        encodings: parse_content_encodings(headers),
+        validator,
+    })
 }
 
 /// Classify a `HEAD` probe response and drain any empty trailing `END_STREAM`
 /// frame (such as split-frame HTTP/2 `HEAD`) without buffering unexpected body
 /// bytes.
-pub(super) async fn finish_head_probe<B>(head_resp: Response<B>) -> HeadProbe
+async fn finish_head_probe<B>(
+    head_resp: Response<B>,
+    validator_policy: Validator,
+    max_bytes: Option<u64>,
+) -> Result<HeadProbe, AioductError>
 where
-    B: http_body::Body<Data = Bytes, Error = AioductError>,
+    B: Body<Data = Bytes, Error = AioductError>,
 {
-    let probe = classify_head_probe(head_resp.status(), head_resp.headers());
+    let url = head_resp.url().clone();
+    let probe = classify_head_probe(
+        head_resp.status(),
+        head_resp.headers(),
+        validator_policy,
+        max_bytes,
+    )
+    .map_err(|err| err.with_url(url));
     let _ = head_resp.into_buffered_with_limit(0, "HEAD probe").await;
     probe
-}
-
-/// Validate and buffer the fallback single-`GET` response, returning
-/// [`AioductError::Status`] wrapped with request URL context on non-2xx.
-pub(super) async fn collect_fallback_response<B>(
-    resp: Response<B>,
-) -> Result<ChunkDownloadResult, AioductError>
-where
-    B: http_body::Body<Data = Bytes, Error = AioductError>,
-{
-    let status = resp.status();
-    if !status.is_success() {
-        let url = resp.url().clone();
-        return Err(AioductError::Status(status).with_url(url));
-    }
-    let data = resp.bytes().await?;
-    let len = data.len() as u64;
-    Ok(ChunkDownloadResult {
-        total_size: len,
-        data,
-    })
 }
 
 /// Inclusive byte range `[start, end]` requested for a single chunk within a
 /// representation of known size `total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExpectedChunkRange {
+struct ExpectedChunkRange {
     start: u64,
     end: u64,
     total: u64,
 }
 
 impl ExpectedChunkRange {
-    pub(super) fn new(start: u64, end: u64, total: u64) -> Result<Self, AioductError> {
+    fn new(start: u64, end: u64, total: u64) -> Result<Self, AioductError> {
         if start > end || end >= total {
             return Err(AioductError::Other(
                 format!("invalid requested byte range {start}-{end} for total length {total}")
@@ -144,43 +243,83 @@ impl ExpectedChunkRange {
         Ok(Self { start, end, total })
     }
 
-    pub(super) fn len(self) -> u64 {
+    fn start(self) -> u64 {
+        self.start
+    }
+
+    fn end(self) -> u64 {
+        self.end
+    }
+
+    fn total(self) -> u64 {
+        self.total
+    }
+
+    fn len(self) -> u64 {
         // `new` guarantees `start <= end < total <= u64::MAX`, so `end - start + 1`
         // cannot overflow `u64` and is always at least 1.
         (self.end - self.start) + 1
     }
 
-    pub(super) fn range_header_value(self) -> Result<HeaderValue, AioductError> {
+    fn range_header_value(self) -> Result<HeaderValue, AioductError> {
         HeaderValue::from_str(&format!("bytes={}-{}", self.start, self.end))
             .map_err(|e| AioductError::Other(Box::new(e)))
     }
 }
 
-/// Validate headers of a single-part `206 Partial Content` chunk response
-/// against the requested inclusive byte span and known representation size
-/// (RFC 9110 §§14.4, 14.6, 15.3.7).
-///
-/// Returns the expected chunk length in bytes (`expected.len()`).
-fn validate_chunk_headers(
-    headers: &HeaderMap,
-    expected: ExpectedChunkRange,
-) -> Result<u64, AioductError> {
-    let expected_len = expected.len();
+/// Yield logical parts on demand. A GET probe is a prefix of the first
+/// part, so both probe methods use the same boundaries and retry units.
+fn plan_ranges(total: u64, sizing: PartSizing) -> impl Iterator<Item = ExpectedChunkRange> {
+    let (count, step) = match sizing {
+        PartSizing::Chunks(n) => {
+            let count = (n.get() as u64).min(total);
+            (count, total / count.max(1))
+        }
+        PartSizing::ChunkBytes(size) => (total.div_ceil(size.get()), size.get()),
+    };
+    (0..count).map(move |i| {
+        // Every non-final boundary is strictly below total, including
+        // when total is u64::MAX. The final part absorbs the remainder.
+        let start = i * step;
+        let end = if i + 1 == count {
+            total - 1
+        } else {
+            start + step - 1
+        };
+        ExpectedChunkRange { start, end, total }
+    })
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedSinglePart206 {
+    first: u64,
+    last: u64,
+    len: u64,
+    complete_length: Option<u64>,
+}
+
+fn parse_single_part_content_range(
+    headers: &HeaderMap,
+    context: &str,
+) -> Result<ParsedSinglePart206, AioductError> {
     if is_multipart_byteranges(headers) {
         return Err(AioductError::Other(
-            "chunk 206 response returned unexpected multipart/byteranges for a single-range request"
-                .into(),
+            format!(
+                "{context} 206 response returned unexpected multipart/byteranges for a single-range request"
+            )
+            .into(),
         ));
     }
 
     let mut content_ranges = headers.get_all(CONTENT_RANGE).iter();
     let header_value = content_ranges.next().ok_or_else(|| {
-        AioductError::Other("chunk 206 response is missing required Content-Range header".into())
+        AioductError::Other(
+            format!("{context} 206 response is missing required Content-Range header").into(),
+        )
     })?;
     if content_ranges.next().is_some() {
         return Err(AioductError::Other(
-            "chunk 206 response contains multiple Content-Range headers".into(),
+            format!("{context} 206 response contains multiple Content-Range headers").into(),
         ));
     }
 
@@ -189,27 +328,105 @@ fn validate_chunk_headers(
         .map_err(|e| AioductError::Other(Box::new(e)))?;
     let parsed = ContentRange::parse(raw_range).ok_or_else(|| {
         AioductError::Other(
-            format!("chunk 206 response has invalid Content-Range `{raw_range}`").into(),
+            format!("{context} 206 response has invalid Content-Range `{raw_range}`").into(),
         )
     })?;
     let Some((first, last)) = parsed.byte_range() else {
         return Err(AioductError::Other(
-            format!("chunk 206 response has invalid Content-Range `{raw_range}`").into(),
+            format!("{context} 206 response has invalid Content-Range `{raw_range}`").into(),
         ));
     };
-    let complete_length = parsed.complete_length();
+    let Some(len) = parsed.byte_len() else {
+        return Err(AioductError::Other(
+            format!("{context} 206 response has overflowed Content-Range `{raw_range}`").into(),
+        ));
+    };
 
-    if first != expected.start || last != expected.end {
+    Ok(ParsedSinglePart206 {
+        first,
+        last,
+        len,
+        complete_length: parsed.complete_length(),
+    })
+}
+
+fn validate_single_part_content_length(
+    headers: &HeaderMap,
+    expected_len: u64,
+    context: &str,
+) -> Result<(), AioductError> {
+    let label = format!("{context} 206 response");
+    if let Some(content_length) = parse_content_length(headers, &label)?
+        && content_length != expected_len
+    {
         return Err(AioductError::Other(
             format!(
-                "chunk Content-Range mismatch: expected bytes {}-{}, got {first}-{last}",
-                expected.start, expected.end
+                "{context} Content-Length mismatch: expected {expected_len} bytes, got {content_length}"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate headers of an initial `Probe::Get` `206 Partial Content` response
+/// against the requested inclusive prefix `[0, probe_end]`.
+fn validate_probe_get_headers(
+    headers: &HeaderMap,
+    probe_end: u64,
+) -> Result<ParsedSinglePart206, AioductError> {
+    let parsed = parse_single_part_content_range(headers, "probe")?;
+    if parsed.first != 0 || parsed.last > probe_end {
+        return Err(AioductError::Other(
+            format!(
+                "probe Content-Range mismatch: expected prefix of 0-{probe_end}, got {}-{}",
+                parsed.first, parsed.last
+            )
+            .into(),
+        ));
+    }
+    validate_single_part_content_length(headers, parsed.len, "probe")?;
+    Ok(parsed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ValidatedPartHeaders {
+    last: u64,
+    len: u64,
+    encodings: Vec<String>,
+}
+
+/// Validate headers of a single-part `206 Partial Content` chunk response
+/// against the requested inclusive byte span, known representation size, and
+/// selected strong validator (RFC 9110 §§14.4, 14.6, 15.3.7, 15.3.7.3).
+///
+/// Accepts either the full requested range or a valid RFC 9110 §15.3.7 prefix
+/// subrange (`first == expected.start && expected.start <= last <= expected.end`),
+/// returning the validated end offset, exact byte length, and normalized
+/// `Content-Encoding` list.
+fn validate_part_headers(
+    headers: &HeaderMap,
+    expected: ExpectedChunkRange,
+    validator: &SelectedValidator,
+) -> Result<ValidatedPartHeaders, AioductError> {
+    let parsed = parse_single_part_content_range(headers, "chunk")?;
+
+    // Check strong validator before comparing span/complete_length so a 206
+    // from a replaced object that also changed size surfaces ValidatorMismatch
+    // rather than an untyped Content-Range mismatch.
+    validator.validate_part_headers(headers)?;
+
+    if parsed.first != expected.start || parsed.last > expected.end {
+        return Err(AioductError::Other(
+            format!(
+                "chunk Content-Range mismatch: expected bytes {}-{}, got {}-{}",
+                expected.start, expected.end, parsed.first, parsed.last
             )
             .into(),
         ));
     }
 
-    if let Some(total) = complete_length
+    if let Some(total) = parsed.complete_length
         && total != expected.total
     {
         return Err(AioductError::Other(
@@ -221,189 +438,125 @@ fn validate_chunk_headers(
         ));
     }
 
-    if let Some(content_length) = parse_content_length(headers, "chunk 206 response")?
-        && content_length != expected_len
-    {
-        return Err(AioductError::Other(
-            format!(
-                "chunk Content-Length mismatch: expected {expected_len} bytes, got {content_length}"
-            )
-            .into(),
-        ));
-    }
+    validate_single_part_content_length(headers, parsed.len, "chunk")?;
 
-    Ok(expected_len)
-}
-
-/// Validate and buffer a single-part `206 Partial Content` chunk response.
-///
-/// Enforces `206 Partial Content`, rejects `multipart/byteranges`, validates
-/// `Content-Range` and optional `Content-Length` against the requested byte
-/// span and known total size (RFC 9110 §§14.4, 14.6, 15.3.7), and reads the
-/// body with a strict byte bound so truncated and oversized parts are rejected
-/// before reassembly.
-pub(super) async fn collect_chunk_response<B>(
-    resp: Response<B>,
-    expected: ExpectedChunkRange,
-) -> Result<DownloadedChunk, AioductError>
-where
-    B: http_body::Body<Data = Bytes, Error = AioductError>,
-{
-    let url = resp.url().clone();
-    let status = resp.status();
-    if status != StatusCode::PARTIAL_CONTENT {
-        return Err(AioductError::Other(
-            format!("chunk request failed: expected 206 Partial Content, got {status}").into(),
-        )
-        .with_url(url));
-    }
-
-    let expected_len = validate_chunk_headers(resp.headers(), expected)
-        .map_err(|err| err.with_url(url.clone()))?;
-
-    let expected_len_usize = usize::try_from(expected_len).map_err(|_| {
-        AioductError::Other(
-            format!("chunk length {expected_len} exceeds addressable memory").into(),
-        )
-        .with_url(url.clone())
-    })?;
-
-    let encodings = parse_content_encodings(resp.headers());
-    let mut body = std::pin::pin!(resp.into_http_response().into_body());
-    let mut buf = BytesMut::with_capacity(expected_len_usize.min(MAX_INITIAL_CHUNK_CAPACITY));
-
-    while let Some(frame) = body.as_mut().frame().await {
-        let frame = frame.map_err(|err| err.with_url(url.clone()))?;
-        if let Ok(data) = frame.into_data() {
-            let new_len = buf.len().checked_add(data.len()).ok_or_else(|| {
-                AioductError::Other(
-                    format!("chunk body exceeded expected length of {expected_len} bytes").into(),
-                )
-                .with_url(url.clone())
-            })?;
-            if new_len > expected_len_usize {
-                return Err(AioductError::Other(
-                    format!(
-                        "chunk body length mismatch: expected {expected_len} bytes, received more than {expected_len} bytes"
-                    )
-                    .into(),
-                )
-                .with_url(url));
-            }
-            buf.extend_from_slice(&data);
-        }
-    }
-
-    if buf.len() != expected_len_usize {
-        return Err(AioductError::Other(
-            format!(
-                "chunk body length mismatch: expected {expected_len} bytes, got {}",
-                buf.len()
-            )
-            .into(),
-        )
-        .with_url(url));
-    }
-
-    Ok(DownloadedChunk {
-        data: buf.freeze(),
-        encodings,
+    Ok(ValidatedPartHeaders {
+        last: parsed.last,
+        len: parsed.len,
+        encodings: parse_content_encodings(headers),
     })
-}
-
-#[derive(Debug)]
-pub(super) struct DownloadedChunk {
-    pub(super) data: Bytes,
-    pub(super) encodings: Vec<String>,
-}
-
-/// Controls whether [`reassemble_chunks`] decodes the complete reassembled stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReassemblyDecompression {
-    Enabled,
-    Disabled,
-}
-
-/// Reassemble downloaded chunks in order, verify `Content-Encoding` consistency,
-/// and decode the complete representation when decompression is enabled
-/// (RFC 9110 §8.4, §15.3.7.3).
-pub(super) fn reassemble_chunks(
-    total_encoded_size: u64,
-    head_encodings: &[String],
-    results: Vec<Option<Result<DownloadedChunk, AioductError>>>,
-    accept_encoding: &AcceptEncoding,
-    decompression: ReassemblyDecompression,
-) -> Result<ChunkDownloadResult, AioductError> {
-    let capacity = usize::try_from(total_encoded_size).unwrap_or(0);
-    let mut buf = BytesMut::with_capacity(capacity);
-    let mut agreed_encodings: Option<Vec<String>> = if head_encodings.is_empty() {
-        None
-    } else {
-        Some(head_encodings.to_vec())
-    };
-
-    for (idx, result) in results.into_iter().enumerate() {
-        let chunk = result.ok_or_else(|| AioductError::Other("missing chunk".into()))??;
-        match &agreed_encodings {
-            Some(expected) => {
-                if chunk.encodings != *expected {
-                    return Err(AioductError::Other(
-                        format!(
-                            "chunk {idx} content-encoding mismatch: expected {expected:?}, got {:?}",
-                            chunk.encodings
-                        )
-                        .into(),
-                    ));
-                }
-            }
-            None => {
-                agreed_encodings = Some(chunk.encodings);
-            }
-        }
-        buf.put(chunk.data);
-    }
-
-    let raw = buf.freeze();
-    if raw.len() as u64 != total_encoded_size {
-        return Err(AioductError::Other(
-            format!(
-                "reassembled chunk length mismatch: expected {total_encoded_size} bytes, got {}",
-                raw.len()
-            )
-            .into(),
-        ));
-    }
-    let encodings = agreed_encodings.unwrap_or_default();
-    let data = match decompression {
-        ReassemblyDecompression::Disabled => raw,
-        ReassemblyDecompression::Enabled => decompress_bytes(raw, &encodings, accept_encoding)?,
-    };
-    let total_size = data.len() as u64;
-    Ok(ChunkDownloadResult { total_size, data })
 }
 
 #[cfg(test)]
 mod tests {
-    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+    use http::header::{
+        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, LAST_MODIFIED, ToStrError,
+    };
 
     use super::*;
 
+    fn nz_usize(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    fn nz_u64(n: u64) -> NonZeroU64 {
+        NonZeroU64::new(n).unwrap()
+    }
+
     #[test]
-    fn classify_head_probe_ranged_for_200_and_203() {
+    fn classify_head_probe_ranged_for_200_and_203_with_strong_validator() {
         for status in [StatusCode::OK, StatusCode::NON_AUTHORITATIVE_INFORMATION] {
             let mut headers = HeaderMap::new();
             headers.insert(ACCEPT_RANGES, "Bytes".parse().unwrap());
             headers.insert(CONTENT_LENGTH, "1024".parse().unwrap());
             headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+            headers.insert(ETAG, "\"v1\"".parse().unwrap());
 
             assert_eq!(
-                classify_head_probe(status, &headers),
+                classify_head_probe(status, &headers, Validator::Strong, None).unwrap(),
                 HeadProbe::Ranged {
                     total_size: 1024,
                     encodings: vec!["gzip".to_owned()],
+                    validator: SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\"")),
                 }
             );
         }
+    }
+
+    #[test]
+    fn classify_head_probe_falls_back_without_strong_validator_unless_disabled() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &headers, Validator::Strong, None).unwrap(),
+            HeadProbe::FallbackGet
+        );
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &headers, Validator::StrongEtag, None).unwrap(),
+            HeadProbe::FallbackGet
+        );
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &headers, Validator::None, None).unwrap(),
+            HeadProbe::Ranged {
+                total_size: 1024,
+                encodings: Vec::new(),
+                validator: SelectedValidator::Unvalidated,
+            }
+        );
+
+        // Strong Last-Modified (Date >= Last-Modified + 60s) qualifies under Validator::Strong.
+        headers.insert(
+            LAST_MODIFIED,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        headers.insert(DATE, "Wed, 21 Oct 2015 07:29:02 GMT".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &headers, Validator::Strong, None).unwrap(),
+            HeadProbe::Ranged {
+                total_size: 1024,
+                encodings: Vec::new(),
+                validator: SelectedValidator::StrongLastModified {
+                    header: HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+                    unix_secs: 1_445_412_480,
+                },
+            }
+        );
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &headers, Validator::StrongEtag, None).unwrap(),
+            HeadProbe::FallbackGet
+        );
+    }
+
+    #[test]
+    fn classify_head_probe_enforces_max_bytes_only_on_200_and_203() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, "2048".parse().unwrap());
+
+        for status in [StatusCode::OK, StatusCode::NON_AUTHORITATIVE_INFORMATION] {
+            let err =
+                classify_head_probe(status, &headers, Validator::Strong, Some(1024)).unwrap_err();
+            assert!(matches!(
+                err,
+                AioductError::DownloadTooLarge {
+                    limit_bytes: 1024,
+                    actual_bytes: Some(2048),
+                }
+            ));
+        }
+
+        // A 403 error body's Content-Length must NOT trigger DownloadTooLarge.
+        assert_eq!(
+            classify_head_probe(
+                StatusCode::FORBIDDEN,
+                &headers,
+                Validator::Strong,
+                Some(1024)
+            )
+            .unwrap(),
+            HeadProbe::FallbackGet
+        );
     }
 
     #[test]
@@ -411,6 +564,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
         headers.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        headers.insert(ETAG, "\"v1\"".parse().unwrap());
 
         for status in [
             StatusCode::NO_CONTENT,
@@ -418,8 +572,6 @@ mod tests {
             StatusCode::PARTIAL_CONTENT,
             StatusCode::MOVED_PERMANENTLY,
             StatusCode::FOUND,
-            StatusCode::NOT_MODIFIED,
-            StatusCode::BAD_REQUEST,
             StatusCode::UNAUTHORIZED,
             StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
@@ -428,7 +580,7 @@ mod tests {
             StatusCode::NOT_IMPLEMENTED,
         ] {
             assert_eq!(
-                classify_head_probe(status, &headers),
+                classify_head_probe(status, &headers, Validator::Strong, None).unwrap(),
                 HeadProbe::FallbackGet,
                 "status {status} should fall back to single GET"
             );
@@ -439,253 +591,205 @@ mod tests {
     fn classify_head_probe_falls_back_when_accept_ranges_missing_or_contains_none() {
         let mut no_ranges = HeaderMap::new();
         no_ranges.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        no_ranges.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &no_ranges),
+            classify_head_probe(StatusCode::OK, &no_ranges, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
         let mut none_ranges = HeaderMap::new();
         none_ranges.insert(ACCEPT_RANGES, "none".parse().unwrap());
         none_ranges.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        none_ranges.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &none_ranges),
+            classify_head_probe(StatusCode::OK, &none_ranges, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
         let mut bytes_and_none = HeaderMap::new();
         bytes_and_none.insert(ACCEPT_RANGES, "bytes, none".parse().unwrap());
         bytes_and_none.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        bytes_and_none.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &bytes_and_none),
+            classify_head_probe(StatusCode::OK, &bytes_and_none, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
-        let mut proxy_appended_none = HeaderMap::new();
-        proxy_appended_none.append(ACCEPT_RANGES, "bytes".parse().unwrap());
-        proxy_appended_none.append(ACCEPT_RANGES, "None".parse().unwrap());
-        proxy_appended_none.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        let mut multi_headers = HeaderMap::new();
+        multi_headers.append(ACCEPT_RANGES, "bytes".parse().unwrap());
+        multi_headers.append(ACCEPT_RANGES, "none".parse().unwrap());
+        multi_headers.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        multi_headers.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &proxy_appended_none),
+            classify_head_probe(StatusCode::OK, &multi_headers, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
+        );
+
+        let mut multi_bytes_second = HeaderMap::new();
+        multi_bytes_second.append(ACCEPT_RANGES, "custom".parse().unwrap());
+        multi_bytes_second.append(ACCEPT_RANGES, "bytes".parse().unwrap());
+        multi_bytes_second.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        multi_bytes_second.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &multi_bytes_second, Validator::Strong, None)
+                .unwrap(),
+            HeadProbe::Ranged {
+                total_size: 1024,
+                encodings: Vec::new(),
+                validator: SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\"")),
+            }
         );
     }
 
     #[test]
     fn classify_head_probe_falls_back_on_missing_zero_invalid_or_conflicting_content_length() {
-        let mut zero_len = HeaderMap::new();
-        zero_len.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-        zero_len.insert(CONTENT_LENGTH, "0".parse().unwrap());
+        let mut missing_cl = HeaderMap::new();
+        missing_cl.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        missing_cl.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &zero_len),
+            classify_head_probe(StatusCode::OK, &missing_cl, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
-        let mut missing_len = HeaderMap::new();
-        missing_len.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        let mut zero_cl = HeaderMap::new();
+        zero_cl.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        zero_cl.insert(CONTENT_LENGTH, "0".parse().unwrap());
+        zero_cl.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &missing_len),
+            classify_head_probe(StatusCode::OK, &zero_cl, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
-        let mut plus_signed = HeaderMap::new();
-        plus_signed.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-        plus_signed.insert(CONTENT_LENGTH, "+1024".parse().unwrap());
+        let mut signed_cl = HeaderMap::new();
+        signed_cl.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        signed_cl.insert(CONTENT_LENGTH, "+1024".parse().unwrap());
+        signed_cl.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &plus_signed),
+            classify_head_probe(StatusCode::OK, &signed_cl, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
 
-        let mut conflicting = HeaderMap::new();
-        conflicting.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-        conflicting.append(CONTENT_LENGTH, "100".parse().unwrap());
-        conflicting.append(CONTENT_LENGTH, "200".parse().unwrap());
+        let mut conflicting_cl = HeaderMap::new();
+        conflicting_cl.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        conflicting_cl.append(CONTENT_LENGTH, "1024".parse().unwrap());
+        conflicting_cl.append(CONTENT_LENGTH, "2048".parse().unwrap());
+        conflicting_cl.insert(ETAG, "\"v1\"".parse().unwrap());
         assert_eq!(
-            classify_head_probe(StatusCode::OK, &conflicting),
+            classify_head_probe(StatusCode::OK, &conflicting_cl, Validator::Strong, None).unwrap(),
             HeadProbe::FallbackGet
         );
-    }
 
-    #[test]
-    fn reassemble_chunks_rejects_mismatched_chunk_encodings() {
-        let results = vec![
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"aaa"),
-                encodings: vec!["gzip".to_owned()],
-            })),
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"bbb"),
+        let mut duplicate_equal_cl = HeaderMap::new();
+        duplicate_equal_cl.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        duplicate_equal_cl.append(CONTENT_LENGTH, "1024".parse().unwrap());
+        duplicate_equal_cl.append(CONTENT_LENGTH, "1024".parse().unwrap());
+        duplicate_equal_cl.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &duplicate_equal_cl, Validator::Strong, None)
+                .unwrap(),
+            HeadProbe::Ranged {
+                total_size: 1024,
                 encodings: Vec::new(),
-            })),
-        ];
-
-        let err = reassemble_chunks(
-            6,
-            &[],
-            results,
-            &AcceptEncoding::none(),
-            ReassemblyDecompression::Enabled,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("content-encoding mismatch"));
-    }
-
-    #[test]
-    fn reassemble_chunks_rejects_head_vs_chunk_encoding_mismatch() {
-        let results = vec![Some(Ok(DownloadedChunk {
-            data: Bytes::from_static(b"aaa"),
-            encodings: Vec::new(),
-        }))];
-
-        let err = reassemble_chunks(
-            3,
-            &["gzip".to_owned()],
-            results,
-            &AcceptEncoding::none(),
-            ReassemblyDecompression::Enabled,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("content-encoding mismatch"));
-    }
-
-    #[test]
-    fn reassemble_chunks_allows_head_without_encoding_when_chunks_agree() {
-        let results = vec![
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"abc"),
-                encodings: vec!["gzip".to_owned()],
-            })),
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"def"),
-                encodings: vec!["gzip".to_owned()],
-            })),
-        ];
-
-        let res = reassemble_chunks(
-            6,
-            &[],
-            results,
-            &AcceptEncoding::default(),
-            ReassemblyDecompression::Disabled,
-        )
-        .unwrap();
-        assert_eq!(res.total_size, 6);
-        assert_eq!(res.data.as_ref(), b"abcdef");
-    }
-
-    #[cfg(feature = "gzip")]
-    #[test]
-    fn reassemble_chunks_decodes_complete_gzip_stream_after_reassembly() {
-        use std::io::Write;
-
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
-        let plain = b"AIODUCT-CHUNK-REASSEMBLY-".repeat(20);
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&plain).unwrap();
-        let encoded = encoder.finish().unwrap();
-        let mid = encoded.len() / 2;
-
-        let results = vec![
-            Some(Ok(DownloadedChunk {
-                data: Bytes::copy_from_slice(&encoded[..mid]),
-                encodings: vec!["gzip".to_owned()],
-            })),
-            Some(Ok(DownloadedChunk {
-                data: Bytes::copy_from_slice(&encoded[mid..]),
-                encodings: vec!["gzip".to_owned()],
-            })),
-        ];
-
-        let res = reassemble_chunks(
-            encoded.len() as u64,
-            &[],
-            results,
-            &AcceptEncoding::default(),
-            ReassemblyDecompression::Enabled,
-        )
-        .unwrap();
-        assert_eq!(res.total_size, plain.len() as u64);
-        assert_eq!(res.data.as_ref(), plain.as_slice());
-    }
-
-    #[test]
-    fn reassemble_chunks_rejects_mismatched_total_length() {
-        let results = vec![
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"aaa"),
-                encodings: Vec::new(),
-            })),
-            Some(Ok(DownloadedChunk {
-                data: Bytes::from_static(b"bb"),
-                encodings: Vec::new(),
-            })),
-        ];
-
-        let err = reassemble_chunks(
-            6,
-            &[],
-            results,
-            &AcceptEncoding::none(),
-            ReassemblyDecompression::Enabled,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("reassembled chunk length mismatch"),
-            "unexpected error: {err}"
+                validator: SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\"")),
+            }
         );
     }
 
     #[test]
-    fn validate_chunk_headers_checks_range_total_multipart_and_content_length() {
+    fn plan_ranges_supports_chunks_and_chunk_bytes_modes() {
+        let ranges = |total, sizing| {
+            plan_ranges(total, sizing)
+                .map(|r| (r.start(), r.end()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranges(100, PartSizing::Chunks(nz_usize(4))),
+            [(0, 24), (25, 49), (50, 74), (75, 99)]
+        );
+        assert_eq!(
+            ranges(10, PartSizing::Chunks(nz_usize(3))),
+            [(0, 2), (3, 5), (6, 9)]
+        );
+        assert_eq!(
+            ranges(3, PartSizing::Chunks(nz_usize(10))),
+            [(0, 0), (1, 1), (2, 2)]
+        );
+        assert_eq!(
+            ranges(10, PartSizing::ChunkBytes(nz_u64(4))),
+            [(0, 3), (4, 7), (8, 9)]
+        );
+        assert!(ranges(0, PartSizing::Chunks(nz_usize(1))).is_empty());
+    }
+
+    #[test]
+    fn tiny_parts_are_planned_lazily_even_for_large_objects() {
+        let mut ranges = plan_ranges(u64::MAX, PartSizing::ChunkBytes(NonZeroU64::MIN));
+        assert_eq!(ranges.next().unwrap().start(), 0);
+        assert_eq!(ranges.next().unwrap().end(), 1);
+        let huge = plan_ranges(u64::MAX, PartSizing::ChunkBytes(nz_u64(u64::MAX - 1)));
+        assert_eq!(huge.last().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn validate_part_headers_checks_prefix_subrange_total_multipart_validator_and_cl() {
         let range = ExpectedChunkRange::new(4, 7, 12).unwrap();
+        let validator = SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\""));
 
-        // Invalid requested range bounds are rejected up front.
-        assert!(ExpectedChunkRange::new(12, 12, 12).is_err());
-        assert!(ExpectedChunkRange::new(8, 4, 12).is_err());
-
-        // Unsatisfied Content-Range (`bytes */total`) is invalid on 206.
-        let mut unsatisfied = HeaderMap::new();
-        unsatisfied.insert(CONTENT_RANGE, "bytes */12".parse().unwrap());
-        assert!(
-            validate_chunk_headers(&unsatisfied, range)
-                .unwrap_err()
-                .to_string()
-                .contains("invalid Content-Range")
+        // Exact match with known total and matching Content-Length + ETag.
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
+        ok_headers.insert(CONTENT_LENGTH, "4".parse().unwrap());
+        ok_headers.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            validate_part_headers(&ok_headers, range, &validator).unwrap(),
+            ValidatedPartHeaders {
+                last: 7,
+                len: 4,
+                encodings: Vec::new(),
+            }
         );
 
-        // Matching range + matching Content-Length
-        let mut ok = HeaderMap::new();
-        ok.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
-        ok.insert(CONTENT_LENGTH, "4".parse().unwrap());
-        assert_eq!(validate_chunk_headers(&ok, range).unwrap(), 4);
+        // RFC 9110 §15.3.7 prefix subrange (`bytes 4-5/12` for requested `4-7`).
+        let mut prefix = HeaderMap::new();
+        prefix.insert(CONTENT_RANGE, "bytes 4-5/12".parse().unwrap());
+        prefix.insert(CONTENT_LENGTH, "2".parse().unwrap());
+        prefix.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            validate_part_headers(&prefix, range, &validator).unwrap(),
+            ValidatedPartHeaders {
+                last: 5,
+                len: 2,
+                encodings: Vec::new(),
+            }
+        );
 
-        // Matching range + omitted Content-Length
-        let mut ok_no_cl = HeaderMap::new();
-        ok_no_cl.insert(CONTENT_RANGE, "Bytes 4-7/12".parse().unwrap());
-        assert_eq!(validate_chunk_headers(&ok_no_cl, range).unwrap(), 4);
+        // Unknown complete length (`*`) with matching span and omitted Content-Length.
+        let mut wildcard_total = HeaderMap::new();
+        wildcard_total.insert(CONTENT_RANGE, "Bytes 4-7/*".parse().unwrap());
+        wildcard_total.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            validate_part_headers(&wildcard_total, range, &validator).unwrap(),
+            ValidatedPartHeaders {
+                last: 7,
+                len: 4,
+                encodings: Vec::new(),
+            }
+        );
 
-        // Valid unknown complete-length `*` per RFC 9110 §14.4
-        let mut ok_wildcard = HeaderMap::new();
-        ok_wildcard.insert(CONTENT_RANGE, "bytes 4-7/*".parse().unwrap());
-        assert_eq!(validate_chunk_headers(&ok_wildcard, range).unwrap(), 4);
-
-        // Missing Content-Range
-        let missing = HeaderMap::new();
+        // Missing Content-Range.
         assert!(
-            validate_chunk_headers(&missing, range)
+            validate_part_headers(&HeaderMap::new(), range, &validator)
                 .unwrap_err()
                 .to_string()
                 .contains("missing required Content-Range")
         );
 
-        // Multiple Content-Range headers
+        // Duplicate Content-Range (RFC 9110 §5.3).
         let mut duplicate = HeaderMap::new();
         duplicate.append(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
         duplicate.append(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
         assert!(
-            validate_chunk_headers(&duplicate, range)
+            validate_part_headers(&duplicate, range, &validator)
                 .unwrap_err()
                 .to_string()
                 .contains("multiple Content-Range")
@@ -695,46 +799,60 @@ mod tests {
         let mut non_utf8 = HeaderMap::new();
         non_utf8.insert(
             CONTENT_RANGE,
-            http::HeaderValue::from_bytes(b"bytes 4-7/\xff").unwrap(),
+            HeaderValue::from_bytes(b"bytes 4-7/\xff").unwrap(),
         );
-        let non_utf8_err = validate_chunk_headers(&non_utf8, range).unwrap_err();
+        let non_utf8_err = validate_part_headers(&non_utf8, range, &validator).unwrap_err();
         assert!(
-            non_utf8_err.root_cause().is::<http::header::ToStrError>(),
+            non_utf8_err.root_cause().is::<ToStrError>(),
             "expected preserved ToStrError root cause, got: {non_utf8_err:?}"
         );
 
-        // Mismatched span (proxy returns first slice for second chunk)
-        let mut wrong_span = HeaderMap::new();
-        wrong_span.insert(CONTENT_RANGE, "bytes 0-3/12".parse().unwrap());
-        assert!(
-            validate_chunk_headers(&wrong_span, range)
-                .unwrap_err()
-                .to_string()
-                .contains("Content-Range mismatch")
-        );
+        // Wrong start (`0-3`), skipped start (`5-7`), and past-end (`4-8`) rejected.
+        for bad_span in ["bytes 0-3/12", "bytes 5-7/12", "bytes 4-8/12"] {
+            let mut bad = HeaderMap::new();
+            bad.insert(CONTENT_RANGE, bad_span.parse().unwrap());
+            bad.insert(ETAG, "\"v1\"".parse().unwrap());
+            assert!(
+                validate_part_headers(&bad, range, &validator)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Content-Range mismatch"),
+                "expected mismatch for `{bad_span}`"
+            );
+        }
 
-        // Subset of requested range
-        let mut subset = HeaderMap::new();
-        subset.insert(CONTENT_RANGE, "bytes 4-5/12".parse().unwrap());
-        assert!(
-            validate_chunk_headers(&subset, range)
-                .unwrap_err()
-                .to_string()
-                .contains("Content-Range mismatch")
-        );
-
-        // Mismatched total length
+        // Mismatched total length.
         let mut wrong_total = HeaderMap::new();
         wrong_total.insert(CONTENT_RANGE, "bytes 4-7/20".parse().unwrap());
+        wrong_total.insert(ETAG, "\"v1\"".parse().unwrap());
         assert!(
-            validate_chunk_headers(&wrong_total, range)
+            validate_part_headers(&wrong_total, range, &validator)
                 .unwrap_err()
                 .to_string()
                 .contains("Content-Range total mismatch")
         );
 
-        // RFC 9110 §15.3.7.2 multipart/byteranges without top-level Content-Range
-        // and malformed hybrid responses with Content-Range are both rejected as multipart.
+        // Unsatisfied Content-Range (`bytes */12`) rejected on 206.
+        let mut unsatisfied = HeaderMap::new();
+        unsatisfied.insert(CONTENT_RANGE, "bytes */12".parse().unwrap());
+        assert!(
+            validate_part_headers(&unsatisfied, range, &validator)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Content-Range")
+        );
+
+        // Mismatched ETag rejected with ValidatorMismatch.
+        let mut wrong_etag = HeaderMap::new();
+        wrong_etag.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
+        wrong_etag.insert(ETAG, "\"v2\"".parse().unwrap());
+        assert!(
+            validate_part_headers(&wrong_etag, range, &validator)
+                .unwrap_err()
+                .is_validator_mismatch()
+        );
+
+        // Multipart/byteranges rejected (RFC 9110 §15.3.7.2).
         for media_type in [
             "multipart/byteranges; boundary=SEP",
             "Multipart/Byteranges; boundary=SEP",
@@ -743,173 +861,69 @@ mod tests {
             let mut multipart_only = HeaderMap::new();
             multipart_only.insert(CONTENT_TYPE, media_type.parse().unwrap());
             assert!(
-                validate_chunk_headers(&multipart_only, range)
+                validate_part_headers(&multipart_only, range, &validator)
                     .unwrap_err()
                     .to_string()
-                    .contains("multipart/byteranges"),
-                "expected {media_type} (without Content-Range) to be rejected as multipart"
-            );
-
-            let mut multipart_with_cr = HeaderMap::new();
-            multipart_with_cr.insert(CONTENT_TYPE, media_type.parse().unwrap());
-            multipart_with_cr.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
-            assert!(
-                validate_chunk_headers(&multipart_with_cr, range)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("multipart/byteranges"),
-                "expected {media_type} (with Content-Range) to be rejected as multipart"
+                    .contains("multipart/byteranges")
             );
         }
 
-        // Content-Length disagrees with expected range length
+        // Content-Length mismatch against subrange length.
         let mut wrong_cl = HeaderMap::new();
-        wrong_cl.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
-        wrong_cl.insert(CONTENT_LENGTH, "8".parse().unwrap());
+        wrong_cl.insert(CONTENT_RANGE, "bytes 4-5/12".parse().unwrap());
+        wrong_cl.insert(CONTENT_LENGTH, "4".parse().unwrap());
+        wrong_cl.insert(ETAG, "\"v1\"".parse().unwrap());
         assert!(
-            validate_chunk_headers(&wrong_cl, range)
+            validate_part_headers(&wrong_cl, range, &validator)
                 .unwrap_err()
                 .to_string()
                 .contains("Content-Length mismatch")
         );
 
-        // Conflicting Content-Length headers
-        let mut conflicting_cl = HeaderMap::new();
-        conflicting_cl.insert(CONTENT_RANGE, "bytes 4-7/12".parse().unwrap());
-        conflicting_cl.append(CONTENT_LENGTH, "4".parse().unwrap());
-        conflicting_cl.append(CONTENT_LENGTH, "5".parse().unwrap());
-        assert!(validate_chunk_headers(&conflicting_cl, range).is_err());
-    }
-}
-
-#[cfg(all(test, feature = "tokio"))]
-mod tokio_tests {
-    use std::collections::VecDeque;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll};
-
-    use http_body::{Body, Frame};
-
-    use super::*;
-
-    struct VecFramesBody {
-        frames: VecDeque<Result<Frame<Bytes>, AioductError>>,
-        polled: Arc<AtomicUsize>,
-    }
-
-    impl Body for VecFramesBody {
-        type Data = Bytes;
-        type Error = AioductError;
-
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-            self.polled.fetch_add(1, Ordering::Relaxed);
-            Poll::Ready(self.frames.pop_front())
-        }
-    }
-
-    #[tokio::test]
-    async fn collect_chunk_response_validates_status_frames_and_bounds() {
-        let url: http::Uri = "http://example.com/file.bin".parse().unwrap();
-        let range = ExpectedChunkRange::new(4, 7, 12).unwrap();
-
-        // 1. Valid multi-frame body with trailing empty frame and trailers.
-        let mut trailers = HeaderMap::new();
-        trailers.insert("x-trailer", "ok".parse().unwrap());
-        let ok_body = VecFramesBody {
-            frames: vec![
-                Ok(Frame::data(Bytes::from_static(b"BB"))),
-                Ok(Frame::data(Bytes::from_static(b"BB"))),
-                Ok(Frame::data(Bytes::new())),
-                Ok(Frame::trailers(trailers)),
-            ]
-            .into(),
-            polled: Arc::new(AtomicUsize::new(0)),
-        };
-        let ok_resp = Response::from_boxed(
-            http::Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_RANGE, "bytes 4-7/12")
-                .body(ok_body.boxed_unsync())
-                .unwrap(),
-            url.clone(),
-        );
-        let chunk = collect_chunk_response(ok_resp, range).await.unwrap();
-        assert_eq!(chunk.data.as_ref(), b"BBBB");
-
-        // 2. Non-206 status is rejected with URL context.
-        let status_body = VecFramesBody {
-            frames: vec![Ok(Frame::data(Bytes::from_static(b"BBBB")))].into(),
-            polled: Arc::new(AtomicUsize::new(0)),
-        };
-        let status_resp = Response::from_boxed(
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_RANGE, "bytes 4-7/12")
-                .body(status_body.boxed_unsync())
-                .unwrap(),
-            url.clone(),
-        );
-        let err = collect_chunk_response(status_resp, range)
-            .await
-            .unwrap_err();
-        assert_eq!(err.url(), Some(&url));
-        assert!(err.to_string().contains("expected 206 Partial Content"));
-
-        // 3. Short body without Content-Length is rejected with URL context.
-        let short_body = VecFramesBody {
-            frames: vec![Ok(Frame::data(Bytes::from_static(b"BB")))].into(),
-            polled: Arc::new(AtomicUsize::new(0)),
-        };
-        let short_resp = Response::from_boxed(
-            http::Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_RANGE, "bytes 4-7/12")
-                .body(short_body.boxed_unsync())
-                .unwrap(),
-            url.clone(),
-        );
-        let err = collect_chunk_response(short_resp, range).await.unwrap_err();
-        assert_eq!(err.url(), Some(&url));
+        // Changed validator AND changed size/span surfaces ValidatorMismatch.
+        let mut replaced_resized = HeaderMap::new();
+        replaced_resized.insert(CONTENT_RANGE, "bytes 4-9/99".parse().unwrap());
+        replaced_resized.insert(ETAG, "\"v2\"".parse().unwrap());
+        let err = validate_part_headers(&replaced_resized, range, &validator).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("chunk body length mismatch: expected 4 bytes, got 2"),
-            "unexpected error: {err}"
+            matches!(
+                err,
+                AioductError::ValidatorMismatch {
+                    ref expected,
+                    actual: Some(ref actual),
+                } if expected == "\"v1\"" && actual == "\"v2\""
+            ),
+            "expected ValidatorMismatch when replaced object also changed size, got: {err:?}"
         );
+    }
 
-        // 4. Oversized body fails immediately on the overflowing frame without
-        //    polling remaining frames.
-        let polled = Arc::new(AtomicUsize::new(0));
-        let oversized_body = VecFramesBody {
-            frames: vec![
-                Ok(Frame::data(Bytes::from_static(b"BBB"))),
-                Ok(Frame::data(Bytes::from_static(b"BB"))),
-                Ok(Frame::data(Bytes::from_static(b"NEVER_POLLED"))),
-            ]
-            .into(),
-            polled: polled.clone(),
+    #[test]
+    fn download_config_defaults_and_probe_get_end() {
+        let cfg = DownloadConfig::default();
+        assert_eq!(cfg.probe, Probe::Head);
+        assert_eq!(cfg.validator, Validator::Strong);
+        assert_eq!(cfg.effective_concurrency(), 4);
+        assert_eq!(cfg.probe_get_end(), 0);
+
+        let fixed = DownloadConfig {
+            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            ..DownloadConfig::default()
         };
-        let oversized_resp = Response::from_boxed(
-            http::Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_RANGE, "bytes 4-7/12")
-                .body(oversized_body.boxed_unsync())
-                .unwrap(),
-            url.clone(),
-        );
-        let err = collect_chunk_response(oversized_resp, range)
-            .await
-            .unwrap_err();
-        assert_eq!(err.url(), Some(&url));
-        assert!(err.to_string().contains("chunk body length mismatch"));
-        assert_eq!(
-            polled.load(Ordering::Relaxed),
-            2,
-            "oversized body must stop polling immediately upon exceeding expected length"
-        );
+        assert_eq!(fixed.effective_concurrency(), 4);
+        assert_eq!(fixed.probe_get_end(), (16 << 20) - 1);
+
+        let capped = DownloadConfig {
+            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            max_bytes: Some(1024),
+            ..DownloadConfig::default()
+        };
+        assert_eq!(capped.probe_get_end(), 1023);
+
+        let zero_cap = DownloadConfig {
+            sizing: PartSizing::ChunkBytes(nz_u64(16 << 20)),
+            max_bytes: Some(0),
+            ..DownloadConfig::default()
+        };
+        assert_eq!(zero_cap.probe_get_end(), 0);
     }
 }

@@ -968,3 +968,43 @@ async fn maybe_decompress_truncated_brotli_errors() {
         "truncated streaming brotli body must return an error"
     );
 }
+
+#[test]
+fn decompress_slice_returns_none_on_noop_paths() {
+    let payload = b"already-raw-payload";
+
+    assert_eq!(
+        decompress_slice(b"", &["gzip".to_owned()], &AcceptEncoding::default()).unwrap(),
+        None
+    );
+    assert_eq!(
+        decompress_slice(payload, &[], &AcceptEncoding::default()).unwrap(),
+        None
+    );
+    assert_eq!(
+        decompress_slice(payload, &["gzip".to_owned()], &AcceptEncoding::none()).unwrap(),
+        None
+    );
+    assert_eq!(
+        decompress_slice(
+            payload,
+            &["x-custom".to_owned()],
+            &AcceptEncoding::default()
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn decoded_size_exceeded_limit_extracts_configured_cap() {
+    let plain = vec![b'A'; 4096];
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &plain).unwrap();
+    let encoded = encoder.finish().unwrap();
+
+    let accept = AcceptEncoding::default().with_max_decoded_size(Some(512));
+    let err = decompress_slice(&encoded, &["gzip".to_owned()], &accept).unwrap_err();
+    assert_eq!(decoded_size_exceeded_limit(&err), Some(512));
+}

@@ -1,6 +1,23 @@
+use http_body_util::BodyExt;
+
+use crate::error::AioductError;
+
 use super::Response;
 
 impl Response {
+    /// Drain an intermediate response for connection reuse without retaining
+    /// its payload. Observers only need the number of discarded bytes.
+    pub(crate) async fn discard_body(self) -> Result<u64, AioductError> {
+        let mut body = self.into_body();
+        let mut bytes = 0u64;
+        while let Some(frame) = body.frame().await {
+            if let Some(data) = frame?.data_ref() {
+                bytes = bytes.saturating_add(data.len() as u64);
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Consume the response and return its fixed response-body carrier.
     ///
     /// The carrier keeps aioduct's private request continuation attached while
@@ -31,8 +48,30 @@ impl Response {
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
+    use bytes::Bytes;
+    use http_body::Frame;
+    use http_body_util::{BodyExt, StreamBody};
+
     use crate::response::{Response, ResponseBodySend};
-    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn discard_releases_each_frame_before_polling_the_next() {
+        let payload = Bytes::from(vec![0; 8192]);
+        let frames = (0..=3).map(move |i| {
+            assert!(payload.is_unique(), "previous frame is still buffered");
+            Ok(if i == 3 {
+                Frame::trailers(http::HeaderMap::new())
+            } else {
+                Frame::data(payload.clone())
+            })
+        });
+        let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let response = Response::from_boxed(
+            http::Response::new(body),
+            "http://example.com/".parse().unwrap(),
+        );
+        assert_eq!(response.discard_body().await.unwrap(), 3 * 8192);
+    }
 
     #[tokio::test]
     async fn bytes_success_without_observer() {

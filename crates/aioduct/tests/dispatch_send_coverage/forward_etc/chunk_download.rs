@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use super::*;
 
 // ── 76. Chunk download with range support ────────────────────────────────────
@@ -16,6 +18,7 @@ async fn chunk_download_with_range_support() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", body_data.len().to_string())
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -34,6 +37,7 @@ async fn chunk_download_with_range_support() {
                         "content-range",
                         format!("bytes {start}-{end}/{}", body_data.len()),
                     )
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(slice)))
                     .unwrap());
             }
@@ -52,7 +56,7 @@ async fn chunk_download_with_range_support() {
 
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(4)
+        .chunks(NonZeroUsize::new(4).unwrap())
         .download()
         .await
         .unwrap();
@@ -87,7 +91,7 @@ async fn chunk_download_fallback_no_ranges() {
 
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(4)
+        .chunks(NonZeroUsize::new(4).unwrap())
         .download()
         .await
         .unwrap();

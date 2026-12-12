@@ -47,6 +47,7 @@ pub(crate) struct ResponseProcessing {
     pub(crate) request_headers: http::HeaderMap,
     pub(crate) read_timeout: Option<std::time::Duration>,
     pub(crate) no_decompression: bool,
+    pub(crate) bypass_cache: bool,
 }
 
 impl PendingResponse {

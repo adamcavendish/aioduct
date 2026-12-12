@@ -1,6 +1,7 @@
 #![cfg(feature = "tokio")]
 
 use std::convert::Infallible;
+use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -12,6 +13,10 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 
 use aioduct_test_server::h1::h1_server_with;
 use aioduct_test_server::raw::raw_server;
+
+fn nz_usize(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
 
 #[cfg(feature = "json")]
 #[tokio::test]
@@ -428,6 +433,7 @@ async fn test_chunk_download() {
                 Response::builder()
                     .header("content-length", total.to_string())
                     .header("accept-ranges", "bytes")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             );
@@ -443,6 +449,7 @@ async fn test_chunk_download() {
             return Ok(Response::builder()
                 .status(206)
                 .header("content-range", format!("bytes {start}-{end}/{total}"))
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::from(slice.to_owned())))
                 .unwrap());
         }
@@ -454,7 +461,7 @@ async fn test_chunk_download() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
-        .chunks(4)
+        .chunks(nz_usize(4))
         .download()
         .await
         .unwrap();
@@ -475,7 +482,7 @@ async fn test_chunk_download_fallback_no_range() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
-        .chunks(4)
+        .chunks(nz_usize(4))
         .download()
         .await
         .unwrap();
@@ -586,7 +593,7 @@ async fn test_chunk_download_head_403_405_501_falls_back_to_get() {
 
         let result = client
             .chunk_download(&url)
-            .chunks(2)
+            .chunks(nz_usize(2))
             .download()
             .await
             .unwrap();
@@ -789,6 +796,7 @@ async fn test_chunk_download_with_custom_chunks() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", data.len().to_string())
+                        .header("etag", "\"custom-v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 )
@@ -805,6 +813,7 @@ async fn test_chunk_download_with_custom_chunks() {
                         "content-range",
                         format!("bytes {start}-{end}/{}", data.len()),
                     )
+                    .header("etag", "\"custom-v1\"")
                     .body(Full::new(Bytes::copy_from_slice(chunk)))
                     .unwrap())
             } else {
@@ -817,7 +826,7 @@ async fn test_chunk_download_with_custom_chunks() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -834,6 +843,7 @@ async fn test_chunk_download_range_request_fails() {
                 Response::builder()
                     .header("accept-ranges", "bytes")
                     .header("content-length", "100")
+                    .header("etag", "\"fail-v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             )
@@ -847,18 +857,21 @@ async fn test_chunk_download_range_request_fails() {
     .await;
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    let result = client
+    let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
-        .await;
+        .await
+        .unwrap_err();
 
-    assert!(result.is_err());
+    assert_eq!(err.status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
 }
 
-// #166: server returns 200 OK to Range request (ignoring Range header) — must reject
+// RFC 9110 §§13.1.5, 14.2: if a server returns 200 OK to a Range request
+// (ignoring Range or after an If-Range mismatch), consume that single complete
+// representation cleanly instead of duplicating or corrupting data.
 #[tokio::test]
-async fn test_chunk_download_rejects_200_to_range_request() {
+async fn test_chunk_download_consumes_200_to_range_request_once() {
     let data = "abcdefghijklmnop";
     let (addr, _counter) = h1_server_with(move |req| async move {
         if req.method() == http::Method::HEAD {
@@ -866,6 +879,7 @@ async fn test_chunk_download_rejects_200_to_range_request() {
                 Response::builder()
                     .header("accept-ranges", "bytes")
                     .header("content-length", data.len().to_string())
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             )
@@ -879,14 +893,13 @@ async fn test_chunk_download_rejects_200_to_range_request() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
-        .await;
+        .await
+        .unwrap();
 
-    assert!(
-        result.is_err(),
-        "chunk download should reject 200 OK to Range request (would cause corrupted data)"
-    );
+    assert_eq!(result.total_size, data.len() as u64);
+    assert_eq!(result.data, Bytes::from(data));
 }
 
 #[tokio::test]
@@ -898,6 +911,7 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
                 Response::builder()
                     .header("accept-ranges", "bytes")
                     .header("content-length", DATA.len().to_string())
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             );
@@ -907,6 +921,7 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
                 .status(206)
                 .header("content-range", format!("bytes 0-3/{}", DATA.len()))
                 .header("content-length", "4")
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::from_static(&DATA[0..4])))
                 .unwrap());
         }
@@ -933,7 +948,7 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
 
     let err = client
         .chunk_download(&url)
-        .chunks(3)
+        .chunks(nz_usize(3))
         .download()
         .await
         .unwrap_err();
@@ -953,6 +968,7 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
                 Response::builder()
                     .header("accept-ranges", "bytes")
                     .header("content-length", DATA.len().to_string())
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             );
@@ -973,16 +989,19 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
         match req.uri().path() {
             "/missing-cr" => Ok(Response::builder()
                 .status(206)
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::copy_from_slice(slice)))
                 .unwrap()),
             "/wrong-total" => Ok(Response::builder()
                 .status(206)
                 .header("content-range", format!("bytes {start}-{end}/99"))
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::copy_from_slice(slice)))
                 .unwrap()),
             "/multipart" => Ok(Response::builder()
                 .status(206)
                 .header("content-type", "multipart/byteranges; boundary=SEP")
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::copy_from_slice(slice)))
                 .unwrap()),
             "/multipart-with-cr" => Ok(Response::builder()
@@ -992,6 +1011,7 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
                     "content-range",
                     format!("bytes {start}-{end}/{}", DATA.len()),
                 )
+                .header("etag", "\"v1\"")
                 .body(Full::new(Bytes::copy_from_slice(slice)))
                 .unwrap()),
             _ => unreachable!(),
@@ -1010,7 +1030,7 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
         let url = format!("http://{addr}{path}");
         let err = client
             .chunk_download(&url)
-            .chunks(3)
+            .chunks(nz_usize(3))
             .download()
             .await
             .unwrap_err();
@@ -1031,6 +1051,7 @@ async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
                 Response::builder()
                     .header("accept-ranges", "bytes")
                     .header("content-length", DATA.len().to_string())
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             );
@@ -1049,6 +1070,7 @@ async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
         Ok(Response::builder()
             .status(206)
             .header("content-range", format!("bytes {start}-{end}/*"))
+            .header("etag", "\"v1\"")
             .body(Full::new(Bytes::copy_from_slice(&DATA[start..=end])))
             .unwrap())
     })
@@ -1057,7 +1079,7 @@ async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/wildcard-total"))
-        .chunks(3)
+        .chunks(nz_usize(3))
         .download()
         .await
         .unwrap();
@@ -1071,7 +1093,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
         raw_server(move |req_bytes| async move {
             let req = String::from_utf8_lossy(&req_bytes);
             if req.starts_with("HEAD ") {
-                return b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+                return b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
                     .to_vec();
             }
             let span = req
@@ -1081,7 +1103,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
                 .map(|(_, s)| s.trim())
                 .unwrap();
             let mut resp = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {span}/12\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {span}/12\r\nETag: \"v1\"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
                 part_payload.len()
             )
             .into_bytes();
@@ -1099,7 +1121,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
     let short_url = format!("http://{short_addr}/short");
     let err = client
         .chunk_download(&short_url)
-        .chunks(3)
+        .chunks(nz_usize(3))
         .download()
         .await
         .unwrap_err();
@@ -1114,7 +1136,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
     let over_url = format!("http://{over_addr}/oversized");
     let err = client
         .chunk_download(&over_url)
-        .chunks(3)
+        .chunks(nz_usize(3))
         .download()
         .await
         .unwrap_err();

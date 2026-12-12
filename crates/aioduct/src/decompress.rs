@@ -1,8 +1,9 @@
+#[cfg(test)]
 use bytes::Bytes;
-use http::HeaderMap;
 #[cfg(test)]
 use http::header::ACCEPT_ENCODING;
 use http::header::CONTENT_ENCODING;
+use http::{HeaderMap, HeaderValue};
 
 use crate::body::RequestBodySend;
 use crate::error::AioductError;
@@ -53,7 +54,7 @@ impl AcceptEncoding {
         }
     }
 
-    pub fn header_value(&self) -> Option<http::HeaderValue> {
+    pub fn header_value(&self) -> Option<HeaderValue> {
         #[allow(unused_mut)]
         let mut parts: Vec<&str> = Vec::new();
 
@@ -78,7 +79,21 @@ impl AcceptEncoding {
             return None;
         }
 
-        http::HeaderValue::from_str(&parts.join(", ")).ok()
+        HeaderValue::from_str(&parts.join(", ")).ok()
+    }
+
+    /// Return a copy of this configuration whose `max_decoded_size` is capped
+    /// at the stricter of the existing limit and `limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_max_decoded_size(&self, limit: Option<u64>) -> Self {
+        let mut accept = self.clone();
+        accept.max_decoded_size = match (self.max_decoded_size, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        accept
     }
 
     pub fn is_empty(&self) -> bool {
@@ -168,18 +183,95 @@ pub(crate) fn maybe_decompress(
     }
 }
 
-/// Decompress a complete, reassembled representation according to `encodings` and `accept`.
+/// Typed error raised inside a streaming or buffered decoder when decoded
+/// output exceeds the active size cap.
+#[cfg(any(
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedSizeExceeded {
+    pub(crate) limit_bytes: u64,
+}
+
+#[cfg(any(
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
+impl std::fmt::Display for DecodedSizeExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "decompressed body exceeds max size of {} bytes",
+            self.limit_bytes
+        )
+    }
+}
+
+#[cfg(any(
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
+impl std::error::Error for DecodedSizeExceeded {}
+
+/// If `err` was caused by a decoder exceeding `max_decoded_size`, return the
+/// enforced byte limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decoded_size_exceeded_limit(err: &AioductError) -> Option<u64> {
+    #[cfg(any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    ))]
+    {
+        let mut cursor: &(dyn std::error::Error + 'static) = err;
+        loop {
+            if let Some(exceeded) = cursor.downcast_ref::<DecodedSizeExceeded>() {
+                return Some(exceeded.limit_bytes);
+            }
+            if let Some(io_err) = cursor.downcast_ref::<std::io::Error>()
+                && let Some(inner) = io_err.get_ref()
+                && let Some(exceeded) = inner.downcast_ref::<DecodedSizeExceeded>()
+            {
+                return Some(exceeded.limit_bytes);
+            }
+            cursor = cursor.source()?;
+        }
+    }
+    #[cfg(not(any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    )))]
+    {
+        let _ = err;
+        None
+    }
+}
+
+/// Decompress a complete, reassembled byte slice according to `encodings` and `accept`.
 ///
 /// Applies decoders from outermost to innermost encoding (reverse of `Content-Encoding`
 /// order, RFC 9110 §8.4), enforces `accept.max_decoded_size`, and stops at the first
 /// unsupported or disabled encoding just like streaming [`maybe_decompress`].
-pub(crate) fn decompress_bytes(
-    data: Bytes,
+///
+/// Returns `Ok(None)` when no decoder applies (leaving the caller's buffer untouched
+/// without copying).
+pub(crate) fn decompress_slice(
+    data: &[u8],
     encodings: &[String],
     accept: &AcceptEncoding,
-) -> Result<Bytes, AioductError> {
+) -> Result<Option<Vec<u8>>, AioductError> {
     if data.is_empty() || encodings.is_empty() || accept.is_empty() {
-        return Ok(data);
+        return Ok(None);
     }
 
     #[cfg(any(
@@ -189,7 +281,7 @@ pub(crate) fn decompress_bytes(
         feature = "zstd"
     ))]
     {
-        decompress_bytes_impl(data, encodings, accept)
+        decompress_slice_impl(data, encodings, accept)
     }
 
     #[cfg(not(any(
@@ -200,7 +292,19 @@ pub(crate) fn decompress_bytes(
     )))]
     {
         let _ = (encodings, accept);
-        Ok(data)
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn decompress_bytes(
+    data: Bytes,
+    encodings: &[String],
+    accept: &AcceptEncoding,
+) -> Result<Bytes, AioductError> {
+    match decompress_slice(&data, encodings, accept)? {
+        Some(decoded) => Ok(Bytes::from(decoded)),
+        None => Ok(data),
     }
 }
 
@@ -225,7 +329,7 @@ mod imp {
     use crate::body::RequestBodySend;
     use crate::error::AioductError;
 
-    use super::{AcceptEncoding, parse_content_encodings};
+    use super::{AcceptEncoding, DecodedSizeExceeded, parse_content_encodings};
 
     struct BoundedBuf {
         buf: Vec<u8>,
@@ -253,9 +357,9 @@ mod imp {
             if let Some(max) = self.max_decoded_size
                 && new_total > max
             {
-                return Err(std::io::Error::other(format!(
-                    "decompressed body exceeds max size of {max} bytes"
-                )));
+                return Err(std::io::Error::other(DecodedSizeExceeded {
+                    limit_bytes: max,
+                }));
             }
             self.buf.extend_from_slice(data);
             self.total_written = new_total;
@@ -521,16 +625,17 @@ mod imp {
         current_body
     }
 
-    pub(super) fn decompress_bytes_impl(
-        data: Bytes,
+    pub(super) fn decompress_slice_impl(
+        data: &[u8],
         encodings: &[String],
         accept: &AcceptEncoding,
-    ) -> Result<Bytes, AioductError> {
+    ) -> Result<Option<Vec<u8>>, AioductError> {
         const DECODE_CHUNK_SIZE: usize = 16 * 1024;
 
-        let mut current = data;
+        let mut owned: Option<Vec<u8>> = None;
         for encoding in encodings.iter().rev() {
-            if current.is_empty() {
+            let input = owned.as_deref().unwrap_or(data);
+            if input.is_empty() {
                 break;
             }
             let mut decoder = match make_decoder(encoding, accept) {
@@ -540,7 +645,7 @@ mod imp {
             };
 
             let mut decoded = Vec::new();
-            for chunk in current.chunks(DECODE_CHUNK_SIZE) {
+            for chunk in input.chunks(DECODE_CHUNK_SIZE) {
                 decoder.write_chunk(chunk)?;
                 let out = decoder.take_output();
                 if !out.is_empty() {
@@ -553,10 +658,10 @@ mod imp {
                 decoded.extend_from_slice(&remaining);
             }
 
-            current = Bytes::from(decoded);
+            owned = Some(decoded);
         }
 
-        Ok(current)
+        Ok(owned)
     }
 }
 
@@ -566,7 +671,7 @@ mod imp {
     feature = "brotli",
     feature = "zstd"
 ))]
-use imp::{decompress_bytes_impl, decompress_impl};
+use imp::{decompress_impl, decompress_slice_impl};
 
 #[cfg(test)]
 mod tests;

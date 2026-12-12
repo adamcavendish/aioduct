@@ -1437,3 +1437,28 @@ async fn a_fast_alias_respects_the_full_target_queue_while_its_dns_is_pending() 
     assert_eq!(wire[1].connection, wire[2].connection);
     drop(held);
 }
+
+#[tokio::test]
+async fn chunk_download_recovers_a_coalesced_get_probe_on_a_different_connection() {
+    let peer = h2_peer(false).await;
+    let budget = aioduct::RetryBudget::new(1, 0);
+    let client = peer
+        .builder::<TokioRuntime, TcpConnector>()
+        .retry(retry().budget(budget.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(get(&peer, &client, A, "/warm").await, StatusCode::OK);
+    let result = client
+        .chunk_download(&peer.url(B, "/file"))
+        .probe(aioduct::Probe::Get)
+        .download()
+        .await
+        .unwrap();
+    assert!(result.data.is_empty());
+    let seen = peer.requests();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].connection, seen[1].connection);
+    assert_eq!(seen[1].status, StatusCode::MISDIRECTED_REQUEST);
+    assert_ne!(seen[1].connection, seen[2].connection);
+    assert_eq!(budget.available(), 0);
+}

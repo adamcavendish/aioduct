@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use aioduct::TokioClient;
@@ -19,7 +20,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
     let result = client
         .chunk_download(url)
-        .chunks(4) // 4 parallel range requests
+        .chunks(NonZeroUsize::new(4).unwrap()) // 4 parallel range requests
         .download()
         .await?;
 
