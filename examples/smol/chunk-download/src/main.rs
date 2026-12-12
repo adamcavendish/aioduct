@@ -1,8 +1,9 @@
-use aioduct_example_support::smol_threads;
-
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use aioduct::SmolClient;
+use aioduct_example_support::smol_threads;
+
 fn main() -> Result<(), aioduct::AioductError> {
     // SAFETY: main has not started any other threads.
     unsafe { smol_threads::configure() };
@@ -23,7 +24,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let result = client
             .chunk_download(url)
-            .chunks(4) // 4 parallel range requests
+            .chunks(NonZeroUsize::new(4).unwrap()) // 4 parallel range requests
             .download()
             .await?;
 

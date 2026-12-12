@@ -279,9 +279,9 @@ impl<T: AttemptDiagnostics> AttemptCleanup<'_, T> {
         });
     }
 
-    pub(crate) fn drained(self, result: &Result<bytes::Bytes, crate::error::AioductError>) {
+    pub(crate) fn drained(self, result: &Result<u64, crate::error::AioductError>) {
         match result {
-            Ok(bytes) => self.finish(super::CleanupState::Drained, Some(bytes.len() as u64)),
+            Ok(bytes) => self.finish(super::CleanupState::Drained, Some(*bytes)),
             Err(error) => self.finish(super::CleanupState::Failed { error }, None),
         }
     }

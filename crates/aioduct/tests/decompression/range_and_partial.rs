@@ -1,4 +1,10 @@
+use std::num::NonZeroUsize;
+
 use super::*;
+
+fn nz_usize(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
 
 fn sample_payload() -> Vec<u8> {
     b"AIODUCT-RANGE-PAYLOAD-".repeat(40)
@@ -39,6 +45,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -52,6 +59,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
                 None => Response::builder()
@@ -81,7 +89,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -108,6 +116,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
                         .header("content-encoding", "gzip")
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -123,6 +132,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
                         )
                         .header("content-length", (last - first + 1).to_string())
                         .header("content-encoding", "gzip")
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                         .unwrap()
                 }
@@ -142,7 +152,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(3)
+        .chunks(nz_usize(3))
         .download()
         .await
         .unwrap();
@@ -168,6 +178,7 @@ async fn chunk_download_decodes_content_encoded_206_zstd() {
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
                         .header("content-encoding", "zstd")
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -181,6 +192,7 @@ async fn chunk_download_decodes_content_encoded_206_zstd() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "zstd")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
                 None => Response::builder()
@@ -199,7 +211,7 @@ async fn chunk_download_decodes_content_encoded_206_zstd() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -231,7 +243,9 @@ async fn chunk_download_negotiates_identity_on_dynamic_gzip_origin() {
 
             let wants_gzip = ae.as_deref().is_some_and(|v| v.contains("gzip"));
             if req.method() == http::Method::HEAD {
-                let mut builder = Response::builder().header("accept-ranges", "bytes");
+                let mut builder = Response::builder()
+                    .header("accept-ranges", "bytes")
+                    .header("etag", "\"v1\"");
                 if wants_gzip {
                     builder = builder
                         .header("content-encoding", "gzip")
@@ -256,7 +270,8 @@ async fn chunk_download_negotiates_identity_on_dynamic_gzip_origin() {
                             "content-range",
                             format!("bytes {first}-{last}/{}", source.len()),
                         )
-                        .header("content-length", (last - first + 1).to_string());
+                        .header("content-length", (last - first + 1).to_string())
+                        .header("etag", "\"v1\"");
                     if let Some(enc) = encoding {
                         builder = builder.header("content-encoding", enc);
                     }
@@ -285,7 +300,7 @@ async fn chunk_download_negotiates_identity_on_dynamic_gzip_origin() {
 
     let result = client
         .chunk_download(&url)
-        .chunks(4)
+        .chunks(nz_usize(4))
         .download()
         .await
         .unwrap();
@@ -317,7 +332,9 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
                     .header("content-length", encoded.len().to_string())
                     .header("content-encoding", "gzip");
                 if ranged_endpoint {
-                    builder = builder.header("accept-ranges", "bytes");
+                    builder = builder
+                        .header("accept-ranges", "bytes")
+                        .header("etag", "\"v1\"");
                 }
                 return Ok::<_, Infallible>(builder.body(Full::new(Bytes::new())).unwrap());
             }
@@ -330,6 +347,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
                 _ => Response::builder()
@@ -349,7 +367,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
     // Ranged path with per-download no_decompression: returns raw gzip bytes.
     let raw_ranged = client
         .chunk_download(&format!("http://{addr}/ranged"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .no_decompression()
         .download()
         .await
@@ -370,7 +388,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
     // Same client without per-download opt-out still decodes plain GET and chunk_download.
     let decoded = client
         .chunk_download(&format!("http://{addr}/ranged"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -393,6 +411,7 @@ async fn chunk_download_client_no_decompression_returns_raw_bytes() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -407,6 +426,7 @@ async fn chunk_download_client_no_decompression_returns_raw_bytes() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
             )
@@ -421,7 +441,7 @@ async fn chunk_download_client_no_decompression_returns_raw_bytes() {
 
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -445,6 +465,7 @@ async fn chunk_download_enforces_max_decoded_size() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -459,6 +480,7 @@ async fn chunk_download_enforces_max_decoded_size() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
             )
@@ -473,7 +495,7 @@ async fn chunk_download_enforces_max_decoded_size() {
 
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap_err();
@@ -498,6 +520,7 @@ async fn chunk_download_rejects_mismatched_chunk_content_encoding() {
                     Response::builder()
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -509,7 +532,8 @@ async fn chunk_download_rejects_mismatched_chunk_content_encoding() {
                     "content-range",
                     format!("bytes {first}-{last}/{}", encoded.len()),
                 )
-                .header("content-length", (last - first + 1).to_string());
+                .header("content-length", (last - first + 1).to_string())
+                .header("etag", "\"v1\"");
             if first == 0 {
                 builder = builder.header("content-encoding", "gzip");
             }
@@ -525,7 +549,7 @@ async fn chunk_download_rejects_mismatched_chunk_content_encoding() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap_err();
@@ -692,6 +716,7 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
                         .header("content-encoding", "x-gzip")
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -706,6 +731,7 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
                     )
                     .header("content-length", (last - first + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
                     .unwrap(),
             )
@@ -716,7 +742,7 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap();
@@ -790,6 +816,7 @@ async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
                         .header("accept-ranges", "bytes")
                         .header("content-length", encoded.len().to_string())
                         .header("content-encoding", "gzip")
+                        .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
                 );
@@ -801,6 +828,7 @@ async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
                     .header("content-range", format!("bytes 0-{mid}/{}", encoded.len()))
                     .header("content-length", (mid + 1).to_string())
                     .header("content-encoding", "gzip")
+                    .header("etag", "\"v1\"")
                     .body(Full::new(Bytes::copy_from_slice(&encoded[..=mid])))
                     .unwrap(),
             )
@@ -812,7 +840,7 @@ async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
     let url = format!("http://{addr}/file");
     let err = client
         .chunk_download(&url)
-        .chunks(2)
+        .chunks(nz_usize(2))
         .download()
         .await
         .unwrap_err();

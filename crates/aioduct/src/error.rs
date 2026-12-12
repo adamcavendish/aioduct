@@ -70,6 +70,26 @@ pub enum AioductError {
         limit_bytes: usize,
     },
 
+    /// A download exceeded the configured maximum byte limit.
+    #[error("{}", download_too_large_message(*.limit_bytes, *.actual_bytes))]
+    DownloadTooLarge {
+        /// The configured maximum size in bytes.
+        limit_bytes: u64,
+        /// The advertised or observed size that exceeded the limit, when known.
+        actual_bytes: Option<u64>,
+    },
+
+    /// A ranged download could not safely combine responses because the
+    /// representation validator changed or was omitted (RFC 9110 §§15.3.7,
+    /// 15.3.7.3).
+    #[error("{}", validator_mismatch_message(.expected, .actual.as_deref()))]
+    ValidatorMismatch {
+        /// Expected strong validator captured from the initial probe response.
+        expected: String,
+        /// Validator observed on the mismatched response, or `None` when omitted.
+        actual: Option<String>,
+    },
+
     /// Writing the request body timed out.
     #[error("write timeout")]
     WriteTimeout,
@@ -544,6 +564,30 @@ impl AioductError {
         }
     }
 
+    /// Returns `true` if the error indicates a download exceeded its configured
+    /// maximum byte limit (`max_bytes`).
+    pub fn is_download_too_large(&self) -> bool {
+        match self {
+            AioductError::DownloadTooLarge { .. } => true,
+            AioductError::Context { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_download_too_large),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if a ranged download failed because the representation
+    /// validator changed or was omitted across parts.
+    pub fn is_validator_mismatch(&self) -> bool {
+        match self {
+            AioductError::ValidatorMismatch { .. } => true,
+            AioductError::Context { source, .. } => source
+                .downcast_ref::<AioductError>()
+                .is_some_and(AioductError::is_validator_mismatch),
+            _ => false,
+        }
+    }
+
     /// Returns the configured limit value when it is known.
     ///
     /// `None` covers a failure that is not a pool limit and a limit that has no
@@ -555,6 +599,28 @@ impl AioductError {
                 .context_source()
                 .and_then(AioductError::pool_limit_value),
         }
+    }
+}
+
+fn download_too_large_message(limit_bytes: u64, actual_bytes: Option<u64>) -> String {
+    match actual_bytes {
+        Some(actual) => {
+            format!(
+                "download exceeded the configured limit of {limit_bytes} bytes (actual: {actual} bytes)"
+            )
+        }
+        None => format!("download exceeded the configured limit of {limit_bytes} bytes"),
+    }
+}
+
+fn validator_mismatch_message(expected: &str, actual: Option<&str>) -> String {
+    match actual {
+        Some(actual) => {
+            format!("representation validator mismatch: expected {expected}, got {actual}")
+        }
+        None => format!(
+            "representation validator mismatch: expected {expected}, but response omitted validator"
+        ),
     }
 }
 
@@ -1325,6 +1391,56 @@ mod tests {
         assert!(
             !err.is_dns(),
             "AioductError::InvalidUrl without DNS keywords should not match is_dns()"
+        );
+    }
+
+    #[test]
+    fn download_too_large_display_and_classifier() {
+        let known = AioductError::DownloadTooLarge {
+            limit_bytes: 1024,
+            actual_bytes: Some(4096),
+        };
+        assert!(known.is_download_too_large());
+        assert!(!known.is_validator_mismatch());
+        assert!(known.to_string().contains("1024"));
+        assert!(known.to_string().contains("4096"));
+
+        let wrapped = known.with_url("http://example.com/big".parse().unwrap());
+        assert!(wrapped.is_download_too_large());
+        assert_eq!(
+            wrapped.url().map(ToString::to_string).as_deref(),
+            Some("http://example.com/big")
+        );
+
+        let unknown = AioductError::DownloadTooLarge {
+            limit_bytes: 512,
+            actual_bytes: None,
+        };
+        assert!(unknown.is_download_too_large());
+        assert!(unknown.to_string().contains("512"));
+    }
+
+    #[test]
+    fn validator_mismatch_display_and_classifier() {
+        let changed = AioductError::ValidatorMismatch {
+            expected: "\"v1\"".to_owned(),
+            actual: Some("\"v2\"".to_owned()),
+        };
+        assert!(changed.is_validator_mismatch());
+        assert!(!changed.is_download_too_large());
+        assert!(changed.to_string().contains("\"v1\""));
+        assert!(changed.to_string().contains("\"v2\""));
+
+        let missing = AioductError::ValidatorMismatch {
+            expected: "\"v1\"".to_owned(),
+            actual: None,
+        }
+        .with_url("http://example.com/file".parse().unwrap());
+        assert!(missing.is_validator_mismatch());
+        assert!(missing.to_string().contains("omitted"));
+        assert_eq!(
+            missing.url().map(ToString::to_string).as_deref(),
+            Some("http://example.com/file")
         );
     }
 }

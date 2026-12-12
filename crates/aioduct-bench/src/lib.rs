@@ -197,6 +197,7 @@ pub async fn start_range_server(total_size: usize) -> SocketAddr {
                                     let resp = Response::builder()
                                         .header("content-length", total)
                                         .header("accept-ranges", "bytes")
+                                        .header("etag", "\"bench-range-v1\"")
                                         .body(Full::new(Bytes::new()))
                                         .unwrap();
                                     return Ok::<_, Infallible>(resp);
@@ -221,6 +222,7 @@ pub async fn start_range_server(total_size: usize) -> SocketAddr {
                                         )
                                         .header("content-length", slice.len())
                                         .header("accept-ranges", "bytes")
+                                        .header("etag", "\"bench-range-v1\"")
                                         .body(Full::new(slice))
                                         .unwrap();
                                     Ok(resp)

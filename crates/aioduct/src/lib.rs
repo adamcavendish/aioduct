@@ -235,9 +235,7 @@ pub use problem::ProblemDetails;
 // ── Re-exports: native-only ──────────────────────────────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use chunk_download::ChunkDownloadLocal;
-#[cfg(not(target_arch = "wasm32"))]
-pub use chunk_download::ChunkDownloadSend;
+pub use chunk_download::{ChunkDownloadLocal, ChunkDownloadSend, Probe, Validator};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::HttpEngineBuilder;
 #[cfg(not(target_arch = "wasm32"))]

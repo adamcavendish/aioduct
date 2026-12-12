@@ -14,8 +14,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `content_range()` on `Response`, `BlockingResponse`, `WasmResponse`,
   `WasiResponse`, and `ResponseExt` for single-part `206 Partial Content` and
   unsatisfied `416 Range Not Satisfiable` responses.
+- Add parallel chunk-download controls on both `ChunkDownloadSend` and
+  `ChunkDownloadLocal`: `Probe` (`Head`, `Get`), `Validator` (`Strong`,
+  `StrongEtag`, `None`), `.probe(Probe)`, `.chunk_bytes(NonZeroU64)`,
+  `.concurrency(NonZeroUsize)`, `.max_bytes(u64)`, `.if_range(Validator)`,
+  `.retry(RetryConfig)`, and `.download_into(&mut Vec<u8>) -> Result<u64, AioductError>`,
+  with direct writes to one payload buffer, lazy range scheduling,
+  RFC 9110 §15.3.7 prefix continuation, and synchronous cancellation and
+  rollback on future drop. Size limits cover both encoded and decoded data.
+  A `GET` probe and any prefix continuations share the first part's retry
+  limit. Each subsequent part gets its own retry limit.
+- Add `RequestBuilderLocal::retry(RetryConfig)` for parity with
+  `RequestBuilderSend::retry`.
+- Add `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }`
+  (`is_download_too_large()`) and
+  `AioductError::ValidatorMismatch { expected, actual }`
+  (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Change `ChunkDownloadSend::chunks` and
+  `ChunkDownloadLocal::chunks` to take `NonZeroUsize` instead of `usize`.
+- **Breaking** Parallel range downloads now enforce RFC 9110 §§8.8.2.2, 8.8.3,
+  13.1.5, and 15.3.7.3 strong validators by default (`Validator::Strong`),
+  falling back to a single `GET` when the probe lacks a strong `ETag` (or, with
+  no `ETag`, a `Last-Modified` at least 60 seconds before `Date` to allow for
+  clock skew). Callers targeting trusted origins without strong validators
+  can opt into `.if_range(Validator::None)`. All policies reject `206`
+  responses whose final URI differs from the probe's.
+- **Breaking** When an origin answers a ranged `chunk_download` request with
+  `200 OK` or `203 Non-Authoritative Information` (RFC 9110 §§13.1.5, 14.2),
+  `chunk_download` now cancels remaining in-flight parts and consumes that
+  single complete representation instead of returning an error.
 - A fixed Unix socket takes precedence over HTTP/3 preference and Alt-Svc
   throughout redirects. A smol client can dial that socket when its caller
   runs inside Tokio. A Local client configured with `unix_socket` now returns

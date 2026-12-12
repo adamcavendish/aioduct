@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -40,7 +41,10 @@ pub struct RequestBuilderLocal<
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     no_decompression: bool,
+    bypass_cache: bool,
+    max_download_bytes: Option<u64>,
     force_no_timeout: bool,
+    retry: Option<RetryConfig>,
     force_addr: Option<std::net::SocketAddr>,
     protocol_hint: ProtocolHint,
     automatic_content_digest: Option<bool>,
@@ -85,7 +89,10 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             read_timeout: None,
             write_timeout: None,
             no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
             force_no_timeout: false,
+            retry: None,
             force_addr: None,
             protocol_hint: ProtocolHint::Auto,
             automatic_content_digest: None,
@@ -114,7 +121,10 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             read_timeout: None,
             write_timeout: None,
             no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
             force_no_timeout: false,
+            retry: None,
             force_addr: None,
             protocol_hint: ProtocolHint::Auto,
             automatic_content_digest: None,
@@ -406,6 +416,16 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         self
     }
 
+    pub(crate) fn max_download_bytes(mut self, limit: u64) -> Self {
+        self.max_download_bytes = Some(limit);
+        self
+    }
+
+    pub(crate) fn bypass_cache(mut self) -> Self {
+        self.bypass_cache = true;
+        self
+    }
+
     /// Disable the overall request timeout for this specific request.
     pub fn no_timeout(mut self) -> Self {
         self.force_no_timeout = true;
@@ -415,6 +435,12 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     /// Use HTTP/2 prior knowledge (h2c) for this request.
     pub fn h2c_prior_knowledge(mut self) -> Self {
         self.protocol_hint = ProtocolHint::H2c;
+        self
+    }
+
+    /// Set a retry configuration for this request.
+    pub fn retry(mut self, config: RetryConfig) -> Self {
+        self.retry = Some(config);
         self
     }
 
@@ -538,7 +564,10 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             read_timeout: self.read_timeout,
             write_timeout: self.write_timeout,
             no_decompression: self.no_decompression,
+            bypass_cache: self.bypass_cache,
+            max_download_bytes: self.max_download_bytes,
             force_no_timeout: self.force_no_timeout,
+            retry: self.retry.clone(),
             force_addr: self.force_addr,
             protocol_hint: self.protocol_hint,
             automatic_content_digest: self.automatic_content_digest,
@@ -548,7 +577,20 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     }
 
     /// Send the request and return the response.
-    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
+    pub fn send(
+        self,
+    ) -> impl Future<Output = Result<Response<crate::body::ResponseBodyLocal>, AioductError>> {
+        // Return the dispatch future directly so an outer async block does
+        // not retain another builder-sized slot in every request future.
+        self.send_inner(None)
+    }
+
+    // Share the download part's attempt count and defer budget credit until
+    // body completion, just like the Send path.
+    pub(crate) async fn send_inner(
+        mut self,
+        part_attempt: Option<&mut u32>,
+    ) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -565,7 +607,12 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                 self.observation_context.take(),
             )
         };
-        let retry = self.client.core.retry.clone();
+        let max_download_bytes = self.max_download_bytes;
+        let retry = self
+            .retry
+            .as_ref()
+            .or(self.client.core.retry.as_ref())
+            .cloned();
         let counter = observation
             .as_ref()
             .and_then(|observation| observation.attempt_counter());
@@ -573,7 +620,10 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             .as_ref()
             .and_then(|observation| observation.attempt_observer());
         let result = match retry {
-            Some(config) => Box::pin(self.send_with_retry(config, counter, attempt_observer)).await,
+            Some(config) => {
+                Box::pin(self.send_with_retry(config, counter, attempt_observer, part_attempt))
+                    .await
+            }
             None => Box::pin(self.send_once(counter, attempt_observer)).await,
         };
         // Keep post-selection body processing outside retry, just like Send.
@@ -594,11 +644,8 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                             client
                                 .finalize_response_local(
                                     pending.response,
-                                    &processing.method,
-                                    processing.uri,
-                                    &processing.request_headers,
-                                    processing.read_timeout,
-                                    processing.no_decompression,
+                                    processing,
+                                    max_download_bytes,
                                 )
                                 .await
                         }
@@ -664,6 +711,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             effective_write_timeout,
             effective_read_timeout,
             self.no_decompression,
+            self.bypass_cache,
             self.force_addr,
             self.protocol_hint,
             automatic_content_digest,
@@ -699,6 +747,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         config: RetryConfig,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
+        mut part_attempt: Option<&mut u32>,
     ) -> Result<crate::client::PendingResponse, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
@@ -718,16 +767,20 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         };
         let mut body = self.body.take();
         let mut retry_after_delay = None;
-        let finalized_request = std::sync::Mutex::new(FinalizedRequestState::new(
-            self.method.clone(),
-            initial_body_replayability,
-            config.max_retries,
-            config.budget.clone(),
-        ));
-        let mut attempt = 0;
+        let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
+        let finalized_request = std::sync::Mutex::new(
+            FinalizedRequestState::new(
+                self.method.clone(),
+                initial_body_replayability,
+                config.max_retries,
+                config.budget.clone(),
+            )
+            .with_retry_attempt(first_attempt),
+        );
+        let mut attempt = first_attempt;
 
         loop {
-            if attempt > 0 {
+            if attempt > first_attempt {
                 let delay = retry_after_delay
                     .take()
                     .unwrap_or_else(|| config.delay_for_attempt(attempt - 1));
@@ -756,6 +809,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                 effective_write_timeout,
                 effective_read_timeout,
                 self.no_decompression,
+                self.bypass_cache,
                 self.force_addr,
                 self.protocol_hint,
                 automatic_content_digest,
@@ -786,6 +840,9 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                 )
             };
             attempt = current_attempt;
+            if let Some(spent) = part_attempt.as_deref_mut() {
+                *spent = attempt;
+            }
 
             let result = result.map(|pending| pending.with_remaining_timeout(timeouts));
             match result {
@@ -848,7 +905,9 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                     {
                         return Ok(resp);
                     }
-                    if let Some(ref budget) = config.budget {
+                    if part_attempt.is_none()
+                        && let Some(ref budget) = config.budget
+                    {
                         budget.deposit();
                     }
                     return Ok(resp);
@@ -1295,5 +1354,20 @@ mod tests {
             .unwrap()
             .force_addr(addr);
         assert_eq!(rb.force_addr, Some(addr));
+    }
+
+    #[test]
+    fn retry_setter_and_try_clone_local() {
+        let client = test_client();
+        let rb = client
+            .get_local("http://example.com")
+            .unwrap()
+            .retry(RetryConfig::default().max_retries(5))
+            .max_download_bytes(4096);
+        assert_eq!(rb.retry.as_ref().unwrap().max_retries, 5);
+        assert_eq!(rb.max_download_bytes, Some(4096));
+        let cloned = rb.try_clone().unwrap();
+        assert_eq!(cloned.retry.as_ref().unwrap().max_retries, 5);
+        assert_eq!(cloned.max_download_bytes, Some(4096));
     }
 }

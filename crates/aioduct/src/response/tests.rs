@@ -550,7 +550,7 @@ fn decompress_passthrough_no_encoding() {
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let accept = crate::decompress::AcceptEncoding::default();
-    let resp = resp.decompress(&accept);
+    let resp = resp.decompress(&accept, None).unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -586,7 +586,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
         .unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let accept = crate::decompress::AcceptEncoding::default();
-    let resp = resp.decompress(&accept);
+    let resp = resp.decompress(&accept, None).unwrap();
 
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
@@ -621,7 +621,9 @@ fn decompress_skips_204_and_304_and_preserves_headers() {
             .header(http::header::CONTENT_LENGTH, "49")
             .body(body)
             .unwrap();
-        let resp = Response::new(inner, "http://example.com".parse().unwrap()).decompress(&accept);
+        let resp = Response::new(inner, "http://example.com".parse().unwrap())
+            .decompress(&accept, None)
+            .unwrap();
         assert_eq!(resp.status(), status);
         assert_eq!(
             resp.headers()

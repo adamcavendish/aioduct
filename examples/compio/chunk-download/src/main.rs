@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use aioduct::CompioClient;
@@ -17,7 +18,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let result = client
             .chunk_download_local(url)
-            .chunks(4)
+            .chunks(NonZeroUsize::new(4).unwrap())
             .download()
             .await?;
 

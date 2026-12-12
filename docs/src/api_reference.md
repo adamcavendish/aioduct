@@ -248,6 +248,7 @@ let rb = client.get("http://example.com").unwrap()
     .write_timeout(Duration::from_secs(10))  // per-request upload timeout
     .automatic_content_digest(true)          // per-request SHA-256 Content-Digest
     .no_decompression()                      // per-request: skip Accept-Encoding + decoding
+    .retry(aioduct::RetryConfig::default())  // per-request retry policy (Send and Local)
     .version(http::Version::HTTP_11);    // force HTTP version
 
 // HTTP upgrade (WebSocket)
@@ -927,6 +928,8 @@ use aioduct::AioductError;
 // AioductError::InvalidHeader(_) — header name or value errors
 // AioductError::Unsupported(_)  — runtime or transport does not support an option
 // AioductError::Status(_)       — unexpected or error HTTP status (e.g. 4xx/5xx from error_for_status(), non-2xx in chunk_download)
+// AioductError::DownloadTooLarge { limit_bytes, actual_bytes } — download exceeded configured max_bytes limit
+// AioductError::ValidatorMismatch { expected, actual } — ranged download validator changed or was omitted (RFC 9110 §15.3.7.3)
 // AioductError::Other(_)        — other boxed errors
 ```
 
@@ -939,6 +942,8 @@ use aioduct::AioductError;
 | `is_write_timeout()` | Returns `true` if the error is an upload timeout |
 | `is_connect()`  | Returns `true` if the error occurred during connect |
 | `is_pool_limit()` | Returns `true` if the error is a pool limit (client-side backpressure) |
+| `is_download_too_large()` | Returns `true` if a download exceeded its configured `max_bytes` limit |
+| `is_validator_mismatch()` | Returns `true` if a ranged download detected a validator mismatch or omission |
 | `pool_limit_kind()` | Returns the `PoolLimitKind` that was reached, if any |
 | `pool_limit_value()` | Returns the configured limit value when known |
 | `url()` | Returns the request URL attached to a send-phase failure |
