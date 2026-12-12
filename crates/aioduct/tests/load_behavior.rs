@@ -1,10 +1,14 @@
 #![cfg(feature = "tokio")]
 
-use std::time::Duration;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::time::{Duration, Instant};
 
 use aioduct::HttpEngineSend;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
+use http_body::Body;
+use tokio::time::timeout;
 
 fn client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
     HttpEngineSend::builder()
@@ -369,40 +373,71 @@ async fn h2_sequential_50_requests() {
     );
 }
 
-// Verify that the bandwidth limiter yields properly instead of busy-looping.
-// With the schedule_wake fix, the body stream sleeps between polls instead of
-// spinning at 100% CPU.
 #[tokio::test]
 async fn bandwidth_limiter_should_not_busy_loop() {
-    let (addr, _) = aioduct_test_server::h1::h1_large_body_server(64 * 1024).await;
-
+    // The first full bucket covers 4 KiB. The last KiB needs a refill,
+    // even when the entire response arrives in a single frame.
+    let (addr, _) = aioduct_test_server::h1::h1_large_body_server(5 * 1024).await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .max_download_speed(512) // 512 bytes/sec
+        .max_download_speed(4 * 1024)
         .build()
         .unwrap();
-
-    let start = std::time::Instant::now();
-    let resp = client
+    let response = client
         .get(&format!("http://{addr}/"))
         .unwrap()
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert_eq!(response.status(), 200);
 
-    // 64KB at 512 B/s = 128s, so we timeout after 5s.
-    let result = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await;
-    let elapsed = start.elapsed();
-
-    // Should hit the timeout. The key property: elapsed should be close to 5s,
-    // NOT instantaneous (limiter didn't throttle) and NOT hanging (busy-loop
-    // starved the runtime so the timeout never fired).
+    // A single poll of bytes() can drain many immediately ready fragments.
+    let read = async move {
+        let mut body = pin!(response.into_body());
+        let mut bytes = Vec::new();
+        let mut polls = 0;
+        while let Some(frame) = poll_fn(|cx| {
+            polls += 1;
+            assert!(polls <= 64, "too many frame polls while throttled");
+            body.as_mut().poll_frame(cx)
+        })
+        .await
+        {
+            bytes.extend_from_slice(&frame.unwrap().into_data().unwrap());
+        }
+        bytes
+    };
+    let started = Instant::now();
+    let bytes = timeout(Duration::from_secs(2), read)
+        .await
+        .expect("limited download must finish after refill");
     assert!(
-        result.is_err() || elapsed >= Duration::from_secs(2),
-        "bandwidth limited body should either timeout or take significant time, \
-         but completed in {:?}",
-        elapsed
+        started.elapsed() >= Duration::from_millis(150),
+        "download bypassed throttling"
     );
+    assert_eq!(bytes, [b'x'; 5 * 1024]);
+}
+
+#[tokio::test]
+async fn concurrent_downloads_share_one_bandwidth_limit() {
+    // Each response fits by itself. Together they need another 250 ms of credit.
+    let (addr, _) = aioduct_test_server::h1::h1_large_body_server(5 * 1024).await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .max_download_speed(8 * 1024)
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/");
+    let get = async || client.get(&url).unwrap().send().await.unwrap();
+    let (a, b) = tokio::join!(get(), get());
+    let started = Instant::now();
+    let (a, b) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(a.bytes(), b.bytes())
+    })
+    .await
+    .expect("both downloads must finish")
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(a.as_ref(), &[b'x'; 5 * 1024]);
+    assert_eq!(b.as_ref(), &[b'x'; 5 * 1024]);
 }
 
 // BUG: bandwidth.rs:67 `deficit * 1_000_000_000` overflows u64 above ~18.4 GB.
