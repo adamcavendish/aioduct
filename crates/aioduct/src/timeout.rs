@@ -9,6 +9,9 @@ use http_body::Body;
 use http_body::Frame;
 use pin_project_lite::pin_project;
 
+mod upload;
+pub(crate) use upload::UploadProgress;
+
 pin_project! {
     #[project = TimeoutProj]
     pub enum Timeout<F, S> {
@@ -313,15 +316,8 @@ where
 }
 
 pin_project! {
-    /// Body wrapper that enforces a timeout between data chunks during upload.
-    ///
-    /// Generic over the inner body type `B` — works with both `RequestBodySend`
-    /// (Send path) and `RequestBodyLocal` (Local path).
-    ///
-    /// When the HTTP engine cannot accept more data (flow-control backpressure),
-    /// `poll_frame` returns `Pending` and the sleep timer starts. If the inner
-    /// body remains `Pending` beyond the configured duration, an
-    /// [`AioductError::WriteTimeout`](crate::error::AioductError::WriteTimeout) is emitted.
+    /// Limits time waiting for the request body source to produce a frame.
+    /// Hyper backpressure is tracked separately by `UploadProgress`.
     pub(crate) struct WriteTimeoutBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,

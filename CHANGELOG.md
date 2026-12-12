@@ -273,6 +273,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
+- Enforce `write_timeout()` when HTTP/1.1 or HTTP/2 stops accepting upload
+  data. Stalled producers and transport backpressure now surface as
+  `AioductError::WriteTimeout` on Tokio, smol, and compio.
 - Native clients select DNS through `RuntimeCompletion::default_resolver()`.
   Enabling Tokio alongside smol or compio no longer makes hostname lookups
   require a Tokio context. This also covers blocking calls and static misses.

@@ -16,7 +16,7 @@ use crate::pool::PooledConnection;
 use crate::response::Response;
 use crate::runtime::transport::DialTicket;
 use crate::runtime::{ConnectorLocal, RuntimeLocal, SocketConfig};
-use crate::timeout::FirstByte;
+use crate::timeout::{FirstByte, UploadProgress};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
@@ -46,7 +46,7 @@ where
         original_uri: &Uri,
         replay_body: Option<Bytes>,
         timeouts: AttemptTimeouts,
-        _write_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         force_addr: Option<SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
@@ -81,6 +81,7 @@ where
                     original_uri,
                     &replay_body,
                     timeouts,
+                    write_timeout,
                     first_byte_timeout,
                     force_addr,
                     protocol_hint,
@@ -159,6 +160,7 @@ where
         original_uri: &Uri,
         replay_body: &Option<Bytes>,
         timeouts: AttemptTimeouts,
+        write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         force_addr: Option<SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
@@ -352,6 +354,7 @@ where
                 &mut conn,
                 request,
                 original_uri.clone(),
+                write_timeout,
                 first_byte_timeout,
                 attempt_observer.clone(),
             )
@@ -787,6 +790,7 @@ where
             &mut pooled,
             request,
             original_uri.clone(),
+            write_timeout,
             first_byte_timeout,
             attempt_observer.clone(),
         )
@@ -895,40 +899,52 @@ where
         conn: &mut PooledConnection<RequestBodyLocal>,
         request: http::Request<RequestBodyLocal>,
         original_uri: Uri,
+        write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
     ) -> Result<Response, AioductError> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
         }
+        let (request, upload) =
+            UploadProgress::prepare(request, conn.version(), write_timeout, |body| {
+                Box::pin(body)
+            });
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        HttpEngineCore::send_on_connection(conn, request, original_uri, attempt_observer).await
+        let send =
+            HttpEngineCore::send_on_connection(conn, request, original_uri, attempt_observer);
+        UploadProgress::watch::<R, _, _>(upload, send).await
     }
 
     async fn try_send_on_pooled_connection_with_first_byte_timeout(
         conn: &mut PooledConnection<RequestBodyLocal>,
         request: http::Request<RequestBodyLocal>,
         original_uri: Uri,
+        write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
     ) -> Result<Response, PooledSendError<RequestBodyLocal>> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
         }
+        let (request, upload) =
+            UploadProgress::prepare(request, conn.version(), write_timeout, |body| {
+                Box::pin(body)
+            });
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        let result = HttpEngineCore::try_send_on_pooled_connection(
+        let send = HttpEngineCore::try_send_on_pooled_connection(
             conn,
             request,
             original_uri,
             attempt_observer,
-        )
-        .await;
+        );
+        let result = UploadProgress::watch::<R, _, _>(upload, send).await;
         if matches!(result, Err(PooledSendError::Failed(_)))
             && let Some(clock) = first_byte_timeout
         {
