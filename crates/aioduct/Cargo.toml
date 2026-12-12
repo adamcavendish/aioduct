@@ -27,8 +27,8 @@ doh = ["hickory-dns", "hickory-resolver/https-ring", "hickory-resolver/webpki-ro
 dot = ["hickory-dns", "hickory-resolver/tls-ring", "hickory-resolver/webpki-roots"]
 blocking = []
 tokio = ["dep:tokio", "quinn?/runtime-tokio"]
-smol = ["dep:smol", "dep:async-io", "dep:futures-io"]
-compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:async-io", "dep:futures-io"]
+smol = ["dep:smol", "dep:futures-io"]
+compio = ["dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
 http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru", "dep:windows-sys"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
@@ -39,7 +39,6 @@ tracing = ["dep:tracing"]
 wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
 wasi-p2 = ["dep:wasi"]
 wasmtime = [
-    "dep:async-io",
     "dep:wasmtime",
     "dep:wasmtime-wasi",
     "dep:wasmtime-wasi-http",
@@ -107,7 +106,8 @@ webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-async-io = { workspace = true, optional = true }
+# Endpoint discovery deadlines use a timer independent of the resolver's runtime.
+async-io.workspace = true
 atomic-waker.workspace = true
 event-listener.workspace = true
 futures-util.workspace = true
@@ -133,7 +133,6 @@ wasm-bindgen-test.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 aioduct-test-server = { workspace = true, features = ["http3"] }
 aioduct-test-support.workspace = true
-async-io.workspace = true
 flate2.workspace = true
 futures-io.workspace = true
 futures-util.workspace = true

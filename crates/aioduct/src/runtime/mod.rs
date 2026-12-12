@@ -1,4 +1,4 @@
-mod endpoint_resolution;
+pub(crate) mod endpoint_resolution;
 pub(crate) mod executor;
 mod fallback_resolver;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,7 +12,7 @@ pub use transport::TransportLifetime;
 
 pub use endpoint_resolution::{
     EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
-    EndpointScope, EndpointView,
+    EndpointScope, EndpointSelection, EndpointView,
 };
 pub use fallback_resolver::FallbackResolver;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -22,11 +22,14 @@ pub use traits::{
     SocketConfig,
 };
 
-use std::future::Future;
+use std::collections::HashMap;
+use std::future::{Future, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+
+use futures_util::{StreamExt, stream};
 
 use crate::AioductError;
 
@@ -59,9 +62,12 @@ pub trait Resolve: Send + Sync + 'static {
     /// Existing implementations that only provide addresses through
     /// [`Resolve::resolve`] or [`Resolve::resolve_all`] return an
     /// [`AioductError::Unsupported`] here. Opt in by supplying a complete address
-    /// set for each reported scope and family.
+    /// set for each reported scope and family. Keep the coverage in
+    /// [`EndpointScope`] stable across partial refreshes. Honor
+    /// [`EndpointSelection::Pinned`] and carry [`EndpointQuery::deadline`]
+    /// through nested queries.
     fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
-        Box::pin(futures_util::stream::once(async {
+        Box::pin(stream::once(async {
             Err(AioductError::Unsupported(
                 "resolver does not provide complete endpoint sets".to_owned(),
             ))
@@ -88,7 +94,7 @@ where
 /// A resolver that maps specific hostnames to fixed socket addresses,
 /// falling back to an inner resolver for unmatched hosts.
 pub struct StaticResolver {
-    overrides: std::collections::HashMap<String, Vec<SocketAddr>>,
+    overrides: HashMap<String, Vec<SocketAddr>>,
     fallback: Option<Arc<dyn Resolve>>,
 }
 
@@ -97,7 +103,7 @@ impl StaticResolver {
     /// hostnames without a static override.
     pub fn new(fallback: Option<Arc<dyn Resolve>>) -> Self {
         Self {
-            overrides: std::collections::HashMap::new(),
+            overrides: HashMap::new(),
             fallback,
         }
     }
@@ -105,7 +111,7 @@ impl StaticResolver {
     /// Create a new resolver with the given fallback resolver.
     pub fn with_fallback(fallback: impl Resolve) -> Self {
         Self {
-            overrides: std::collections::HashMap::new(),
+            overrides: HashMap::new(),
             fallback: Some(Arc::new(fallback)),
         }
     }
@@ -155,18 +161,21 @@ impl Resolve for StaticResolver {
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
         if let Some(addresses) = self.overrides.get(&query.host) {
-            let answer = endpoint_resolution::complete_endpoints(addresses.clone());
-            return Box::pin(futures_util::stream::once(async { Ok(answer) }));
+            return endpoint_resolution::list_answers(ready(Ok(addresses.clone())), query);
         }
-        if let Some(fallback) = &self.fallback {
-            return fallback.resolve_endpoints(query);
-        }
-        Box::pin(futures_util::stream::once(async move {
-            Err(AioductError::InvalidUrl(format!(
+        let deadline = query.deadline;
+        let fallback = self.fallback.clone();
+        let lookup = async move {
+            if let Some(fallback) = fallback {
+                return fallback.resolve_endpoints(query);
+            }
+            let error = AioductError::InvalidUrl(format!(
                 "no DNS resolver configured for {}:{}",
                 query.host, query.port
-            )))
-        }))
+            ));
+            Box::pin(stream::iter([Err(error)])) as EndpointAnswers
+        };
+        endpoint_resolution::with_deadline(deadline, Box::pin(stream::once(lookup).flatten()))
     }
 }
 
