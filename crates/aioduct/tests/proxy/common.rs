@@ -13,13 +13,12 @@ pub(crate) use aioduct::runtime::TokioRuntime;
 pub(crate) use aioduct::runtime::tokio_rt::TcpConnector;
 pub(crate) use aioduct::runtime::{ConnectorSend, SocketConfig};
 pub(crate) use aioduct_test_server::h1::{h1_server, h1_server_with};
-pub(crate) use aioduct_test_server::raw::raw_server;
 pub(crate) use bytes::Bytes;
 pub(crate) use http_body_util::Full;
 pub(crate) use hyper::Response;
 pub(crate) use tokio::net::TcpListener;
 
-const EXPECTED_PROXY_AUTH: &str = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
+pub(crate) const EXPECTED_PROXY_AUTH: &str = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
 pub(crate) type CapturedConnects = Arc<std::sync::Mutex<Vec<String>>>;
 
 pub(crate) fn captured_connects() -> CapturedConnects {
