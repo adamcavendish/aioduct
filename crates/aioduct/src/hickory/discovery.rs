@@ -17,7 +17,8 @@ use hickory_resolver::{
 
 use crate::{
     AddressFamily, AioductError, EndpointAnswer, EndpointAnswers, EndpointFamilies,
-    EndpointOutcome, EndpointQuery, EndpointScope, EndpointView,
+    EndpointOutcome, EndpointQuery, EndpointScope, EndpointSelection, EndpointView,
+    runtime::endpoint_resolution::with_deadline,
 };
 
 pub(super) struct Discovery {
@@ -58,12 +59,20 @@ impl Discovery {
         query: EndpointQuery,
     ) -> EndpointAnswers {
         let discovery = self.clone();
+        let deadline = query.deadline;
         let lookup = async move {
             let names = match discovery.names(&query) {
                 Ok(names) => names,
                 Err(error) => return one_error(error),
             };
-            let types = discovery.record_types(query.address_family);
+            let previous = query
+                .selection
+                .scope()
+                .filter(|scope| scope.view == discovery.view);
+            let mut types = discovery.record_types(query.address_family);
+            if let Some(scope) = previous {
+                types.retain(|ty| scope.families.contains(record_family(*ty)));
+            }
             if types.is_empty() {
                 return one_error(
                     io::Error::new(
@@ -74,10 +83,21 @@ impl Discovery {
                 );
             }
 
+            // A partial refresh keeps the full coverage of the selected name.
+            let families = previous.map_or_else(
+                || {
+                    if types.len() == 1 {
+                        record_family(types[0])
+                    } else {
+                        EndpointFamilies::Both
+                    }
+                },
+                |scope| scope.families,
+            );
             let mut last_error = None;
             let unambiguous = names.len() == 1;
             for name in names {
-                let mut answers = discovery.for_name(&resolver, name, query.port, &types);
+                let mut answers = discovery.for_name(&resolver, name, query.port, &types, families);
                 if unambiguous {
                     return answers;
                 }
@@ -113,11 +133,11 @@ impl Discovery {
                 .into()
             }))
         };
-        Box::pin(stream::once(lookup).flatten())
+        with_deadline(deadline, Box::pin(stream::once(lookup).flatten()))
     }
 
     fn names(&self, query: &EndpointQuery) -> Result<Vec<Name>, AioductError> {
-        if let Some(scope) = &query.previous
+        if let Some(scope) = query.selection.scope()
             && scope.view == self.view
             && let Some(fqdn) = &scope.fqdn
         {
@@ -125,6 +145,13 @@ impl Discovery {
                 fqdn.parse()
                     .map_err(|error| AioductError::Other(Box::new(error)))?,
             ]);
+        }
+        if matches!(query.selection, EndpointSelection::Pinned(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "unavailable pinned DNS scope",
+            )
+            .into());
         }
         let name: Name = query
             .host
@@ -191,10 +218,12 @@ impl Discovery {
         name: Name,
         port: u16,
         types: &[RecordType],
+        families: EndpointFamilies,
     ) -> EndpointAnswers {
         let scope = EndpointScope {
             fqdn: Some(name.to_ascii().to_ascii_lowercase()),
             view: self.view.clone(),
+            families,
         };
         let queries: Vec<_> = types
             .iter()
@@ -228,6 +257,14 @@ impl Discovery {
     }
 }
 
+fn record_family(record_type: RecordType) -> EndpointFamilies {
+    if record_type == RecordType::A {
+        EndpointFamilies::Ipv4
+    } else {
+        EndpointFamilies::Ipv6
+    }
+}
+
 struct DnsQuery {
     scope: EndpointScope,
     name: Name,
@@ -239,11 +276,7 @@ struct DnsQuery {
 
 impl DnsQuery {
     async fn lookup(self) -> EndpointAnswer {
-        let families = if self.record_type == RecordType::A {
-            EndpointFamilies::Ipv4
-        } else {
-            EndpointFamilies::Ipv6
-        };
+        let families = record_family(self.record_type);
         let (outcome, valid_until) = match self
             .resolver
             .lookup(self.name.clone(), self.record_type)
