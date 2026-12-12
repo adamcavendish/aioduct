@@ -1,4 +1,4 @@
-//! Dual-side DPDK 24.11 LTS HTTP/3 probe and hybrid kernel-fallback verifier.
+//! Dual-side DPDK HTTP/3 probe and hybrid kernel-fallback verifier.
 //!
 //! Supports both [`PortOwnershipMode::DedicatedVf`] and [`PortOwnershipMode::SharedBifurcated`]
 //! (`rte_flow_isolate`) across arbitrary `1..=max_queues` workers with byte-for-byte `POST`

@@ -64,7 +64,7 @@ pub struct PortStats {
     pub mempool_in_use: u32,
 }
 
-/// Returns `true` when this binary was built on Linux with native DPDK 24.11 LTS linking.
+/// Returns `true` when this binary was built on Linux with native DPDK linking.
 #[must_use]
 pub const fn is_native_dpdk_available() -> bool {
     aioduct_dpdk_sys::is_dpdk_linked()
@@ -203,7 +203,7 @@ mod native {
     }
 
     impl DpdkRuntime {
-        /// Initialize DPDK 24.11 LTS EAL once for the current process.
+        /// Initialize DPDK EAL once for the current process.
         pub fn init(config: &DpdkEalConfig) -> Result<Self, DpdkError> {
             // Validate all EAL arguments before flipping `EAL_CLAIMED` so config errors never
             // poison process-wide initialization state.
@@ -260,7 +260,7 @@ mod native {
             })
         }
 
-        /// Return the DPDK runtime version string (e.g. `DPDK 24.11.x`).
+        /// Return the DPDK runtime version string (e.g. `DPDK 24.11.2`).
         #[must_use]
         pub fn version(&self) -> &str {
             &self.version

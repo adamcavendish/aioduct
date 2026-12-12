@@ -1,4 +1,6 @@
-//! DPDK 24.11 LTS dual-mode transport runtime and hybrid HTTP/3 adapter for `aioduct`.
+//! DPDK dual-mode transport runtime and hybrid HTTP/3 adapter for `aioduct`.
+//!
+//! Native builds require Linux and DPDK 24.11.2 or later.
 //!
 //! All `unsafe` FFI interactions with DPDK are strictly confined to [`pmd`];
 //! L2/L3/ARP/ICMP/UDP packet processing lives in the `#![forbid(unsafe_code)]`
@@ -14,7 +16,7 @@ pub mod config;
 pub mod error;
 /// Dual-path DPDK + OS kernel UDP socket and `aioduct::H3UdpSocketFactory`.
 pub mod hybrid;
-/// DPDK 24.11 LTS PMD runtime, port probing/setup, and queue packet device (`unsafe` isolated).
+/// DPDK PMD runtime, port probing/setup, and queue packet device (`unsafe` isolated).
 pub mod pmd;
 /// Server-side QUIC / HTTP/3 endpoint helper over DPDK UDP.
 pub mod server;
