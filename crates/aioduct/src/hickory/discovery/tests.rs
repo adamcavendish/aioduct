@@ -13,7 +13,7 @@ use hickory_resolver::{
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 use super::*;
-use crate::{HickoryResolver, Resolve};
+use crate::{FallbackResolver, HickoryResolver, Resolve, StaticResolver};
 
 struct DnsFixture {
     socket: UdpSocket,
@@ -121,8 +121,8 @@ fn endpoint_query(host: &str) -> EndpointQuery {
         host: host.into(),
         port: 8443,
         address_family: AddressFamily::Any,
-        previous: None,
-        allow_view_change: true,
+        selection: EndpointSelection::Initial,
+        deadline: None,
     }
 }
 
@@ -166,6 +166,7 @@ async fn endpoint_resolution_returns_first_family_and_pins_the_selected_search_n
     dns.answer(a, ResponseCode::NoError, true).await;
     let ipv4 = next(&mut answers).await;
     assert_eq!(ipv4.families, EndpointFamilies::Ipv4);
+    assert_eq!(ipv4.scope.families, EndpointFamilies::Both);
     assert_eq!(ipv4.scope.fqdn.as_deref(), Some("infer.first.test."));
     assert!(ipv4.valid_until.unwrap() > Instant::now());
     assert!(
@@ -186,13 +187,14 @@ async fn endpoint_resolution_returns_first_family_and_pins_the_selected_search_n
             .is_none()
     );
 
-    query.previous = Some(ipv4.scope.clone());
+    query.selection = EndpointSelection::Refresh(ipv4.scope.clone());
     query.address_family = AddressFamily::Ipv4Only;
     let mut refresh = poll_answers(dns.resolver.clone().resolve_endpoints(query));
     let request = dns.receive("infer.first.test.").await;
     dns.answer(request, ResponseCode::NXDomain, false).await;
     let gone = next(&mut refresh).await;
     assert_eq!(gone.scope, ipv4.scope);
+    assert_eq!(gone.families, EndpointFamilies::Ipv4);
     assert!(matches!(gone.outcome, EndpointOutcome::NxDomain));
 }
 
@@ -267,6 +269,7 @@ async fn endpoint_resolution_accepts_cname_and_expires_with_the_alias() {
 
         let answer = next(&mut answers).await;
         assert_eq!(answer.scope.fqdn.as_deref(), Some("alias.test."));
+        assert_eq!(answer.scope.families, EndpointFamilies::Ipv4);
         assert_eq!(answer.families, EndpointFamilies::Ipv4);
         assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs)
             if addrs == ["192.0.2.80:8443".parse::<SocketAddr>().unwrap()]));
@@ -472,4 +475,28 @@ async fn endpoint_resolution_tries_absolute_name_first_with_lower_ndots() {
     assert!(
         matches!(error, AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable)
     );
+}
+
+#[tokio::test]
+async fn a_single_stack_primary_is_complete_under_any_family() {
+    let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, true).await;
+    let mut fallback = StaticResolver::new(None);
+    let mut query = endpoint_query("infer.first.test.");
+    fallback.add(query.host.clone(), vec!["192.0.2.2:8443".parse().unwrap()]);
+    let resolver = FallbackResolver::new(dns.resolver.clone(), fallback);
+    let mut initial = poll_answers(resolver.resolve_endpoints(query.clone()));
+    let request = dns.receive("infer.first.test.").await;
+    dns.answer(request, ResponseCode::ServFail, false).await;
+    let scope = next(&mut initial).await.scope;
+    assert_eq!(scope.families, EndpointFamilies::Both);
+    query.selection = EndpointSelection::Refresh(scope.clone());
+    let mut answers = poll_answers(resolver.resolve_endpoints(query));
+    assert_eq!(next(&mut answers).await.scope, scope);
+    let request = dns.receive("infer.first.test.").await;
+    dns.answer(request, ResponseCode::NoError, true).await;
+    let primary = next(&mut answers).await;
+    assert_eq!(primary.scope.families, EndpointFamilies::Ipv4);
+    assert_eq!(primary.families, EndpointFamilies::Ipv4);
+    assert_ne!(primary.scope.view, scope.view);
+    assert!(answers.recv().await.is_none());
 }

@@ -501,9 +501,7 @@ impl super::Resolve for DefaultResolver {
     }
 
     fn resolve_endpoints(&self, query: super::EndpointQuery) -> super::EndpointAnswers {
-        super::endpoint_resolution::system_endpoint_answers(
-            self.resolve_all(&query.host, query.port),
-        )
+        super::endpoint_resolution::list_answers(self.resolve_all(&query.host, query.port), query)
     }
 }
 

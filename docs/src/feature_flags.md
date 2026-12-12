@@ -31,6 +31,12 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `precise-timing` | none                       | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
 | `http3`  | [h3](https://crates.io/crates/h3), quinn | Experimental | HTTP/3 transport; currently requires Tokio, `rustls`, and one rustls provider |
 
+Native builds share `async-io` for [endpoint discovery deadlines](runtime.md#primary-and-fallback-timing).
+The timer works without a Tokio runtime. Each resolver still requires its own
+runtime context. For example, poll Hickory and the Tokio implementation of
+`SystemResolver` inside Tokio. Browser and WASI targets use host-managed
+resolution.
+
 ## TLS Provider Features
 
 Use `rustls` for the HTTPS backend and choose exactly one rustls crypto provider: `rustls-ring` or `rustls-aws-lc-rs`. The backend and provider flags are separate so future TLS backends, such as a reserved `native-tls`/OpenSSL backend, can compose with higher-level HTTP features without changing the rustls provider model. `rustls-native-roots` is provider-neutral: it enables the rustls backend and composes with either provider.

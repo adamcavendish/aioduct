@@ -55,6 +55,69 @@ Its `RuntimeCompletion::Sleep` future does not need to be `Send`.
 
 Implemented by `CompioRuntime`.
 
+## Endpoint discovery for native resolvers
+
+Ordinary DNS resolution still uses `Resolve::resolve` and `resolve_all`.
+Implement `resolve_endpoints` when a caller needs complete address sets,
+their origin and expiry, or authoritative negative answers. Calling this
+method directly performs one lookup. It does not start background refresh
+or change how the HTTP client selects connections.
+
+### Migrating a resolver to 0.3
+
+Keep returning `EndpointAnswers`, a single stream of
+`Result<EndpointAnswer, AioductError>`. Replace the old `previous` and
+`allow_view_change` query fields with `selection`. Preserve the caller's
+absolute `deadline` when forwarding a query. Use `None` for an unbounded
+round. This adds no HTTP client timeout setting.
+
+| Query selection | What the resolver may return |
+| --- | --- |
+| `EndpointSelection::Initial` | Choose an initial view. The first family may arrive before the other. |
+| `EndpointSelection::Refresh(scope)` | Refresh the selected name and view. Another view must provide a complete replacement with at least one eligible address. |
+| `EndpointSelection::Pinned(scope)` | Query only the selected scope, even when that source fails. Use this after confirming that the scope is empty. |
+
+Set `EndpointScope.families` to the source's full coverage for the service.
+Set `EndpointAnswer.families` to the families covered by that individual
+outcome. For example, an IPv4-only source can answer an `AddressFamily::Any`
+query with a single complete A result. A dual-stack source keeps
+`scope.families` set to `Both`, even when only A needs refreshing.
+Its A result can update IPv4 in the current view. When evaluating a replacement,
+use the service's full address-family policy. For example, while refreshing A
+on a dual-stack service, a replacement with trusted A `NoData` and a usable
+AAAA address is complete. An A result alone from a dual-stack source is not.
+
+Keep answers from distinct names, views and rounds separate. A failed,
+missing or cancelled lookup provides no evidence that an address was
+removed. An explicit empty static override does provide that evidence for
+the families it covers. A selected or pinned source reports each scoped
+`EndpointOutcome::Failed` as it arrives, even if the other family is pending.
+
+### Primary and fallback timing
+
+For an initial lookup with a deadline, `FallbackResolver` gives the primary
+the first half of the remaining time. Failure starts the fallback immediately.
+If the primary is still pending at the midpoint, both can finish within the
+original deadline. Without a deadline the initial lookup waits for the
+primary before trying the fallback.
+
+When refreshing an adopted fallback, both branches run concurrently. Keep
+polling the stream after the first answer to receive a possible replacement
+from the primary. Before publishing it, check that the current view still
+allows switching. For example, if the fallback has just confirmed an empty
+set, keep that scope pinned until it recovers. A delayed answer from the old
+view cannot withdraw members after a switch.
+
+The deadline timer works independently of the executor. Poll the stream in
+the runtime required by its sources. When several runtimes are enabled,
+`SystemResolver` chooses Tokio first, then smol, then compio. Hickory requires
+Tokio.
+
+Built-in resolvers report `AioductError::Timeout` if the deadline expires
+before the first result. After a result, expiry ends the stream and leaves
+missing families unknown. Dropping the stream cancels pending asynchronous
+queries. An OS lookup may continue on its worker.
+
 ## Connector Traits
 
 Networking is decoupled from the runtime via connector traits. DNS resolution

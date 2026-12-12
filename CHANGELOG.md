@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** For native endpoint discovery, replace `EndpointQuery.previous`
+  and `allow_view_change` with `EndpointSelection` in `selection`. Supply the
+  round's absolute `deadline` or `None`. Declare stable family coverage in
+  `EndpointScope.families` and keep per-answer coverage in
+  `EndpointAnswer.families`. `FallbackResolver` now reserves time for the
+  fallback and can return a complete primary view after a fast fallback
+  refresh. Ordinary `resolve` and `resolve_all` implementations are unchanged.
 - **Breaking** Native HTTP/2 requests now share setup and wait in FIFO order
   by default, even without a physical connection cap. Omitted pool wait has
   no separate deadline. Set `pool_connection_wait_timeout(Duration::ZERO)`
