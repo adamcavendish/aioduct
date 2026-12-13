@@ -205,8 +205,7 @@ async fn test_redirect_removes_sensitive_headers_cross_origin() {
 }
 
 //= references/rfc/rfc9110.txt#section-15.4
-//= type=todo
-//= feature=redirect-content-headers
+//= reason=Verifies Content-Type and Content-Length stripping on 301/302/303 (all seven fields are covered across runtimes in content_headers.rs).
 //# 5.  If the request method has been changed to GET or HEAD, remove
 //#     content-specific header fields, including (but not limited to)
 //#     Content-Encoding, Content-Language, Content-Location,

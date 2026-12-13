@@ -11,10 +11,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:       |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
     TEXT[implementation,test]:       |  were later added to unambiguously indicate method-preserving
     TEXT[implementation,test]:       |  redirects
-    TEXT[!SHOULD,todo]:    5.  If the request method has been changed to GET or HEAD, remove
-    TEXT[!SHOULD,todo]:        content-specific header fields, including (but not limited to)
-    TEXT[!SHOULD,todo]:        Content-Encoding, Content-Language, Content-Location,
-    TEXT[!SHOULD,todo]:        Content-Type, Content-Length, Digest, Last-Modified.
+    TEXT[!SHOULD,implementation,test]:    5.  If the request method has been changed to GET or HEAD, remove
+    TEXT[!SHOULD,implementation,test]:        content-specific header fields, including (but not limited to)
+    TEXT[!SHOULD,implementation,test]:        Content-Encoding, Content-Language, Content-Location,
+    TEXT[!SHOULD,implementation,test]:        Content-Type, Content-Length, Digest, Last-Modified.
 
   SECTION: [307 Temporary Redirect](#section-15.4.8)
     TEXT[!MUST,implementation,test]:    The 307 (Temporary Redirect) status code indicates that the target
