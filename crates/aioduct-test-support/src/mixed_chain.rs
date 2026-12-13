@@ -1,3 +1,6 @@
+//! The proxies and TLS origin use TCP_NODELAY so small writes on each hop
+//! don't wait for delayed ACKs during the handshake and relay.
+
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -362,6 +365,7 @@ async fn start_origin(
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            stream.set_nodelay(true).unwrap();
             let acceptor = acceptor.clone();
             let events = Arc::clone(&events);
             tokio::spawn(async move {
@@ -446,6 +450,7 @@ async fn start_proxy(
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                stream.set_nodelay(true).unwrap();
                 let acceptor = acceptor.clone();
                 let events = Arc::clone(&events);
                 tokio::spawn(async move {
@@ -463,6 +468,7 @@ async fn start_proxy(
     } else {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                stream.set_nodelay(true).unwrap();
                 let events = Arc::clone(&events);
                 tokio::spawn(async move {
                     let _ = serve_proxy(stream, kind, hop, events).await;
@@ -492,6 +498,7 @@ where
         ProxyKind::Socks5h => read_socks5_connect(&mut client, true).await?,
     };
     let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, target.port)).await?;
+    upstream.set_nodelay(true)?;
     events.lock().unwrap().push(WireEvent::Negotiated {
         hop,
         kind,
