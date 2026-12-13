@@ -58,6 +58,12 @@ impl aioduct::RequestObservation for RetryTargetObservation {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-10.2.2
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
 #[tokio::test]
 async fn redirect_should_preserve_fragment_when_location_has_none() {
     let (addr, _) = h1_server_with(|req| async move {
@@ -107,8 +113,13 @@ async fn redirect_should_preserve_fragment_when_location_has_none() {
     );
 }
 
-// RFC 7231 Section 7.1.2: when Location has its own fragment, that fragment
-// takes priority over the original request's fragment.
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= reason=Contrast case: when Location carries its own fragment, it overrides the original fragment.
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
 #[tokio::test]
 async fn redirect_location_fragment_overrides_original() {
     let (addr, _) = h1_server_with(|req| async move {

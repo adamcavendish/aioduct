@@ -82,6 +82,34 @@ jobs:
       - name: Check benchmark dashboard
         run: just check-benchmark-dashboard
 
+  duvet:
+    name: RFC traceability (Duvet)
+    runs-on: ubuntu-latest
+    env:
+      DUVET_VERSION: "0.4.2"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@just
+      - name: Cache duvet binary
+        id: duvet-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/duvet
+          key: duvet-${{ runner.os }}-${{ env.DUVET_VERSION }}
+      - name: Install pinned duvet
+        if: steps.duvet-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "${DUVET_VERSION}" duvet
+      - name: Check Duvet snapshot and references
+        run: just duvet-check
+      - name: Upload Duvet HTML report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: duvet-report
+          path: .duvet/reports/report.html
+          if-no-files-found: warn
+
   basics:
     name: Basics
     runs-on: ubuntu-latest

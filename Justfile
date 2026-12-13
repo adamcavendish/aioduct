@@ -63,6 +63,16 @@ fmt-check:
 fmt:
     cargo fmt --all
 
+# ---------- RFC Compliance (Duvet) ----------
+
+# Generate the offline Duvet HTML report and refresh .duvet/snapshot.txt (requires duvet 0.4.2)
+duvet-report:
+    duvet report
+
+# Verify .duvet/snapshot.txt and RFC references without modifying the snapshot (CI mode)
+duvet-check:
+    duvet report --ci
+
 # ---------- Test ----------
 
 # Run tests with the tokio runtime and json feature set

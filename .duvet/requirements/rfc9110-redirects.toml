@@ -1,0 +1,47 @@
+# Curated RFC 9110 redirect requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-10.2.2"
+level = "MUST"
+quote = '''
+If the Location value provided in a 3xx (Redirection) response does
+not have a fragment component, a user agent MUST process the
+redirection as if the value inherits the fragment component of the
+URI reference used to generate the target URI (i.e., the redirection
+inherits the original reference's fragment, if any).
+'''
+
+# Records 308's method-preserving semantics from the Section 15.4 overview note
+# (Section 15.4.9 does not repeat Section 15.4.8's MUST NOT sentence).
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4"
+quote = '''
+307
+|  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+|  were later added to unambiguously indicate method-preserving
+|  redirects
+'''
+
+# Carries the SHOULD strength from the introductory sentence of RFC 9110 Section 15.4:
+# "When automatically following a redirected request, the user agent SHOULD resend
+# the original request message with the following modifications:"
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4"
+level = "SHOULD"
+quote = '''
+5.  If the request method has been changed to GET or HEAD, remove
+    content-specific header fields, including (but not limited to)
+    Content-Encoding, Content-Language, Content-Location,
+    Content-Type, Content-Length, Digest, Last-Modified.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4.8"
+level = "MUST"
+quote = '''
+The 307 (Temporary Redirect) status code indicates that the target
+resource resides temporarily under a different URI and the user agent
+MUST NOT change the request method if it performs an automatic
+redirection to that URI.
+'''

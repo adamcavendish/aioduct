@@ -231,6 +231,12 @@ fn process_redirect_303_changes_method_to_get() {
     assert_eq!(next_method, Method::GET);
 }
 
+//= references/rfc/rfc9110.txt#section-15.4.8
+//= type=test
+//# The 307 (Temporary Redirect) status code indicates that the target
+//# resource resides temporarily under a different URI and the user agent
+//# MUST NOT change the request method if it performs an automatic
+//# redirection to that URI.
 #[test]
 fn process_redirect_307_preserves_method_and_body() {
     let core = make_test_core();
@@ -248,6 +254,12 @@ fn process_redirect_307_preserves_method_and_body() {
     assert!(next_body.is_some(), "body should be replayed on 307");
 }
 
+//= references/rfc/rfc9110.txt#section-15.4
+//= type=test
+//# 307
+//# |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+//# |  were later added to unambiguously indicate method-preserving
+//# |  redirects
 #[test]
 fn process_redirect_308_preserves_method_and_body() {
     let core = make_test_core();

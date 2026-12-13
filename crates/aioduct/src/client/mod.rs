@@ -400,9 +400,7 @@ fn resolve_redirect(
         .ok_or_else(|| AioductError::InvalidUrl("missing authority in base".into()))?;
 
     // Use url::Url for fragment-aware resolution. http::Uri strips fragments
-    // per RFC 7230, so we pass the original fragment explicitly for the RFC 7231
-    // Section 7.1.2 requirement: if the Location header has no fragment, the
-    // original request's fragment MUST be inherited.
+    // per RFC 9110, so we pass the original fragment explicitly.
     let base_url =
         url::Url::parse(&base.to_string()).map_err(|e| AioductError::InvalidUrl(e.to_string()))?;
     let mut next = base_url
@@ -425,7 +423,12 @@ fn resolve_redirect(
         ));
     }
 
-    // Preserve original fragment when Location has none (RFC 7231 7.1.2).
+    //= references/rfc/rfc9110.txt#section-10.2.2
+    //# If the Location value provided in a 3xx (Redirection) response does
+    //# not have a fragment component, a user agent MUST process the
+    //# redirection as if the value inherits the fragment component of the
+    //# URI reference used to generate the target URI (i.e., the redirection
+    //# inherits the original reference's fragment, if any).
     if next.fragment().is_none()
         && let Some(frag) = original_fragment
         && !frag.is_empty()
