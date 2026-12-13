@@ -17,6 +17,7 @@ use bytes::{Buf, Bytes};
 use futures_util::future::BoxFuture;
 use http::{Response, Version, header::ALT_SVC};
 use http_body_util::{BodyExt, Full};
+use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,19 +252,30 @@ async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Cha
     );
 }
 
-fn check_queued_change(change: Change) {
-    let server = tokio::runtime::Builder::new_multi_thread()
+fn server_runtime() -> Runtime {
+    Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .unwrap();
-    let peers = || server.block_on(Peers::start(change));
-    server.block_on(check::<TokioRuntime, tokio_rt::TcpConnector>(
-        peers(),
-        change,
-    ));
+        .unwrap()
+}
+
+fn check_tokio_queued_change(server: &Runtime, change: Change) {
+    let peers = server.block_on(Peers::start(change));
+    server.block_on(check::<TokioRuntime, tokio_rt::TcpConnector>(peers, change));
+}
+
+#[cfg(feature = "smol")]
+fn check_smol_queued_change(server: &Runtime, change: Change) {
+    let peers = server.block_on(Peers::start(change));
+    smol::block_on(check::<SmolRuntime, smol_rt::TcpConnector>(peers, change));
+}
+
+fn check_queued_change(change: Change) {
+    let server = server_runtime();
+    check_tokio_queued_change(&server, change);
     #[cfg(feature = "smol")]
-    smol::block_on(check::<SmolRuntime, smol_rt::TcpConnector>(peers(), change));
+    check_smol_queued_change(&server, change);
 }
 
 #[test]
@@ -287,8 +299,14 @@ fn queued_dial_after_fifo_eviction_uses_tcp() {
 }
 
 #[test]
-fn queued_dial_after_expiry_uses_tcp() {
-    check_queued_change(Change::Expire);
+fn tokio_queued_dial_after_expiry_uses_tcp() {
+    check_tokio_queued_change(&server_runtime(), Change::Expire);
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_queued_dial_after_expiry_uses_tcp() {
+    check_smol_queued_change(&server_runtime(), Change::Expire);
 }
 
 #[test]
@@ -360,122 +378,132 @@ async fn queued_stream_can_use_an_established_connection_after_replacement() {
 }
 
 #[tokio::test]
-async fn rerouted_upload_joins_the_destination_fifo_with_its_original_deadlines() {
-    for wait in [
-        DestinationWait::Fifo,
-        DestinationWait::PoolTimeout,
-        DestinationWait::ConnectTimeout,
-        DestinationWait::RequestTimeout,
-    ] {
-        let p = Peers::start(Change::Replace).await;
-        let short = Duration::from_secs(1);
-        let builder = p
-            .builder::<TokioRuntime, tokio_rt::TcpConnector>()
-            .pool_max_waiters(2);
-        let client = match wait {
-            DestinationWait::Fifo => builder,
-            DestinationWait::PoolTimeout => builder.pool_connection_wait_timeout(short),
-            DestinationWait::ConnectTimeout => builder.connect_timeout(short),
-            DestinationWait::RequestTimeout => builder.timeout(short),
-        }
-        .build()
-        .unwrap();
-        let get = |path| client.get(&format!("{}{path}", p.origin)).unwrap().send();
-        assert_eq!(get("/seed").await.unwrap().text().await.unwrap(), "TCP");
-        let mut held = Box::pin(get("/hold"));
-        tokio::select! {
-            _ = p.gates.arrived.notified() => {}
-            result = &mut held => panic!("expected held request, got {result:?}"),
-        }
-        let body = Full::new(Bytes::from_static(b"one-shot upload"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
-        let started = Instant::now();
-        let mut upload = Box::pin(
-            client
-                .post(&format!("{}/upload", p.origin))
-                .unwrap()
-                .body_stream(body)
-                .send(),
-        );
-        assert!(futures_util::poll!(&mut upload).is_pending());
-        assert_eq!(client.pool_stats().waiters, 1);
-        p.gates.send_headers.notify_one();
-        let held = held.await.unwrap();
-        let held_b = get("/hold-b").await.unwrap();
-        let mut ahead = Box::pin(get("/ahead"));
-        assert!(futures_util::poll!(&mut ahead).is_pending());
-        assert_eq!(client.pool_stats().waiters, 2);
-        if wait != DestinationWait::Fifo {
-            tokio::time::sleep(Duration::from_millis(620)).await;
-        }
-        p.gates.finish_body.notify_one();
-        assert_eq!(held.text().await.unwrap(), "A");
-        // Both waiters must now be counted on B. The older request at this
-        // destination registered after the upload originally queued on A.
-        tokio::time::timeout(short, async {
-            loop {
-                assert!(futures_util::poll!(&mut upload).is_pending(), "{wait:?}");
-                if client.pool_stats().hosts.iter().any(|row| row.waiters == 2) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+async fn rerouted_upload_joins_the_destination_fifo() {
+    check_rerouted_upload(DestinationWait::Fifo).await;
+}
+
+#[tokio::test]
+async fn rerouted_upload_keeps_its_pool_wait_deadline() {
+    check_rerouted_upload(DestinationWait::PoolTimeout).await;
+}
+
+#[tokio::test]
+async fn rerouted_upload_keeps_its_connect_deadline() {
+    check_rerouted_upload(DestinationWait::ConnectTimeout).await;
+}
+
+#[tokio::test]
+async fn rerouted_upload_keeps_its_request_deadline() {
+    check_rerouted_upload(DestinationWait::RequestTimeout).await;
+}
+
+async fn check_rerouted_upload(wait: DestinationWait) {
+    let p = Peers::start(Change::Replace).await;
+    let short = Duration::from_secs(1);
+    let builder = p
+        .builder::<TokioRuntime, tokio_rt::TcpConnector>()
+        .pool_max_waiters(2);
+    let client = match wait {
+        DestinationWait::Fifo => builder,
+        DestinationWait::PoolTimeout => builder.pool_connection_wait_timeout(short),
+        DestinationWait::ConnectTimeout => builder.connect_timeout(short),
+        DestinationWait::RequestTimeout => builder.timeout(short),
+    }
+    .build()
+    .unwrap();
+    let get = |path| client.get(&format!("{}{path}", p.origin)).unwrap().send();
+    assert_eq!(get("/seed").await.unwrap().text().await.unwrap(), "TCP");
+    let mut held = Box::pin(get("/hold"));
+    tokio::select! {
+        _ = p.gates.arrived.notified() => {}
+        result = &mut held => panic!("expected held request, got {result:?}"),
+    }
+    let body = Full::new(Bytes::from_static(b"one-shot upload"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let started = Instant::now();
+    let mut upload = Box::pin(
+        client
+            .post(&format!("{}/upload", p.origin))
+            .unwrap()
+            .body_stream(body)
+            .send(),
+    );
+    assert!(futures_util::poll!(&mut upload).is_pending());
+    assert_eq!(client.pool_stats().waiters, 1);
+    p.gates.send_headers.notify_one();
+    let held = held.await.unwrap();
+    let held_b = get("/hold-b").await.unwrap();
+    let mut ahead = Box::pin(get("/ahead"));
+    assert!(futures_util::poll!(&mut ahead).is_pending());
+    assert_eq!(client.pool_stats().waiters, 2);
+    if wait != DestinationWait::Fifo {
+        tokio::time::sleep(Duration::from_millis(620)).await;
+    }
+    p.gates.finish_body.notify_one();
+    assert_eq!(held.text().await.unwrap(), "A");
+    // Both waiters must now be counted on B. The older request at this
+    // destination registered after the upload originally queued on A.
+    tokio::time::timeout(short, async {
+        loop {
+            assert!(futures_util::poll!(&mut upload).is_pending(), "{wait:?}");
+            if client.pool_stats().hosts.iter().any(|row| row.waiters == 2) {
+                break;
             }
-        })
-        .await
-        .unwrap();
-        if wait != DestinationWait::Fifo {
-            let error = tokio::time::timeout_at(
-                (started + Duration::from_millis(1350)).into(),
-                &mut upload,
-            )
-            .await
-            .expect("the original deadline was restarted")
-            .unwrap_err();
-            match wait {
-                DestinationWait::PoolTimeout => assert!(
-                    matches!(
-                        error.inner().unwrap_or(&error),
-                        aioduct::AioductError::PoolWaitTimeout
-                    ),
-                    "{error:?}"
-                ),
-                DestinationWait::ConnectTimeout => assert!(
-                    matches!(
-                        error.inner().unwrap_or(&error),
-                        aioduct::AioductError::ConnectTimeout
-                    ),
-                    "{error:?}"
-                ),
-                DestinationWait::RequestTimeout => assert!(
-                    matches!(
-                        error.inner().unwrap_or(&error),
-                        aioduct::AioductError::Timeout
-                    ),
-                    "{error:?}"
-                ),
-                DestinationWait::Fifo => unreachable!(),
-            }
-            drop(ahead);
-            p.gates.finish_b.notify_one();
-            assert_eq!(held_b.text().await.unwrap(), "B");
-            assert_eq!(client.pool_stats().waiters, 0);
-            assert_eq!(p.counts(), [(1, 1), (1, 1), (1, 1)]);
-            continue;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    })
+    .await
+    .unwrap();
+    if wait != DestinationWait::Fifo {
+        let error =
+            tokio::time::timeout_at((started + Duration::from_millis(1350)).into(), &mut upload)
+                .await
+                .expect("the original deadline was restarted")
+                .unwrap_err();
+        match wait {
+            DestinationWait::PoolTimeout => assert!(
+                matches!(
+                    error.inner().unwrap_or(&error),
+                    aioduct::AioductError::PoolWaitTimeout
+                ),
+                "{error:?}"
+            ),
+            DestinationWait::ConnectTimeout => assert!(
+                matches!(
+                    error.inner().unwrap_or(&error),
+                    aioduct::AioductError::ConnectTimeout
+                ),
+                "{error:?}"
+            ),
+            DestinationWait::RequestTimeout => assert!(
+                matches!(
+                    error.inner().unwrap_or(&error),
+                    aioduct::AioductError::Timeout
+                ),
+                "{error:?}"
+            ),
+            DestinationWait::Fifo => unreachable!(),
+        }
+        drop(ahead);
         p.gates.finish_b.notify_one();
         assert_eq!(held_b.text().await.unwrap(), "B");
-        let ahead = ahead.await.unwrap();
-        assert!(futures_util::poll!(&mut upload).is_pending());
-        assert_eq!(p.b.requests(), 2);
-        p.gates.finish_b.notify_one();
-        assert_eq!(ahead.text().await.unwrap(), "B");
-        assert_eq!(
-            upload.await.unwrap().text().await.unwrap(),
-            "one-shot upload"
-        );
-        assert_eq!(p.counts(), [(1, 1), (1, 1), (3, 3)]);
+        assert_eq!(client.pool_stats().waiters, 0);
+        assert_eq!(p.counts(), [(1, 1), (1, 1), (1, 1)]);
+        return;
     }
+    p.gates.finish_b.notify_one();
+    assert_eq!(held_b.text().await.unwrap(), "B");
+    let ahead = ahead.await.unwrap();
+    assert!(futures_util::poll!(&mut upload).is_pending());
+    assert_eq!(p.b.requests(), 2);
+    p.gates.finish_b.notify_one();
+    assert_eq!(ahead.text().await.unwrap(), "B");
+    assert_eq!(
+        upload.await.unwrap().text().await.unwrap(),
+        "one-shot upload"
+    );
+    assert_eq!(p.counts(), [(1, 1), (1, 1), (3, 3)]);
 }
 
 #[derive(Clone, Copy, PartialEq)]
