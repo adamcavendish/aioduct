@@ -116,6 +116,32 @@ removed. An explicit empty static override does provide that evidence for
 the families it covers. A selected or pinned source reports each scoped
 `EndpointOutcome::Failed` as it arrives, even if the other family is pending.
 
+### Hickory endpoint discovery
+
+With `hickory-dns`, `HickoryResolver::new()` starts AAAA first and A
+immediately afterwards (RFC 8305 §3). The `dns_over_https` and
+`dns_over_tls` builder methods use the same parallel strategy.
+`resolve_endpoints` can return a usable family while the other is pending.
+
+For a custom DNS configuration, use
+`HickoryResolver::from_config(config, ResolverOpts::default())` for the
+same `Ipv6AndIpv4` strategy. To prefer IPv4, set `ip_strategy` to
+`Ipv4AndIpv6`. To query only one family, use `Ipv4Only` or `Ipv6Only`.
+`Ipv4thenIpv6` and `Ipv6thenIpv4` stop after the first success and can
+hide changes in the other family. They work for `resolve` and `resolve_all`
+but cause `resolve_endpoints` to return `AioductError::Unsupported`
+before sending a query.
+
+A CNAME keeps the selected service name in `EndpointScope`. Hickory can
+report a negative answer for the final target without the alias records.
+The resolver checks missing links through the same DNS view within the
+round's deadline, following at most eight links. It accepts a negative
+only when all configured servers are trusted for negative answers and the
+SOA covers the final target (RFC 1034 §3.6.2 and RFC 2308 §§1–3).
+For example, an AAAA lookup through an alias to an IPv4-only target yields
+`NoData` for IPv6. A missing target yields `NxDomain` for the observed
+family. A failed verification yields `Failed` and cannot remove addresses.
+
 ### Primary and fallback timing
 
 For an initial lookup with a deadline, `FallbackResolver` gives the primary

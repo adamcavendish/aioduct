@@ -11,7 +11,7 @@ use hickory_resolver::{
     net::{DnsError, NetError},
     proto::{
         op::ResponseCode,
-        rr::{Name, RData, RecordType, domain::usage::ONION},
+        rr::{DNSClass, Name, RData, RecordType, domain::usage::ONION},
     },
 };
 
@@ -69,7 +69,10 @@ impl Discovery {
                 .selection
                 .scope()
                 .filter(|scope| scope.view == discovery.view);
-            let mut types = discovery.record_types(query.address_family);
+            let mut types = match discovery.record_types(query.address_family) {
+                Ok(types) => types,
+                Err(error) => return one_error(error),
+            };
             if let Some(scope) = previous {
                 types.retain(|ty| scope.families.contains(record_family(*ty)));
             }
@@ -192,24 +195,22 @@ impl Discovery {
         Ok(names)
     }
 
-    fn record_types(&self, family: AddressFamily) -> Vec<RecordType> {
-        use LookupIpStrategy::*;
-        use RecordType::{A, AAAA};
-
-        let types: &[_] = match self.strategy {
-            Ipv4Only => &[A],
-            Ipv6Only => &[AAAA],
-            Ipv4AndIpv6 | Ipv4thenIpv6 => &[A, AAAA],
-            _ => &[AAAA, A],
+    fn record_types(&self, family: AddressFamily) -> Result<Vec<RecordType>, AioductError> {
+        let mut types = match self.strategy {
+            LookupIpStrategy::Ipv4Only => vec![RecordType::A],
+            LookupIpStrategy::Ipv6Only => vec![RecordType::AAAA],
+            LookupIpStrategy::Ipv4AndIpv6 => vec![RecordType::A, RecordType::AAAA],
+            LookupIpStrategy::Ipv6AndIpv4 => vec![RecordType::AAAA, RecordType::A],
+            LookupIpStrategy::Ipv4thenIpv6 | LookupIpStrategy::Ipv6thenIpv4 => {
+                return Err(AioductError::Unsupported(format!(
+                    "Hickory {:?} can skip an address family during endpoint discovery. Use Ipv6AndIpv4 for parallel queries.",
+                    self.strategy
+                )));
+            }
         };
-        types
-            .iter()
-            .copied()
-            .filter(|ty| {
-                (*ty == A && family != AddressFamily::Ipv6Only)
-                    || (*ty == AAAA && family != AddressFamily::Ipv4Only)
-            })
-            .collect()
+        let requested = EndpointFamilies::from_policy(family);
+        types.retain(|ty| requested.contains(record_family(*ty)));
+        Ok(types)
     }
 
     fn for_name(
@@ -236,18 +237,6 @@ impl Discovery {
                 trust_negatives: self.trust_negatives,
             })
             .collect();
-        if matches!(
-            self.strategy,
-            LookupIpStrategy::Ipv4thenIpv6 | LookupIpStrategy::Ipv6thenIpv4
-        ) {
-            return Box::pin(stream::unfold(queries.into_iter(), |mut queries| async {
-                let answer = queries.next()?.lookup().await;
-                if matches!(answer.outcome, EndpointOutcome::Addresses(_)) {
-                    return Some((Ok(answer), Vec::new().into_iter()));
-                }
-                Some((Ok(answer), queries))
-            }));
-        }
         Box::pin(
             stream::iter(queries)
                 .map(DnsQuery::lookup)
@@ -276,121 +265,193 @@ struct DnsQuery {
 
 impl DnsQuery {
     async fn lookup(self) -> EndpointAnswer {
-        let families = record_family(self.record_type);
-        let (outcome, valid_until) = match self
-            .resolver
-            .lookup(self.name.clone(), self.record_type)
-            .await
-        {
-            Ok(lookup) => match self.positive_addresses(lookup).await {
-                Ok((addresses, expiry)) => (EndpointOutcome::Addresses(addresses), Some(expiry)),
-                Err(error) => (EndpointOutcome::Failed(error), None),
-            },
-            Err(error) => (self.negative_or_error(error), None),
-        };
+        let (outcome, valid_until) = self.resolve().await.unwrap_or_else(|error| {
+            (
+                EndpointOutcome::Failed(AioductError::Other(Box::new(error))),
+                None,
+            )
+        });
         EndpointAnswer {
             scope: self.scope,
-            families,
+            families: record_family(self.record_type),
             outcome,
             valid_until,
         }
     }
 
-    async fn positive_addresses(
-        &self,
-        mut lookup: Lookup,
-    ) -> Result<(Vec<SocketAddr>, Instant), AioductError> {
-        let mut owner = self.name.clone();
-        let mut expiry = lookup.valid_until();
+    async fn resolve(&self) -> Result<(EndpointOutcome, Option<Instant>), NetError> {
+        let mut chain = CnameChain {
+            owner: self.name.clone(),
+            aliases: Vec::new(),
+            valid_until: None,
+        };
+        loop {
+            let error = match self.addresses(&mut chain).await {
+                Ok(addresses) => {
+                    return Ok((EndpointOutcome::Addresses(addresses), chain.valid_until));
+                }
+                Err(error) => error,
+            };
+            let NetError::Dns(DnsError::NoRecordsFound(records)) = &error else {
+                return Err(error);
+            };
+            let Some(soa) = &records.soa else {
+                return Err(error);
+            };
+            if !self.trust_negatives
+                || records.query.query_class() != DNSClass::IN
+                || records.query.query_type() != self.record_type
+                || soa.dns_class != DNSClass::IN
+            {
+                return Err(error);
+            }
+            let outcome = match records.response_code {
+                ResponseCode::NXDomain => EndpointOutcome::NxDomain,
+                ResponseCode::NoError => EndpointOutcome::NoData,
+                _ => return Err(error),
+            };
 
-        // A followed CNAME can return the target's Lookup. Keep the original
-        // scope and cap the expiry by the proven links from that name.
-        for _ in 0..8 {
+            let target = records.query.name();
+            // Hickory 0.26 copies the SOA but drops the authority section
+            // when it synthesizes NoRecordsFound at its recursion limit.
+            // The query can then name an intermediate alias. Apply the SOA
+            // check only to a negative for the final name (RFC 2308 §§1–3).
+            let terminal = records.authorities.is_some();
+            if terminal && !soa.name.zone_of(target) {
+                return Err(error);
+            }
+            while &chain.owner != target {
+                chain.follow(&self.resolver, None).await?;
+            }
+            if terminal {
+                // Hickory does not expose its clamped negative cache expiry.
+                return Ok((outcome, None));
+            }
+
+            // Prove another link and query its target directly. Neither the
+            // link budget nor the round deadline restarts on this path.
+            chain.follow(&self.resolver, None).await?;
+        }
+    }
+
+    async fn addresses(&self, chain: &mut CnameChain) -> Result<Vec<SocketAddr>, NetError> {
+        let mut lookup = self
+            .resolver
+            .lookup(chain.owner.clone(), self.record_type)
+            .await?;
+        chain.limit_expiry(lookup.valid_until());
+
+        loop {
             let addresses: Vec<_> = lookup
                 .answers()
                 .iter()
-                .filter(|record| record.name == owner && record.record_type() == self.record_type)
+                .filter(|record| {
+                    record.name == chain.owner
+                        && record.dns_class == DNSClass::IN
+                        && record.record_type() == self.record_type
+                })
                 .filter_map(|record| record.data.ip_addr())
                 .map(|ip| SocketAddr::new(ip, self.port))
                 .collect();
             if !addresses.is_empty() {
-                return Ok((addresses, expiry));
+                return Ok(addresses);
             }
 
-            let target = match cname_target(&lookup, &owner) {
-                Some(target) => target,
-                None => {
-                    // Hickory can omit the alias when intermediate records are
-                    // disabled or a recursive target hits the cache. Query the
-                    // missing link so the target's TTL cannot extend the alias.
-                    let alias = self
-                        .resolver
-                        .lookup(owner.clone(), RecordType::CNAME)
-                        .await
-                        .map_err(|error| AioductError::Other(Box::new(error)))?;
-                    expiry = expiry.min(alias.valid_until());
-                    cname_target(&alias, &owner).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "DNS address is missing its CNAME link",
-                        )
-                    })?
-                }
-            };
-
+            chain.follow(&self.resolver, Some(&lookup)).await?;
             if !lookup.answers().iter().any(|record| {
-                record.name == target
+                record.name == chain.owner
                     && (record.record_type() == self.record_type
                         || record.record_type() == RecordType::CNAME)
             }) {
                 // The alias may have moved since an address answer was cached.
                 lookup = self
                     .resolver
-                    .lookup(target.clone(), self.record_type)
-                    .await
-                    .map_err(|error| AioductError::Other(Box::new(error)))?;
-                expiry = expiry.min(lookup.valid_until());
-            }
-            owner = target;
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "DNS CNAME chain exceeds the lookup depth",
-        )
-        .into())
-    }
-
-    fn negative_or_error(&self, error: NetError) -> EndpointOutcome {
-        if self.trust_negatives
-            && let NetError::Dns(DnsError::NoRecordsFound(records)) = &error
-            && records.query.name() == &self.name
-            && records.query.query_type() == self.record_type
-            && records
-                .soa
-                .as_ref()
-                .is_some_and(|soa| soa.name.zone_of(&self.name))
-        {
-            // Hickory does not expose the clamped expiry of its negative cache
-            // entry. Let the caller use its recheck interval for these answers.
-            match records.response_code {
-                ResponseCode::NXDomain => return EndpointOutcome::NxDomain,
-                ResponseCode::NoError => return EndpointOutcome::NoData,
-                _ => {}
+                    .lookup(chain.owner.clone(), self.record_type)
+                    .await?;
+                chain.limit_expiry(lookup.valid_until());
             }
         }
-        EndpointOutcome::Failed(AioductError::Other(Box::new(error)))
     }
 }
 
-fn cname_target(lookup: &Lookup, owner: &Name) -> Option<Name> {
-    lookup
-        .answers()
-        .iter()
-        .filter(|record| &record.name == owner)
-        .find_map(|record| match &record.data {
-            RData::CNAME(target) => Some(target.0.clone()),
-            _ => None,
-        })
+struct CnameChain {
+    owner: Name,
+    aliases: Vec<Name>,
+    valid_until: Option<Instant>,
+}
+
+impl CnameChain {
+    fn limit_expiry(&mut self, expiry: Instant) {
+        self.valid_until = Some(self.valid_until.map_or(expiry, |prior| prior.min(expiry)));
+    }
+
+    async fn follow(
+        &mut self,
+        resolver: &TokioResolver,
+        lookup: Option<&Lookup>,
+    ) -> Result<(), NetError> {
+        if self.aliases.len() >= 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS CNAME chain exceeds eight links",
+            )
+            .into());
+        }
+
+        // A target cache hit or disabled intermediate records can also
+        // hide a link on success. Its expiry still limits the address TTL.
+        let target = if let Some(lookup) = lookup
+            && let Some(target) = self.target(lookup)?
+        {
+            target
+        } else {
+            let alias = resolver
+                .lookup(self.owner.clone(), RecordType::CNAME)
+                .await?;
+            if alias.message().metadata.response_code != ResponseCode::NoError {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid DNS CNAME response",
+                )
+                .into());
+            }
+            let target = self.target(&alias)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing DNS CNAME link")
+            })?;
+            self.limit_expiry(alias.valid_until());
+            target
+        };
+
+        if target == self.owner || self.aliases.contains(&target) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS CNAME loop").into());
+        }
+        self.aliases
+            .push(std::mem::replace(&mut self.owner, target));
+        Ok(())
+    }
+
+    fn target(&self, lookup: &Lookup) -> io::Result<Option<Name>> {
+        let mut target = None;
+        for record in lookup.answers() {
+            if record.name != self.owner || record.dns_class != DNSClass::IN {
+                continue;
+            }
+            // RFC 1034 §3.6.2 allows only one canonical name for this owner.
+            match &record.data {
+                RData::CNAME(cname) if target.is_none_or(|name| name == &cname.0) => {
+                    target = Some(&cname.0);
+                }
+                _ if record.record_type().is_dnssec() => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting DNS CNAME records",
+                    ));
+                }
+            }
+        }
+        Ok(target.cloned())
+    }
 }
 
 fn one_error(error: AioductError) -> EndpointAnswers {

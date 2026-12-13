@@ -402,7 +402,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         self
     }
 
-    /// Use DNS-over-HTTPS for name resolution.
+    /// Use DNS-over-HTTPS with parallel AAAA and A queries, starting with AAAA.
     ///
     /// Requires the `doh` feature. The `server_ip` should be the resolver's IP
     /// address (e.g., `"1.1.1.1"` for Cloudflare, `"8.8.8.8"` for Google).
@@ -411,10 +411,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// # Example
     ///
     /// ```no_run
-    /// # use aioduct::{HttpEngineSend, runtime::TokioRuntime};
-    /// let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-    ///     .dns_over_https("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")
-    ///     .build().unwrap();
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// let client = aioduct::TokioClient::builder()
+    ///     .dns_over_https("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     #[cfg(feature = "doh")]
     pub fn dns_over_https(
@@ -422,14 +424,15 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
-        let ns = NameServerConfig::https(server_ip, std::sync::Arc::from(server_name), None);
-        let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
-        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())?;
-        Ok(self.resolver(resolver))
+        let server = hickory_resolver::config::NameServerConfig::https(
+            server_ip,
+            Arc::from(server_name),
+            None,
+        );
+        Ok(self.resolver(crate::HickoryResolver::from_name_server(server)?))
     }
 
-    /// Use DNS-over-TLS for name resolution.
+    /// Use DNS-over-TLS with parallel AAAA and A queries, starting with AAAA.
     ///
     /// Requires the `dot` feature. The `server_ip` should be the resolver's IP
     /// address (e.g., `"1.1.1.1"` for Cloudflare, `"8.8.8.8"` for Google).
@@ -438,10 +441,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// # Example
     ///
     /// ```no_run
-    /// # use aioduct::{HttpEngineSend, runtime::TokioRuntime};
-    /// let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-    ///     .dns_over_tls("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")
-    ///     .build().unwrap();
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// let client = aioduct::TokioClient::builder()
+    ///     .dns_over_tls("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     #[cfg(feature = "dot")]
     pub fn dns_over_tls(
@@ -449,11 +454,9 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
-        let ns = NameServerConfig::tls(server_ip, std::sync::Arc::from(server_name));
-        let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
-        let resolver = crate::HickoryResolver::from_config(config, ResolverOpts::default())?;
-        Ok(self.resolver(resolver))
+        let server =
+            hickory_resolver::config::NameServerConfig::tls(server_ip, Arc::from(server_name));
+        Ok(self.resolver(crate::HickoryResolver::from_name_server(server)?))
     }
 
     /// Configure HTTP/2 connection parameters (window sizes, keepalive, frame size).

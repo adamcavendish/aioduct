@@ -36,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** `HickoryResolver::new()` now queries AAAA first and A in
+  parallel, matching DNS-over-HTTPS and DNS-over-TLS. For endpoint discovery
+  with custom options, replace `Ipv4thenIpv6` or `Ipv6thenIpv4` with
+  `Ipv4AndIpv6` or `Ipv6AndIpv4`. Sequential strategies still work for
+  `resolve` and `resolve_all`.
 - **Breaking** For native endpoint discovery, replace `EndpointQuery.previous`
   and `allow_view_change` with `EndpointSelection` in `selection`. Supply the
   round's absolute `deadline` or `None`. Declare stable family coverage in
@@ -273,6 +278,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
+- Attribute trusted NXDOMAIN and NODATA responses to the selected Hickory
+  service when the CNAME chain reaches the negative answer's target and
+  the SOA covers that target. Unverified negatives remain failures.
 - Enforce `write_timeout()` when HTTP/1.1 or HTTP/2 stops accepting upload
   data. Stalled producers and transport backpressure now surface as
   `AioductError::WriteTimeout` on Tokio, smol, and compio.
