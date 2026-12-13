@@ -1,5 +1,10 @@
 #![cfg(feature = "tokio")]
 
+use http::header::{
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, HeaderName,
+    HeaderValue, LAST_MODIFIED,
+};
+
 use super::super::*;
 #[cfg(feature = "rustls")]
 use super::builder_tests::install_crypto;
@@ -229,6 +234,113 @@ fn process_redirect_303_changes_method_to_get() {
         .unwrap();
     let (_, next_method, _, _frag) = result.unwrap();
     assert_eq!(next_method, Method::GET);
+}
+
+const DIGEST_HEADER: HeaderName = HeaderName::from_static("digest");
+
+const RFC9110_CONTENT_HEADERS: [HeaderName; 7] = [
+    CONTENT_ENCODING,
+    CONTENT_LANGUAGE,
+    CONTENT_LOCATION,
+    CONTENT_TYPE,
+    CONTENT_LENGTH,
+    DIGEST_HEADER,
+    LAST_MODIFIED,
+];
+
+fn make_content_header_map() -> HeaderMap {
+    HeaderMap::from_iter([
+        (CONTENT_ENCODING, HeaderValue::from_static("identity")),
+        (CONTENT_LANGUAGE, HeaderValue::from_static("en")),
+        (CONTENT_LOCATION, HeaderValue::from_static("/original")),
+        (CONTENT_TYPE, HeaderValue::from_static("text/plain")),
+        (CONTENT_LENGTH, HeaderValue::from_static("5")),
+        (DIGEST_HEADER, HeaderValue::from_static("sha-256=abc123")),
+        (
+            LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        ),
+    ])
+}
+
+//= references/rfc/rfc9110.txt#section-15.4
+//= type=test
+//# 5.  If the request method has been changed to GET or HEAD, remove
+//#     content-specific header fields, including (but not limited to)
+//#     Content-Encoding, Content-Language, Content-Location,
+//#     Content-Type, Content-Length, Digest, Last-Modified.
+#[test]
+fn process_redirect_301_302_303_strips_rfc9110_content_headers_and_keeps_unrelated() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+    let content_disposition = HeaderName::from_static("content-disposition");
+    let custom = HeaderName::from_static("x-custom");
+
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+    ] {
+        let resp = make_redirect_response(status, "http://origin.com/next");
+        let mut headers = make_content_header_map();
+        headers.insert(
+            content_disposition.clone(),
+            HeaderValue::from_static("inline"),
+        );
+        headers.insert(custom.clone(), HeaderValue::from_static("keep"));
+
+        let (_, next_method, next_body, _) = core
+            .process_redirect(&resp, &uri, Method::POST, None, &mut headers, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_method, Method::GET);
+        assert!(next_body.is_none());
+
+        for stripped in &RFC9110_CONTENT_HEADERS {
+            assert!(
+                !headers.contains_key(stripped),
+                "{status}: expected {stripped} to be stripped"
+            );
+        }
+        assert_eq!(headers.get(&content_disposition).unwrap(), "inline");
+        assert_eq!(headers.get(&custom).unwrap(), "keep");
+    }
+}
+
+//= references/rfc/rfc9110.txt#section-15.4
+//= type=test
+//= reason=Contrast case: 307/308 preserve the method and body, so content-specific headers stay intact.
+//# 5.  If the request method has been changed to GET or HEAD, remove
+//#     content-specific header fields, including (but not limited to)
+//#     Content-Encoding, Content-Language, Content-Location,
+//#     Content-Type, Content-Length, Digest, Last-Modified.
+#[test]
+fn process_redirect_307_308_preserves_content_headers() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+
+    for status in [
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let resp = make_redirect_response(status, "http://origin.com/next");
+        let mut headers = make_content_header_map();
+        let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+
+        let (_, next_method, next_body, _) = core
+            .process_redirect(&resp, &uri, Method::POST, Some(body), &mut headers, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_method, Method::POST);
+        assert!(next_body.is_some());
+
+        for kept in &RFC9110_CONTENT_HEADERS {
+            assert!(
+                headers.contains_key(kept),
+                "{status}: expected {kept} to be preserved"
+            );
+        }
+    }
 }
 
 //= references/rfc/rfc9110.txt#section-15.4.8

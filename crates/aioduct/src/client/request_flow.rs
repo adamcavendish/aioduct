@@ -1,6 +1,7 @@
 use http::header::{
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderMap, HeaderValue, LOCATION,
-    PROXY_AUTHORIZATION, REFERER,
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
+    HOST, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION,
+    REFERER,
 };
 use http::{Method, StatusCode, Uri};
 
@@ -10,6 +11,11 @@ use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
 use crate::redirect::RedirectAction;
 use crate::response::Response;
+
+/// RFC 3230 `Digest` field listed in RFC 9110 Section 15.4 item 5.
+/// Kept distinct from RFC 9530 `Content-Digest`, which automatic digesting
+/// generates per attempt when a body is present.
+const DIGEST: HeaderName = HeaderName::from_static("digest");
 
 fn remove_cookie_contribution(headers: &mut HeaderMap, contribution: &HeaderValue) {
     let Some(existing) = headers.get(COOKIE) else {
@@ -367,15 +373,17 @@ impl<B> HttpEngineCore<B> {
                     (current_method, None)
                 } else {
                     //= references/rfc/rfc9110.txt#section-15.4
-                    //= type=todo
-                    //= feature=redirect-content-headers
                     //# 5.  If the request method has been changed to GET or HEAD, remove
                     //#     content-specific header fields, including (but not limited to)
                     //#     Content-Encoding, Content-Language, Content-Location,
                     //#     Content-Type, Content-Length, Digest, Last-Modified.
+                    headers.remove(CONTENT_ENCODING);
+                    headers.remove(CONTENT_LANGUAGE);
+                    headers.remove(CONTENT_LOCATION);
                     headers.remove(CONTENT_TYPE);
                     headers.remove(CONTENT_LENGTH);
-                    headers.remove(CONTENT_ENCODING);
+                    headers.remove(DIGEST);
+                    headers.remove(LAST_MODIFIED);
                     (Method::GET, None)
                 }
             }

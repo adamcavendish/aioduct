@@ -15,20 +15,3 @@ redirection as if the value inherits the fragment component of the
 URI reference used to generate the target URI (i.e., the redirection
 inherits the original reference's fragment, if any).
 '''
-
-[[todo]]
-target = "references/rfc/rfc9110.txt#section-15.4"
-feature = "redirect-content-headers"
-reason = '''
-process_redirect currently strips Content-Type, Content-Length, and
-Content-Encoding when rewriting a request method to GET on 301/302/303,
-but leaves Content-Language, Content-Location, Digest, and Last-Modified
-intact (existing integration test in tokio_cases.rs checks only
-Content-Type and Content-Length).
-'''
-quote = '''
-5.  If the request method has been changed to GET or HEAD, remove
-    content-specific header fields, including (but not limited to)
-    Content-Encoding, Content-Language, Content-Location,
-    Content-Type, Content-Length, Digest, Last-Modified.
-'''

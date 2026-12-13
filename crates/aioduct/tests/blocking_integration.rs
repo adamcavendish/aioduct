@@ -2,10 +2,15 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http::header::{
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, HeaderMap,
+    HeaderName, HeaderValue, LAST_MODIFIED, LOCATION,
+};
+use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -753,4 +758,114 @@ fn blocking_send_error_contains_url() {
     let url = "http://nonexistent.invalid/";
     let result = client.get(url).unwrap().send();
     assert!(result.is_err(), "expected error for unreachable host");
+}
+
+#[test]
+fn blocking_post_303_strips_content_headers_and_307_preserves_them() {
+    struct ObservedHop {
+        method: http::Method,
+        path: String,
+        body: Bytes,
+        headers: HeaderMap,
+    }
+
+    let digest = HeaderName::from_static("digest");
+    let custom = HeaderName::from_static("x-custom");
+    let content_headers = [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        CONTENT_ENCODING,
+        CONTENT_LANGUAGE,
+        CONTENT_LOCATION,
+        digest.clone(),
+        LAST_MODIFIED,
+    ];
+
+    for (status, expect_get) in [
+        (http::StatusCode::SEE_OTHER, true),
+        (http::StatusCode::TEMPORARY_REDIRECT, false),
+    ] {
+        let hops = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hops.clone();
+        let addr = start_server_with(move |req: Request<hyper::body::Incoming>| {
+            let recorded = recorded.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect().await.unwrap().to_bytes();
+                let path = parts.uri.path().to_owned();
+                recorded.lock().unwrap().push(ObservedHop {
+                    method: parts.method,
+                    path: path.clone(),
+                    body: bytes,
+                    headers: parts.headers,
+                });
+                if path == "/start" {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .header(LOCATION, "/dst")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                } else {
+                    Ok(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                }
+            }
+        });
+
+        let client = BlockingTokioClient::new(TokioClient::new()).unwrap();
+        let resp = client
+            .post(&format!("http://{addr}/start"))
+            .unwrap()
+            .body("hello")
+            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+            .header(CONTENT_ENCODING, HeaderValue::from_static("identity"))
+            .header(CONTENT_LANGUAGE, HeaderValue::from_static("en"))
+            .header(CONTENT_LOCATION, HeaderValue::from_static("/original"))
+            .header(digest.clone(), HeaderValue::from_static("sha-256=abc123"))
+            .header(
+                LAST_MODIFIED,
+                HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+            )
+            .header(custom.clone(), HeaderValue::from_static("keep"))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().unwrap(), "ok");
+
+        let hops = hops.lock().unwrap();
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].method, http::Method::POST);
+        assert_eq!(hops[0].path, "/start");
+        assert_eq!(hops[0].body, Bytes::from_static(b"hello"));
+        for name in &content_headers {
+            assert!(
+                hops[0].headers.contains_key(name),
+                "hop 1 should carry {name}"
+            );
+        }
+        assert_eq!(hops[0].headers.get(&custom).unwrap(), "keep");
+
+        assert_eq!(hops[1].path, "/dst");
+        if expect_get {
+            assert_eq!(hops[1].method, http::Method::GET);
+            assert!(hops[1].body.is_empty());
+            for name in &content_headers {
+                assert!(
+                    !hops[1].headers.contains_key(name),
+                    "blocking 303 should strip {name}"
+                );
+            }
+        } else {
+            assert_eq!(hops[1].method, http::Method::POST);
+            assert_eq!(hops[1].body, Bytes::from_static(b"hello"));
+            for name in &content_headers {
+                assert!(
+                    hops[1].headers.contains_key(name),
+                    "blocking 307 should preserve {name}"
+                );
+            }
+        }
+        assert_eq!(hops[1].headers.get(&custom).unwrap(), "keep");
+    }
 }

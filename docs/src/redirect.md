@@ -13,10 +13,10 @@ aioduct follows HTTP redirects automatically by default (up to 10 hops). You can
 
 ## Method Handling
 
-Regardless of policy, aioduct follows RFC semantics for method changes:
+Regardless of policy, aioduct follows RFC 9110 §15.4 semantics for method changes:
 
-- **301, 302, 303** → method changes to `GET`, body is dropped, content headers (`Content-Type`, `Content-Length`, `Content-Encoding`) are stripped
-- **307, 308** → method and body are preserved
+- **301, 302, 303** → method changes to `GET`, body is dropped, content-specific headers (`Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Type`, `Content-Length`, `Digest`, `Last-Modified`) are stripped
+- **307, 308** → method and body (and their content headers) are preserved
 
 Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are automatically stripped when redirecting to a different origin. Headers whose `HeaderValue` is marked sensitive with `set_sensitive(true)` are stripped as well.
 

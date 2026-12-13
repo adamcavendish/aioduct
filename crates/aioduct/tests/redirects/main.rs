@@ -2,6 +2,7 @@
 
 #[cfg(feature = "tokio")]
 mod auth_headers;
+mod content_headers;
 #[cfg(feature = "tokio")]
 mod cookie_jar;
 #[cfg(feature = "tokio")]
