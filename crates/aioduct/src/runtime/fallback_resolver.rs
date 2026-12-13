@@ -1,17 +1,20 @@
 use std::future::Future;
 use std::io;
+use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Poll, ready};
+use std::task::{Context, Poll, ready};
+use std::vec::IntoIter;
 
 use futures_core::Stream;
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::{StreamExt, stream};
+use pin_project_lite::pin_project;
 
 use super::{
     EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
-    EndpointSelection, Resolve,
-    endpoint_resolution::{Clock, MonotonicClock},
+    EndpointScope, EndpointSelection, Resolve,
+    endpoint_resolution::{Clock, MonotonicClock, ResolutionBranch},
 };
 use crate::{AddressFamily, AioductError};
 
@@ -19,8 +22,13 @@ use crate::{AddressFamily, AioductError};
 /// secondary when the primary returns an error or an empty address list.
 ///
 /// For endpoint discovery the primary has first choice. With a finite
-/// deadline the fallback can start after half the remaining time. When
-/// refreshing an adopted fallback, both sources start together. The stream
+/// deadline the fallback can start after half the remaining time. An initial
+/// negative answer still allows the fallback to supply addresses. If neither
+/// source does, a complete negative from the primary takes precedence over
+/// one from the fallback, regardless of arrival order. A complete negative
+/// refresh of the current primary does not trigger a switch to the fallback.
+///
+/// When refreshing an adopted fallback, both sources start together. The stream
 /// can return fallback answers followed by a complete primary view. A
 /// pinned query only visits the selected branch.
 ///
@@ -117,22 +125,55 @@ impl FallbackResolver {
         let primary = self.primary.clone();
         let fallback = self.fallback.clone();
         let deadline = query.deadline;
-        let lookup = async move {
-            let adopted = query
+        let lazy = stream::once(async move {
+            let source = if query
                 .selection
                 .scope()
-                .is_some_and(|s| s.view.starts_with_fallback());
-            let pinned = matches!(query.selection, EndpointSelection::Pinned(_));
-            let (current, other) = if adopted {
-                (fallback, primary)
+                .is_some_and(|scope| scope.view.starts_with_fallback())
+            {
+                CurrentSource::AdoptedFallback
             } else {
-                (primary, fallback)
+                CurrentSource::Primary
             };
-            let candidate =
-                (!pinned).then(|| Box::pin(branch_answers(other, query.clone(), !adopted)));
-            let current = branch_answers(current, query, adopted);
+            let pinned = query.selection.is_pinned();
+            let requested = EndpointFamilies::from_policy(query.address_family);
+            // A source's coverage may be wider or narrower than the service
+            // policy. A partial refresh changes neither of them.
+            let policy = query
+                .selection
+                .scope()
+                .and_then(|scope| scope.view.service_families())
+                .unwrap_or(requested);
+            let expected_primary_refresh = match &query.selection {
+                EndpointSelection::Refresh(scope) if source == CurrentSource::Primary => {
+                    let expected = if requested == EndpointFamilies::Both {
+                        scope.families
+                    } else {
+                        requested
+                    };
+                    Some((scope.clone(), expected))
+                }
+                _ => None,
+            };
+            let (current_branch, other_branch, current, other) = match source {
+                CurrentSource::AdoptedFallback => (
+                    ResolutionBranch::Fallback,
+                    ResolutionBranch::Primary,
+                    fallback,
+                    primary,
+                ),
+                CurrentSource::Primary => (
+                    ResolutionBranch::Primary,
+                    ResolutionBranch::Fallback,
+                    primary,
+                    fallback,
+                ),
+            };
+            let candidate_probe =
+                (!pinned).then(|| branch_answers(other, query.clone(), other_branch, policy));
+            let current_probe = branch_answers(current, query, current_branch, policy);
             // Only delay starting the backup. Both branches keep the same deadline.
-            let delay = if adopted || pinned {
+            let delay = if source == CurrentSource::AdoptedFallback || pinned {
                 None
             } else {
                 deadline.map(|end| {
@@ -140,90 +181,241 @@ impl FallbackResolver {
                     clock.until(now + end.saturating_duration_since(now) / 2)
                 })
             };
-            select_answers(current, candidate, adopted, delay)
-        };
-        clock.limit(deadline, Box::pin(stream::once(lookup).flatten()))
+            SelectAnswers {
+                current_probe: Some(current_probe),
+                current_stream: None,
+                candidate_probe,
+                replacement: None,
+                delay,
+                source,
+                expected_primary_refresh,
+                primary_covered: FamilyCoverage::default(),
+                primary_conclusive: false,
+                initial_negative: None,
+                error: None,
+                delivered: false,
+                racing: source == CurrentSource::AdoptedFallback,
+            }
+        });
+        clock.limit(deadline, lazy.flatten())
     }
 }
 
-type BranchResult = Result<EndpointAnswers, Option<AioductError>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurrentSource {
+    Primary,
+    AdoptedFallback,
+}
 
-// The current source can report scoped failures while the other family or
-// a replacement is still pending. Only a conclusive primary answer cancels
-// the backup. A refresh of an adopted fallback keeps driving the primary.
-fn select_answers(
-    current: impl Future<Output = BranchResult> + Send + 'static,
-    mut candidate: Option<impl Future<Output = BranchResult> + Unpin + Send + 'static>,
-    adopted: bool,
-    mut delay: Option<impl Future + Unpin + Send + 'static>,
-) -> EndpointAnswers {
-    let first =
-        current.map(|result| result.unwrap_or_else(|error| Box::pin(stream::iter(error.map(Err)))));
-    let current: EndpointAnswers = Box::pin(stream::once(first).flatten());
-    let mut current = Some(current);
-    let mut replacement = None;
-    let mut error = None;
-    let mut delivered = false;
-    let mut racing = adopted;
-    Box::pin(stream::poll_fn(move |cx| {
-        let item = match current.as_mut().map(|s| s.poll_next_unpin(cx)) {
-            Some(Poll::Ready(Some(Err(failure)))) if !delivered => {
-                error = Some(failure);
-                current = None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchRole {
+    Initial,
+    Refresh,
+    Pinned,
+    ReplacementOnly,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FamilyCoverage {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl FamilyCoverage {
+    fn overlaps(self, families: EndpointFamilies) -> bool {
+        (self.ipv4 && families.contains(EndpointFamilies::Ipv4))
+            || (self.ipv6 && families.contains(EndpointFamilies::Ipv6))
+    }
+
+    fn record(&mut self, families: EndpointFamilies) {
+        match families {
+            EndpointFamilies::Ipv4 => self.ipv4 = true,
+            EndpointFamilies::Ipv6 => self.ipv6 = true,
+            EndpointFamilies::Both => {
+                self.ipv4 = true;
+                self.ipv6 = true;
+            }
+        }
+    }
+
+    fn covers(self, target: EndpointFamilies) -> bool {
+        match target {
+            EndpointFamilies::Ipv4 => self.ipv4,
+            EndpointFamilies::Ipv6 => self.ipv6,
+            EndpointFamilies::Both => self.ipv4 && self.ipv6,
+        }
+    }
+}
+
+enum BranchOutcome {
+    Selected(EndpointAnswers),
+    CompleteNegative(Vec<EndpointAnswer>),
+    Failed(Option<AioductError>),
+}
+
+pin_project! {
+    // The current source can report scoped failures or partial negatives while
+    // the other family or a replacement is still pending. Only a conclusive
+    // primary answer cancels the backup. A refresh of an adopted fallback keeps
+    // driving the primary.
+    struct SelectAnswers<C, B, D> {
+        #[pin]
+        current_probe: Option<C>,
+        current_stream: Option<EndpointAnswers>,
+        #[pin]
+        candidate_probe: Option<B>,
+        replacement: Option<EndpointAnswers>,
+        #[pin]
+        delay: Option<D>,
+        source: CurrentSource,
+        expected_primary_refresh: Option<(EndpointScope, EndpointFamilies)>,
+        primary_covered: FamilyCoverage,
+        primary_conclusive: bool,
+        initial_negative: Option<Vec<EndpointAnswer>>,
+        error: Option<AioductError>,
+        delivered: bool,
+        racing: bool,
+    }
+}
+
+impl<C, B, D> Stream for SelectAnswers<C, B, D>
+where
+    C: Future<Output = BranchOutcome>,
+    B: Future<Output = BranchOutcome>,
+    D: Future,
+{
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+        if let Some(probe) = this.current_probe.as_mut().as_pin_mut()
+            && let Poll::Ready(outcome) = probe.poll(cx)
+        {
+            this.current_probe.set(None);
+            match outcome {
+                BranchOutcome::Selected(stream) => {
+                    // On an initial lookup, branch_answers only selects the
+                    // primary once a positive eligible address has arrived.
+                    *this.primary_conclusive = *this.source == CurrentSource::Primary
+                        && this.expected_primary_refresh.is_none();
+                    *this.current_stream = Some(stream);
+                }
+                BranchOutcome::CompleteNegative(answers) => {
+                    // Only Initial buffers negatives. Its current branch is always
+                    // the primary, even if the fallback finished first.
+                    *this.initial_negative = Some(answers);
+                }
+                BranchOutcome::Failed(failure) => {
+                    if let Some(failure) = failure {
+                        *this.error = Some(failure);
+                    }
+                }
+            }
+        }
+
+        let item = match this.current_stream.as_mut().map(|s| s.poll_next_unpin(cx)) {
+            Some(Poll::Ready(Some(Err(failure)))) if !*this.delivered => {
+                *this.error = Some(failure);
+                *this.current_stream = None;
                 None
             }
             Some(Poll::Ready(Some(item))) => {
-                if !adopted
-                    && matches!(&item, Ok(a) if !matches!(a.outcome, EndpointOutcome::Failed(_)))
+                if !*this.primary_conclusive
+                    && let Ok(answer) = &item
+                    && let Some((expected_scope, expected_families)) =
+                        this.expected_primary_refresh.as_ref()
                 {
-                    candidate = None;
-                    replacement = None;
-                    delay = None;
+                    // A different scope passed the complete replacement check,
+                    // even if its first item is the family without addresses.
+                    if answer.scope != *expected_scope || has_address(answer) {
+                        *this.primary_conclusive = true;
+                    } else if !matches!(answer.outcome, EndpointOutcome::Failed(_)) {
+                        this.primary_covered.record(answer.families);
+                        *this.primary_conclusive = this.primary_covered.covers(*expected_families);
+                    }
                 }
                 Some(item)
             }
             Some(Poll::Ready(None)) => {
-                current = None;
+                *this.current_stream = None;
                 None
             }
             _ => None,
         };
-        if !racing
-            && (current.is_none() || delay.as_mut().is_some_and(|d| d.poll_unpin(cx).is_ready()))
+
+        if *this.primary_conclusive
+            && (this.candidate_probe.is_some() || this.replacement.is_some())
         {
-            racing = true;
-            delay = None;
+            this.candidate_probe.set(None);
+            *this.replacement = None;
+            this.delay.set(None);
         }
-        if racing
-            && let Some(probe) = &mut candidate
-            && let Poll::Ready(result) = probe.poll_unpin(cx)
+
+        let current_done = this.current_probe.is_none() && this.current_stream.is_none();
+        if !*this.racing
+            && (current_done
+                || this
+                    .delay
+                    .as_mut()
+                    .as_pin_mut()
+                    .is_some_and(|delay| delay.poll(cx).is_ready()))
         {
-            candidate = None;
-            match result {
-                Ok(answers) => replacement = Some(answers),
-                Err(Some(failure)) => error = Some(failure),
-                Err(None) => {}
+            *this.racing = true;
+            this.delay.set(None);
+        }
+
+        if *this.racing
+            && let Some(probe) = this.candidate_probe.as_mut().as_pin_mut()
+            && let Poll::Ready(outcome) = probe.poll(cx)
+        {
+            this.candidate_probe.set(None);
+            match outcome {
+                BranchOutcome::Selected(answers) => *this.replacement = Some(answers),
+                BranchOutcome::CompleteNegative(answers) => {
+                    this.initial_negative.get_or_insert(answers);
+                }
+                BranchOutcome::Failed(Some(failure)) => *this.error = Some(failure),
+                BranchOutcome::Failed(None) => {}
             }
         }
+
         if let Some(item) = item {
-            delivered = true;
+            *this.delivered = true;
             return Poll::Ready(Some(item));
         }
-        if let Some(mut answers) = replacement.take() {
+
+        if let Some(mut answers) = this.replacement.take() {
             // A selected branch always starts with a buffered answer.
+            this.current_probe.set(None);
             let item = answers.poll_next_unpin(cx);
-            current = Some(answers);
-            delivered = true;
+            *this.current_stream = Some(answers);
+            *this.delivered = true;
             return item;
         }
-        if current.is_some() || candidate.is_some() {
+
+        if this.current_probe.is_some()
+            || this.current_stream.is_some()
+            || this.candidate_probe.is_some()
+        {
             return Poll::Pending;
         }
-        if delivered {
+
+        if !*this.delivered
+            && let Some(answers) = this.initial_negative.take()
+        {
+            let mut stream: EndpointAnswers = Box::pin(stream::iter(answers.into_iter().map(Ok)));
+            let item = stream.poll_next_unpin(cx);
+            *this.current_stream = Some(stream);
+            *this.delivered = true;
+            return item;
+        }
+
+        if *this.delivered {
             return Poll::Ready(None);
         }
-        delivered = true;
-        let error = error.take().unwrap_or_else(|| {
+
+        *this.delivered = true;
+        let error = this.error.take().unwrap_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "neither resolver supplied an applicable endpoint answer",
@@ -231,162 +423,260 @@ fn select_answers(
             .into()
         });
         Poll::Ready(Some(Err(error)))
-    }))
+    }
 }
 
 async fn branch_answers(
     resolver: Arc<dyn Resolve>,
     mut query: EndpointQuery,
-    fallback: bool,
-) -> BranchResult {
-    let foreign = match &mut query.selection {
-        EndpointSelection::Initial => false,
-        EndpointSelection::Refresh(scope) => !scope.view.remove_branch(fallback),
-        EndpointSelection::Pinned(scope) => {
-            if !scope.view.remove_branch(fallback) {
-                return Err(None);
+    branch: ResolutionBranch,
+    policy: EndpointFamilies,
+) -> BranchOutcome {
+    let role = match &mut query.selection {
+        EndpointSelection::Initial => BranchRole::Initial,
+        EndpointSelection::Refresh(scope) => {
+            if scope.view.remove_branch(branch) {
+                BranchRole::Refresh
+            } else {
+                BranchRole::ReplacementOnly
             }
-            false
+        }
+        EndpointSelection::Pinned(scope) => {
+            if !scope.view.remove_branch(branch) {
+                return BranchOutcome::Failed(None);
+            }
+            BranchRole::Pinned
         }
     };
     // A partial refresh narrows the lookup of the current source only.
     // Every layer of a nested resolver checks a replacement against the
     // service's full coverage, even when that layer is on the current path.
     let requested = EndpointFamilies::from_policy(query.address_family);
-    let policy = if query
-        .selection
-        .scope()
-        .is_some_and(|scope| scope.families == EndpointFamilies::Both)
-    {
-        EndpointFamilies::Both
-    } else {
-        requested
-    };
-    if foreign {
+    if role == BranchRole::ReplacementOnly {
         if policy != requested {
-            query.address_family = AddressFamily::Any;
+            query.address_family = match policy {
+                EndpointFamilies::Both => AddressFamily::Any,
+                EndpointFamilies::Ipv4 => AddressFamily::Ipv4Only,
+                EndpointFamilies::Ipv6 => AddressFamily::Ipv6Only,
+            };
         }
         query.selection = EndpointSelection::Initial;
     }
-    let selected = query.selection.scope().is_some();
-    let mut answers = applicable_answers(resolver.as_ref(), query, foreign, policy);
+    let mut scopes = Vec::new();
+    let current = query.selection.scope().map(|scope| {
+        scopes.push(ScopeEvidence::new(scope.clone()));
+        0
+    });
+    let mut answers = BranchAnswers {
+        role,
+        requested,
+        policy,
+        current,
+        scopes,
+        ready: IntoIter::default(),
+        source: Some(resolver.resolve_endpoints(query)),
+    };
     let mut error = None;
-    let mut collected = Vec::new();
-    while let Some(result) = answers.next().await {
-        let answer = match result {
-            Ok(answer) => answer,
-            Err(failure) => {
-                error = Some(failure);
-                continue;
+    if let Some(result) = answers.next().await {
+        match result {
+            Ok(answer) => {
+                let selected = stream::iter([Ok(answer)]).chain(answers);
+                return BranchOutcome::Selected(with_branch(selected, branch, policy));
             }
-        };
-        let is_failure = matches!(answer.outcome, EndpointOutcome::Failed(_));
-        collected.push(answer);
-        if selected || !is_failure {
-            let selected = stream::iter(collected.into_iter().map(Ok)).chain(answers);
-            return Ok(with_branch(selected, fallback));
+            Err(failure) => error = Some(failure),
         }
     }
-    let scoped_error = collected
+    if role == BranchRole::Initial
+        && let Some(negative) = answers
+            .scopes
+            .iter_mut()
+            .find(|scope| scope.complete_negative())
+    {
+        for answer in &mut negative.pending {
+            answer.scope.view.prepend_branch(branch, policy);
+        }
+        return BranchOutcome::CompleteNegative(mem::take(&mut negative.pending));
+    }
+    let scoped_error = answers
+        .scopes
         .into_iter()
+        .flat_map(|scope| scope.pending)
         .rev()
         .find_map(|answer| match answer.outcome {
             EndpointOutcome::Failed(error) => Some(error),
             _ => None,
         });
-    Err(scoped_error.or(error))
+    BranchOutcome::Failed(scoped_error.or(error))
 }
 
-// Check the whole stream. A nested resolver can return the current view
-// first and then offer a replacement of its own on the same branch.
-fn applicable_answers(
-    resolver: &dyn Resolve,
-    query: EndpointQuery,
-    foreign: bool,
+// One entry per name, view and coverage in this round. The retained coverage
+// also rejects overlaps after the buffered answers have been delivered.
+struct ScopeEvidence {
+    scope: EndpointScope,
+    seen: FamilyCoverage,
+    pending: Vec<EndpointAnswer>,
+    closed: bool,
+}
+
+impl ScopeEvidence {
+    fn new(scope: EndpointScope) -> Self {
+        Self {
+            scope,
+            seen: FamilyCoverage::default(),
+            pending: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn complete_negative(&self) -> bool {
+        !self.closed
+            && self.seen.covers(self.scope.families)
+            && self.pending.iter().all(|answer| match &answer.outcome {
+                EndpointOutcome::NoData | EndpointOutcome::NxDomain => true,
+                EndpointOutcome::Addresses(addresses) => addresses.is_empty(),
+                EndpointOutcome::Failed(_) => false,
+            })
+    }
+
+    fn record(&mut self, families: EndpointFamilies) -> bool {
+        if self.closed || self.seen.overlaps(families) {
+            self.closed = true;
+            return false;
+        }
+        self.seen.record(families);
+        true
+    }
+
+    fn has_usable_address(&self) -> bool {
+        self.pending.iter().any(has_address)
+            && !self
+                .pending
+                .iter()
+                .any(|answer| matches!(answer.outcome, EndpointOutcome::NxDomain))
+    }
+
+    fn complete_for_switch(&self) -> bool {
+        self.seen.covers(self.scope.families)
+            && !self
+                .pending
+                .iter()
+                .any(|answer| matches!(answer.outcome, EndpointOutcome::Failed(_)))
+    }
+}
+
+// Keep one selection state across the first delivery and all subsequent
+// polls. In particular, nested resolvers can offer a later replacement.
+struct BranchAnswers {
+    role: BranchRole,
+    requested: EndpointFamilies,
     policy: EndpointFamilies,
-) -> impl Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin + Send + 'static {
-    let mut current = query.selection.scope().cloned();
-    let pinned = matches!(query.selection, EndpointSelection::Pinned(_));
-    let mut source = Some(resolver.resolve_endpoints(query));
-    let mut candidate: Option<EndpointAnswer> = None;
-    let mut second = None;
-    stream::poll_fn(move |cx| {
+    current: Option<usize>,
+    scopes: Vec<ScopeEvidence>,
+    ready: IntoIter<EndpointAnswer>,
+    source: Option<EndpointAnswers>,
+}
+
+impl BranchAnswers {
+    fn observe(&mut self, answer: EndpointAnswer) -> Option<EndpointAnswer> {
+        let current = self
+            .current
+            .is_some_and(|id| self.scopes[id].scope == answer.scope);
+        if self.role == BranchRole::Pinned && !current {
+            return None;
+        }
+        let allowed = if current { self.requested } else { self.policy };
+        let answer = project_answer(answer, allowed)?;
+        let index = self
+            .scopes
+            .iter()
+            .position(|s| s.scope == answer.scope)
+            .unwrap_or_else(|| {
+                self.scopes.push(ScopeEvidence::new(answer.scope.clone()));
+                self.scopes.len() - 1
+            });
+        let scope = &mut self.scopes[index];
+        if !scope.record(answer.families) {
+            return None;
+        }
+        if current {
+            return Some(answer);
+        }
+
+        scope.pending.push(answer);
+        // Only the first initial view can start with one usable family.
+        // Keep its other family's scoped failures for the caller, but do
+        // not let a positive contradict an earlier name-wide negative.
+        let first_view = self.role == BranchRole::Initial && self.current.is_none() && index == 0;
+        if !scope.has_usable_address() || (!first_view && !scope.complete_for_switch()) {
+            return None;
+        }
+        self.ready = mem::take(&mut scope.pending).into_iter();
+        if let Some(previous) = self.current.replace(index) {
+            self.scopes[previous].closed = true;
+        }
+        if self.role == BranchRole::ReplacementOnly {
+            self.source = None;
+        }
+        self.ready.next()
+    }
+}
+
+impl Stream for BranchAnswers {
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(answer) = self.ready.next() {
+            return Poll::Ready(Some(Ok(answer)));
+        }
         loop {
-            if let Some(answer) = second.take() {
-                return Poll::Ready(Some(Ok(answer)));
-            }
-            let Some(answers) = &mut source else {
+            let Some(answers) = &mut self.source else {
                 return Poll::Ready(None);
             };
             let answer = match ready!(answers.poll_next_unpin(cx)) {
                 Some(Ok(answer)) => answer,
                 other => return Poll::Ready(other),
             };
-            if !answer.scope.families.contains(answer.families) {
-                continue;
-            }
-            if !foreign && *current.get_or_insert_with(|| answer.scope.clone()) == answer.scope {
+            if let Some(answer) = self.observe(answer) {
                 return Poll::Ready(Some(Ok(answer)));
             }
-            if pinned {
-                continue;
-            }
-
-            // A complete replacement is either a joint answer or two disjoint
-            // family answers for the same name and view. Stop waiting once the
-            // foreign branch has supplied all of its evidence.
-            if answer.families != answer.scope.families
-                && candidate.is_none()
-                && matches!(
-                    answer.outcome,
-                    EndpointOutcome::Addresses(_) | EndpointOutcome::NoData
-                )
-            {
-                candidate = Some(answer);
-                continue;
-            }
-            if foreign {
-                source = None;
-            }
-            let first = candidate.take();
-            match answer.outcome {
-                EndpointOutcome::Failed(error) if foreign => return Poll::Ready(Some(Err(error))),
-                EndpointOutcome::Failed(_) | EndpointOutcome::NxDomain => continue,
-                EndpointOutcome::Addresses(_) | EndpointOutcome::NoData => {}
-            }
-            if first.as_ref().is_some_and(|a| {
-                a.scope != answer.scope
-                    || a.families == answer.families
-                    || answer.families == EndpointFamilies::Both
-            }) {
-                continue;
-            }
-            if !has_address(&answer, policy)
-                && !first.as_ref().is_some_and(|a| has_address(a, policy))
-            {
-                continue;
-            }
-            if let Some(first) = first {
-                second = Some(answer);
-                return Poll::Ready(Some(Ok(first)));
-            }
-            return Poll::Ready(Some(Ok(answer)));
         }
-    })
+    }
 }
 
-fn has_address(answer: &EndpointAnswer, policy: EndpointFamilies) -> bool {
-    matches!(&answer.outcome, EndpointOutcome::Addresses(addrs)
-        if addrs.iter().any(|addr| policy.accepts(addr) && answer.families.accepts(addr)))
+fn project_answer(mut answer: EndpointAnswer, allowed: EndpointFamilies) -> Option<EndpointAnswer> {
+    if !answer.scope.families.contains(answer.families) {
+        return None;
+    }
+    // Narrow the observation, never the scope a replacement must cover.
+    if answer.families == EndpointFamilies::Both {
+        answer.families = allowed;
+    } else if !allowed.contains(answer.families) {
+        return None;
+    }
+    if let EndpointOutcome::Addresses(addresses) = &mut answer.outcome
+        && !addresses.is_empty()
+    {
+        addresses.retain(|addr| answer.families.accepts(addr));
+        if addresses.is_empty() {
+            // An unusable address list is not an explicit empty override.
+            return None;
+        }
+    }
+    Some(answer)
+}
+
+fn has_address(answer: &EndpointAnswer) -> bool {
+    matches!(&answer.outcome, EndpointOutcome::Addresses(addrs) if !addrs.is_empty())
 }
 
 fn with_branch(
     answers: impl Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
-    fallback: bool,
+    branch: ResolutionBranch,
+    policy: EndpointFamilies,
 ) -> EndpointAnswers {
     Box::pin(answers.map(move |result| {
         result.map(|mut answer| {
-            answer.scope.view.prepend_branch(fallback);
+            answer.scope.view.prepend_branch(branch, policy);
             answer
         })
     }))

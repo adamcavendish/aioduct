@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use compio_driver::{ToSharedFd, op::Connect};
+use compio_runtime::FutureExt;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
+use super::endpoint_resolution::system_list_answers;
 use super::{
-    BlockingRuntime, ConnectorLocal, Resolve, RuntimeCompletion, RuntimeLocal, TransportLifetime,
+    BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
+    RuntimeLocal, TransportLifetime,
 };
-use compio_driver::{ToSharedFd, op::Connect};
-use compio_runtime::FutureExt;
 
 type CompioPollFd = compio_runtime::fd::PollFd<compio_net::SocketWithState>;
 
@@ -462,7 +464,7 @@ where
 /// `compio_runtime::spawn_blocking`.
 pub struct DefaultResolver;
 
-impl super::Resolve for DefaultResolver {
+impl Resolve for DefaultResolver {
     fn resolve(
         &self,
         host: &str,
@@ -507,8 +509,8 @@ impl super::Resolve for DefaultResolver {
         }))
     }
 
-    fn resolve_endpoints(&self, query: super::EndpointQuery) -> super::EndpointAnswers {
-        super::endpoint_resolution::list_answers(self.resolve_all(&query.host, query.port), query)
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        system_list_answers(self.resolve_all(&query.host, query.port), query)
     }
 }
 

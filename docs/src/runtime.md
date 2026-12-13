@@ -110,10 +110,28 @@ use the service's full address-family policy. For example, while refreshing A
 on a dual-stack service, a replacement with trusted A `NoData` and a usable
 AAAA address is complete. An A result alone from a dual-stack source is not.
 
-Keep answers from distinct names, views and rounds separate. A failed,
-missing or cancelled lookup provides no evidence that an address was
-removed. An explicit empty static override does provide that evidence for
-the families it covers. A selected or pinned source reports each scoped
+Keep answers from distinct names, views and rounds separate. Report at most
+one outcome per family in a scope. For example, after A `NoData`, a joint
+answer covering both A and AAAA overlaps the first answer. `FallbackResolver`
+rejects that candidate for the rest of the round, just as it rejects a
+positive candidate after `NxDomain` in the same scope. Other scopes remain
+eligible. Once the resolver switches views, it ignores late answers from the
+previous view, including those from the same nested resolver.
+
+A failed, missing or cancelled lookup provides no evidence that an address
+was removed. If filtering an OS lookup by family leaves no addresses, the
+resolver returns an I/O error with kind `AddrNotAvailable`. In contrast, an
+explicit empty static override confirms an empty set for the families it
+covers. For a single-family query, `FallbackResolver` uses only the matching
+part of a joint answer. It narrows `answer.families`, not `scope.families`:
+the unrequested family cannot count toward a complete replacement. If a
+custom resolver returns a nonempty address list with no usable addresses
+in the applicable families, that list does not prove an empty set either.
+Reuse the returned scope when refreshing. Its opaque view preserves the
+initial service policy separately from the source's coverage. For example,
+an IPv4-only service does not become dual-stack just because the source
+returned both address families during the initial lookup.
+A selected or pinned source reports each scoped
 `EndpointOutcome::Failed` as it arrives, even if the other family is pending.
 
 ### Hickory endpoint discovery
@@ -145,10 +163,26 @@ family. A failed verification yields `Failed` and cannot remove addresses.
 ### Primary and fallback timing
 
 For an initial lookup with a deadline, `FallbackResolver` gives the primary
-the first half of the remaining time. Failure starts the fallback immediately.
+the first half of the remaining time. An unscoped lookup error before selection
+ends that branch's lookup and starts the fallback without waiting for EOF.
 If the primary is still pending at the midpoint, both can finish within the
 original deadline. Without a deadline the initial lookup waits for the
 primary before trying the fallback.
+
+On an initial lookup, the first applicable view on each branch can supply
+one usable family immediately. A different view must cover its entire scope.
+Even a complete negative answer from the primary allows the fallback to
+supply addresses. If both sources finish without usable addresses, the
+primary's complete negative answer takes precedence regardless of arrival
+order. If only the fallback has a complete negative answer, the resolver
+returns that instead. A complete negative requires `NoData`, `NxDomain` or
+explicit empty address sets covering every family of one scope. A failure
+in another scope does not invalidate it.
+
+When refreshing the current primary, a negative answer covering all requested
+families prevents a switch to the fallback. For a dual-stack lookup, a
+negative A answer alone leaves the fallback eligible if AAAA fails or stalls.
+For an A-only refresh, the same A answer completes the request.
 
 When refreshing an adopted fallback, both branches run concurrently. Keep
 polling the stream after the first answer to receive a possible replacement

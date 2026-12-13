@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use futures_util::{StreamExt, stream};
 
+use self::endpoint_resolution::{static_list_answers, with_deadline};
 use crate::AioductError;
 
 /// Custom DNS resolver trait.
@@ -60,12 +61,24 @@ pub trait Resolve: Send + Sync + 'static {
     /// Resolve complete endpoint sets and their DNS scope for discovery.
     ///
     /// Existing implementations that only provide addresses through
-    /// [`Resolve::resolve`] or [`Resolve::resolve_all`] return an
-    /// [`AioductError::Unsupported`] here. Opt in by supplying a complete address
-    /// set for each reported scope and family. Keep the coverage in
+    /// [`Resolve::resolve`] or [`Resolve::resolve_all`] yield
+    /// [`AioductError::Unsupported`] here. Opt in by supplying a complete
+    /// address set for each reported scope and family. Keep the coverage in
     /// [`EndpointScope`] stable across partial refreshes. Honor
     /// [`EndpointSelection::Pinned`] and carry [`EndpointQuery::deadline`]
     /// through nested queries.
+    ///
+    /// # Errors
+    ///
+    /// - Yields `Err(AioductError::Timeout)` and terminates if
+    ///   [`EndpointQuery::deadline`] elapses before any answer is delivered.
+    ///   Once at least one answer has been delivered, expiry terminates the
+    ///   stream without an error.
+    /// - Yields an outer `Err` for unscoped lookup failures (such as I/O
+    ///   errors, unavailable pinned scopes, or OS lookups that leave no
+    ///   matching addresses after family filtering).
+    /// - Reports failures attributable to a known scope and family as
+    ///   `Ok(EndpointAnswer { outcome: EndpointOutcome::Failed(_), .. })`.
     fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
         Box::pin(stream::once(async {
             Err(AioductError::Unsupported(
@@ -161,7 +174,7 @@ impl Resolve for StaticResolver {
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
         if let Some(addresses) = self.overrides.get(&query.host) {
-            return endpoint_resolution::list_answers(ready(Ok(addresses.clone())), query);
+            return static_list_answers(ready(Ok(addresses.clone())), query);
         }
         let deadline = query.deadline;
         let fallback = self.fallback.clone();
@@ -175,7 +188,7 @@ impl Resolve for StaticResolver {
             ));
             Box::pin(stream::iter([Err(error)])) as EndpointAnswers
         };
-        endpoint_resolution::with_deadline(deadline, Box::pin(stream::once(lookup).flatten()))
+        with_deadline(deadline, stream::once(lookup).flatten())
     }
 }
 

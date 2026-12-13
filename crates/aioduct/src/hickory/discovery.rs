@@ -17,7 +17,7 @@ use hickory_resolver::{
 
 use crate::{
     AddressFamily, AioductError, EndpointAnswer, EndpointAnswers, EndpointFamilies,
-    EndpointOutcome, EndpointQuery, EndpointScope, EndpointSelection, EndpointView,
+    EndpointOutcome, EndpointQuery, EndpointScope, EndpointView,
     runtime::endpoint_resolution::with_deadline,
 };
 
@@ -149,7 +149,7 @@ impl Discovery {
                     .map_err(|error| AioductError::Other(Box::new(error)))?,
             ]);
         }
-        if matches!(query.selection, EndpointSelection::Pinned(_)) {
+        if query.selection.is_pinned() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "unavailable pinned DNS scope",

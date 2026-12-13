@@ -9,9 +9,11 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
+use super::endpoint_resolution::system_list_answers;
 use super::tcp_transport::TcpTransport;
 use super::{
-    BlockingRuntime, ConnectorLocal, Resolve, RuntimeCompletion, RuntimePoll, TransportLifetime,
+    BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
+    RuntimePoll, TransportLifetime,
 };
 
 /// Smol async runtime implementation.
@@ -255,7 +257,7 @@ impl super::ConnectorSend for TcpConnector {
 /// Default DNS resolver using smol's `net::resolve`.
 pub struct DefaultResolver;
 
-impl super::Resolve for DefaultResolver {
+impl Resolve for DefaultResolver {
     fn resolve(
         &self,
         host: &str,
@@ -288,8 +290,8 @@ impl super::Resolve for DefaultResolver {
         })
     }
 
-    fn resolve_endpoints(&self, query: super::EndpointQuery) -> super::EndpointAnswers {
-        super::endpoint_resolution::list_answers(self.resolve_all(&query.host, query.port), query)
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        system_list_answers(self.resolve_all(&query.host, query.port), query)
     }
 }
 

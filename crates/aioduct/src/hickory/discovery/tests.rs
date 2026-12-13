@@ -14,7 +14,7 @@ use hickory_resolver::{
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 use super::*;
-use crate::{FallbackResolver, HickoryResolver, Resolve, StaticResolver};
+use crate::{EndpointSelection, FallbackResolver, HickoryResolver, Resolve, StaticResolver};
 
 struct DnsFixture {
     socket: UdpSocket,

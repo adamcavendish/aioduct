@@ -123,7 +123,7 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
 fn system_resolver_returns_the_original_io_error() {
     smol::block_on(async {
         let source = io::Error::other("test OS lookup failure");
-        let mut answers = list_answers(ready(Err(source)), query());
+        let mut answers = system_list_answers(ready(Err(source)), query());
         let error = answers.next().await.unwrap().unwrap_err();
         assert!(matches!(error, AioductError::Io(source)
             if source.kind() == io::ErrorKind::Other && source.to_string() == "test OS lookup failure"));
@@ -524,11 +524,18 @@ fn source(f: impl Fn(EndpointQuery) -> EndpointAnswers + Send + Sync + 'static) 
     Source(f)
 }
 
-fn adopted() -> EndpointQuery {
+fn adopted_scope(families: EndpointFamilies) -> EndpointScope {
     let mut scope = complete_endpoints(Vec::new()).scope;
-    scope.view.prepend_branch(true);
+    scope.families = families;
+    scope
+        .view
+        .prepend_branch(ResolutionBranch::Fallback, families);
+    scope
+}
+
+fn adopted() -> EndpointQuery {
     EndpointQuery {
-        selection: EndpointSelection::Refresh(scope),
+        selection: EndpointSelection::Refresh(adopted_scope(EndpointFamilies::Both)),
         ..query()
     }
 }
@@ -537,6 +544,277 @@ fn v4_answer() -> EndpointAnswer {
     let mut answer = complete_endpoints(vec!["192.0.2.1:80".parse().unwrap()]);
     answer.families = EndpointFamilies::Ipv4;
     answer
+}
+
+fn no_data(families: EndpointFamilies) -> EndpointAnswer {
+    let mut answer = complete_endpoints(Vec::new());
+    answer.families = families;
+    answer.outcome = EndpointOutcome::NoData;
+    answer
+}
+
+#[test]
+fn initial_lookup_never_treats_ineligible_addresses_as_negative_evidence() {
+    for declared in [
+        EndpointFamilies::Ipv6,
+        EndpointFamilies::Ipv4,
+        EndpointFamilies::Both,
+    ] {
+        let resolver = FallbackResolver::new(
+            source(move |_| {
+                let mut other = complete_endpoints(vec!["[2001:db8::9]:80".parse().unwrap()]);
+                other.scope.families = declared;
+                other.families = declared;
+                Box::pin(stream::iter([Ok(other)]))
+            }),
+            source(|_| {
+                let mut answer = no_data(EndpointFamilies::Ipv4);
+                answer.scope.families = EndpointFamilies::Ipv4;
+                Box::pin(stream::iter([Ok(answer)]))
+            }),
+        );
+        let mut answers = resolver.resolve_endpoints(EndpointQuery {
+            address_family: AddressFamily::Ipv4Only,
+            ..query()
+        });
+        let negative = answers.next().now_or_never().unwrap().unwrap().unwrap();
+        assert!(negative.scope.view.starts_with_fallback(), "{negative:?}");
+        assert_eq!(negative.families, EndpointFamilies::Ipv4);
+        assert!(matches!(negative.outcome, EndpointOutcome::NoData));
+        assert!(answers.next().now_or_never().unwrap().is_none());
+    }
+}
+
+#[test]
+fn initial_lookup_projects_joint_addresses_without_narrowing_the_scope() {
+    let v4 = "192.0.2.9:80".parse().unwrap();
+    let v6 = "[2001:db8::9]:80".parse().unwrap();
+    for (address_family, families, expected) in [
+        (AddressFamily::Ipv4Only, EndpointFamilies::Ipv4, v4),
+        (AddressFamily::Ipv6Only, EndpointFamilies::Ipv6, v6),
+    ] {
+        let resolver = FallbackResolver::new(
+            source(move |_| Box::pin(stream::iter([Ok(complete_endpoints(vec![v4, v6]))]))),
+            source(|_| panic!("the primary has a usable address")),
+        );
+        let mut answers = resolver.resolve_endpoints(EndpointQuery {
+            address_family,
+            ..query()
+        });
+        let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(answer.scope.families, EndpointFamilies::Both);
+        assert_eq!(answer.families, families);
+        assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [expected]));
+        assert!(answers.next().now_or_never().unwrap().is_none());
+    }
+}
+
+#[test]
+fn initial_unscoped_failure_starts_the_backup_without_waiting_for_eof() {
+    let resolver = FallbackResolver::new(
+        source(|_| {
+            Box::pin(
+                stream::iter([Err(io::Error::other("failed").into())]).chain(stream::pending()),
+            )
+        }),
+        source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
+    );
+    let mut answers = resolver.resolve_endpoints(EndpointQuery {
+        deadline: None,
+        ..query()
+    });
+    let answer = answers
+        .next()
+        .now_or_never()
+        .expect("backup should start immediately")
+        .unwrap()
+        .unwrap();
+    assert!(answer.scope.view.starts_with_fallback());
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn refresh_keeps_the_initial_service_policy_when_the_source_covers_both_families() {
+    let v4 = "192.0.2.9:80".parse().unwrap();
+    let v6 = "[2001:db8::9]:80".parse().unwrap();
+    for (family, ineligible) in [(AddressFamily::Ipv4Only, v6), (AddressFamily::Ipv6Only, v4)] {
+        let resolver = FallbackResolver::new(
+            source(move |q| match q.selection {
+                EndpointSelection::Initial => {
+                    Box::pin(stream::iter([Ok(complete_endpoints(vec![v4, v6]))]))
+                }
+                _ => Box::pin(stream::iter([Err(io::Error::other("failed").into())])),
+            }),
+            source(move |_| Box::pin(stream::iter([Ok(complete_endpoints(vec![ineligible]))]))),
+        );
+        let initial = EndpointQuery {
+            address_family: family,
+            ..query()
+        };
+        let answer = resolver
+            .resolve_endpoints(initial.clone())
+            .next()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.scope.families, EndpointFamilies::Both);
+        let mut refresh = resolver.resolve_endpoints(EndpointQuery {
+            selection: EndpointSelection::Refresh(answer.scope),
+            ..initial
+        });
+        assert!(matches!(
+            refresh.next().now_or_never(),
+            Some(Some(Err(AioductError::Io(_))))
+        ));
+        assert!(refresh.next().now_or_never().unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_projected_joint_answer_does_not_prove_complete_replacement_coverage() {
+    let resolver = FallbackResolver::new(
+        source(|_| {
+            Box::pin(stream::iter([Ok(complete_endpoints(vec![
+                "192.0.2.9:80".parse().unwrap(),
+                "[2001:db8::9]:80".parse().unwrap(),
+            ]))]))
+        }),
+        source(|_| {
+            let mut current = v4_answer();
+            current.scope.families = EndpointFamilies::Ipv4;
+            Box::pin(stream::iter([Ok(current)]))
+        }),
+    );
+    let scope = adopted_scope(EndpointFamilies::Ipv4);
+    let mut answers = resolver.resolve_endpoints(EndpointQuery {
+        address_family: AddressFamily::Ipv4Only,
+        selection: EndpointSelection::Refresh(scope.clone()),
+        ..query()
+    });
+    let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(current.scope, scope);
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn initial_lookup_rejects_a_late_positive_from_a_conflicting_view() {
+    let addr = "192.0.2.9:80".parse().unwrap();
+    let mut nx = v4_answer();
+    nx.outcome = EndpointOutcome::NxDomain;
+    let mut selected = complete_endpoints(vec![addr]);
+    selected.scope.view = EndpointView::new();
+    let mut expected = selected.scope.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+    let mut late = complete_endpoints(vec!["[2001:db8::1]:80".parse().unwrap()]);
+    late.families = EndpointFamilies::Ipv6;
+    let resolver = FallbackResolver::new(
+        ScriptedResolver::new(Arc::new(Mutex::new(vec![nx, selected, late]))),
+        source(|_| panic!("primary has a complete usable view")),
+    );
+    let mut answers = resolver.resolve_endpoints(query());
+    let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(answer.scope, expected);
+    assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [addr]));
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn initial_lookup_keeps_the_fallback_negative_separate_from_a_failed_view() {
+    let mut negative = no_data(EndpointFamilies::Both);
+    negative.scope.view = EndpointView::new();
+    let mut expected = negative.scope.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Fallback, EndpointFamilies::Both);
+    let resolver = FallbackResolver::new(
+        source(|_| {
+            Box::pin(stream::iter([Err(
+                io::Error::other("primary unavailable").into()
+            )]))
+        }),
+        ScriptedResolver::new(Arc::new(Mutex::new(vec![
+            failed(EndpointFamilies::Ipv4),
+            negative,
+        ]))),
+    );
+    let mut answers = resolver.resolve_endpoints(query());
+    let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(answer.scope, expected);
+    assert!(matches!(answer.outcome, EndpointOutcome::NoData));
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn initial_lookup_rejects_overlapping_negatives_but_keeps_other_views_eligible() {
+    let mut other = no_data(EndpointFamilies::Ipv4);
+    other.scope.view = EndpointView::new();
+    let mut expected = other.scope.clone();
+    let mut second = no_data(EndpointFamilies::Ipv6);
+    second.scope = expected.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+    let resolver = FallbackResolver::new(
+        ScriptedResolver::new(Arc::new(Mutex::new(vec![
+            no_data(EndpointFamilies::Ipv4),
+            other,
+            no_data(EndpointFamilies::Both),
+            second,
+        ]))),
+        source(|_| Box::pin(stream::empty())),
+    );
+    let mut answers = resolver.resolve_endpoints(query());
+    for family in [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6] {
+        let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(answer.scope, expected);
+        assert_eq!(answer.families, family);
+        assert!(matches!(answer.outcome, EndpointOutcome::NoData));
+    }
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn initial_lookup_does_not_switch_to_an_incomplete_second_view() {
+    let mut positive = v4_answer();
+    positive.scope.view = EndpointView::new();
+    let resolver = FallbackResolver::new(
+        ScriptedResolver::new(Arc::new(Mutex::new(vec![
+            no_data(EndpointFamilies::Ipv6),
+            positive,
+        ]))),
+        source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
+    );
+    let mut answers = resolver.resolve_endpoints(query());
+    let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert!(answer.scope.view.starts_with_fallback());
+    assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[test]
+fn refresh_does_not_forward_old_view_answers_after_a_same_branch_replacement() {
+    let mut replacement = complete_endpoints(vec!["192.0.2.9:80".parse().unwrap()]);
+    replacement.scope.view = EndpointView::new();
+    let mut expected = replacement.scope.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Fallback, EndpointFamilies::Both);
+    let resolver = FallbackResolver::new(
+        source(|_| Box::pin(stream::empty())),
+        ScriptedResolver::new(Arc::new(Mutex::new(vec![
+            v4_answer(),
+            replacement,
+            no_data(EndpointFamilies::Ipv6),
+        ]))),
+    );
+    let mut answers = resolver.resolve_endpoints(adopted());
+    let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(&current.scope, adopted().selection.scope().unwrap());
+    let new = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(new.scope, expected);
+    assert!(answers.next().now_or_never().unwrap().is_none());
 }
 
 #[test]
@@ -606,11 +884,64 @@ fn a_replacement_cannot_combine_names_views_or_incompatible_families() {
     }
 }
 
+fn replacements_after_refresh(candidates: Vec<EndpointAnswer>) -> Vec<EndpointAnswer> {
+    let resolver = FallbackResolver::new(
+        ScriptedResolver::new(Arc::new(Mutex::new(candidates))),
+        source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
+    );
+    smol::block_on(async {
+        let mut answers = resolver.resolve_endpoints(adopted());
+        let current = answers.next().await.unwrap().unwrap();
+        assert!(current.scope.view.starts_with_fallback());
+        answers.map(Result::unwrap).collect().await
+    })
+}
+
+#[test]
+fn replacement_rejects_a_joint_answer_after_overlapping_family_evidence() {
+    let joint = complete_endpoints(vec!["192.0.2.2:80".parse().unwrap()]);
+    assert!(replacements_after_refresh(vec![no_data(EndpointFamilies::Ipv4), joint]).is_empty());
+}
+
+#[test]
+fn replacement_rejects_a_positive_answer_after_nxdomain_in_the_same_scope() {
+    let mut nx = complete_endpoints(Vec::new());
+    nx.outcome = EndpointOutcome::NxDomain;
+    let joint = complete_endpoints(vec!["192.0.2.2:80".parse().unwrap()]);
+    assert!(replacements_after_refresh(vec![nx, joint]).is_empty());
+}
+
+#[test]
+fn replacement_keeps_other_scopes_eligible_after_duplicate_family_answers() {
+    let mut other_v4 = v4_answer();
+    other_v4.scope.view = EndpointView::new();
+    let mut other_v6 = no_data(EndpointFamilies::Ipv6);
+    other_v6.scope = other_v4.scope.clone();
+    let mut expected = other_v4.scope.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+    let answers = replacements_after_refresh(vec![
+        v4_answer(),
+        other_v4,
+        v4_answer(),
+        complete_endpoints(vec!["192.0.2.2:80".parse().unwrap()]),
+        other_v6,
+    ]);
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].scope, expected);
+    assert_eq!(answers[1].scope, expected);
+    assert_eq!(answers[0].families, EndpointFamilies::Ipv4);
+    assert_eq!(answers[1].families, EndpointFamilies::Ipv6);
+}
+
 #[test]
 fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
     let mut query = adopted();
     let mut scope = query.selection.scope().unwrap().clone();
-    scope.view.prepend_branch(false);
+    scope
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
     query.selection = EndpointSelection::Pinned(scope.clone());
     let end = Instant::now() + Duration::from_secs(5);
     query.deadline = Some(end);
@@ -652,8 +983,8 @@ impl Clock for PausedClock {
         time::Instant::now().into_std()
     }
 
-    fn until(self, end: Instant) -> impl Future + Send + Unpin {
-        Box::pin(time::sleep_until(end.into()))
+    fn until(self, end: Instant) -> impl Future + Send + 'static {
+        time::sleep_until(end.into())
     }
 }
 
@@ -898,7 +1229,9 @@ fn partial_refresh_accepts_a_complete_replacement_on_the_other_family() {
         // Both the inner and outer combiners must use the full service policy.
         let resolver = FallbackResolver::new(inner, source(|_| Box::pin(stream::empty())));
         let mut scope = adopted().selection.scope().unwrap().clone();
-        scope.view.prepend_branch(false);
+        scope
+            .view
+            .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
         let mut answers = resolver.resolve_endpoints(EndpointQuery {
             address_family: requested,
             selection: EndpointSelection::Refresh(scope.clone()),
@@ -932,8 +1265,7 @@ fn a_single_family_policy_still_excludes_an_ineligible_replacement() {
             Box::pin(stream::iter([Ok(current)]))
         }),
     );
-    let mut scope = adopted().selection.scope().unwrap().clone();
-    scope.families = EndpointFamilies::Ipv4;
+    let scope = adopted_scope(EndpointFamilies::Ipv4);
     let mut answers = resolver.resolve_endpoints(EndpointQuery {
         address_family: AddressFamily::Ipv4Only,
         selection: EndpointSelection::Refresh(scope.clone()),
@@ -1022,7 +1354,9 @@ fn primary_refresh_keeps_scoped_failure_and_still_tries_the_backup() {
         }),
     );
     let mut scope = v4_answer().scope;
-    scope.view.prepend_branch(false);
+    scope
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
     let mut answers = resolver.resolve_endpoints(EndpointQuery {
         selection: EndpointSelection::Refresh(scope.clone()),
         ..query()
@@ -1033,4 +1367,431 @@ fn primary_refresh_keeps_scoped_failure_and_still_tries_the_backup() {
     let next = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert!(next.scope.view.starts_with_fallback());
     assert!(answers.next().now_or_never().unwrap().is_none());
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+#[test]
+fn os_family_filter_emptying_list_is_opaque_error_not_authoritative_empty() {
+    smol::block_on(async {
+        let ipv4_only = vec!["192.0.2.1:80".parse().unwrap()];
+        let initial_v6 = EndpointQuery {
+            address_family: AddressFamily::Ipv6Only,
+            ..query()
+        };
+        let mut answers = system_list_answers(ready(Ok(ipv4_only.clone())), initial_v6.clone());
+        let error = answers.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable
+        ));
+        assert!(answers.next().await.is_none());
+
+        let pinned_scope = EndpointScope {
+            fqdn: None,
+            view: EndpointView::default(),
+            families: EndpointFamilies::Both,
+        };
+        let pinned_v6 = EndpointQuery {
+            address_family: AddressFamily::Ipv6Only,
+            selection: EndpointSelection::Pinned(pinned_scope),
+            ..query()
+        };
+        let mut pinned = system_list_answers(ready(Ok(ipv4_only.clone())), pinned_v6);
+        let error = pinned.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable
+        ));
+
+        // An OS primary returning only IPv4 under Ipv6Only must let fallback answer.
+        let fallback_v6: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let fallback = source(move |_| {
+            let mut answer = complete_endpoints(vec![fallback_v6]);
+            answer.scope.families = EndpointFamilies::Ipv6;
+            answer.families = EndpointFamilies::Ipv6;
+            Box::pin(stream::iter([Ok(answer)]))
+        });
+        let primary = source(move |q| system_list_answers(ready(Ok(ipv4_only.clone())), q));
+        let resolver = FallbackResolver::new(primary, fallback);
+        let answer = resolver
+            .resolve_endpoints(initial_v6.clone())
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(answer.scope.view.starts_with_fallback());
+        assert!(
+            matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [fallback_v6])
+        );
+
+        // By contrast, StaticResolver still treats a filtered-to-empty override as explicit.
+        let mut static_resolver = StaticResolver::new(None);
+        static_resolver.add("service.test".into(), vec!["192.0.2.1:80".parse().unwrap()]);
+        let answer = static_resolver
+            .resolve_endpoints(initial_v6)
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs.is_empty()));
+    });
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+async fn assert_os_filtered_empty_fails(resolver: &dyn Resolve) {
+    let query = EndpointQuery {
+        host: "127.0.0.1".into(),
+        address_family: AddressFamily::Ipv6Only,
+        ..query()
+    };
+    let mut answers = resolver.resolve_endpoints(query);
+    let error = answers.next().await.unwrap().unwrap_err();
+    assert!(matches!(
+        error,
+        AioductError::Io(source) if source.kind() == io::ErrorKind::AddrNotAvailable
+    ));
+    assert!(answers.next().await.is_none());
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+#[test]
+fn system_resolver_filtered_empty_is_opaque_error() {
+    smol::block_on(assert_os_filtered_empty_fails(&crate::SystemResolver));
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn tokio_default_resolver_filtered_empty_is_opaque_error() {
+    assert_os_filtered_empty_fails(&super::super::tokio_rt::DefaultResolver).await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_default_resolver_filtered_empty_is_opaque_error() {
+    smol::block_on(assert_os_filtered_empty_fails(
+        &super::super::smol_rt::DefaultResolver,
+    ));
+}
+
+#[cfg(feature = "compio")]
+#[test]
+fn compio_default_resolver_filtered_empty_is_opaque_error() {
+    compio_runtime::Runtime::new()
+        .unwrap()
+        .block_on(assert_os_filtered_empty_fails(
+            &super::super::compio_rt::DefaultResolver,
+        ));
+}
+
+#[test]
+fn initial_single_family_negative_does_not_cancel_fallback_before_other_family() {
+    smol::block_on(async {
+        let fallback_addr: SocketAddr = "192.0.2.2:80".parse().unwrap();
+        for negative in [EndpointOutcome::NoData, EndpointOutcome::NxDomain] {
+            let mut v6_negative = complete_endpoints(Vec::new());
+            v6_negative.families = EndpointFamilies::Ipv6;
+            v6_negative.outcome = negative;
+            let resolver = FallbackResolver::new(
+                ScriptedResolver::new(Arc::new(Mutex::new(vec![
+                    v6_negative,
+                    failed(EndpointFamilies::Ipv4),
+                ]))),
+                source(move |_| {
+                    Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))
+                }),
+            );
+            let answers: Vec<_> = resolver.resolve_endpoints(query()).collect().await;
+            assert_eq!(answers.len(), 1);
+            let answer = answers.into_iter().next().unwrap().unwrap();
+            assert!(answer.scope.view.starts_with_fallback());
+            assert!(
+                matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [fallback_addr])
+            );
+        }
+
+        // When the second family succeeds positively, primary wins and preserves both answers.
+        let primary_addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let mut v6_nodata = complete_endpoints(Vec::new());
+        v6_nodata.families = EndpointFamilies::Ipv6;
+        v6_nodata.outcome = EndpointOutcome::NoData;
+        let resolver = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![v6_nodata, v4_answer()]))),
+            source(|_| panic!("fallback must not run when primary yields a positive address")),
+        );
+        let answers: Vec<_> = resolver
+            .resolve_endpoints(query())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers.len(), 2);
+        assert!(!answers[0].scope.view.starts_with_fallback());
+        assert_eq!(answers[0].scope, answers[1].scope);
+        assert!(matches!(answers[0].outcome, EndpointOutcome::NoData));
+        assert!(
+            matches!(&answers[1].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[primary_addr])
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn tokio_initial_partial_negative_still_starts_backup_at_half_deadline() {
+    let start = PausedClock.now();
+    let end = start + Duration::from_secs(10);
+    let fallback_addr: SocketAddr = "192.0.2.2:80".parse().unwrap();
+    let resolver = FallbackResolver::new(
+        source(|_| {
+            let mut v6_nodata = complete_endpoints(Vec::new());
+            v6_nodata.families = EndpointFamilies::Ipv6;
+            v6_nodata.outcome = EndpointOutcome::NoData;
+            Box::pin(stream::iter([Ok(v6_nodata)]).chain(stream::pending()))
+        }),
+        source(move |_| {
+            assert_eq!(PausedClock.now(), start + Duration::from_secs(5));
+            Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))
+        }),
+    );
+    let mut answers = resolver.resolve_with_clock(
+        EndpointQuery {
+            deadline: Some(end),
+            ..query()
+        },
+        PausedClock,
+    );
+    assert!(answers.next().now_or_never().is_none());
+    time::advance(Duration::from_millis(4999)).await;
+    assert!(answers.next().now_or_never().is_none());
+    let answer = answers.next().await.unwrap().unwrap();
+    assert!(answer.scope.view.starts_with_fallback());
+    assert!(
+        matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [fallback_addr])
+    );
+    assert!(answers.next().await.is_none());
+}
+
+#[test]
+fn initial_complete_negative_tries_fallback_and_preserves_negative_if_backup_fails() {
+    smol::block_on(async {
+        let make_nx = |families| {
+            let mut answer = complete_endpoints(Vec::new());
+            answer.families = families;
+            answer.outcome = EndpointOutcome::NxDomain;
+            answer
+        };
+        let fallback_addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let with_hosts_fallback = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![
+                make_nx(EndpointFamilies::Ipv4),
+                make_nx(EndpointFamilies::Ipv6),
+            ]))),
+            source(move |_| Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))),
+        );
+        let hit = with_hosts_fallback
+            .resolve_endpoints(query())
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(hit.scope.view.starts_with_fallback());
+        assert!(
+            matches!(hit.outcome, EndpointOutcome::Addresses(addrs) if addrs == [fallback_addr])
+        );
+
+        let both_negative = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![
+                make_nx(EndpointFamilies::Ipv4),
+                make_nx(EndpointFamilies::Ipv6),
+            ]))),
+            source(|_| {
+                Box::pin(stream::iter([Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no addresses",
+                )
+                .into())]))
+            }),
+        );
+        let answers: Vec<_> = both_negative
+            .resolve_endpoints(query())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers.len(), 2);
+        assert!(!answers[0].scope.view.starts_with_fallback());
+        assert!(matches!(answers[0].outcome, EndpointOutcome::NxDomain));
+        assert!(matches!(answers[1].outcome, EndpointOutcome::NxDomain));
+    });
+}
+
+#[test]
+fn initial_lookup_uses_a_complete_fallback_negative_when_primary_fails() {
+    let resolver = FallbackResolver::new(
+        source(|_| Box::pin(stream::iter([Err(AioductError::Timeout)]))),
+        source(|_| {
+            let mut answer = complete_endpoints(Vec::new());
+            answer.outcome = EndpointOutcome::NoData;
+            Box::pin(stream::iter([Ok(answer)]))
+        }),
+    );
+    let mut answers = resolver.resolve_endpoints(query());
+    let answer = smol::block_on(answers.next()).unwrap().unwrap();
+    assert!(answer.scope.view.starts_with_fallback());
+    assert!(matches!(answer.outcome, EndpointOutcome::NoData));
+    assert!(smol::block_on(answers.next()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn tokio_initial_lookup_prefers_primary_negative_in_either_arrival_order() {
+    for delay in [0, 7] {
+        let resolver = FallbackResolver::new(
+            source(move |_| {
+                Box::pin(stream::once(async move {
+                    time::sleep(Duration::from_secs(delay)).await;
+                    let mut answer = complete_endpoints(Vec::new());
+                    answer.outcome = EndpointOutcome::NxDomain;
+                    Ok(answer)
+                }))
+            }),
+            source(|_| {
+                let mut answer = complete_endpoints(Vec::new());
+                answer.outcome = EndpointOutcome::NoData;
+                Box::pin(stream::iter([Ok(answer)]))
+            }),
+        );
+        let mut answers = resolver.resolve_with_clock(
+            EndpointQuery {
+                deadline: Some(PausedClock.now() + Duration::from_secs(10)),
+                ..query()
+            },
+            PausedClock,
+        );
+        let answer = answers.next().await.unwrap().unwrap();
+        assert!(
+            !answer.scope.view.starts_with_fallback(),
+            "primary delay: {delay}s"
+        );
+        assert!(matches!(answer.outcome, EndpointOutcome::NxDomain));
+        assert!(answers.next().await.is_none());
+    }
+}
+
+#[test]
+fn primary_refresh_single_family_negative_keeps_backup_until_full_coverage() {
+    smol::block_on(async {
+        let mut scope = v4_answer().scope;
+        scope
+            .view
+            .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+
+        // Partial NoData + Failed(Ipv4) must still let fallback supply a replacement.
+        let v6_nodata = no_data(EndpointFamilies::Ipv6);
+        let fallback_addr: SocketAddr = "192.0.2.2:80".parse().unwrap();
+        let resolver = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![
+                v6_nodata,
+                failed(EndpointFamilies::Ipv4),
+            ]))),
+            source(move |_| Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))),
+        );
+        let answers: Vec<_> = resolver
+            .resolve_endpoints(EndpointQuery {
+                selection: EndpointSelection::Refresh(scope.clone()),
+                ..query()
+            })
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0].scope, scope);
+        assert!(matches!(answers[0].outcome, EndpointOutcome::NoData));
+        assert_eq!(answers[1].scope, scope);
+        assert!(matches!(answers[1].outcome, EndpointOutcome::Failed(_)));
+        assert!(answers[2].scope.view.starts_with_fallback());
+        assert!(
+            matches!(&answers[2].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[fallback_addr])
+        );
+
+        // Full-scope authoritative empty on primary cancels backup so it cannot resurrect.
+        let v4_nodata = no_data(EndpointFamilies::Ipv4);
+        let v6_nodata = no_data(EndpointFamilies::Ipv6);
+        let resolver = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![v6_nodata, v4_nodata]))),
+            source(|_| panic!("backup must not resurrect a confirmed empty primary view")),
+        );
+        let answers: Vec<_> = resolver
+            .resolve_endpoints(EndpointQuery {
+                selection: EndpointSelection::Refresh(scope.clone()),
+                ..query()
+            })
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers.len(), 2);
+        assert!(answers.iter().all(|a| a.scope == scope));
+
+        // A clean partial refresh of Ipv4Only cancels backup as well.
+        let v4_nodata = no_data(EndpointFamilies::Ipv4);
+        let resolver = FallbackResolver::new(
+            ScriptedResolver::new(Arc::new(Mutex::new(vec![v4_nodata]))),
+            source(|_| panic!("clean partial refresh must not switch to backup")),
+        );
+        let answers: Vec<_> = resolver
+            .resolve_endpoints(EndpointQuery {
+                address_family: AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Refresh(scope.clone()),
+                ..query()
+            })
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].scope, scope);
+        assert!(matches!(answers[0].outcome, EndpointOutcome::NoData));
+    });
+}
+
+#[test]
+fn buffered_incomplete_scope_does_not_drop_subsequent_valid_replacement_scope() {
+    let addr = "192.0.2.9:80".parse().unwrap();
+    for first in [v4_answer(), failed(EndpointFamilies::Ipv4)] {
+        let mut joint = complete_endpoints(vec![addr]);
+        joint.scope.view = EndpointView::new();
+        let mut expected = joint.scope.clone();
+        expected
+            .view
+            .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+        let answers = replacements_after_refresh(vec![first, joint]);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].scope, expected);
+        assert_eq!(answers[0].families, EndpointFamilies::Both);
+        assert!(
+            matches!(&answers[0].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[addr])
+        );
+    }
+
+    let mut positive = complete_endpoints(vec![addr]);
+    positive.scope.view = EndpointView::new();
+    positive.families = EndpointFamilies::Ipv4;
+    let mut empty = no_data(EndpointFamilies::Ipv6);
+    empty.scope = positive.scope.clone();
+    let mut expected = positive.scope.clone();
+    expected
+        .view
+        .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
+    let answers = replacements_after_refresh(vec![v4_answer(), positive, empty]);
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].scope, expected);
+    assert_eq!(answers[1].scope, expected);
+    assert_eq!(answers[0].families, EndpointFamilies::Ipv4);
+    assert_eq!(answers[1].families, EndpointFamilies::Ipv6);
+    assert!(matches!(&answers[0].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[addr]));
+    assert!(matches!(answers[1].outcome, EndpointOutcome::NoData));
 }
