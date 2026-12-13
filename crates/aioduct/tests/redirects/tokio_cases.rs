@@ -204,6 +204,13 @@ async fn test_redirect_removes_sensitive_headers_cross_origin() {
     assert_eq!(body, "ok");
 }
 
+//= references/rfc/rfc9110.txt#section-15.4
+//= type=todo
+//= feature=redirect-content-headers
+//# 5.  If the request method has been changed to GET or HEAD, remove
+//#     content-specific header fields, including (but not limited to)
+//#     Content-Encoding, Content-Language, Content-Location,
+//#     Content-Type, Content-Length, Digest, Last-Modified.
 #[tokio::test]
 async fn test_redirect_301_302_303_strips_content_headers() {
     let codes = [301u16, 302, 303];

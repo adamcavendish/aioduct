@@ -157,6 +157,11 @@ async fn redirect_308_preserves_get() {
     assert_eq!(resp.text().await.unwrap(), "arrived");
 }
 
+//= references/rfc/rfc9110.txt#section-15.4.8
+//# The 307 (Temporary Redirect) status code indicates that the target
+//# resource resides temporarily under a different URI and the user agent
+//# MUST NOT change the request method if it performs an automatic
+//# redirection to that URI.
 #[tokio::test]
 async fn redirect_307_preserves_post_with_body() {
     let (addr, _counter) = h1_server_with(|req| async move {
@@ -236,6 +241,11 @@ async fn redirect_307_preserves_buffered_body_with_configured_headers() {
     assert_eq!(response.text().await.unwrap(), "arrived");
 }
 
+//= references/rfc/rfc9110.txt#section-15.4
+//# 307
+//# |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+//# |  were later added to unambiguously indicate method-preserving
+//# |  redirects
 #[tokio::test]
 async fn redirect_308_preserves_post_with_body() {
     let (addr, _counter) = h1_server_with(|req| async move {

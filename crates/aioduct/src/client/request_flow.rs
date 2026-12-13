@@ -366,12 +366,30 @@ impl<B> HttpEngineCore<B> {
                 if current_method == Method::GET || current_method == Method::HEAD {
                     (current_method, None)
                 } else {
+                    //= references/rfc/rfc9110.txt#section-15.4
+                    //= type=todo
+                    //= feature=redirect-content-headers
+                    //# 5.  If the request method has been changed to GET or HEAD, remove
+                    //#     content-specific header fields, including (but not limited to)
+                    //#     Content-Encoding, Content-Language, Content-Location,
+                    //#     Content-Type, Content-Length, Digest, Last-Modified.
                     headers.remove(CONTENT_TYPE);
                     headers.remove(CONTENT_LENGTH);
                     headers.remove(CONTENT_ENCODING);
                     (Method::GET, None)
                 }
             }
+            //= references/rfc/rfc9110.txt#section-15.4.8
+            //# The 307 (Temporary Redirect) status code indicates that the target
+            //# resource resides temporarily under a different URI and the user agent
+            //# MUST NOT change the request method if it performs an automatic
+            //# redirection to that URI.
+            //
+            //= references/rfc/rfc9110.txt#section-15.4
+            //# 307
+            //# |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+            //# |  were later added to unambiguously indicate method-preserving
+            //# |  redirects
             StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
                 match body_for_replay {
                     Some(body) => (current_method, Some(body)),

@@ -1,0 +1,18 @@
+'$schema' = "https://awslabs.github.io/duvet/config/v0.4.0.json"
+
+[[source]]
+pattern = "crates/aioduct/src/**/*.rs"
+type = "implementation"
+
+[[source]]
+pattern = "crates/aioduct/tests/**/*.rs"
+type = "test"
+
+[report.html]
+enabled = true
+path = ".duvet/reports/report.html"
+blob-link = "https://github.com/adamcavendish/aioduct/blob/${{ GITHUB_SHA || 'main' }}"
+
+[report.snapshot]
+enabled = true
+path = ".duvet/snapshot.txt"

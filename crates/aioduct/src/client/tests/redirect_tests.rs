@@ -57,6 +57,13 @@ fn resolve_redirect_preserves_port() {
     assert_eq!(result.to_string(), "http://example.com:8080/new");
 }
 
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= type=test
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
 #[test]
 fn resolve_redirect_inherits_original_fragment_when_location_has_none() {
     let base: Uri = "http://example.com/dir/page".parse().unwrap();
@@ -65,6 +72,14 @@ fn resolve_redirect_inherits_original_fragment_when_location_has_none() {
     assert_eq!(fragment.as_deref(), Some("section1"));
 }
 
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= type=test
+//= reason=Contrast case: when Location carries its own fragment, it overrides the original fragment.
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
 #[test]
 fn resolve_redirect_location_fragment_overrides_original_fragment() {
     let base: Uri = "http://example.com/dir/page".parse().unwrap();

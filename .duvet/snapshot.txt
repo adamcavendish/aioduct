@@ -1,0 +1,23 @@
+SPECIFICATION: references/rfc/rfc9110.txt
+  SECTION: [Location](#section-10.2.2)
+    TEXT[!MUST,implementation,test,todo]:    If the Location value provided in a 3xx (Redirection) response does
+    TEXT[!MUST,implementation,test,todo]:    not have a fragment component, a user agent MUST process the
+    TEXT[!MUST,implementation,test,todo]:    redirection as if the value inherits the fragment component of the
+    TEXT[!MUST,implementation,test,todo]:    URI reference used to generate the target URI (i.e., the redirection
+    TEXT[!MUST,implementation,test,todo]:    inherits the original reference's fragment, if any).
+
+  SECTION: [Redirection 3xx](#section-15.4)
+    TEXT[implementation,test]: 307
+    TEXT[implementation,test]:       |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+    TEXT[implementation,test]:       |  were later added to unambiguously indicate method-preserving
+    TEXT[implementation,test]:       |  redirects
+    TEXT[!SHOULD,todo]:    5.  If the request method has been changed to GET or HEAD, remove
+    TEXT[!SHOULD,todo]:        content-specific header fields, including (but not limited to)
+    TEXT[!SHOULD,todo]:        Content-Encoding, Content-Language, Content-Location,
+    TEXT[!SHOULD,todo]:        Content-Type, Content-Length, Digest, Last-Modified.
+
+  SECTION: [307 Temporary Redirect](#section-15.4.8)
+    TEXT[!MUST,implementation,test]:    The 307 (Temporary Redirect) status code indicates that the target
+    TEXT[!MUST,implementation,test]:    resource resides temporarily under a different URI and the user agent
+    TEXT[!MUST,implementation,test]:    MUST NOT change the request method if it performs an automatic
+    TEXT[!MUST,implementation,test]:    redirection to that URI.
