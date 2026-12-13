@@ -960,21 +960,48 @@ async fn poll_until_queued<F: Future>(
     .expect("HTTP/1.1 retry did not reach its FIFO position");
 }
 
-#[tokio::test]
-async fn version_fallback_hands_the_tcp_slot_to_the_next_retry_when_cancelled_or_expired() {
-    for assigned in [false, true] {
-        for expire in [false, true] {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                check_abandoned_version_fallback(assigned, expire),
-            )
-            .await
-            .expect("the surviving HTTP/1.1 retry did not finish");
-        }
-    }
+#[derive(PartialEq)]
+enum RetryPosition {
+    Queued,
+    Assigned,
 }
 
-async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
+#[derive(PartialEq)]
+enum Abandonment {
+    Cancel,
+    Expire,
+}
+
+#[tokio::test]
+async fn version_fallback_hands_off_when_queued_retry_is_cancelled() {
+    check_fallback_handoff(RetryPosition::Queued, Abandonment::Cancel).await;
+}
+
+#[tokio::test]
+async fn version_fallback_hands_off_when_queued_retry_expires() {
+    check_fallback_handoff(RetryPosition::Queued, Abandonment::Expire).await;
+}
+
+#[tokio::test]
+async fn version_fallback_hands_off_when_assigned_retry_is_cancelled() {
+    check_fallback_handoff(RetryPosition::Assigned, Abandonment::Cancel).await;
+}
+
+#[tokio::test]
+async fn version_fallback_hands_off_when_assigned_retry_expires() {
+    check_fallback_handoff(RetryPosition::Assigned, Abandonment::Expire).await;
+}
+
+async fn check_fallback_handoff(position: RetryPosition, abandonment: Abandonment) {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        check_abandoned_version_fallback(position, abandonment),
+    )
+    .await
+    .expect("the surviving HTTP/1.1 retry did not finish");
+}
+
+async fn check_abandoned_version_fallback(position: RetryPosition, abandonment: Abandonment) {
     let (quic, h3, release) = version_fallback_h3_server(FallbackScope::Stream).await;
     let (origin, tcp, uploads) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
     let client = alt_svc_builder()
@@ -999,7 +1026,7 @@ async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
         .forward(incoming)
         .upstream(&upstream)
         .first_byte_timeout(first_byte);
-    if expire {
+    if abandonment == Abandonment::Expire {
         first = first.timeout(Duration::from_millis(1500));
     }
     let mut first = Box::pin(first.send());
@@ -1021,7 +1048,7 @@ async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
     }
     assert_eq!((tcp.requests(), h3.requests()), (1, 3));
 
-    if assigned {
+    if position == RetryPosition::Assigned {
         discovery.take().unwrap().bytes().await.unwrap();
         // The reservation moves from Auto to Http1 only after disposal.
         // The first caller is parked, so its dial has not started.
@@ -1035,7 +1062,7 @@ async fn check_abandoned_version_fallback(assigned: bool, expire: bool) {
         }
         assert_eq!(tcp.connections(), 1);
     }
-    let expired = if expire {
+    let expired = if abandonment == Abandonment::Expire {
         // The H3 send ended on 0x110. The rebuilt request starts its next
         // first-byte wait at the H1 send, so its ticket still has time left.
         tokio::time::sleep(first_byte).await;
