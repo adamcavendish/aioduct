@@ -1,9 +1,196 @@
+use std::sync::{Arc, Mutex};
+
 use aioduct::{AioductError, HttpClient, RequestBuilderExt, ResponseExt};
 use aioduct_test_server::h1::{H1Server, hello};
 use bytes::Bytes;
 use http::header::{ETAG, IF_NONE_MATCH, LOCATION};
-use http::{Response, StatusCode};
-use http_body_util::Full;
+use http::{Method, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedHop {
+    method: Method,
+    path: String,
+    body: Bytes,
+}
+
+struct HopRecorder {
+    server: H1Server,
+    hops: Arc<Mutex<Vec<RecordedHop>>>,
+}
+
+impl HopRecorder {
+    fn spawn(
+        responder: impl Fn(&str) -> (StatusCode, Option<&'static str>, &'static [u8])
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let hops = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hops.clone();
+        let responder = Arc::new(responder);
+        let server = H1Server::spawn(move |req| {
+            let recorded = recorded.clone();
+            let responder = responder.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                // Always drain the full request body before sending any redirect response.
+                let bytes = body.collect().await.unwrap().to_bytes();
+                let path = parts.uri.path().to_owned();
+                recorded.lock().unwrap().push(RecordedHop {
+                    method: parts.method,
+                    path: path.clone(),
+                    body: bytes,
+                });
+                let (status, location, resp_body) = responder(&path);
+                let mut builder = Response::builder().status(status);
+                if let Some(loc) = location {
+                    builder = builder.header(LOCATION, loc);
+                }
+                Ok(builder
+                    .body(Full::new(Bytes::from_static(resp_body)))
+                    .unwrap())
+            }
+        });
+        Self { server, hops }
+    }
+
+    fn spawn_non_replayable(status: StatusCode) -> Self {
+        Self::spawn(move |path| match path {
+            "/start" => (status, Some("/dst"), b""),
+            other => panic!("unexpected redirect target hop {other}"),
+        })
+    }
+
+    fn spawn_303_then_307() -> Self {
+        Self::spawn(|path| match path {
+            "/start" => (StatusCode::SEE_OTHER, Some("/mid"), b""),
+            "/mid" => (StatusCode::TEMPORARY_REDIRECT, Some("/final"), b""),
+            "/final" => (StatusCode::OK, None, b"done"),
+            other => panic!("unexpected redirect path {other}"),
+        })
+    }
+
+    fn start_url(&self) -> String {
+        format!("http://{}/start", self.server.addr)
+    }
+
+    fn requests(&self) -> usize {
+        self.server.counter.requests()
+    }
+
+    fn hops(&self) -> Vec<RecordedHop> {
+        self.hops.lock().unwrap().clone()
+    }
+
+    fn assert_non_replayable_redirect_error(&self, error: &AioductError) {
+        assert!(
+            matches!(error.inner().unwrap_or(error), AioductError::Redirect(_)),
+            "expected inner AioductError::Redirect, got {error:?}"
+        );
+        assert_eq!(
+            self.requests(),
+            1,
+            "target must not receive a second request for non-replayable body"
+        );
+        assert_eq!(
+            self.hops(),
+            vec![RecordedHop {
+                method: Method::POST,
+                path: "/start".into(),
+                body: Bytes::from_static(b"hello"),
+            }]
+        );
+    }
+
+    async fn assert_303_then_307_response(&self, response: impl ResponseExt) {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "done");
+        assert_eq!(self.requests(), 3);
+        assert_eq!(
+            self.hops(),
+            vec![
+                RecordedHop {
+                    method: Method::POST,
+                    path: "/start".into(),
+                    body: Bytes::from_static(b"hello"),
+                },
+                RecordedHop {
+                    method: Method::GET,
+                    path: "/mid".into(),
+                    body: Bytes::new(),
+                },
+                RecordedHop {
+                    method: Method::GET,
+                    path: "/final".into(),
+                    body: Bytes::new(),
+                },
+            ]
+        );
+    }
+}
+
+async fn assert_buffered_post_preserves_method_and_body(
+    client: impl HttpClient,
+    status: StatusCode,
+) {
+    let recorder = HopRecorder::spawn(move |path| match path {
+        "/start" => (status, Some("/dst"), b""),
+        "/dst" => (StatusCode::OK, None, b"arrived"),
+        other => panic!("unexpected redirect path {other}"),
+    });
+
+    let response = client
+        .post(&recorder.start_url())
+        .unwrap()
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "arrived");
+    assert_eq!(recorder.requests(), 2);
+    assert_eq!(
+        recorder.hops(),
+        vec![
+            RecordedHop {
+                method: Method::POST,
+                path: "/start".into(),
+                body: Bytes::from_static(b"hello"),
+            },
+            RecordedHop {
+                method: Method::POST,
+                path: "/dst".into(),
+                body: Bytes::from_static(b"hello"),
+            },
+        ]
+    );
+}
+
+//= references/rfc/rfc9110.txt#section-15.4.8
+//# The 307 (Temporary Redirect) status code indicates that the target
+//# resource resides temporarily under a different URI and the user agent
+//# MUST NOT change the request method if it performs an automatic
+//# redirection to that URI.
+async fn buffered_post_307_preserves_method_and_body(client: impl HttpClient) {
+    assert_buffered_post_preserves_method_and_body(client, StatusCode::TEMPORARY_REDIRECT).await;
+}
+
+//= references/rfc/rfc9110.txt#section-15.4
+//# 307
+//# |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
+//# |  were later added to unambiguously indicate method-preserving
+//# |  redirects
+async fn buffered_post_308_preserves_method_and_body(client: impl HttpClient) {
+    assert_buffered_post_preserves_method_and_body(client, StatusCode::PERMANENT_REDIRECT).await;
+}
+
+fn one_shot_body(payload: &'static [u8]) -> aioduct::body::RequestBodySend {
+    Full::new(Bytes::from_static(payload))
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
 
 pub(super) fn redirect(status: StatusCode, location: String) -> H1Server {
     H1Server::spawn(move |_| {
@@ -164,6 +351,9 @@ macro_rules! send_redirect_contract {
         mod $name {
             mod core {
                 use aioduct::RuntimeCompletion as _;
+                use http::StatusCode;
+
+                use super::super::super::{HopRecorder, one_shot_body};
 
                 aioduct_test_support::native_client_cases!(
                     $runtime,
@@ -172,6 +362,8 @@ macro_rules! send_redirect_contract {
                     follows_relative_302,
                     cross_origin_303_changes_post_to_get,
                     not_modified_is_not_a_redirect,
+                    buffered_post_307_preserves_method_and_body,
+                    buffered_post_308_preserves_method_and_body,
                 );
 
                 #[test]
@@ -179,6 +371,54 @@ macro_rules! send_redirect_contract {
                     aioduct::runtime::$runtime::block_on(async {
                         let client = aioduct::$client::builder().max_redirects(3).build().unwrap();
                         super::super::super::rejects_loop(client).await;
+                    })
+                    .unwrap();
+                }
+
+                async fn assert_streaming_post_rejects_non_replayable(status: StatusCode) {
+                    let recorder = HopRecorder::spawn_non_replayable(status);
+                    let error = aioduct::$client::new()
+                        .post(&recorder.start_url())
+                        .unwrap()
+                        .body_stream(one_shot_body(b"hello"))
+                        .send()
+                        .await
+                        .unwrap_err();
+                    recorder.assert_non_replayable_redirect_error(&error);
+                }
+
+                #[test]
+                fn streaming_post_307_rejects_non_replayable_body_without_contacting_target() {
+                    aioduct::runtime::$runtime::block_on(
+                        assert_streaming_post_rejects_non_replayable(
+                            StatusCode::TEMPORARY_REDIRECT,
+                        ),
+                    )
+                    .unwrap();
+                }
+
+                #[test]
+                fn streaming_post_308_rejects_non_replayable_body_without_contacting_target() {
+                    aioduct::runtime::$runtime::block_on(
+                        assert_streaming_post_rejects_non_replayable(
+                            StatusCode::PERMANENT_REDIRECT,
+                        ),
+                    )
+                    .unwrap();
+                }
+
+                #[test]
+                fn streaming_post_303_then_307_follows_as_empty_get() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let recorder = HopRecorder::spawn_303_then_307();
+                        let response = aioduct::$client::new()
+                            .post(&recorder.start_url())
+                            .unwrap()
+                            .body_stream(one_shot_body(b"hello"))
+                            .send()
+                            .await
+                            .unwrap();
+                        recorder.assert_303_then_307_response(response).await;
                     })
                     .unwrap();
                 }
@@ -218,6 +458,9 @@ mod contract {
     mod compio {
         mod core {
             use aioduct::RuntimeCompletion as _;
+            use http::StatusCode;
+
+            use super::super::super::{HopRecorder, one_shot_body};
 
             aioduct_test_support::native_client_cases!(
                 CompioRuntime,
@@ -226,6 +469,8 @@ mod contract {
                 follows_relative_302,
                 cross_origin_303_changes_post_to_get,
                 not_modified_is_not_a_redirect,
+                buffered_post_307_preserves_method_and_body,
+                buffered_post_308_preserves_method_and_body,
             );
 
             #[test]
@@ -236,6 +481,50 @@ mod contract {
                         .build_local()
                         .unwrap();
                     super::super::super::rejects_loop(client).await;
+                })
+                .unwrap();
+            }
+
+            async fn assert_streaming_post_rejects_non_replayable(status: StatusCode) {
+                let recorder = HopRecorder::spawn_non_replayable(status);
+                let error = aioduct::CompioClient::new()
+                    .post_local(&recorder.start_url())
+                    .unwrap()
+                    .body_stream(one_shot_body(b"hello"))
+                    .send()
+                    .await
+                    .unwrap_err();
+                recorder.assert_non_replayable_redirect_error(&error);
+            }
+
+            #[test]
+            fn streaming_post_307_rejects_non_replayable_body_without_contacting_target() {
+                aioduct::runtime::CompioRuntime::block_on(
+                    assert_streaming_post_rejects_non_replayable(StatusCode::TEMPORARY_REDIRECT),
+                )
+                .unwrap();
+            }
+
+            #[test]
+            fn streaming_post_308_rejects_non_replayable_body_without_contacting_target() {
+                aioduct::runtime::CompioRuntime::block_on(
+                    assert_streaming_post_rejects_non_replayable(StatusCode::PERMANENT_REDIRECT),
+                )
+                .unwrap();
+            }
+
+            #[test]
+            fn streaming_post_303_then_307_follows_as_empty_get() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let recorder = HopRecorder::spawn_303_then_307();
+                    let response = aioduct::CompioClient::new()
+                        .post_local(&recorder.start_url())
+                        .unwrap()
+                        .body_stream(one_shot_body(b"hello"))
+                        .send()
+                        .await
+                        .unwrap();
+                    recorder.assert_303_then_307_response(response).await;
                 })
                 .unwrap();
             }
