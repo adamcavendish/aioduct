@@ -15,9 +15,11 @@ filter = "test(request_callbacks_work_across_64_concurrent_threads)"
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-# Guest end-to-end tests build a WASI component before executing it.
+# Start the WASI guest tests early so the component build can overlap other tests.
 filter = "binary(wasmtime_guest_e2e)"
+priority = 1
 slow-timeout = { period = "30s", terminate-after = 2 }
+
 # These tests relay a sustained upload through an intentionally throttled TLS
 # tunnel. Full-suite contention can exceed the global six-second kill limit.
 [[profile.default.overrides]]
