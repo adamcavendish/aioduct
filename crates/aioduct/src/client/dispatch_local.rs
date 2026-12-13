@@ -12,7 +12,7 @@ use crate::body::RequestBodyLocal;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeAction;
 use crate::observer;
-use crate::pool::PooledConnection;
+use crate::pool::{PoolKey, PooledConnection, ProtocolHint};
 use crate::response::Response;
 use crate::runtime::transport::DialTicket;
 use crate::runtime::{ConnectorLocal, RuntimeLocal, SocketConfig};
@@ -225,34 +225,13 @@ where
             ));
         }
 
-        let force_h2c = matches!(
-            effective_hint,
-            crate::pool::ProtocolHint::Http2
-                | crate::pool::ProtocolHint::H2c
-                | crate::pool::ProtocolHint::AdaptiveH2c
-        );
-
-        let mut pool_key = crate::pool::PoolKey::with_hint_and_route(
+        let mut pool_key = PoolKey::with_hint_and_route(
             scheme.clone(),
             authority.clone(),
-            match effective_hint {
-                crate::pool::ProtocolHint::Http1 => crate::pool::ProtocolHint::Http1,
-                crate::pool::ProtocolHint::Http2 => crate::pool::ProtocolHint::Http2,
-                crate::pool::ProtocolHint::Http3 => crate::pool::ProtocolHint::Http3,
-                crate::pool::ProtocolHint::H2c | crate::pool::ProtocolHint::AdaptiveH2c => {
-                    crate::pool::ProtocolHint::H2c
-                }
-                crate::pool::ProtocolHint::Auto => crate::pool::ProtocolHint::Auto,
-            },
+            effective_hint,
             proxy_dispatch_route.pool_identity(),
         );
         pool_key.forced_addr = force_addr;
-        let adaptive_h1_pool_key =
-            (effective_hint == crate::pool::ProtocolHint::AdaptiveH2c).then(|| {
-                let mut key = pool_key.clone();
-                key.protocol = crate::pool::ProtocolHint::Auto;
-                key
-            });
 
         let fresh_connection_required = request
             .extensions()
@@ -271,37 +250,27 @@ where
             );
         }
         self.h1_returns.flush::<R>();
-        let mut checked_out_pool_key = pool_key.clone();
         if can_use_pooled_connection
             && let Some(observer) = attempt_observer.as_ref()
             && observer.acquisition_enabled()
         {
             observer.acquisition_started(observer::ConnectionAcquisitionPhase::PoolLookup);
         }
-        let pooled_connection = can_use_pooled_connection.then(|| {
-            self.core.pool.checkout(&pool_key).or_else(|| {
-                adaptive_h1_pool_key.as_ref().and_then(|key| {
-                    let connection = self.core.pool.checkout(key);
-                    if connection.is_some() {
-                        checked_out_pool_key = key.clone();
-                    }
-                    connection
-                })
-            })
-        });
+        let pooled_connection = can_use_pooled_connection
+            .then(|| self.core.pool.checkout(&pool_key))
+            .flatten();
         if can_use_pooled_connection
             && let Some(observer) = attempt_observer.as_ref()
             && observer.acquisition_enabled()
         {
             observer.acquisition_completed(observer::ConnectionAcquisitionPhase::PoolLookup);
-            observer.pool_lookup(if pooled_connection.as_ref().is_some_and(Option::is_some) {
+            observer.pool_lookup(if pooled_connection.is_some() {
                 observer::PoolLookupResult::Hit
             } else {
                 observer::PoolLookupResult::Miss
             });
         }
         let admit_tcp = self.core.pool.h1_wait_enabled(&pool_key) || pool_key.allows_tcp_h2();
-        let pooled_connection = pooled_connection.flatten();
         let mut preselected_dial = None;
         let pooled_connection = if admit_tcp && pooled_connection.is_none() {
             let mut deadline = timeouts.start_connection_for(recovery);
@@ -326,7 +295,6 @@ where
             pooled_connection
         };
         if let Some(mut conn) = pooled_connection {
-            pool_key = checked_out_pool_key;
             self.core.pool.record_checkout_hit();
 
             let saved_request = if can_stale_retry {
@@ -439,7 +407,7 @@ where
             Some((deadline, dial)) => (deadline, Some(dial)),
             None => (timeouts.start_connection_for(recovery), None),
         };
-        let (dials, mut active_reservation) = match admitted_dial {
+        let (mut dials, mut active_reservation) = match admitted_dial {
             Some(dial) => dial,
             None if admit_tcp => {
                 self.core
@@ -457,15 +425,6 @@ where
 
         self.core.pool.record_checkout_miss();
 
-        let (effective_hint, proxy_establishment_plan) = if dials.h1_only {
-            let h1 = crate::pool::ProtocolHint::Http1;
-            (
-                h1,
-                proxy_dispatch_route.establishment_plan_with_protocol(h1)?,
-            )
-        } else {
-            (effective_hint, proxy_establishment_plan)
-        };
         let (mut pooled, pending_h1_probe) = if let Some(plan) = proxy_establishment_plan.as_ref() {
             let connect_fut = async {
                 if effective_hint == crate::pool::ProtocolHint::AdaptiveH2c {
@@ -561,6 +520,11 @@ where
                 addrs
             };
 
+            let effective_hint = dials.direct_protocol(&addrs, &mut active_reservation, |peer| {
+                h2c_probe_key
+                    .as_ref()
+                    .is_none_or(|route| self.core.h2c_probe_cache.can_follow_h1(route, peer))
+            });
             let mut tcp_acquisition = attempt_observer.as_ref().and_then(|observer| {
                 observer.acquisition_scope(observer::ConnectionAcquisitionPhase::TcpConnect)
             });
@@ -626,7 +590,7 @@ where
                     )
                     .await
                     .map_err(|e| e.with_remote_addr(addr))?
-                } else if force_h2c && effective_hint == crate::pool::ProtocolHint::AdaptiveH2c {
+                } else if effective_hint == ProtocolHint::AdaptiveH2c {
                     let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
                         AioductError::Other(
                             "adaptive h2c probe is missing its route identity".into(),
@@ -637,15 +601,17 @@ where
                         .h2c_probe_cache
                         .begin_endpoint_probe(probe_key.endpoint(addr))
                     {
-                        H2cProbeAction::UseH1 => self
-                            .connect_h1_local_with_observation(
+                        H2cProbeAction::UseH1 => {
+                            candidate.commit_h1();
+                            self.connect_h1_local_with_observation(
                                 tcp_stream,
                                 connection_observation.take(),
                                 candidate.group(),
                             )
                             .await
-                            .map_err(|e| e.with_remote_addr(addr))?,
-                        H2cProbeAction::Probe(token) => {
+                            .map_err(|e| e.with_remote_addr(addr))?
+                        }
+                        H2cProbeAction::Probe(mut token) => {
                             let h2c = self
                                 .connect_h2_prior_knowledge_local_confirmed_with_observation(
                                     tcp_stream,
@@ -658,7 +624,7 @@ where
                                 self.core.h2c_probe_cache.confirm_h2c_endpoint(*token);
                                 connection
                             } else {
-                                self.core.h2c_probe_cache.reject_h2c_endpoint(&token);
+                                self.core.h2c_probe_cache.reject_h2c_endpoint(&mut token);
                                 let mut fallback_observation = self.begin_connection_observation();
                                 fallback_establishment = fallback_observation
                                     .as_ref()
@@ -668,7 +634,7 @@ where
                                 drop(candidate);
                                 let ((stream2, fallback), _) = self
                                     .dial_candidates(
-                                        &dials,
+                                        &dials.h1_redial(),
                                         &[addr],
                                         Some(original_uri),
                                         fallback_observation.as_ref(),
@@ -705,7 +671,7 @@ where
                 } else {
                     self.connect_plaintext_local_with_hint_observed(
                         tcp_stream,
-                        force_h2c,
+                        matches!(effective_hint, ProtocolHint::Http2 | ProtocolHint::H2c),
                         connection_observation.take(),
                         candidate.group(),
                     )
@@ -736,24 +702,7 @@ where
 
         self.core
             .pool
-            .attach_active_reservation(&mut pooled, &mut active_reservation);
-
-        if matches!(protocol_hint, crate::pool::ProtocolHint::AdaptiveH2c)
-            && matches!(pooled.conn, crate::pool::HttpConnection::H1(_))
-        {
-            // Move the active reservation from the H2c key to the Auto key
-            // so check-in/drop decrements the correct counter and subsequent
-            // Auto-key requests respect the cap.
-            if let Some(ref old_key) = pooled.key {
-                let mut new_key = old_key.clone();
-                new_key.protocol = crate::pool::ProtocolHint::Auto;
-                self.core
-                    .pool
-                    .rekey_active(old_key, &new_key, pooled.physical_id);
-                pooled.key = Some(new_key);
-            }
-            pool_key.protocol = crate::pool::ProtocolHint::Auto;
-        }
+            .attach_tcp(&mut pool_key, &mut pooled, &mut active_reservation);
 
         if pooled.is_h2_or_h3() {
             if can_use_pooled_connection {
@@ -765,7 +714,7 @@ where
             pooled = first;
             R::spawn_local(notify);
         }
-        active_reservation.negotiated(pooled.is_h1());
+        active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
         if let Some(observer) = attempt_observer.as_ref()

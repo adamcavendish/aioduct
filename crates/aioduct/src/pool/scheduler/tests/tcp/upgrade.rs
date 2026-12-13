@@ -123,6 +123,10 @@ macro_rules! retained_upgrade_case {
                                     .await
                                     .unwrap();
                                 assert_eq!(declined.text().await.unwrap(), "ok");
+                                // The final body frame can arrive before Hyper reports
+                                // the sender ready. The next request has no pool wait.
+                                until::<$runtime>(|| pool.snapshot().reusable_connections == 1)
+                                    .await;
                             }
                             let request = client
                                 .$request(
@@ -151,6 +155,7 @@ macro_rules! retained_upgrade_case {
                             assert_eq!(charged(&physical), 1);
                             assert!(pool.reserve_tcp(&key).is_err());
                             let stats = pool.snapshot();
+                            assert_eq!(stats.checkout_hits, u64::from(reuse));
                             assert_eq!(
                                 (
                                     stats.connections,

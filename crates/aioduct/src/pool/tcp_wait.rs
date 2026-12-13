@@ -2,15 +2,30 @@
 //! exchanges. Lock pool metadata before scheduler state. Dispatch callbacks,
 //! disposals and wakers after releasing both locks.
 
+use std::future::{Future, poll_fn};
+use std::io;
+use std::mem;
+use std::num::NonZeroUsize;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use http::uri::Scheme;
+
 use super::h2_exchange::ExchangeUnavailable;
-use super::scheduler::{AcquireError, Acquired, Effects};
-use super::*;
+use super::scheduler::{AcquireError, Acquired, Effects, NativeAdmission};
+use super::{
+    ActiveReservation, ConnectionPool, DialCandidates, PoolKey, PooledConnection, ProtocolHint,
+    RetiredIdle,
+};
+#[cfg(feature = "rustls")]
+use super::{AliasResolution, AliasRoute};
 use crate::client::ConnectionDeadline;
 use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
-use std::future::{Future, poll_fn};
-use std::task::Poll;
+use crate::timeout::race_deadline;
 
 pub(crate) enum TcpAdmission<B> {
     Reuse(PooledConnection<B>),
@@ -77,7 +92,7 @@ impl<B: 'static> ConnectionPool<B> {
             expand_to,
             inner.idle_timeout,
             inner.max_lifetime,
-            scheduler::NativeAdmission {
+            NativeAdmission {
                 queue_h1: self.has_physical_limit && timeout.is_some_and(|wait| !wait.is_zero()),
                 ready: PooledConnection::is_ready,
                 put: |conn, key, since| {
@@ -121,8 +136,7 @@ impl<B: 'static> ConnectionPool<B> {
         key: &PoolKey,
         connection: &mut ConnectionDeadline,
         observer: Option<&O>,
-    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), crate::AioductError>
-    {
+    ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), AioductError> {
         match self
             .acquire_tcp::<R, O>(key, false, connection, observer)
             .await?
@@ -138,7 +152,7 @@ impl<B: 'static> ConnectionPool<B> {
         reuse: impl Into<TcpReuse<'a>>,
         connection: &mut ConnectionDeadline,
         observer: Option<&O>,
-    ) -> Result<TcpAdmission<B>, crate::AioductError> {
+    ) -> Result<TcpAdmission<B>, AioductError> {
         Ok(self
             .acquire_routed::<R, O>(
                 key,
@@ -162,7 +176,7 @@ impl<B: 'static> ConnectionPool<B> {
         observer: Option<&O>,
         #[cfg(feature = "rustls")] mut discovery: Option<AliasRoute<'_>>,
         #[cfg(feature = "rustls")] alias_dns: impl Future<Output = AliasResolution>,
-    ) -> Result<Option<TcpAdmission<B>>, crate::AioductError> {
+    ) -> Result<Option<TcpAdmission<B>>, AioductError> {
         let (physical, limit) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -185,18 +199,18 @@ impl<B: 'static> ConnectionPool<B> {
         let deadline = admission.end;
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         #[cfg(feature = "rustls")]
-        let mut alias_dns = Some(std::pin::pin!(alias_dns));
+        let mut alias_dns = Some(pin!(alias_dns));
 
         // A return between the dispatcher's initial lookup and this poll
         // must either be found here or see the registered waiter.
         let mut first_poll = true;
-        let mut acquire = std::pin::pin!(poll_fn(|cx| {
+        let mut acquire = pin!(poll_fn(|cx| {
             let mut waker = Some(cx.waker().clone());
             let mut effects = Effects::default();
             let mut retired = Vec::new();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let initial = std::mem::take(&mut first_poll);
+            let initial = mem::take(&mut first_poll);
             let result = if initial
                 && deadline.is_none_or(|end| now < end)
                 && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
@@ -210,8 +224,11 @@ impl<B: 'static> ConnectionPool<B> {
                 }) {
                 Poll::Ready(Ok(TcpAdmission::Reuse(conn)))
             } else {
-                if !initial && reuse {
-                    Self::offer_cached_h1(&mut inner, key, &mut retired, &mut effects);
+                if !initial
+                    && reuse
+                    && let Some(h1_key) = key.h1_reuse_key().as_deref()
+                {
+                    Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
                 let result = acquisition.poll_deferred(now, &mut waker, &mut effects);
                 #[cfg(all(feature = "rustls", feature = "http3"))]
@@ -220,10 +237,7 @@ impl<B: 'static> ConnectionPool<B> {
                     // DNS completes before this ticket is granted a dial.
                     connection.pool_wait_end = pool_end;
                 }
-                if initial
-                    && result.is_pending()
-                    && limit.is_some()
-                    && physical.lock().pending_at_cap(key, None)
+                if initial && result.is_pending() && limit.is_some() && physical.pending_at_cap(key)
                 {
                     // Protocol hints share a physical cap. An idle H1 under
                     // another hint (or any idle H1 for fresh-only acquisition)
@@ -233,7 +247,7 @@ impl<B: 'static> ConnectionPool<B> {
                     } else {
                         let mut spare_key = key.clone();
                         for hint in [ProtocolHint::Http1, ProtocolHint::Auto] {
-                            if reuse && hint == key.protocol {
+                            if reuse && Some(hint) == key.h1_reuse_protocol() {
                                 continue;
                             }
                             spare_key.protocol = hint;
@@ -250,29 +264,27 @@ impl<B: 'static> ConnectionPool<B> {
                         }
                     }
                 }
-                result.map_ok(|resource| match resource {
-                    Acquired::Dial(reservation) => {
-                        *inner.active.entry(key.clone()).or_default() += 1;
-                        let mut active =
-                            ActiveReservation::new(Arc::downgrade(&self.inner), key.clone());
-                        if reuse && key.allows_tcp_h2() && !reservation.h1_only {
-                            active.negotiation = Some((key.clone(), reservation.id));
+                result.map_ok(|resource| {
+                    let (mut conn, owner) = match resource {
+                        Acquired::Dial(reservation) => {
+                            *inner.active.entry(key.clone()).or_default() += 1;
+                            let mut active =
+                                ActiveReservation::new(Arc::downgrade(&self.inner), key.clone());
+                            if reuse && key.allows_tcp_h2() {
+                                active.negotiation = Some((key.clone(), reservation.id));
+                            }
+                            return TcpAdmission::Dial(
+                                physical.dial_candidates(key, Some(reservation)),
+                                active,
+                            );
                         }
-                        TcpAdmission::Dial(physical.dial_candidates(key, Some(reservation)), active)
-                    }
-                    Acquired::Stream(mut conn, owner) => {
-                        *inner.active.entry(owner.clone()).or_default() += 1;
-                        conn.pool = Arc::downgrade(&self.inner);
-                        conn.key = Some(owner);
-                        TcpAdmission::Reuse(conn)
-                    }
-                    Acquired::Reuse(lease) => {
-                        *inner.active.entry(key.clone()).or_default() += 1;
-                        let mut conn = lease.into_attached();
-                        conn.pool = Arc::downgrade(&self.inner);
-                        conn.key = Some(key.clone());
-                        TcpAdmission::Reuse(conn)
-                    }
+                        Acquired::Stream(conn, owner) => (conn, owner),
+                        Acquired::Reuse(lease) => lease.into_attached(),
+                    };
+                    *inner.active.entry(owner.clone()).or_default() += 1;
+                    conn.pool = Arc::downgrade(&self.inner);
+                    conn.key = Some(owner);
+                    TcpAdmission::Reuse(conn)
                 })
             };
             // Check and subscribe under the same metadata lock used to publish a
@@ -331,7 +343,7 @@ impl<B: 'static> ConnectionPool<B> {
                     if let Some(start) = self.start_wait_reaper {
                         start(self);
                     }
-                    crate::timeout::race_deadline(
+                    race_deadline(
                         acquire,
                         R::sleep(end.saturating_duration_since(Instant::now())),
                     )
@@ -357,7 +369,7 @@ impl<B: 'static> ConnectionPool<B> {
                 limit: Some(self.max_waiters),
             },
             AcquireError::Timeout => admission.timeout_error(),
-            AcquireError::Closed => std::io::Error::other("connection pool is closed").into(),
+            AcquireError::Closed => io::Error::other("connection pool is closed").into(),
         });
         if let Some(phase) = &mut phase {
             phase.result(&result);

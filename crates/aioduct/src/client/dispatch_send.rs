@@ -323,19 +323,13 @@ where
             }
         }
 
-        let force_h2c = matches!(
-            effective_protocol,
-            ProtocolHint::Http2 | ProtocolHint::H2c | ProtocolHint::AdaptiveH2c
-        );
-
-        let mut pool_key = crate::pool::PoolKey::with_hint_and_route(
+        let mut pool_key = PoolKey::with_hint_and_route(
             scheme.clone(),
             authority.clone(),
             match effective_protocol {
                 // The selected QUIC endpoint already separates H3 from TCP.
                 // A version on an ordinary request can reuse its usual H3 pool.
                 ProtocolHint::Http3 => protocol,
-                ProtocolHint::H2c | ProtocolHint::AdaptiveH2c => ProtocolHint::H2c,
                 other => other,
             },
             proxy_route.clone(),
@@ -406,7 +400,6 @@ where
             Some(owner) => TcpReuse::Http1Fallback(owner),
             None => TcpReuse::from(can_use_pooled_connection),
         };
-        let mut adaptive_checkout = None;
         if can_use_pooled_connection
             && let Some(observer) = attempt_observer.as_ref()
             && observer.acquisition_enabled()
@@ -419,19 +412,7 @@ where
                 if h3_dispatch_selected {
                     return self.core.pool.checkout_h3(&pool_key);
                 }
-                self.core
-                    .pool
-                    .checkout_tcp(&pool_key, tcp_reuse)
-                    .or_else(|| {
-                        if effective_protocol != ProtocolHint::AdaptiveH2c {
-                            return None;
-                        }
-                        let mut owner = pool_key.clone();
-                        owner.protocol = ProtocolHint::Auto;
-                        let connection = self.core.pool.checkout(&owner)?;
-                        adaptive_checkout = Some(owner);
-                        Some(connection)
-                    })
+                self.core.pool.checkout_tcp(&pool_key, tcp_reuse)
             })
             .flatten();
         if can_use_pooled_connection
@@ -444,9 +425,6 @@ where
             } else {
                 observer::PoolLookupResult::Miss
             });
-        }
-        if let Some(owner) = adaptive_checkout {
-            pool_key = owner;
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut connection_deadline =
@@ -522,6 +500,15 @@ where
                     && (!h3_dispatch_selected || key.h3_endpoint.is_some() || wait_h3)
                     && let Some(tls) = alias_tls
                 {
+                    // The initial checkout was for QUIC. On TCP re-entry, give
+                    // the origin its normal priority before starting alias DNS.
+                    if h3_dispatch_selected
+                        && key.h3_endpoint.is_none()
+                        && let Some(conn) = self.core.pool.checkout_tcp(key, tcp_reuse)
+                    {
+                        deadline.check()?;
+                        return Ok(Some(TcpAdmission::Reuse(conn)));
+                    }
                     let route = crate::pool::AliasRoute {
                         target: key,
                         tls,
@@ -1222,6 +1209,10 @@ where
                     #[cfg(any(feature = "tokio", feature = "smol"))]
                     {
                         use crate::runtime::transport::{UnixTransport, connect_unix};
+                        let force_h2c = matches!(
+                            effective_protocol,
+                            ProtocolHint::Http2 | ProtocolHint::H2c | ProtocolHint::AdaptiveH2c
+                        );
                         let io = connect_unix::<R>(ticket, unix_path.clone()).await?;
                         let mut conn = match io {
                             #[cfg(feature = "tokio")]
@@ -1266,7 +1257,7 @@ where
             #[cfg(not(unix))]
             unreachable!()
         } else {
-            let (dials, active) = match admitted_dial {
+            let (mut dials, active) = match admitted_dial {
                 Some(dial) => dial,
                 None if wait_h1 || admit_h2 => {
                     self.core
@@ -1282,15 +1273,6 @@ where
             };
             active_reservation = active;
             record_admission(connection_deadline)?;
-            let (effective_protocol, proxy_establishment_plan) = if dials.h1_only {
-                let h1 = ProtocolHint::Http1;
-                (
-                    h1,
-                    proxy_dispatch_route.establishment_plan_with_protocol(h1)?,
-                )
-            } else {
-                (effective_protocol, proxy_establishment_plan)
-            };
             if let Some(plan) = proxy_establishment_plan.as_ref() {
                 let connect_fut = async {
                     if effective_protocol == ProtocolHint::AdaptiveH2c {
@@ -1393,6 +1375,12 @@ where
                 };
 
                 connection_deadline.check()?;
+                let effective_protocol =
+                    dials.direct_protocol(&addrs, &mut active_reservation, |peer| {
+                        h2c_probe_key.as_ref().is_none_or(|route| {
+                            self.core.h2c_probe_cache.can_follow_h1(route, peer)
+                        })
+                    });
                 let tcp_keepalive = self.core.tcp_keepalive;
                 let tcp_keepalive_interval = self.core.tcp_keepalive_interval;
                 let tcp_keepalive_retries = self.core.tcp_keepalive_retries;
@@ -1482,15 +1470,17 @@ where
                             .h2c_probe_cache
                             .begin_endpoint_probe(probe_key.endpoint(addr))
                         {
-                            H2cProbeAction::UseH1 => self
-                                .connect_h1_with_observation(
+                            H2cProbeAction::UseH1 => {
+                                candidate.commit_h1();
+                                self.connect_h1_with_observation(
                                     tcp_stream,
                                     connection_observation.take(),
                                     candidate.group(),
                                 )
                                 .await
-                                .map_err(|e| e.with_remote_addr(addr))?,
-                            H2cProbeAction::Probe(token) => {
+                                .map_err(|e| e.with_remote_addr(addr))?
+                            }
+                            H2cProbeAction::Probe(mut token) => {
                                 let h2c = self
                                     .connect_h2_prior_knowledge_confirmed_with_observation(
                                         tcp_stream,
@@ -1503,7 +1493,7 @@ where
                                     self.core.h2c_probe_cache.confirm_h2c_endpoint(*token);
                                     connection
                                 } else {
-                                    self.core.h2c_probe_cache.reject_h2c_endpoint(&token);
+                                    self.core.h2c_probe_cache.reject_h2c_endpoint(&mut token);
                                     let mut fallback_observation =
                                         self.begin_connection_observation();
                                     fallback_establishment = fallback_observation
@@ -1514,7 +1504,7 @@ where
                                     drop(candidate);
                                     let ((stream2, fallback), _) = self
                                         .dial_candidates(
-                                            &dials,
+                                            &dials.h1_redial(),
                                             &[addr],
                                             Some(original_uri),
                                             fallback_observation.as_ref(),
@@ -1559,7 +1549,7 @@ where
                     } else {
                         self.connect_plaintext_with_hint_observed(
                             tcp_stream,
-                            force_h2c,
+                            matches!(effective_protocol, ProtocolHint::Http2 | ProtocolHint::H2c),
                             connection_observation.take(),
                             candidate.group(),
                         )
@@ -1591,24 +1581,7 @@ where
 
         self.core
             .pool
-            .attach_active_reservation(&mut pooled, &mut active_reservation);
-
-        if matches!(protocol, ProtocolHint::AdaptiveH2c)
-            && matches!(pooled.conn, HttpConnection::H1(_))
-        {
-            // Move the active reservation from the H2c key to the Auto key
-            // so check-in/drop decrements the correct counter and subsequent
-            // Auto-key requests respect the cap.
-            if let Some(ref old_key) = pooled.key {
-                let mut new_key = old_key.clone();
-                new_key.protocol = ProtocolHint::Auto;
-                self.core
-                    .pool
-                    .rekey_active(old_key, &new_key, pooled.physical_id);
-                pooled.key = Some(new_key);
-            }
-            pool_key.protocol = ProtocolHint::Auto;
-        }
+            .attach_tcp(&mut pool_key, &mut pooled, &mut active_reservation);
 
         // For H2/H3, check in the original connection immediately so concurrent
         // requests can multiplex onto it, and use a clone for this request.
@@ -1622,7 +1595,7 @@ where
             pooled = first;
             R::spawn_send(notify);
         }
-        active_reservation.negotiated(pooled.is_h1());
+        active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
         if let Some(observer) = attempt_observer.as_ref()

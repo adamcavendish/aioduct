@@ -1,10 +1,11 @@
-use super::*;
-use crate::body::{RequestBodyLocal, RequestBodySend};
-use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
+
+use super::*;
+use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 
 thread_local! {
     static REAPER: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>> = const { RefCell::new(None) };
@@ -137,7 +138,7 @@ fn zero_idle_timeout_has_no_periodic_idle_timer() {
     let pool = ConnectionPool::<RequestBodyLocal>::new().with_idle_timeout(Duration::ZERO);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
-        std::pin::pin!(pool.reaper::<TestRuntime>())
+        pin!(pool.reaper::<TestRuntime>())
             .as_mut()
             .poll(&mut cx)
             .is_ready()
@@ -161,23 +162,22 @@ fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<RequestBodySend>) {
         .with_tcp_wait(Some(Duration::from_secs(60)), 1, 1, start)
         .unwrap();
     // An outstanding dial can keep the physical registry alive after the client.
+    let mut effects = Effects::default();
     let _dials = pool
         .inner
         .lock()
         .unwrap()
         .physical
-        .begin_tcp(&PoolKey::new(
-            http::uri::Scheme::HTTP,
-            "pending.example".parse().unwrap(),
-        ))
+        .begin_tcp(
+            &PoolKey::new(Scheme::HTTP, "pending.example".parse().unwrap()),
+            &mut effects,
+        )
         .unwrap();
+    effects.run();
     assert_parked_until_drop(pool);
 }
 
 fn assert_parked_until_drop(pool: ConnectionPool<RequestBodySend>) {
-    use std::sync::atomic::AtomicBool;
-    use std::task::Wake;
-
     #[derive(Default)]
     struct Notified(AtomicBool);
     impl Wake for Notified {

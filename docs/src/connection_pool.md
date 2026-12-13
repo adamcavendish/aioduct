@@ -37,9 +37,17 @@ forced transport address, effective HTTP/3 endpoint)` -- for example,
 `(https, api.example.com:443, Auto, direct, none, none)`. Two requests share a
 pooled connection when all six fields match. On the same route, automatic
 HTTPS and explicit HTTP/2 requests also share a negotiated H2 sender and its
-connection limit. An HTTP/1.1 sender cannot serve an explicit H2 request.
-The HTTP/2 and HTTP/3 coalescing
-rules below also permit verified cross-origin reuse. A retry after
+connection limit. Before checking other origins for coalescing, the pool
+looks for a compatible HTTP/2 connection on the requested origin, even if
+the request that opened it used a different protocol hint. A same-origin
+hit needs no DNS lookup for coalescing. The same ordering applies when an
+opportunistic HTTP/3 attempt falls back to TCP. An HTTP/1.1 sender cannot
+serve an explicit H2 request.
+
+After an `adaptive_h2c()` probe falls back to HTTP/1.1, the pool stores
+the connection under `Auto` on the same route. A queued adaptive request
+can take it directly when it becomes ready, and later adaptive requests
+can reuse it from the idle pool. A retry after
 `H3_VERSION_FALLBACK` can use an idle HTTP/1.1 connection negotiated under
 `Auto` on the same route, including the same forced address. It returns that
 connection to its original key. The proxy route component keeps direct
@@ -108,11 +116,13 @@ new requests on a route. The default is one. If the final value is zero,
 `AioductError::ZeroLimit { field: "pool_http2_expand_to" }`.
 Concurrent requests share the first negotiation. The initiating request takes
 the first local exchange, then queued requests receive the remaining capacity
-in FIFO order. If HTTPS negotiates HTTP/1.1, automatic followers can establish
-HTTP/1.1 connections concurrently. At the physical cap they follow the
-HTTP/1.1 wait policy below. The same policy applies to later automatic
-requests while HTTP/1.1 connections occupy every physical slot. If setup
-fails or is cancelled, only the oldest eligible follower takes over.
+in FIFO order. If HTTPS negotiates HTTP/1.1 or an adaptive h2c probe falls
+back to HTTP/1.1, direct followers that resolve only to that same peer can
+dial HTTP/1.1 in parallel up to the physical cap. A different address or an
+address race still requires protocol selection for the actual peer. A proxy's
+address alone does not identify the tunnel target. A failed or cancelled h2c
+fallback does not establish HTTP/1.1 support. If setup fails or is cancelled,
+only the oldest eligible follower takes over.
 
 With expansion enabled, the pool starts one additional negotiation when demand
 remains and every eligible H2 connection has exhausted its local exchanges.
@@ -122,7 +132,9 @@ Waiting for the peer's stream credit alone never starts an expansion.
 After GOAWAY, the pool can replace the old connection while its streams
 finish. The old connection keeps its physical slot until disposal, so a
 physical cap of one delays replacement.
-Increasing the physical cap alone never enables expansion.
+Increasing the physical cap alone never enables expansion. At the HTTP/2
+limit, a fresh connection can replace an idle sender. If all senders are
+busy, the new connection serves only the request that required a fresh dial.
 
 [RFC 9113 §9.1](https://www.rfc-editor.org/rfc/rfc9113#section-9.1) recommends
 one HTTP/2 connection per host and port. Opt in to extra connections when
@@ -154,7 +166,15 @@ When an assigned sender is withdrawn before claim, the request keeps its
 ticket and original deadline. Cancelling a follower leaves setup running.
 
 HTTP/1 and direct HTTP/3 queue only with a finite physical cap and a positive
-wait. A request requiring a fresh connection can only claim a dial.
+wait. When every physical slot is committed to HTTP/1.1, including any
+HTTP/1.1-only dials still in progress (such as a redial after a rejected
+h2c probe), automatic HTTPS and adaptive h2c
+requests follow this HTTP/1.1 policy. If no compatible connection is ready
+and the wait is omitted or zero, they return `PoolLimitKind::MaxConnectionsPerKey`
+instead of waiting for a response body to finish. This also applies to
+requests already waiting for negotiation when the last slot becomes HTTP/1.1.
+
+A request requiring a fresh connection can only claim a dial.
 HTTP/1.0 persistence requires an explicit keep-alive option. After a
 nonpersistent final response ends, the client closes the connection even
 if the upload is still pending. Its physical slot becomes available after

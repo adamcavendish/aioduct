@@ -1,10 +1,14 @@
+use std::sync::atomic::AtomicUsize;
+
+use futures_util::StreamExt as _;
+
 use super::*;
+use crate::h3_transport::driver::DriverExit;
+use crate::h3_transport::lifecycle::connection_error_source;
 use crate::h3_transport::test_peer::accept_sse;
 use crate::h3_transport::{
     H3ReplayEvidence, connection_is_unusable, is_endpoint_failure, replay_evidence,
 };
-use futures_util::StreamExt as _;
-use std::sync::atomic::AtomicUsize;
 
 mod cancel;
 mod deadline;
@@ -312,23 +316,13 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         } else {
             peer.close(code, b"connection-wide");
         }
-        let assert_cause = |cause: &h3::error::ConnectionError| {
-            if end == OpeningEnd::IdleTimeout {
-                assert!(
-                    matches!(cause, h3::error::ConnectionError::Timeout),
-                    "{cause:?}"
-                );
-            } else {
-                peer_close::assert_application_close(cause, code);
-            }
-        };
         let (a_error, b_error) =
             within::<R, _>(futures_util::future::join(opening_a, opening_b)).await;
-        for error in [a_error.unwrap_err(), b_error.unwrap_err()] {
-            assert!(connection_is_unusable(&error));
-            assert!(is_endpoint_failure(&error));
-            assert_eq!(replay_evidence(&error), Some(H3ReplayEvidence::Ambiguous));
-            assert_cause(error.root_cause().downcast_ref().unwrap());
+        let errors = [a_error.unwrap_err(), b_error.unwrap_err()];
+        for error in &errors {
+            assert!(connection_is_unusable(error));
+            assert!(is_endpoint_failure(error));
+            assert_eq!(replay_evidence(error), Some(H3ReplayEvidence::Ambiguous));
         }
         assert!(
             a.await.is_err(),
@@ -337,27 +331,45 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         assert_original(*b.await.unwrap(), &unsent_uri, &b_identity, &b_polls).await;
         assert_eq!(a_polls.load(Ordering::SeqCst), 0);
         within::<R, _>(lifecycle.tasks.drained()).await;
-        assert_cause(&lifecycle.cause().unwrap());
         assert!(!pooled.is_ready());
         let outcome = within::<R, _>(lifecycle.quinn.terminated()).await;
-        if end == OpeningEnd::IdleTimeout {
-            assert!(
-                matches!(
-                    &*outcome,
-                    crate::h3_transport::driver::DriverExit::Finished(Some(
-                        quinn::ConnectionError::TimedOut
-                    ))
-                ),
-                "{outcome:?}"
-            );
-        } else {
-            assert!(
-                matches!(&*outcome,
-                    crate::h3_transport::driver::DriverExit::Finished(Some(quinn::ConnectionError::ApplicationClosed(close)))
-                        if close.error_code == code && close.reason == b"connection-wide"[..]
-                ),
-                "{outcome:?}"
-            );
+        let DriverExit::Finished(Some(exit)) = &*outcome else {
+            panic!("unexpected driver outcome: {outcome:?}");
+        };
+        let cause = lifecycle.cause().unwrap();
+        let roots = [
+            errors[0].root_cause(),
+            errors[1].root_cause(),
+            connection_error_source(&cause),
+        ];
+        match (end, exit) {
+            (OpeningEnd::IdleTimeout, quinn::ConnectionError::TimedOut) => {
+                for root in roots {
+                    assert!(
+                        matches!(
+                            root.downcast_ref(),
+                            Some(h3::error::ConnectionError::Timeout)
+                        ),
+                        "{root:?}"
+                    );
+                }
+            }
+            // A late packet can elicit a stateless reset once the peer has
+            // discarded its idle connection (RFC 9000 §§10.1, 10.3).
+            (OpeningEnd::IdleTimeout, quinn::ConnectionError::Reset) => {
+                for root in roots {
+                    assert_eq!(root.downcast_ref(), Some(exit), "{root:?}");
+                }
+            }
+            (OpeningEnd::ConnectionClose, quinn::ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, code);
+                assert_eq!(close.reason, b"connection-wide"[..]);
+                for root in roots {
+                    let cause = root.downcast_ref().unwrap_or_else(|| panic!("{root:?}"));
+                    peer_close::assert_application_close(cause, code);
+                }
+            }
+            _ => panic!("unexpected QUIC close: {exit:?}"),
         }
     }
 }

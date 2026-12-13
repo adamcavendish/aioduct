@@ -21,6 +21,7 @@ struct H2cEndpointState {
     capability: Option<H2cCapability>,
     observed_at: Instant,
     active_probes: usize,
+    active_fallbacks: usize,
 }
 
 struct H2cProbeCacheState {
@@ -103,6 +104,12 @@ struct H2cProxyTargets {
     second_target_addr: Option<SocketAddr>,
 }
 
+enum ProbePhase {
+    Probing,
+    FallingBack,
+    Finished,
+}
+
 /// Ownership token for one observation of a concrete adaptive-h2c endpoint.
 ///
 /// Overlapping probes share a generation so current confirmed H2 evidence wins
@@ -113,12 +120,12 @@ pub(crate) struct H2cProbeToken {
     key: H2cEndpointKey,
     generation: u64,
     cache: Weak<Mutex<H2cProbeCacheState>>,
-    active: bool,
+    phase: ProbePhase,
 }
 
 impl Drop for H2cProbeToken {
     fn drop(&mut self) {
-        if !self.active {
+        if matches!(self.phase, ProbePhase::Finished) {
             return;
         }
         let Some(cache) = self.cache.upgrade() else {
@@ -127,7 +134,7 @@ impl Drop for H2cProbeToken {
         let Ok(mut state) = cache.lock() else {
             return;
         };
-        H2cProbeCache::finish_probe(&mut state, &self.key);
+        H2cProbeCache::finish_probe(&mut state, self);
     }
 }
 
@@ -184,13 +191,32 @@ impl H2cProbeCache {
             .map(|capability| matches!(capability, H2cCapability::SupportsH2c))
     }
 
+    /// A queued follower may share a rejection only while the fallback is
+    /// in flight or confirmed. A failed redial, newer probe or H2 success
+    /// invalidates the shortcut, even when DNS returns the same address.
+    pub(crate) fn can_follow_h1(&self, route: &H2cProbeKey, peer: SocketAddr) -> bool {
+        let endpoint = route.endpoint(peer);
+        let Ok(state) = self.inner.lock() else {
+            return false;
+        };
+        state.endpoints.get(&endpoint).is_some_and(|entry| {
+            entry.observed_at.elapsed() < self.ttl
+                && entry.generation == entry.active_generation
+                && match entry.capability {
+                    Some(H2cCapability::SupportsH2c) => false,
+                    Some(H2cCapability::H1Only) => true,
+                    None => entry.active_fallbacks > 0,
+                }
+        })
+    }
+
     pub(crate) fn begin_endpoint_probe(&self, key: H2cEndpointKey) -> H2cProbeAction {
         let Ok(mut state) = self.inner.lock() else {
             return H2cProbeAction::Probe(Box::new(H2cProbeToken {
                 key,
                 generation: 0,
                 cache: Weak::new(),
-                active: false,
+                phase: ProbePhase::Finished,
             }));
         };
         if state.endpoints.get(&key).is_some_and(|entry| {
@@ -220,6 +246,7 @@ impl H2cProbeCache {
                 capability: None,
                 observed_at: Instant::now(),
                 active_probes: 0,
+                active_fallbacks: 0,
             });
         if entry.active_probes == 0 {
             entry.active_generation = generation;
@@ -231,7 +258,7 @@ impl H2cProbeCache {
             key,
             generation,
             cache: Arc::downgrade(&self.inner),
-            active: true,
+            phase: ProbePhase::Probing,
         }))
     }
 
@@ -239,10 +266,16 @@ impl H2cProbeCache {
         self.complete_probe(token, Some(H2cCapability::SupportsH2c));
     }
 
-    pub(crate) fn reject_h2c_endpoint(&self, token: &H2cProbeToken) {
+    pub(crate) fn reject_h2c_endpoint(&self, token: &mut H2cProbeToken) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
+        if let Some(entry) = state.endpoints.get_mut(&token.key)
+            && matches!(token.phase, ProbePhase::Probing)
+        {
+            token.phase = ProbePhase::FallingBack;
+            entry.active_fallbacks += 1;
+        }
         Self::publish_observation(&mut state, token, None, self.ttl);
     }
 
@@ -253,9 +286,9 @@ impl H2cProbeCache {
     fn complete_probe(&self, mut token: H2cProbeToken, capability: Option<H2cCapability>) {
         if let Ok(mut state) = self.inner.lock() {
             Self::publish_observation(&mut state, &token, capability, self.ttl);
-            Self::finish_probe(&mut state, &token.key);
+            Self::finish_probe(&mut state, &token);
         }
-        token.active = false;
+        token.phase = ProbePhase::Finished;
     }
 
     fn publish_observation(
@@ -282,10 +315,14 @@ impl H2cProbeCache {
         entry.observed_at = Instant::now();
     }
 
-    fn finish_probe(state: &mut H2cProbeCacheState, key: &H2cEndpointKey) {
-        let Some(entry) = state.endpoints.get_mut(key) else {
+    fn finish_probe(state: &mut H2cProbeCacheState, token: &H2cProbeToken) {
+        let Some(entry) = state.endpoints.get_mut(&token.key) else {
             return;
         };
+        if matches!(token.phase, ProbePhase::FallingBack) {
+            debug_assert!(entry.active_fallbacks > 0);
+            entry.active_fallbacks = entry.active_fallbacks.saturating_sub(1);
+        }
         debug_assert!(entry.active_probes > 0);
         entry.active_probes = entry.active_probes.saturating_sub(1);
     }
@@ -329,9 +366,36 @@ mod tests {
     }
 
     fn record_h1(cache: &H2cProbeCache, key: H2cEndpointKey) {
-        let token = begin_probe(cache, key);
-        cache.reject_h2c_endpoint(&token);
+        let mut token = begin_probe(cache, key);
+        cache.reject_h2c_endpoint(&mut token);
         cache.confirm_h1_endpoint(token);
+    }
+
+    #[test]
+    fn queued_h1_fallback_requires_a_live_rejection_without_concurrent_h2() {
+        let cache = H2cProbeCache::new();
+        let key = direct_endpoint("origin.test", "127.0.0.1:80");
+        let eligible = || cache.can_follow_h1(&key.route, key.remote_addr);
+        let mut probe = begin_probe(&cache, key.clone());
+        assert!(!eligible());
+        cache.reject_h2c_endpoint(&mut probe);
+        assert!(eligible());
+        // An overlapping request that still awaits H2 settings does not own
+        // the first request's fallback after cancellation.
+        let overlapping = begin_probe(&cache, key.clone());
+        drop(probe);
+        assert!(!eligible());
+        drop(overlapping);
+        let mut retry = begin_probe(&cache, key.clone());
+        assert!(!eligible());
+        cache.reject_h2c_endpoint(&mut retry);
+        record_h2c(&cache, key.clone());
+        assert!(!eligible());
+        cache.confirm_h1_endpoint(retry);
+        assert!(!eligible());
+        let expired = H2cProbeCache::with_ttl(Duration::ZERO);
+        record_h1(&expired, key.clone());
+        assert!(!expired.can_follow_h1(&key.route, key.remote_addr));
     }
 
     #[test]
@@ -461,8 +525,8 @@ mod tests {
 
         // record_h1_only on a poisoned mutex should silently do nothing
         let key = direct_endpoint("poisoned.com:80", "127.0.0.1:80");
-        let token = begin_probe(&cache, key.clone());
-        cache.reject_h2c_endpoint(&token);
+        let mut token = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut token);
         cache.confirm_h1_endpoint(token);
         // Verify it didn't panic — reaching here means success
         assert_eq!(cache.lookup_endpoint(&key), None);
@@ -482,6 +546,7 @@ mod tests {
                         capability: Some(H2cCapability::SupportsH2c),
                         observed_at: Instant::now() - Duration::from_millis(10),
                         active_probes: 0,
+                        active_fallbacks: 0,
                     },
                 );
             }
@@ -644,8 +709,8 @@ mod tests {
         record_h2c(&cache, h2.clone());
         record_h1(&cache, h1.clone());
 
-        let token = begin_probe(&cache, h2.clone());
-        cache.reject_h2c_endpoint(&token);
+        let mut token = begin_probe(&cache, h2.clone());
+        cache.reject_h2c_endpoint(&mut token);
         drop(token);
 
         assert_eq!(cache.lookup_endpoint(&h2), None);
@@ -657,8 +722,8 @@ mod tests {
         let cache = H2cProbeCache::new();
         let key = direct_endpoint("racing.example:80", "127.0.0.1:80");
 
-        let stale = begin_probe(&cache, key.clone());
-        cache.reject_h2c_endpoint(&stale);
+        let mut stale = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut stale);
         let newer = begin_probe(&cache, key.clone());
         cache.confirm_h2c_endpoint(newer);
         cache.confirm_h1_endpoint(stale);
@@ -672,8 +737,8 @@ mod tests {
         let key = direct_endpoint("reverse-racing.example:80", "127.0.0.1:80");
 
         let h2 = begin_probe(&cache, key.clone());
-        let h1 = begin_probe(&cache, key.clone());
-        cache.reject_h2c_endpoint(&h1);
+        let mut h1 = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut h1);
         cache.confirm_h2c_endpoint(h2);
         cache.confirm_h1_endpoint(h1);
 
@@ -686,10 +751,10 @@ mod tests {
         let key = direct_endpoint("expired-race.example:80", "127.0.0.1:80");
 
         let h2 = begin_probe(&cache, key.clone());
-        let h1 = begin_probe(&cache, key.clone());
+        let mut h1 = begin_probe(&cache, key.clone());
         cache.confirm_h2c_endpoint(h2);
         std::thread::sleep(Duration::from_millis(60));
-        cache.reject_h2c_endpoint(&h1);
+        cache.reject_h2c_endpoint(&mut h1);
         cache.confirm_h1_endpoint(h1);
 
         assert_eq!(cache.lookup_endpoint(&key), Some(false));
@@ -701,8 +766,8 @@ mod tests {
         let key = direct_endpoint("changed.example:80", "127.0.0.1:80");
         record_h2c(&cache, key.clone());
 
-        let newer = begin_probe(&cache, key.clone());
-        cache.reject_h2c_endpoint(&newer);
+        let mut newer = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut newer);
         cache.confirm_h1_endpoint(newer);
 
         assert_eq!(cache.lookup_endpoint(&key), Some(false));

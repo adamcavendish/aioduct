@@ -1,6 +1,13 @@
-use super::*;
 use std::future::pending;
 use std::task::Wake;
+
+use super::*;
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+use crate::body::RequestBodySend;
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+use crate::pool::{AliasAdmission, ConnectionPool};
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+use crate::runtime::TokioRuntime;
 
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 mod h3_candidates;
@@ -66,6 +73,105 @@ fn charged<T>(pool: &Scheduler<T>) -> usize {
 
 fn wait<T>(pool: &Scheduler<T>, key: &PoolKey) -> Acquire<T> {
     pool.acquire(key.clone(), Some(Instant::now() + Duration::from_secs(30)))
+}
+
+#[cfg(feature = "tokio")]
+#[derive(Default)]
+struct WakeCount(AtomicU64);
+
+#[cfg(feature = "tokio")]
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[tokio::test]
+async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
+    let one = NonZeroUsize::new(1);
+    let pool = ConnectionPool::<RequestBodySend>::new()
+        .with_max_active_per_host(one)
+        .with_max_active_streams_per_connection(one)
+        .with_tcp_wait(None, 1, 4, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .unwrap();
+    let scheduler = pool.inner.lock().unwrap().physical.clone();
+    let owner = PoolKey::new(http::uri::Scheme::HTTPS, "a.example".parse().unwrap());
+    let target = PoolKey::new(http::uri::Scheme::HTTPS, "b.example".parse().unwrap());
+    let addr = "127.0.0.1:443".parse().unwrap();
+    let cert = aioduct_test_server::tls::generate_self_signed(&["a.example", "b.example"]);
+    let tls = Arc::new(crate::tls::RustlsConnector::with_extra_roots(&[
+        crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
+    ]));
+    // A has an H2 connection, but its only stream is busy when B queues.
+    let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
+    let (candidate, _ticket, _completion) = dials.start().await.unwrap();
+    let mut conn = crate::pool::tests_tokio::make_h2_conn().await;
+    conn.task_group = Some(candidate.group());
+    candidate.attach(&mut conn);
+    let owner_id = conn.physical_id.unwrap();
+    conn.remote_addr = Some(addr);
+    conn.sans = Arc::from(["b.example".to_owned()]);
+    conn.peer_chain = Some(Arc::from([cert.cert_der]));
+    let _notify = pool.track_exchanges(&owner, &mut conn, true);
+    let first = conn.take_active_stream_permit().unwrap();
+    pool.checkin(owner, conn);
+
+    // Both requests allow reuse and queueing during protocol negotiation.
+    let acquire = || scheduler.acquire_tcp(target.clone(), true, None, true);
+    let Acquired::Dial(reservation) = take(&mut acquire()) else {
+        panic!("the first request to B must initiate negotiation")
+    };
+    let target_id = reservation.id;
+    let _dial = reservation.start().unwrap();
+    let mut waiter = acquire();
+    let count = Arc::new(WakeCount::default());
+    let waker = Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+    let mut setup = Effects::default();
+    scheduler.register_alias(
+        &waiter,
+        AliasAdmission {
+            target: target.clone(),
+            addrs: vec![addr],
+            alternate: false,
+            excluded: None,
+            tls,
+        },
+        &mut pool.inner.lock().unwrap(),
+        &mut setup,
+    );
+    setup.run();
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+
+    // Defer the out-of-lock certificate check until B fills its only slot with H1.
+    drop(first);
+    let mut check = Effects::default();
+    scheduler
+        .lock()
+        .offer_alias_streams(owner_id, None, Instant::now(), &mut check);
+    assert_eq!(check.alias_checks.len(), 1);
+    let mut attach = Effects::default();
+    scheduler.attach_h1(target_id, &target, &mut attach);
+    attach.run();
+    scheduler.finish_negotiation(&target, target_id, Some(addr));
+    assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+    count.0.store(0, Ordering::SeqCst);
+
+    // A 421 from A invalidates B's provisional offer before verification returns.
+    let mut reject = Effects::default();
+    scheduler.reject_queued_alias(owner_id, &target, &mut reject);
+    reject.run();
+    check.run();
+    assert!(
+        count.0.load(Ordering::SeqCst) > 0,
+        "the waiter must be woken even though B has no capacity to offer"
+    );
+    assert!(matches!(
+        poll(&mut waiter),
+        Poll::Ready(Err(AcquireError::Capacity))
+    ));
 }
 
 #[test]

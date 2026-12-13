@@ -1,7 +1,29 @@
 //! Cross-origin checkout and connection-scoped HTTP 421 exclusions.
 
-use super::*;
+use std::collections::VecDeque;
+#[cfg(feature = "rustls")]
+use std::iter::once;
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+use std::net::SocketAddr;
+use std::sync::Arc;
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+use std::time::Instant;
+
+#[cfg(any(test, feature = "__bench"))]
+use http::uri::Scheme;
+#[cfg(feature = "rustls")]
+use rustls::pki_types::CertificateDer;
+
+#[cfg(feature = "rustls")]
+use super::PoolInner;
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+use super::scheduler::{AliasCheckout, Effects};
+use super::{ConnectionPool, PoolKey, PoolOrigin, PooledConnection};
+#[cfg(any(test, feature = "__bench"))]
+use super::{ProtocolHint, ProxyRoute};
 use crate::observer::ConnectionAssociation;
+#[cfg(feature = "rustls")]
+use crate::tls::RustlsConnector;
 
 // Rejection history is per pool. Eviction permits a later independent request
 // to reconsider an origin. The recovering request retains its own exclusion.
@@ -21,7 +43,7 @@ pub(crate) struct AliasAdmission {
     pub(crate) addrs: Vec<SocketAddr>,
     pub(crate) alternate: bool,
     pub(crate) excluded: Option<Arc<RejectedAlias>>,
-    pub(crate) tls: Arc<crate::tls::RustlsConnector>,
+    pub(crate) tls: Arc<RustlsConnector>,
 }
 
 #[cfg(feature = "rustls")]
@@ -35,17 +57,23 @@ pub(crate) enum AliasResolution {
 #[derive(Clone, Copy)]
 pub(crate) struct AliasRoute<'a> {
     pub(crate) target: &'a PoolKey,
-    pub(crate) tls: &'a Arc<crate::tls::RustlsConnector>,
+    pub(crate) tls: &'a Arc<RustlsConnector>,
     pub(crate) alternate: bool,
     pub(crate) excluded: Option<&'a Arc<RejectedAlias>>,
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
 impl PoolKey {
+    pub(super) fn wildcard_name(&self) -> Option<String> {
+        self.origin
+            .host
+            .split_once('.')
+            .map(|(_, suffix)| format!("*.{suffix}"))
+    }
+
+    #[cfg(feature = "rustls")]
     pub(super) fn names(&self) -> impl Iterator<Item = String> {
-        let host = &self.origin.host;
-        std::iter::once(host.clone())
-            .chain(host.split_once('.').map(|(_, tail)| format!("*.{tail}")))
+        once(self.origin.host.clone()).chain(self.wildcard_name())
     }
 }
 
@@ -82,11 +110,11 @@ impl Rejections {
 }
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
-struct AliasCandidate {
-    key: PoolKey,
-    connection: ConnectionAssociation,
+pub(super) struct AliasCandidate {
+    pub(super) key: PoolKey,
+    pub(super) connection: ConnectionAssociation,
     #[cfg(feature = "rustls")]
-    chain: Option<Arc<[rustls::pki_types::CertificateDer<'static>]>>,
+    pub(super) chain: Option<Arc<[CertificateDer<'static>]>>,
 }
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -104,7 +132,7 @@ impl PoolKey {
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 impl<B> PooledConnection<B> {
-    fn matches_alias_transport(
+    pub(super) fn matches_alias_transport(
         &self,
         target: &PoolKey,
         alternate: bool,
@@ -137,44 +165,10 @@ impl<B> PooledConnection<B> {
 }
 
 #[cfg(feature = "rustls")]
-impl<B> PoolInner<B> {
+impl<B: 'static> PoolInner<B> {
     pub(super) fn has_alias_candidate(&mut self, route: AliasRoute<'_>) -> bool {
-        let target = route.target;
-        let Self {
-            san_index,
-            physical,
-            rejected_aliases,
-            ..
-        } = self;
-        let cache = physical.lock();
-        let idle = &cache.cached;
-        let mut eligible = |san: &str| {
-            san_index.get(san).is_some_and(|keys| {
-                keys.keys().any(|key| {
-                    key.matches_alias_route(target, route.alternate)
-                        && idle.get(key).is_some_and(|entries| {
-                            entries.iter().any(|entry| {
-                                let conn = &entry.connection;
-                                conn.peer_chain.is_some()
-                                    && conn.sans.iter().any(|name| name == san)
-                                    && conn.matches_alias_transport(
-                                        target,
-                                        route.alternate,
-                                        route.excluded.map(Arc::as_ref),
-                                    )
-                                    && !rejected_aliases
-                                        .contains(conn.metrics.association(), &target.origin)
-                            })
-                        })
-                })
-            })
-        };
-        let host = &target.origin.host;
-        !san_index.is_empty()
-            && (eligible(host)
-                || host
-                    .split_once('.')
-                    .is_some_and(|(_, tail)| eligible(&format!("*.{tail}"))))
+        self.physical
+            .has_alias_candidate(route, &self.san_index, &mut self.rejected_aliases)
     }
 }
 
@@ -193,7 +187,7 @@ impl<B: 'static> ConnectionPool<B> {
         inner.rejected_aliases.insert(alias.clone());
         #[cfg(feature = "rustls")]
         if let Some(id) = conn.physical_id {
-            let mut effects = scheduler::Effects::default();
+            let mut effects = Effects::default();
             inner.physical.reject_queued_alias(id, target, &mut effects);
             drop(inner);
             effects.run();
@@ -215,7 +209,7 @@ impl<B: 'static> ConnectionPool<B> {
         addrs: &[SocketAddr],
         alternate: bool,
         excluded: Option<&RejectedAlias>,
-        tls: &crate::tls::RustlsConnector,
+        tls: &RustlsConnector,
     ) -> Option<PooledConnection<B>> {
         self.checkout_alias(target, addrs, alternate, excluded, |c| {
             c.chain
@@ -256,45 +250,21 @@ impl<B: 'static> ConnectionPool<B> {
         excluded: Option<&RejectedAlias>,
         verify: impl Fn(&AliasCandidate) -> bool,
     ) -> Option<PooledConnection<B>> {
-        let host = &target.origin.host;
-        let mut inner = self.inner.lock().ok()?;
-        if inner.san_index.is_empty() {
-            return None;
-        }
-        let mut candidates = Vec::new();
-        let wildcard = host
-            .split_once('.')
-            .map(|(_, suffix)| format!("*.{suffix}"));
-        for san in std::iter::once(host.as_str()).chain(wildcard.as_deref()) {
-            let Some(keys) = inner.san_index.get(san) else {
-                continue;
-            };
-            for key in keys.keys() {
-                if !key.matches_alias_route(target, alternate) {
-                    continue;
-                }
-                for entry in inner.physical.lock().cached[key].iter().rev() {
-                    let conn = &entry.connection;
-                    if !conn.matches_alias(target, addrs, alternate, excluded)
-                        || !conn.sans.iter().any(|name| name == san)
-                    {
-                        continue;
-                    }
-                    candidates.push(AliasCandidate {
-                        key: key.clone(),
-                        connection: conn.metrics.association(),
-                        #[cfg(feature = "rustls")]
-                        chain: conn.peer_chain.clone(),
-                    });
-                }
+        let candidates = {
+            let mut inner = self.inner.lock().ok()?;
+            if inner.san_index.is_empty() {
+                return None;
             }
-        }
-        candidates.retain(|c| {
-            !inner
-                .rejected_aliases
-                .contains(c.connection, &target.origin)
-        });
-        drop(inner);
+            let inner = &mut *inner;
+            inner.physical.collect_alias_candidates(
+                target,
+                addrs,
+                alternate,
+                excluded,
+                &inner.san_index,
+                &mut inner.rejected_aliases,
+            )
+        };
 
         for candidate in candidates {
             if !verify(&candidate) {
@@ -311,47 +281,19 @@ impl<B: 'static> ConnectionPool<B> {
             let at_capacity = inner
                 .max_active_per_host
                 .is_some_and(|max| inner.active.get(key).copied().unwrap_or(0) >= max.get());
-            let physical = inner.physical.clone();
-            let now = Instant::now();
-            let lifetime = inner.max_lifetime;
-            let idle_timeout = inner.idle_timeout;
-            let mut state = physical.lock();
-            let Some(entry) = state.cached.get(key).and_then(|queue| {
-                queue
-                    .iter()
-                    .find(|entry| entry.connection.metrics.association() == candidate.connection)
-            }) else {
-                continue;
+            let pool_weak = Arc::downgrade(&self.inner);
+            let ctx = AliasCheckout {
+                target,
+                now: Instant::now(),
+                policy: inner.cache_policy(),
+                at_capacity,
+                pool_weak: &pool_weak,
+                exchange_limit: |version| self.exchange_limit(version),
             };
-            let conn = &entry.connection;
-            if entry.expiry(now, idle_timeout, lifetime).is_some()
-                || (at_capacity && conn.physical_id.is_none())
-                || !conn.is_ready()
-            {
-                continue;
-            }
-            let mut effects = scheduler::Effects::default();
-            let id = conn.physical_id;
-            let allowed = state.prioritize_waiters(key, Some(target), id, &mut effects);
-            let stream = state
-                .cached
-                .get_mut(key)
-                .and_then(|queue| {
-                    queue.iter_mut().find(|entry| {
-                        entry.connection.metrics.association() == candidate.connection
-                    })
-                })
-                .filter(|_| allowed)
-                .and_then(|entry| {
-                    let conn = &entry.connection;
-                    let mut stream =
-                        conn.clone_for_multiplex_with_limit(self.exchange_limit(conn.version()))?;
-                    stream.pool = Arc::downgrade(&self.inner);
-                    stream.key = Some(key.clone());
-                    entry.idle_since = now;
-                    Some(stream)
-                });
-            drop(state);
+            let mut effects = Effects::default();
+            let stream = inner
+                .physical
+                .checkout_alias_candidate(&candidate, &ctx, &mut effects);
             if stream.is_some() {
                 *inner.active.entry(key.clone()).or_default() += 1;
             }
@@ -367,8 +309,15 @@ impl<B: 'static> ConnectionPool<B> {
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
+    #[cfg(feature = "rustls")]
+    use std::num::NonZeroUsize;
+    #[cfg(feature = "rustls")]
+    use std::time::Duration;
+
     use super::*;
     use crate::body::RequestBodySend;
+    #[cfg(feature = "rustls")]
+    use crate::pool::TcpAdmission;
 
     fn key(host: &str) -> PoolKey {
         PoolKey::new(Scheme::HTTPS, host.parse().unwrap())
