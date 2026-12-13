@@ -145,7 +145,7 @@ impl EndpointFamilies {
         self == Self::Both || self == other
     }
 
-    pub(super) fn from_policy(policy: AddressFamily) -> Self {
+    pub(crate) fn from_policy(policy: AddressFamily) -> Self {
         match policy {
             AddressFamily::Ipv4Only => Self::Ipv4,
             AddressFamily::Ipv6Only => Self::Ipv6,
@@ -183,10 +183,12 @@ pub enum EndpointOutcome {
     /// A complete address set for the indicated families. A resolver may
     /// explicitly supply an empty set, for example from a static override.
     Addresses(Vec<SocketAddr>),
-    /// The queried name exists but has no records of the indicated type.
+    /// The final name after any verified CNAME chain exists but has no
+    /// records of the indicated type.
     NoData,
-    /// The queried name does not exist. The indicated families describe the
-    /// queries that observed the error. The caller reconciles this evidence
+    /// The final name after any verified CNAME chain does not exist. The
+    /// alias can still exist. The indicated families describe the queries
+    /// that observed the error. The caller reconciles this evidence
     /// with other answers for the same name and view before removing addresses.
     NxDomain,
     /// A failed query for the indicated families, with no membership evidence.

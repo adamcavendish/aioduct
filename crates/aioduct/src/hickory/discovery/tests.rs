@@ -1,12 +1,13 @@
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use hickory_resolver::{
     config::{NameServerConfig, ResolveHosts},
     proto::{
         op::Message,
         rr::{
             RData, Record,
-            rdata::{A, CNAME, SOA},
+            rdata::{A, AAAA, CNAME, SOA},
         },
     },
 };
@@ -76,18 +77,38 @@ impl DnsFixture {
         (message, peer)
     }
 
+    async fn address_queries(
+        &self,
+        hostname: &str,
+    ) -> ((Message, SocketAddr), (Message, SocketAddr)) {
+        let first = self.receive(hostname).await;
+        let second = self.receive(hostname).await;
+        let (a, aaaa) = if first.0.queries[0].query_type() == RecordType::A {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(a.0.queries[0].query_type(), RecordType::A);
+        assert_eq!(aaaa.0.queries[0].query_type(), RecordType::AAAA);
+        (a, aaaa)
+    }
+
     async fn answer(&self, request: (Message, SocketAddr), code: ResponseCode, has_record: bool) {
         if has_record {
             self.record(request, 30, RData::A(A("192.0.2.80".parse().unwrap())))
                 .await;
         } else {
             let zone = request.0.queries[0].name().base_name();
-            let soa = SOA::new(zone.clone(), zone.clone(), 1, 30, 30, 30, 30);
-            self.reply(request, code, |message| {
-                message.add_authority(Record::from_rdata(zone, 30, RData::SOA(soa)));
-            })
-            .await;
+            self.reply(request, code, |message| add_soa(message, zone))
+                .await;
         }
+    }
+
+    async fn cname(&self, owner: &str, ty: RecordType, target: &str) {
+        let request = self.receive(owner).await;
+        assert_eq!(request.0.queries[0].query_type(), ty);
+        self.record(request, 5, RData::CNAME(CNAME(target.parse().unwrap())))
+            .await;
     }
 
     async fn record(&self, request: (Message, SocketAddr), ttl: u32, data: RData) {
@@ -114,6 +135,11 @@ impl DnsFixture {
             .await
             .unwrap();
     }
+}
+
+fn add_soa(message: &mut Message, zone: Name) {
+    let soa = SOA::new(zone.clone(), zone.clone(), 1, 30, 30, 30, 30);
+    message.add_authority(Record::from_rdata(zone, 30, RData::SOA(soa)));
 }
 
 fn endpoint_query(host: &str) -> EndpointQuery {
@@ -155,13 +181,7 @@ async fn endpoint_resolution_returns_first_family_and_pins_the_selected_search_n
     let dns = DnsFixture::new(LookupIpStrategy::Ipv6AndIpv4, true).await;
     let mut query = endpoint_query("infer");
     let mut answers = poll_answers(dns.resolver.resolve_endpoints(query.clone()));
-    let first = dns.receive("infer.first.test.").await;
-    let second = dns.receive("infer.first.test.").await;
-    let (a, aaaa) = if first.0.queries[0].query_type() == RecordType::A {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (a, aaaa) = dns.address_queries("infer.first.test.").await;
 
     dns.answer(a, ResponseCode::NoError, true).await;
     let ipv4 = next(&mut answers).await;
@@ -214,25 +234,35 @@ async fn endpoint_resolution_does_not_promote_untrusted_negatives() {
 }
 
 #[tokio::test]
-async fn endpoint_resolution_preserves_sequential_address_family_policy() {
-    let dns = DnsFixture::new(LookupIpStrategy::Ipv4thenIpv6, true).await;
-    let mut answers = poll_answers(
-        dns.resolver
-            .resolve_endpoints(endpoint_query("infer.first.test.")),
-    );
-    let request = dns.receive("infer.first.test.").await;
-    assert_eq!(request.0.queries[0].query_type(), RecordType::A);
-    dns.answer(request, ResponseCode::NoError, true).await;
-    assert!(matches!(
-        next(&mut answers).await.outcome,
-        EndpointOutcome::Addresses(_)
-    ));
-    assert!(
-        timeout(Duration::from_secs(3), answers.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
+async fn only_endpoint_resolution_rejects_sequential_strategies() {
+    for (strategy, ty, address) in [
+        (
+            LookupIpStrategy::Ipv4thenIpv6,
+            RecordType::A,
+            RData::A(A("192.0.2.80".parse().unwrap())),
+        ),
+        (
+            LookupIpStrategy::Ipv6thenIpv4,
+            RecordType::AAAA,
+            RData::AAAA(AAAA("2001:db8::1".parse().unwrap())),
+        ),
+    ] {
+        let dns = DnsFixture::new(strategy, true).await;
+        let mut answers = dns
+            .resolver
+            .resolve_endpoints(endpoint_query("service.test."));
+        assert!(matches!(answers.next().now_or_never(),
+            Some(Some(Err(AioductError::Unsupported(message))))
+                if message.contains(&format!("{strategy:?}")) && message.contains("Ipv6AndIpv4")));
+        assert!(answers.next().await.is_none());
+
+        let ordinary = tokio::spawn(dns.resolver.resolve_all("ordinary.test.", 8443));
+        let request = dns.receive("ordinary.test.").await;
+        assert_eq!(request.0.queries[0].query_type(), ty);
+        let expected = SocketAddr::new(address.ip_addr().unwrap(), 8443);
+        dns.record(request, 30, address).await;
+        assert_eq!(ordinary.await.unwrap().unwrap(), [expected]);
+    }
 }
 
 #[tokio::test]
@@ -326,25 +356,296 @@ async fn endpoint_resolution_rechecks_alias_when_target_cache_hides_a_changed_li
 }
 
 #[tokio::test]
-async fn endpoint_resolution_does_not_withdraw_the_alias_on_target_nxdomain() {
+async fn verified_target_negatives_keep_the_alias_scope_and_queried_family() {
+    for (strategy, ty, code, family) in [
+        (
+            LookupIpStrategy::Ipv4Only,
+            RecordType::A,
+            ResponseCode::NXDomain,
+            EndpointFamilies::Ipv4,
+        ),
+        (
+            LookupIpStrategy::Ipv6Only,
+            RecordType::AAAA,
+            ResponseCode::NoError,
+            EndpointFamilies::Ipv6,
+        ),
+    ] {
+        let dns = DnsFixture::new(strategy, true).await;
+        let mut answers = poll_answers(
+            dns.resolver
+                .resolve_endpoints(endpoint_query("alias.test.")),
+        );
+        dns.cname("alias.test.", ty, "mid.test.").await;
+        dns.cname("mid.test.", ty, "target.other.").await;
+        let target = dns.receive("target.other.").await;
+        assert_eq!(target.0.queries[0].query_type(), ty);
+        dns.answer(target, code, false).await;
+        dns.cname("alias.test.", RecordType::CNAME, "mid.test.")
+            .await;
+        dns.cname("mid.test.", RecordType::CNAME, "target.other.")
+            .await;
+
+        let answer = next(&mut answers).await;
+        assert_eq!(answer.scope.fqdn.as_deref(), Some("alias.test."));
+        assert_eq!(answer.scope.families, family);
+        assert_eq!(answer.families, family);
+        assert_eq!(answer.valid_until, None);
+        assert!(matches!(
+            (code, answer.outcome),
+            (ResponseCode::NXDomain, EndpointOutcome::NxDomain)
+                | (ResponseCode::NoError, EndpointOutcome::NoData)
+        ));
+        assert!(answers.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn pending_aaaa_cname_verification_does_not_delay_ipv4_addresses() {
+    let dns = DnsFixture::configured(&[], true, |_| {}).await;
+    assert_eq!(
+        dns.resolver
+            .discovery
+            .record_types(AddressFamily::Any)
+            .unwrap(),
+        [RecordType::AAAA, RecordType::A]
+    );
+    let mut answers = poll_answers(
+        dns.resolver
+            .resolve_endpoints(endpoint_query("alias.test.")),
+    );
+    let (a, aaaa) = dns.address_queries("alias.test.").await;
+    let cname = RData::CNAME(CNAME("target.other.".parse().unwrap()));
+    dns.record(aaaa, 5, cname.clone()).await;
+    let target = dns.receive("target.other.").await;
+    assert_eq!(target.0.queries[0].query_type(), RecordType::AAAA);
+    dns.answer(target, ResponseCode::NoError, false).await;
+    let link = dns.receive("alias.test.").await;
+    assert_eq!(link.0.queries[0].query_type(), RecordType::CNAME);
+
+    dns.record(a, 5, cname.clone()).await;
+    let target = dns.receive("target.other.").await;
+    assert_eq!(target.0.queries[0].query_type(), RecordType::A);
+    dns.answer(target, ResponseCode::NoError, true).await;
+    let positive = next(&mut answers).await;
+    assert!(matches!(positive.outcome, EndpointOutcome::Addresses(_)));
+    assert_eq!(positive.families, EndpointFamilies::Ipv4);
+    assert_eq!(positive.scope.families, EndpointFamilies::Both);
+
+    dns.record(link, 5, cname).await;
+    let negative = next(&mut answers).await;
+    assert_eq!(negative.scope, positive.scope);
+    assert_eq!(negative.families, EndpointFamilies::Ipv6);
+    assert!(matches!(negative.outcome, EndpointOutcome::NoData));
+}
+
+#[tokio::test]
+async fn target_negative_requires_trust_and_an_soa_covering_the_target() {
+    for (trust, zone) in [(false, Some("other.")), (true, Some("test.")), (true, None)] {
+        let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, trust).await;
+        let mut answers = poll_answers(
+            dns.resolver
+                .resolve_endpoints(endpoint_query("alias.test.")),
+        );
+        dns.cname("alias.test.", RecordType::A, "target.other.")
+            .await;
+        let target = dns.receive("target.other.").await;
+        dns.reply(target, ResponseCode::NXDomain, |message| {
+            if let Some(zone) = zone {
+                add_soa(message, zone.parse().unwrap());
+            }
+        })
+        .await;
+        assert!(matches!(
+            next(&mut answers).await.outcome,
+            EndpointOutcome::Failed(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn target_negative_requires_an_unambiguous_chain_to_the_same_name() {
+    for targets in [
+        &["changed.test."][..],
+        &["alias.test."],
+        &["target.other.", "changed.test."],
+    ] {
+        let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, true).await;
+        let mut answers = poll_answers(
+            dns.resolver
+                .resolve_endpoints(endpoint_query("alias.test.")),
+        );
+        dns.cname("alias.test.", RecordType::A, "target.other.")
+            .await;
+        let target = dns.receive("target.other.").await;
+        dns.answer(target, ResponseCode::NXDomain, false).await;
+        let link = dns.receive("alias.test.").await;
+        assert_eq!(link.0.queries[0].query_type(), RecordType::CNAME);
+        dns.reply(link, ResponseCode::NoError, |message| {
+            for target in targets {
+                message.add_answer(Record::from_rdata(
+                    "alias.test.".parse().unwrap(),
+                    5,
+                    RData::CNAME(CNAME(target.parse().unwrap())),
+                ));
+            }
+        })
+        .await;
+        if targets == ["changed.test."] {
+            let changed = dns.receive("changed.test.").await;
+            assert_eq!(changed.0.queries[0].query_type(), RecordType::CNAME);
+            dns.answer(changed, ResponseCode::NoError, false).await;
+        }
+        assert!(matches!(next(&mut answers).await.outcome,
+            EndpointOutcome::Failed(AioductError::Other(source)) if source.is::<NetError>()));
+    }
+}
+
+#[tokio::test]
+async fn target_negative_allows_eight_cname_links_but_never_a_ninth() {
+    for depth in [8, 9] {
+        let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, true).await;
+        let mut answers =
+            poll_answers(dns.resolver.resolve_endpoints(endpoint_query("hop0.test.")));
+        let name = |i| format!("hop{i}.test.");
+        let request = dns.receive(&name(0)).await;
+        dns.reply(request, ResponseCode::NoError, |message| {
+            for i in 0..depth {
+                message.add_answer(Record::from_rdata(
+                    name(i).parse().unwrap(),
+                    5,
+                    RData::CNAME(CNAME(name(i + 1).parse().unwrap())),
+                ));
+            }
+        })
+        .await;
+        let target = dns.receive(&name(depth)).await;
+        dns.answer(target, ResponseCode::NXDomain, false).await;
+        for i in 0..8 {
+            dns.cname(&name(i), RecordType::CNAME, &name(i + 1)).await;
+        }
+        assert!(matches!(
+            (depth, next(&mut answers).await.outcome),
+            (8, EndpointOutcome::NxDomain) | (9, EndpointOutcome::Failed(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cname_verification_reports_the_failed_lookup() {
     let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, true).await;
     let mut answers = poll_answers(
         dns.resolver
             .resolve_endpoints(endpoint_query("alias.test.")),
     );
-    let alias = dns.receive("alias.test.").await;
-    dns.record(
-        alias,
-        5,
-        RData::CNAME(CNAME("target.test.".parse().unwrap())),
-    )
-    .await;
-    let target = dns.receive("target.test.").await;
+    dns.cname("alias.test.", RecordType::A, "target.other.")
+        .await;
+    let target = dns.receive("target.other.").await;
     dns.answer(target, ResponseCode::NXDomain, false).await;
+    let link = dns.receive("alias.test.").await;
+    assert_eq!(link.0.queries[0].query_type(), RecordType::CNAME);
+    dns.answer(link, ResponseCode::ServFail, false).await;
 
+    let outcome = next(&mut answers).await.outcome;
+    let EndpointOutcome::Failed(AioductError::Other(source)) = &outcome else {
+        panic!("expected a failed CNAME lookup, got {outcome:?}");
+    };
+    assert!(
+        matches!(
+            source.downcast_ref::<NetError>(),
+            Some(NetError::Dns(DnsError::ResponseCode(
+                ResponseCode::ServFail
+            )))
+        ),
+        "{source:?}"
+    );
+}
+
+async fn split_cname_chain(
+    dns: &DnsFixture,
+    depth: usize,
+    zone: &str,
+    code: ResponseCode,
+) -> mpsc::UnboundedReceiver<Result<EndpointAnswer, AioductError>> {
+    let name = |i| {
+        if i == depth {
+            "target.other.".to_owned()
+        } else {
+            format!("hop{i}.test.")
+        }
+    };
+    let mut query = endpoint_query("hop0.test.");
+    query.address_family = AddressFamily::Ipv4Only;
+    let answers = poll_answers(dns.resolver.resolve_endpoints(query));
+
+    // Seven separate replies leave Hickory one last query. Its reply
+    // contains one or two more links and a negative for the final target.
+    for i in 0..7 {
+        dns.cname(&name(i), RecordType::A, &name(i + 1)).await;
+    }
+    let last = dns.receive(&name(7)).await;
+    assert_eq!(last.0.queries[0].query_type(), RecordType::A);
+    dns.reply(last, code, |message| {
+        for i in 7..depth {
+            message.add_answer(Record::from_rdata(
+                name(i).parse().unwrap(),
+                5,
+                RData::CNAME(CNAME(name(i + 1).parse().unwrap())),
+            ));
+        }
+        add_soa(message, zone.parse().unwrap());
+    })
+    .await;
+
+    for i in 0..8 {
+        dns.cname(&name(i), RecordType::CNAME, &name(i + 1)).await;
+    }
+    if depth == 9 {
+        dns.cname(&name(8), RecordType::A, &name(9)).await;
+    }
+    answers
+}
+
+#[tokio::test]
+async fn split_cname_chain_requires_the_final_targets_soa_and_counts_all_links() {
+    for (depth, zone, code) in [
+        (8, "other.", ResponseCode::NXDomain),
+        (8, "other.", ResponseCode::NoError),
+        (8, "test.", ResponseCode::NXDomain),
+        (9, "other.", ResponseCode::NXDomain),
+        (9, "other.", ResponseCode::NoError),
+    ] {
+        let dns = DnsFixture::configured(&[], true, |opts| opts.cache_size = 32).await;
+        let mut answers = split_cname_chain(&dns, depth, zone, code).await;
+        let terminal = dns.receive("target.other.").await;
+        assert_eq!(terminal.0.queries[0].query_type(), RecordType::A);
+        dns.reply(terminal, code, |message| {
+            add_soa(message, zone.parse().unwrap())
+        })
+        .await;
+
+        let answer = next(&mut answers).await;
+        assert_eq!(answer.scope.fqdn.as_deref(), Some("hop0.test."));
+        let outcome = answer.outcome;
+        if zone == "test." || depth > 8 {
+            assert!(matches!(outcome, EndpointOutcome::Failed(_)), "{outcome:?}");
+        } else if code == ResponseCode::NXDomain {
+            assert!(matches!(outcome, EndpointOutcome::NxDomain), "{outcome:?}");
+        } else {
+            assert!(matches!(outcome, EndpointOutcome::NoData), "{outcome:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rechecking_a_split_cname_chain_keeps_the_alias_expiry_on_recovery() {
+    let dns = DnsFixture::new(LookupIpStrategy::Ipv4Only, true).await;
+    let mut answers = split_cname_chain(&dns, 8, "other.", ResponseCode::NXDomain).await;
+    let terminal = dns.receive("target.other.").await;
+    dns.answer(terminal, ResponseCode::NoError, true).await;
     let answer = next(&mut answers).await;
-    assert_eq!(answer.scope.fqdn.as_deref(), Some("alias.test."));
-    assert!(matches!(answer.outcome, EndpointOutcome::Failed(_)));
+    assert!(matches!(answer.outcome, EndpointOutcome::Addresses(_)));
+    assert!(answer.valid_until.unwrap() <= Instant::now() + Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -401,16 +702,15 @@ async fn endpoint_resolution_keeps_search_candidate_errors_out_of_selected_scope
 }
 
 #[tokio::test]
-async fn endpoint_resolution_preserves_family_errors_in_sequential_queries() {
-    let dns = DnsFixture::new(LookupIpStrategy::Ipv6thenIpv4, true).await;
+async fn endpoint_resolution_preserves_family_errors_in_parallel_queries() {
+    let dns = DnsFixture::new(LookupIpStrategy::Ipv4AndIpv6, true).await;
     let mut answers = poll_answers(
         dns.resolver
             .resolve_endpoints(endpoint_query("infer.first.test.")),
     );
 
-    let first = dns.receive("infer.first.test.").await;
-    assert_eq!(first.0.queries[0].query_type(), RecordType::AAAA);
-    dns.answer(first, ResponseCode::ServFail, false).await;
+    let (a, aaaa) = dns.address_queries("infer.first.test.").await;
+    dns.answer(aaaa, ResponseCode::ServFail, false).await;
     let failed = next(&mut answers).await;
     assert_eq!(failed.families, EndpointFamilies::Ipv6);
     assert!(matches!(
@@ -418,9 +718,7 @@ async fn endpoint_resolution_preserves_family_errors_in_sequential_queries() {
         EndpointOutcome::Failed(AioductError::Other(source)) if source.is::<NetError>()
     ));
 
-    let second = dns.receive("infer.first.test.").await;
-    assert_eq!(second.0.queries[0].query_type(), RecordType::A);
-    dns.answer(second, ResponseCode::NoError, true).await;
+    dns.answer(a, ResponseCode::NoError, true).await;
     let positive = next(&mut answers).await;
     assert_eq!(positive.scope, failed.scope);
     assert_eq!(positive.families, EndpointFamilies::Ipv4);

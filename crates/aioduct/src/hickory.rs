@@ -26,6 +26,7 @@ pub struct HickoryResolver {
 impl HickoryResolver {
     /// Create a resolver using the system's DNS configuration.
     ///
+    /// Queries AAAA first and A immediately afterwards, in parallel (RFC 8305 §3).
     /// If the system configuration cannot be loaded, falls back to
     /// `hickory_resolver`'s default resolver configuration.
     pub fn new() -> Result<Self, crate::AioductError> {
@@ -34,12 +35,44 @@ impl HickoryResolver {
         if let Err(error) = &system {
             tracing::debug!(%error, "hickory.resolver.system_config_fallback");
         }
-        let (config, mut opts) = system.unwrap_or_default();
-        prefer_ipv4_and_ipv6(&mut opts);
+        let (config, opts) = system.unwrap_or_default();
+        Self::dual_stack(config, opts)
+    }
+
+    #[cfg(any(feature = "doh", feature = "dot"))]
+    pub(crate) fn from_name_server(
+        server: hickory_resolver::config::NameServerConfig,
+    ) -> Result<Self, crate::AioductError> {
+        let config = ResolverConfig::from_name_servers(vec![server]);
+        Self::dual_stack(config, ResolverOpts::default())
+    }
+
+    fn dual_stack(
+        config: ResolverConfig,
+        mut opts: ResolverOpts,
+    ) -> Result<Self, crate::AioductError> {
+        opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
         Self::from_config(config, opts)
     }
 
     /// Create a resolver from explicit config and options.
+    ///
+    /// Use `ResolverOpts::default()` for parallel AAAA and A queries. Endpoint
+    /// discovery also supports IPv4-first parallel queries and single-stack
+    /// strategies. `Ipv4thenIpv6` and `Ipv6thenIpv4` can skip a family, so
+    /// [`Resolve::resolve_endpoints`] returns [`crate::AioductError::Unsupported`]
+    /// for either. Ordinary lookups honor all strategies.
+    ///
+    /// ```no_run
+    /// use aioduct::HickoryResolver;
+    /// use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// let server = NameServerConfig::udp_and_tcp("192.0.2.53".parse().unwrap());
+    /// let config = ResolverConfig::from_name_servers(vec![server]);
+    /// let resolver = HickoryResolver::from_config(config, ResolverOpts::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_config(
         config: ResolverConfig,
         opts: ResolverOpts,
@@ -54,10 +87,6 @@ impl HickoryResolver {
             discovery,
         })
     }
-}
-
-fn prefer_ipv4_and_ipv6(opts: &mut ResolverOpts) {
-    opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
 }
 
 fn socket_addrs_from_ips(
@@ -121,16 +150,6 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn prefer_ipv4_and_ipv6_overrides_default_strategy() {
-        let mut opts = ResolverOpts::default();
-        opts.ip_strategy = LookupIpStrategy::Ipv6Only;
-
-        prefer_ipv4_and_ipv6(&mut opts);
-
-        assert_eq!(opts.ip_strategy, LookupIpStrategy::Ipv4AndIpv6);
-    }
-
-    #[test]
     fn socket_addrs_from_ips_preserves_all_addresses() {
         let addrs = socket_addrs_from_ips(
             [
@@ -160,16 +179,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hickory_resolver_new_succeeds() {
-        let resolver = HickoryResolver::new();
-        assert!(resolver.is_ok());
+    async fn hickory_system_config_uses_parallel_aaaa_then_a() {
+        let resolver = HickoryResolver::new().unwrap();
+        assert_eq!(
+            resolver.resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv6AndIpv4
+        );
+    }
+
+    #[cfg(feature = "doh")]
+    #[tokio::test]
+    async fn dns_over_https_uses_parallel_aaaa_then_a() {
+        let server = hickory_resolver::config::NameServerConfig::https(
+            Ipv4Addr::LOCALHOST.into(),
+            Arc::from("dns.test"),
+            None,
+        );
+        let resolver = HickoryResolver::from_name_server(server).unwrap();
+        assert_eq!(
+            resolver.resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv6AndIpv4
+        );
+    }
+
+    #[cfg(feature = "dot")]
+    #[tokio::test]
+    async fn dns_over_tls_uses_parallel_aaaa_then_a() {
+        let server = hickory_resolver::config::NameServerConfig::tls(
+            Ipv4Addr::LOCALHOST.into(),
+            Arc::from("dns.test"),
+        );
+        let resolver = HickoryResolver::from_name_server(server).unwrap();
+        assert_eq!(
+            resolver.resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv6AndIpv4
+        );
     }
 
     #[tokio::test]
-    async fn hickory_resolver_from_config_succeeds() {
+    async fn recommended_options_use_parallel_aaaa_then_a() {
         let resolver =
-            HickoryResolver::from_config(ResolverConfig::default(), ResolverOpts::default());
-        assert!(resolver.is_ok());
+            HickoryResolver::from_config(ResolverConfig::default(), ResolverOpts::default())
+                .unwrap();
+        assert_eq!(
+            resolver.resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv6AndIpv4
+        );
     }
 
     #[tokio::test]
