@@ -869,3 +869,122 @@ fn blocking_post_303_strips_content_headers_and_307_preserves_them() {
         assert_eq!(hops[1].headers.get(&custom).unwrap(), "keep");
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedBlockingHop {
+    method: http::Method,
+    path: String,
+    body: Bytes,
+}
+
+fn start_recording_server(
+    responder: impl Fn(&str) -> (http::StatusCode, Option<&'static str>, &'static [u8])
+    + Send
+    + Sync
+    + 'static,
+) -> (SocketAddr, Arc<Mutex<Vec<RecordedBlockingHop>>>) {
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let recorded = hops.clone();
+    let responder = Arc::new(responder);
+    let addr = start_server_with(move |req: Request<hyper::body::Incoming>| {
+        let recorded = recorded.clone();
+        let responder = responder.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let path = parts.uri.path().to_owned();
+            recorded.lock().unwrap().push(RecordedBlockingHop {
+                method: parts.method,
+                path: path.clone(),
+                body: bytes,
+            });
+            let (status, location, resp_body) = responder(&path);
+            let mut builder = Response::builder().status(status);
+            if let Some(loc) = location {
+                builder = builder.header(LOCATION, loc);
+            }
+            Ok::<_, Infallible>(
+                builder
+                    .body(Full::new(Bytes::from_static(resp_body)))
+                    .unwrap(),
+            )
+        }
+    });
+    (addr, hops)
+}
+
+#[test]
+fn blocking_post_307_308_replays_body_and_303_307_switches_to_empty_get() {
+    for status in [
+        http::StatusCode::TEMPORARY_REDIRECT,
+        http::StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let (addr, hops) = start_recording_server(move |path| match path {
+            "/start" => (status, Some("/dst"), b""),
+            _ => (http::StatusCode::OK, None, b"replayed"),
+        });
+
+        let client = BlockingTokioClient::new(TokioClient::new()).unwrap();
+        let resp = client
+            .post(&format!("http://{addr}/start"))
+            .unwrap()
+            .body("hello")
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().unwrap(), "replayed");
+
+        assert_eq!(
+            *hops.lock().unwrap(),
+            vec![
+                RecordedBlockingHop {
+                    method: http::Method::POST,
+                    path: "/start".to_owned(),
+                    body: Bytes::from_static(b"hello"),
+                },
+                RecordedBlockingHop {
+                    method: http::Method::POST,
+                    path: "/dst".to_owned(),
+                    body: Bytes::from_static(b"hello"),
+                },
+            ]
+        );
+    }
+
+    let (addr, hops) = start_recording_server(|path| match path {
+        "/start" => (http::StatusCode::SEE_OTHER, Some("/mid"), b""),
+        "/mid" => (http::StatusCode::TEMPORARY_REDIRECT, Some("/final"), b""),
+        _ => (http::StatusCode::OK, None, b"done"),
+    });
+
+    let client = BlockingTokioClient::new(TokioClient::new()).unwrap();
+    let resp = client
+        .post(&format!("http://{addr}/start"))
+        .unwrap()
+        .body("hello")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().unwrap(), "done");
+
+    assert_eq!(
+        *hops.lock().unwrap(),
+        vec![
+            RecordedBlockingHop {
+                method: http::Method::POST,
+                path: "/start".to_owned(),
+                body: Bytes::from_static(b"hello"),
+            },
+            RecordedBlockingHop {
+                method: http::Method::GET,
+                path: "/mid".to_owned(),
+                body: Bytes::new(),
+            },
+            RecordedBlockingHop {
+                method: http::Method::GET,
+                path: "/final".to_owned(),
+                body: Bytes::new(),
+            },
+        ]
+    );
+}

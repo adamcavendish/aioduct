@@ -1,38 +1,51 @@
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct::{AioductError, HttpEngineSend};
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
 
 // Streaming-body redirect edge tests.
-// Tests below verify subtle edge cases in redirect handling.
+// Non-replayable streaming bodies on 307/308 must return AioductError::Redirect
+// after the first hop is received and must never contact the redirect target.
 
-// 307 redirects with streaming bodies should preserve the body or return an error.
-// Non-replayable streaming bodies must not be followed as POST with an empty body.
-#[tokio::test]
-async fn redirect_307_streaming_body_should_not_silently_lose_body() {
-    let (addr, _) = h1_server_with(|req| async move {
-        let path = req.uri().path().to_string();
-        if path == "/redirect" {
-            let resp = Response::builder()
-                .status(307)
-                .header("Location", "/final")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            Ok::<_, Infallible>(resp)
-        } else {
-            let method = req.method().to_string();
-            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
-            let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-            Ok(Response::new(Full::new(Bytes::from(format!(
-                "method={method} body_len={} body={body_str}",
-                body_bytes.len()
-            )))))
+#[derive(Debug, PartialEq, Eq)]
+struct RecordedHop {
+    method: http::Method,
+    path: String,
+    body: Bytes,
+}
+
+async fn assert_streaming_body_redirect_rejected(status: u16, payload: &'static [u8]) {
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let recorded = hops.clone();
+    let (addr, counter) = h1_server_with(move |req| {
+        let recorded = recorded.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let body_bytes = body.collect().await.unwrap().to_bytes();
+            let path = parts.uri.path().to_owned();
+            recorded.lock().unwrap().push(RecordedHop {
+                method: parts.method,
+                path: path.clone(),
+                body: body_bytes,
+            });
+            if path == "/redirect" {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("Location", "/final")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            } else {
+                panic!("unexpected second hop to {path}");
+            }
         }
     })
     .await;
@@ -42,83 +55,40 @@ async fn redirect_307_streaming_body_should_not_silently_lose_body() {
         .build()
         .unwrap();
 
-    let stream_body: aioduct::body::RequestBodySend =
-        http_body_util::Full::new(Bytes::from("streaming-payload"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+    let stream_body: aioduct::body::RequestBodySend = Full::new(Bytes::from_static(payload))
+        .map_err(|never| match never {})
+        .boxed_unsync();
 
-    let result = client
+    let err = client
         .post(&format!("http://{addr}/redirect"))
         .unwrap()
         .body_stream(stream_body)
         .send()
-        .await;
+        .await
+        .unwrap_err();
 
-    match result {
-        Ok(resp) => {
-            let body = resp.text().await.unwrap();
-            assert!(
-                body.contains("streaming-payload"),
-                "BUG: 307 redirect with streaming body silently drops the body. \
-                 Expected body to contain 'streaming-payload', got: {body}"
-            );
-        }
-        Err(_e) => {
-            // Returning an error is acceptable for non-replayable bodies
-        }
-    }
+    assert!(
+        matches!(err.inner().unwrap_or(&err), AioductError::Redirect(_)),
+        "expected inner AioductError::Redirect, got: {err:?}"
+    );
+    assert_eq!(counter.requests(), 1, "target must receive zero requests");
+    assert_eq!(
+        *hops.lock().unwrap(),
+        vec![RecordedHop {
+            method: http::Method::POST,
+            path: "/redirect".to_owned(),
+            body: Bytes::from_static(payload),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn redirect_307_streaming_body_should_not_silently_lose_body() {
+    assert_streaming_body_redirect_rejected(307, b"streaming-payload").await;
 }
 
 // 308 redirects with streaming bodies have the same replay constraints as 307.
 #[tokio::test]
 async fn redirect_308_streaming_body_should_not_silently_lose_body() {
-    let (addr, _) = h1_server_with(|req| async move {
-        let path = req.uri().path().to_string();
-        if path == "/redirect" {
-            let resp = Response::builder()
-                .status(308)
-                .header("Location", "/final")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            Ok::<_, Infallible>(resp)
-        } else {
-            let method = req.method().to_string();
-            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
-            Ok(Response::new(Full::new(Bytes::from(format!(
-                "method={method} body_len={}",
-                body_bytes.len()
-            )))))
-        }
-    })
-    .await;
-
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let stream_body: aioduct::body::RequestBodySend =
-        http_body_util::Full::new(Bytes::from("streaming-308-data"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
-
-    let result = client
-        .post(&format!("http://{addr}/redirect"))
-        .unwrap()
-        .body_stream(stream_body)
-        .send()
-        .await;
-
-    match result {
-        Ok(resp) => {
-            let body = resp.text().await.unwrap();
-            assert!(
-                !body.contains("body_len=0") || !body.contains("method=POST"),
-                "BUG: 308 redirect with streaming body silently drops the body, got: {body}"
-            );
-        }
-        Err(_) => {
-            // Returning an error is acceptable for non-replayable bodies
-        }
-    }
+    assert_streaming_body_redirect_rejected(308, b"streaming-308-data").await;
 }
