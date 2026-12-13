@@ -2,12 +2,20 @@
 //! publication looks up the certificate names. A credit return uses only the
 //! tickets already matched to that physical ID and its exact-owner FIFO.
 
-use super::*;
-use crate::pool::coalescing::{AliasAdmission, Rejections};
-use crate::pool::{PoolInner, PooledConnection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
-type Chain = Arc<[rustls::pki_types::CertificateDer<'static>]>;
+use rustls::pki_types::CertificateDer;
+
+use super::{
+    Acquire, Assignment, CapacityKey, Effects, PhysicalId, Scheduler, State, Waiter, WaiterId,
+};
+use crate::pool::coalescing::{AliasAdmission, Rejections};
+use crate::pool::{PoolInner, PoolKey, PooledConnection};
+
+type Chain = Arc<[CertificateDer<'static>]>;
 
 #[derive(Default)]
 pub(super) struct AliasWaiters {
@@ -218,7 +226,7 @@ impl<B> Scheduler<PooledConnection<B>> {
                 .into_iter()
                 .flat_map(HashMap::keys)
             {
-                let super::State {
+                let State {
                     aliases,
                     cached,
                     physical,
@@ -303,7 +311,7 @@ impl<T> State<T> {
         effects: &mut Effects<T>,
     ) -> bool {
         if let Some(sub) = self.aliases.requests.get_mut(&ticket)
-            && std::mem::take(&mut sub.retry)
+            && mem::take(&mut sub.retry)
         {
             for id in sub.sources.clone() {
                 self.offer_alias_streams(id, ticket.checked_add(1), now, effects);
@@ -356,10 +364,7 @@ impl<T> State<T> {
         let Some(record) = self.physical.get(&id) else {
             return;
         };
-        let Some(source) = self
-            .cached
-            .get(&record.lookup)
-            .and_then(|queue| queue.iter().find(|entry| entry.stream_id == Some(id)))
+        let Some(source) = Self::cached_entry_by_stream_id(&self.cached, &record.lookup, id)
             .map(|entry| &entry.connection)
         else {
             return;

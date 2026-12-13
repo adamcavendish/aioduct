@@ -163,7 +163,10 @@ impl<B: 'static> HttpEngineCore<B> {
             } else if self.no_connection_reuse {
                 AfterResponse::FinishUpload
             } else {
-                AfterResponse::Reuse(key)
+                AfterResponse::Reuse(match &conn.key {
+                    Some(owner) if owner != &key => owner.clone(),
+                    _ => key,
+                })
             };
             Some(H1Return {
                 pool: self.pool.clone(),

@@ -1,12 +1,15 @@
 //! HTTP/2 dispatch, cancellation and retirement at the peer's stream limit.
-use super::super::poll;
-use super::*;
+use std::future::{Future, pending, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
+
 use aioduct_test_server::ConnectionCounter;
 use bytes::Bytes;
 use futures_util::future::{Either, select};
 use http_body_util::BodyExt;
-use std::future::{Future, pending};
-use std::pin::Pin;
+
+use super::super::poll;
+use super::*;
 
 mod spare;
 
@@ -211,6 +214,11 @@ async fn late_goaway<R, B, T, E>(
 {
     let a = get("/events").await;
     let (_, mut first_sse) = peer.events.recv().await.unwrap();
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let key = {
+        let state = physical.0.lock().unwrap();
+        state.physical.values().next().unwrap().lookup.clone()
+    };
     let mut closing = Box::pin(get("/gated-goaway"));
     let resume = match select(closing.as_mut(), Box::pin(peer.goaway_gate.recv())).await {
         Either::Right((Some(gate), _)) => gate,
@@ -235,19 +243,35 @@ async fn late_goaway<R, B, T, E>(
     peer.first_closed.await.unwrap();
     until::<R>(|| pool.snapshot().connections == 0).await;
 
-    // Reserve all four remaining local slots before the replacement is published.
-    let mut live = Box::pin(get("/events"));
-    assert!(poll(&mut live).is_pending());
-    let mut assigned = Box::pin(get("/assigned"));
-    assert!(poll(&mut assigned).is_pending());
-    let mut parked = ["/parked-1", "/parked-2", "/parked-3"].map(|path| Box::pin(get(path)));
-    for waiter in &mut parked {
-        assert!(poll(waiter).is_pending());
+    // A pending GET may not have reached admission yet, or it may already
+    // have published the replacement. Hold the only dial slot until all five
+    // requests have tickets, then drive only the oldest one to publication.
+    let slot = pool.reserve_tcp(&key).unwrap();
+    let mut requests = [
+        "/events",
+        "/assigned",
+        "/parked-1",
+        "/parked-2",
+        "/parked-3",
+    ]
+    .map(|path| Box::pin(get(path)));
+    for (ahead, request) in requests.iter_mut().enumerate() {
+        poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            let waiters = pool.snapshot().waiters;
+            if waiters == ahead {
+                return Poll::Pending;
+            }
+            assert_eq!(waiters, ahead + 1);
+            Poll::Ready(())
+        })
+        .await;
     }
+    drop(slot);
+    let [live, assigned, parked @ ..] = requests;
     let live = live.await;
     assert_eq!(live.headers()["x-test-connection"], "2");
     let (_, mut second_sse) = peer.events.recv().await.unwrap();
-    let physical = pool.inner.lock().unwrap().physical.clone();
     let assignments = || {
         physical
             .0

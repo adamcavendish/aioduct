@@ -1,44 +1,52 @@
 //! Native dial candidate admission and TCP sender handoff.
 
-use super::{
-    Candidate, CapacityKey, Effects, Lease, NativeAdmission, Phase, PhysicalId, Reservation,
-    Scheduler, State,
-};
-use crate::error::PoolLimitKind;
-use crate::pool::{PoolKey, PooledConnection};
-use crate::runtime::transport::DialTicket;
+#[cfg(feature = "rustls")]
+use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
+use std::iter::once;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use super::Assignment;
+use super::{
+    Acquire, Candidate, CapacityKey, DialProtocol, Effects, Lease, NativeAdmission, Phase,
+    PhysicalId, Reservation, Scheduler, State,
+};
+use crate::AioductError;
+use crate::error::PoolLimitKind;
+use crate::pool::{ActiveReservation, PoolKey, PooledConnection, ProtocolHint};
+use crate::runtime::task_group::TaskGroup;
+use crate::runtime::transport::DialTicket;
 
 impl<T> Scheduler<T> {
-    pub(crate) fn set_connection_limit(&self, limit: Option<std::num::NonZeroUsize>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .limits
-            .connections = limit.map_or(0, std::num::NonZeroUsize::get);
+    pub(crate) fn set_connection_limit(&self, limit: Option<NonZeroUsize>) {
+        self.lock_state().limits.connections = limit.map_or(0, NonZeroUsize::get);
     }
 
     pub(crate) fn begin_tcp(
         &self,
-        key: &super::super::PoolKey,
-    ) -> Result<DialCandidates<T>, crate::AioductError> {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        key: &PoolKey,
+        effects: &mut Effects<T>,
+    ) -> Result<DialCandidates<T>, AioductError> {
+        let mut state = self.lock_state();
         if state.closed {
-            return Err(std::io::Error::other("connection pool is closed").into());
+            return Err(io::Error::other("connection pool is closed").into());
         }
-        let id =
-            state
-                .reserve(key, Instant::now())
-                .ok_or_else(|| crate::AioductError::PoolLimit {
-                    kind: PoolLimitKind::MaxConnectionsPerKey,
-                    limit: Some(state.limits.connections),
-                })?;
+        let id = state
+            .reserve(key, DialProtocol::Negotiate, Instant::now(), effects)
+            .ok_or_else(|| AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxConnectionsPerKey,
+                limit: Some(state.limits.connections),
+            })?;
         Ok(self.dial_candidates(
             key,
             Some(Reservation {
-                h1_only: false,
+                h1_peer: None,
                 pool: Arc::downgrade(&self.0),
                 id,
                 armed: true,
@@ -52,7 +60,7 @@ impl<T> Scheduler<T> {
         reuse: bool,
         deadline: Option<Instant>,
         queue: bool,
-    ) -> super::Acquire<T> {
+    ) -> Acquire<T> {
         let mut acquire = self.acquire(key, deadline);
         acquire.reuse = reuse;
         acquire.queue = queue;
@@ -65,7 +73,7 @@ impl<T> Scheduler<T> {
         first: Option<Reservation<T>>,
     ) -> DialCandidates<T> {
         DialCandidates {
-            h1_only: first.as_ref().is_some_and(|r| r.h1_only),
+            dial_protocol: DialProtocol::Negotiate,
             pool: self.clone(),
             key: key.clone(),
             first: parking_lot::Mutex::new(first),
@@ -75,12 +83,12 @@ impl<T> Scheduler<T> {
     pub(in crate::pool) fn configure_tcp(
         &self,
         waiters: usize,
-        expand_to: std::num::NonZeroUsize,
-        idle_timeout: std::time::Duration,
-        lifetime: Option<std::time::Duration>,
+        expand_to: NonZeroUsize,
+        idle_timeout: Duration,
+        lifetime: Option<Duration>,
         native: NativeAdmission<T>,
     ) {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         state.limits.waiters = waiters;
         state.h2_limit = expand_to;
         state.limits.idle_timeout = idle_timeout;
@@ -88,12 +96,25 @@ impl<T> Scheduler<T> {
         state.native = Some(native);
     }
 
-    pub(in crate::pool) fn latest_ticket(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .latest_ticket
-            .clone()
+    pub(in crate::pool) fn latest_ticket(&self) -> Arc<AtomicU64> {
+        self.lock_state().latest_ticket.clone()
+    }
+
+    pub(in crate::pool) fn pending_at_cap(&self, key: &PoolKey) -> bool {
+        self.lock_state().pending_at_cap(key, None)
+    }
+
+    pub(in crate::pool) fn offer_h1(
+        &self,
+        id: PhysicalId,
+        key: &PoolKey,
+        value: T,
+        since: Instant,
+        now: Instant,
+        effects: &mut Effects<T>,
+    ) -> H1Offer<T> {
+        self.lock_state()
+            .offer_h1(id, key, value, since, now, effects)
     }
 }
 
@@ -114,11 +135,7 @@ impl<B> State<PooledConnection<B>> {
         }
         #[cfg(feature = "rustls")]
         {
-            let Some(source) = self
-                .cached
-                .get(key)
-                .and_then(|queue| queue.iter().find(|entry| entry.stream_id == Some(id)))
-            else {
+            let Some(source) = Self::cached_entry_by_stream_id(&self.cached, key, id) else {
                 return;
             };
             self.aliases.match_published(
@@ -152,48 +169,55 @@ impl<T> Scheduler<T> {
 }
 
 impl<T> State<T> {
-    /// Service older compatible tickets before a fast checkout. A new alias
-    /// also respects the target FIFO while an older ticket awaits routing evidence.
-    pub(in crate::pool) fn prioritize_waiters(
+    /// Service older compatible tickets before a fast checkout. Returns `true`
+    /// when fast checkout may proceed without overtaking queued waiters. A new
+    /// alias also respects the target FIFO while an older ticket awaits routing
+    /// evidence.
+    pub(super) fn allows_fast_stream_checkout(
         &mut self,
         owner: &PoolKey,
         alias: Option<&PoolKey>,
         physical: Option<PhysicalId>,
         effects: &mut Effects<T>,
     ) -> bool {
-        let state = self;
-        if !state.waiting.is_empty() {
+        if !self.waiting.is_empty() {
             #[cfg(feature = "rustls")]
             if let Some(id) = physical {
-                state.offer_alias_streams(id, None, Instant::now(), effects);
-            } else if let Some(len) = state.cached.get(owner).map(std::collections::VecDeque::len) {
-                for index in (0..len).rev() {
-                    if let Some(id) = state.cached[owner][index].stream_id {
-                        state.offer_alias_streams(id, None, Instant::now(), effects);
+                self.offer_alias_streams(id, None, Instant::now(), effects);
+            } else {
+                let mut stream_owner = owner.clone();
+                for protocol in owner.stream_hints() {
+                    stream_owner.protocol = protocol;
+                    if let Some(len) = self.cached.get(&stream_owner).map(VecDeque::len) {
+                        for index in (0..len).rev() {
+                            if let Some(id) = self.cached[&stream_owner][index].stream_id {
+                                self.offer_alias_streams(id, None, Instant::now(), effects);
+                            }
+                        }
                     }
                 }
             }
             #[cfg(not(feature = "rustls"))]
             let _ = physical;
-            for key in std::iter::once(owner).chain(alias) {
+            for key in once(owner).chain(alias) {
                 let capacity = CapacityKey::from(key);
-                if state.waiting.contains_key(&capacity) {
+                if self.waiting.contains_key(&capacity) {
                     effects.changed.insert(capacity);
                 }
             }
-            state.schedule(Instant::now(), effects);
-            if state.awaits_reuse(owner) {
+            self.schedule(Instant::now(), effects);
+            if self.awaits_reuse(owner) {
                 return false;
             }
             if let Some(target) = alias
-                && state
+                && self
                     .waiting
                     .get(&CapacityKey::from(target))
                     .is_some_and(|tickets| {
                         tickets.iter().any(|id| {
-                            let waiter = &state.waiters[id];
+                            let waiter = &self.waiters[id];
                             #[cfg(feature = "rustls")]
-                            if state.aliases.registered(*id) {
+                            if self.aliases.registered(*id) {
                                 return false;
                             }
                             waiter.reuse && &waiter.key == target && waiter.assignment.is_none()
@@ -206,42 +230,36 @@ impl<T> State<T> {
         true
     }
 
-    pub(in crate::pool) fn has_h1_waiter(&self, key: &PoolKey) -> bool {
-        let state = self;
-        !state.waiting.is_empty()
-            && state
+    pub(super) fn has_h1_waiter(&self, key: &PoolKey) -> bool {
+        !self.waiting.is_empty()
+            && self
                 .waiting
                 .get(&CapacityKey::from(key))
                 .is_some_and(|tickets| {
                     tickets.iter().any(|id| {
-                        let waiter = &state.waiters[id];
-                        waiter.reuse && &waiter.key == key
+                        let waiter = &self.waiters[id];
+                        waiter.reuse && waiter.key.h1_reuse_protocol() == Some(key.protocol)
                     })
                 })
     }
 
-    pub(in crate::pool) fn pending_at_cap(
-        &self,
-        key: &PoolKey,
-        keep_for_reuse: Option<&PoolKey>,
-    ) -> bool {
-        let state = self;
+    pub(super) fn pending_at_cap(&self, key: &PoolKey, keep_for_reuse: Option<&PoolKey>) -> bool {
         let cap = CapacityKey::from(key);
-        state.limits.connections != 0
-            && state
+        self.limits.connections != 0
+            && self
                 .counts
                 .get(&cap)
-                .is_some_and(|usage| usage.total >= state.limits.connections)
-            && state.waiting.get(&cap).is_some_and(|tickets| {
+                .is_some_and(|usage| usage.total >= self.limits.connections)
+            && self.waiting.get(&cap).is_some_and(|tickets| {
                 tickets.iter().any(|id| {
-                    let waiter = &state.waiters[id];
+                    let waiter = &self.waiters[id];
                     waiter.assignment.is_none()
                         && (!waiter.reuse || keep_for_reuse != Some(&waiter.key))
                 })
             })
     }
 
-    pub(in crate::pool) fn schedule_key(
+    pub(super) fn schedule_key(
         &mut self,
         key: &PoolKey,
         _id: Option<PhysicalId>,
@@ -264,30 +282,29 @@ impl<T> State<T> {
 }
 
 impl<T> Scheduler<T> {
-    pub(in crate::pool) fn negotiated(&self, key: &PoolKey, id: PhysicalId, h1: bool) {
+    pub(in crate::pool) fn finish_negotiation(
+        &self,
+        key: &PoolKey,
+        id: PhysicalId,
+        h1_peer: Option<SocketAddr>,
+    ) {
         let mut effects = Effects::default();
         {
-            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.lock_state();
             let capacity = CapacityKey::from(key);
             if state.negotiating.get(&capacity) == Some(&id) {
                 state.negotiating.remove(&capacity);
-                if h1 && key.protocol == crate::pool::ProtocolHint::Auto {
-                    let queue_h1 = state.native.as_ref().is_some_and(|native| native.queue_h1);
+                if let Some(peer) = h1_peer {
                     let State {
                         waiting, waiters, ..
                     } = &mut *state;
                     for ticket in waiting.get(&capacity).into_iter().flatten() {
                         if let Some(waiter) = waiters.get_mut(ticket)
                             && waiter.reuse
-                            && waiter.key == *key
+                            && waiter.key.protocol == key.protocol
                             && waiter.assignment.is_none()
                         {
-                            waiter.h1_only = true;
-                            // A follower can now fail at the physical cap even
-                            // when there is no assignment to wake it.
-                            if !queue_h1 && let Some(waker) = waiter.waker.take() {
-                                effects.wake.push(waker);
-                            }
+                            waiter.h1_peer = Some(peer);
                         }
                     }
                 }
@@ -300,7 +317,7 @@ impl<T> Scheduler<T> {
 
     #[cfg(test)]
     pub(in crate::pool) fn evict_handoffs(&self, key: &PoolKey, effects: &mut Effects<T>) {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         let capacity = CapacityKey::from(key);
         let Some(waiters) = state.waiting.get(&capacity) else {
             return;
@@ -310,7 +327,7 @@ impl<T> Scheduler<T> {
             .filter_map(|id| {
                 let waiter = &state.waiters[id];
                 match waiter.assignment {
-                    Some(super::Assignment::Reuse(id)) if &waiter.key == key => Some(id),
+                    Some(Assignment::Reuse(id)) if &waiter.key == key => Some(id),
                     _ => None,
                 }
             })
@@ -326,7 +343,7 @@ impl<T> State<T> {
     /// Called under the scheduler lock before insertion or idle trimming.
     /// The caller has checked the physical lifetime at `now`. A sender either
     /// moves to one waiter, stays with the caller, or retires.
-    pub(in crate::pool) fn offer_h1(
+    pub(super) fn offer_h1(
         &mut self,
         id: PhysicalId,
         key: &PoolKey,
@@ -335,23 +352,22 @@ impl<T> State<T> {
         now: Instant,
         effects: &mut Effects<T>,
     ) -> H1Offer<T> {
-        let state = self;
-        let Some(record) = state.physical.get(&id) else {
+        let Some(record) = self.physical.get(&id) else {
             return H1Offer::Retire(value);
         };
         if record.phase != Phase::Attached
             || record.capacity != CapacityKey::from(key)
             || record.group.is_closing()
-            || now.saturating_duration_since(since) >= state.limits.idle_timeout
+            || now.saturating_duration_since(since) >= self.limits.idle_timeout
         {
             return H1Offer::Retire(value);
         }
         let capacity = record.capacity.clone();
-        if !state.waiting.contains_key(&capacity) {
+        if !self.waiting.contains_key(&capacity) {
             return H1Offer::Idle(value);
         }
 
-        let record = state
+        let record = self
             .physical
             .get_mut(&id)
             .unwrap_or_else(|| unreachable!("the attached record was just checked under the lock"));
@@ -359,21 +375,20 @@ impl<T> State<T> {
         record.idle_since = since;
         record.value = Some(value);
         record.phase = Phase::Idle;
-        state.idle.entry(key.clone()).or_default().push_back(id);
+        self.idle.entry(key.clone()).or_default().push_back(id);
         effects.changed.insert(capacity.clone());
-        state.schedule(now, effects);
+        self.schedule(now, effects);
 
-        let Some(record) = state
+        let Some(record) = self
             .physical
             .get_mut(&id)
             .filter(|r| r.phase == Phase::Idle)
         else {
             return H1Offer::Transferred(
-                state
-                    .physical
+                self.physical
                     .get(&id)
                     .filter(|record| record.phase == Phase::Assigned)
-                    .and_then(|record| state.handoff_deadline(record)),
+                    .and_then(|record| self.handoff_deadline(record)),
             );
         };
         record.phase = Phase::Attached;
@@ -381,13 +396,13 @@ impl<T> State<T> {
             .value
             .take()
             .unwrap_or_else(|| unreachable!("an unassigned H1 offer still owns its sender"));
-        state.remove_idle(id, key);
+        self.remove_idle(id, key);
         // A queued request requiring a different connection can use the slot
         // only after we retire this spare sender and receive disposal receipts.
-        if state
+        if self
             .waiting
             .get(&capacity)
-            .is_some_and(|ids| ids.iter().any(|id| state.waiters[id].assignment.is_none()))
+            .is_some_and(|ids| ids.iter().any(|id| self.waiters[id].assignment.is_none()))
         {
             H1Offer::Retire(value)
         } else {
@@ -403,8 +418,8 @@ pub(in crate::pool) enum H1Offer<T> {
 }
 
 impl<T> Lease<T> {
-    pub(in crate::pool) fn into_attached(mut self) -> T {
-        self.value
+    pub(in crate::pool) fn into_attached(mut self) -> (T, PoolKey) {
+        self.owned
             .take()
             .unwrap_or_else(|| unreachable!("a newly claimed exclusive lease owns its sender"))
     }
@@ -414,54 +429,67 @@ impl<T> Lease<T> {
 /// candidate is charged separately, while a full cap only postpones the next
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
-    pub(crate) h1_only: bool,
+    dial_protocol: DialProtocol,
     pool: Scheduler<T>,
-    key: super::super::PoolKey,
+    key: PoolKey,
     first: parking_lot::Mutex<Option<Reservation<T>>>,
 }
 
 impl<T> DialCandidates<T> {
-    async fn reserve(&self) -> std::io::Result<Reservation<T>> {
+    /// A rejected probe is retried on the same endpoint. Use a fresh physical
+    /// charge without changing the protocol of later proxy target attempts.
+    pub(crate) fn h1_redial(&self) -> Self {
+        Self {
+            dial_protocol: DialProtocol::Http1Only,
+            ..self.pool.dial_candidates(&self.key, None)
+        }
+    }
+
+    async fn reserve(&self) -> io::Result<Reservation<T>> {
         if let Some(first) = self.first.lock().take() {
             return Ok(first);
         }
 
         loop {
-            let listener = {
-                let mut state = self
-                    .pool
-                    .0
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+            let mut effects = Effects::default();
+            let outcome = {
+                let mut state = self.pool.lock_state();
                 if state.closed {
-                    return Err(std::io::Error::other("connection pool is closed"));
+                    return Err(io::Error::other("connection pool is closed"));
                 }
-                if let Some(id) = state.reserve(&self.key, Instant::now()) {
-                    return Ok(Reservation {
-                        h1_only: false,
+                if let Some(id) =
+                    state.reserve(&self.key, self.dial_protocol, Instant::now(), &mut effects)
+                {
+                    Ok(Reservation {
+                        h1_peer: None,
                         pool: Arc::downgrade(&self.pool.0),
                         id,
                         armed: true,
-                    });
+                    })
+                } else {
+                    Err(state
+                        .dial_capacity
+                        .entry(CapacityKey::from(&self.key))
+                        .or_default()
+                        .listen())
                 }
-                state
-                    .dial_capacity
-                    .entry(CapacityKey::from(&self.key))
-                    .or_default()
-                    .listen()
             };
-            listener.await;
+            effects.run();
+            match outcome {
+                Ok(reservation) => return Ok(reservation),
+                Err(listener) => listener.await,
+            }
         }
     }
 
     pub(crate) async fn start(
         &self,
-    ) -> std::io::Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>)> {
+    ) -> io::Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>)> {
         let (candidate, ticket, observe) = self
             .reserve()
             .await?
             .start_with_ticket()
-            .map_err(|_| std::io::Error::other("connection pool is closed"))?;
+            .map_err(|_| io::Error::other("connection pool is closed"))?;
         let completion = candidate.completion();
         Ok((candidate, ticket, async move {
             observe.await;
@@ -470,8 +498,48 @@ impl<T> DialCandidates<T> {
     }
 }
 
+impl<B> DialCandidates<PooledConnection<B>> {
+    /// A DNS change or an address race must still run endpoint-specific probes.
+    /// A matching singleton can release the negotiation slot before TCP connect,
+    /// so the next follower can dial concurrently without bypassing the H2 limit.
+    pub(crate) fn direct_protocol(
+        &mut self,
+        addrs: &[SocketAddr],
+        active: &mut ActiveReservation<B>,
+        can_follow: impl FnOnce(SocketAddr) -> bool,
+    ) -> ProtocolHint {
+        let Some(first) = self.first.get_mut() else {
+            return self.key.protocol;
+        };
+        if !first
+            .h1_peer
+            .is_some_and(|peer| addrs == [peer] && can_follow(peer))
+        {
+            return self.key.protocol;
+        }
+        self.dial_protocol = DialProtocol::Http1Only;
+        let mut effects = Effects::default();
+        self.pool.lock_state().commit_h1(first.id, &mut effects);
+        effects.run();
+        // This was a follower, not a new observation for later arrivals.
+        active.finish_negotiation(None);
+        ProtocolHint::Http1
+    }
+}
+
 impl<T> Candidate<T> {
-    pub(crate) fn group(&self) -> crate::runtime::task_group::TaskGroup {
+    /// The connected endpoint is known H1 even if proxy setup is still pending.
+    pub(crate) fn commit_h1(&self) {
+        if let Some(pool) = self.completion.pool.upgrade() {
+            let mut effects = Effects::default();
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_h1(self.completion.id, &mut effects);
+            effects.run();
+        }
+    }
+
+    pub(crate) fn group(&self) -> TaskGroup {
         self.completion.group.clone()
     }
 }

@@ -98,7 +98,11 @@ macro_rules! streaming_case {
                     resume.send(()).unwrap();
                     assert!(matches!(events.next().await, Some(Ok(crate::sse::SseEvent::Message(m))) if m.data == "b"));
                     assert!(events.next().await.is_none());
+                    // SSE EOF can precede Hyper readiness. Keep the stream alive
+                    // until its connection has been checked in and reused.
+                    until::<$runtime>(|| pool.snapshot().reusable_connections == 1).await;
                     let response = client.$get(&url).unwrap().send().await.unwrap();
+                    assert_eq!(pool.snapshot().checkout_hits, 1);
                     let body = response.into_http_response().into_body();
                     drop(events);
                     assert!(!group.is_closing(), "completed SSE closed its successor");

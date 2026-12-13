@@ -222,8 +222,9 @@ where
             targets.first_target_addr,
             targets.second_target_addr,
         );
-        let probe_token = match self.core.h2c_probe_cache.begin_endpoint_probe(endpoint_key) {
+        let mut probe_token = match self.core.h2c_probe_cache.begin_endpoint_probe(endpoint_key) {
             H2cProbeAction::UseH1 => {
+                candidate.commit_h1();
                 let result = deadline
                     .run_proxy::<R, _, _>(self.connect_via_proxy_stream_local(
                         candidate,
@@ -266,7 +267,9 @@ where
                 Ok((connection, None))
             }
             Err(ProxyAttemptError::AdaptiveH2cRejected(_)) => {
-                self.core.h2c_probe_cache.reject_h2c_endpoint(&probe_token);
+                self.core
+                    .h2c_probe_cache
+                    .reject_h2c_endpoint(&mut probe_token);
                 let fallback_observation = self.begin_connection_observation();
                 let fallback_establishment = fallback_observation
                     .as_ref()
@@ -277,7 +280,7 @@ where
                 });
                 let transport = deadline
                     .run::<R, _, _>(self.connect_first_proxy_local(
-                        dials,
+                        &dials.h1_redial(),
                         &[remote_addr],
                         fallback_observation.clone(),
                     ))

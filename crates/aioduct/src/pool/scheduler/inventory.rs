@@ -1,6 +1,10 @@
 //! Read occupancy from physical owners, even after their cached senders leave.
-use super::*;
-use crate::pool::{ExchangeBudget, PoolInner, PooledConnection};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::{Effects, HttpUse, Phase, PhysicalId, Scheduler, State};
+use crate::pool::{ExchangeBudget, PoolInner, PoolKey, PooledConnection};
 
 #[derive(Default)]
 pub(in crate::pool) struct Inventory {
@@ -11,23 +15,40 @@ pub(in crate::pool) struct Inventory {
     pub(in crate::pool) waiters: usize,
 }
 
-impl<B> Scheduler<PooledConnection<B>> {
-    pub(in crate::pool) fn attach_h1(&self, id: PhysicalId, key: &PoolKey) {
-        let mut state = self.lock();
-        let State {
-            physical, counts, ..
-        } = &mut *state;
-        if let Some(record) = physical.get_mut(&id) {
-            // Adaptive h2c fallback can rekey the same H1 transport.
-            if matches!(record.http, HttpUse::Establishing) {
-                counts
-                    .get_mut(&record.capacity)
-                    .unwrap_or_else(|| unreachable!("attached H1 owns a physical slot"))
-                    .http1 += 1;
-            }
-            record.lookup = key.clone();
-            record.http = HttpUse::H1;
+impl<T> State<T> {
+    /// Charge a physical attempt exactly once, whether the protocol became
+    /// known at reservation, endpoint selection, or final attachment.
+    pub(super) fn commit_h1(&mut self, id: PhysicalId, effects: &mut Effects<T>) {
+        let Some(record) = self.physical.get_mut(&id) else {
+            return;
+        };
+        if !matches!(record.http, HttpUse::Establishing) {
+            return;
         }
+        record.http = HttpUse::H1Establishing;
+        let capacity = record.capacity.clone();
+        self.counts
+            .get_mut(&capacity)
+            .unwrap_or_else(|| unreachable!("a physical attempt owns a slot"))
+            .h1_bound += 1;
+        self.wake_h1_capped_waiters(&capacity, effects);
+    }
+}
+
+impl<B> Scheduler<PooledConnection<B>> {
+    pub(in crate::pool) fn attach_h1(
+        &self,
+        id: PhysicalId,
+        key: &PoolKey,
+        effects: &mut Effects<PooledConnection<B>>,
+    ) {
+        let mut state = self.lock_state();
+        state.commit_h1(id, effects);
+        let Some(record) = state.physical.get_mut(&id) else {
+            return;
+        };
+        record.lookup = key.clone();
+        record.http = HttpUse::H1;
     }
 
     pub(in crate::pool) fn detach_h1(&self, id: PhysicalId) {
@@ -77,7 +98,7 @@ impl<B> Scheduler<PooledConnection<B>> {
             let mut draining = closing;
             let entry = cached.get(id);
             match &record.http {
-                HttpUse::Establishing => {}
+                HttpUse::Establishing | HttpUse::H1Establishing => {}
                 HttpUse::Upgraded => draining = true,
                 HttpUse::H1 => {
                     let expired = pool
