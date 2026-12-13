@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use blocking::unblock;
 
-use super::{EndpointAnswers, EndpointQuery, Resolve, endpoint_resolution};
+use super::{EndpointAnswers, EndpointQuery, Resolve, endpoint_resolution::system_list_answers};
 
 /// An OS DNS resolver that can run on any native executor.
 ///
@@ -59,7 +59,7 @@ impl Resolve for SystemResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        endpoint_resolution::list_answers(self.resolve_all(&query.host, query.port), query)
+        system_list_answers(self.resolve_all(&query.host, query.port), query)
     }
 }
 

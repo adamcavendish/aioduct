@@ -1,13 +1,15 @@
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use async_io::Timer;
 use futures_core::Stream;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
+use pin_project_lite::pin_project;
 
 use crate::{AddressFamily, AioductError};
 
@@ -38,6 +40,11 @@ pub struct EndpointQuery {
     pub selection: EndpointSelection,
     /// Absolute monotonic deadline shared by every branch of this lookup.
     /// `None` leaves the lookup unbounded. Switching views never restarts it.
+    ///
+    /// If the deadline elapses before any answer is delivered, the stream yields
+    /// [`AioductError::Timeout`] and terminates. If at least one answer has
+    /// already been delivered, expiry terminates the stream without an error so
+    /// already-delivered answers remain valid and omitted families stay unknown.
     pub deadline: Option<Instant>,
 }
 
@@ -65,13 +72,26 @@ impl EndpointSelection {
             Self::Refresh(scope) | Self::Pinned(scope) => Some(scope),
         }
     }
+
+    pub(crate) fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolutionBranch {
+    Primary,
+    Fallback,
 }
 
 /// An opaque identity for a DNS view within a configured resolver.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointView {
     identity: Option<Arc<()>>,
-    branches: Vec<bool>,
+    branches: Vec<ResolutionBranch>,
+    // Routing context, not part of view identity. Every nested fallback
+    // sees the same service policy even during a one-family refresh.
+    service_families: Option<EndpointFamilies>,
 }
 
 impl EndpointView {
@@ -82,20 +102,29 @@ impl EndpointView {
         Self {
             identity: Some(Arc::new(())),
             branches: Vec::new(),
+            service_families: None,
         }
     }
 
-    pub(super) fn prepend_branch(&mut self, fallback: bool) {
-        self.branches.insert(0, fallback);
+    pub(super) fn prepend_branch(&mut self, branch: ResolutionBranch, policy: EndpointFamilies) {
+        self.branches.insert(0, branch);
+        self.service_families = Some(policy);
+    }
+
+    pub(super) fn service_families(&self) -> Option<EndpointFamilies> {
+        self.service_families
     }
 
     pub(super) fn starts_with_fallback(&self) -> bool {
-        self.branches.first() == Some(&true)
+        self.branches.first() == Some(&ResolutionBranch::Fallback)
     }
 
-    pub(super) fn remove_branch(&mut self, fallback: bool) -> bool {
-        if self.branches.first() == Some(&fallback) {
+    pub(super) fn remove_branch(&mut self, branch: ResolutionBranch) -> bool {
+        if self.branches.first() == Some(&branch) {
             self.branches.remove(0);
+            if self.branches.is_empty() {
+                self.service_families = None;
+            }
             true
         } else {
             false
@@ -149,7 +178,9 @@ impl EndpointFamilies {
         match policy {
             AddressFamily::Ipv4Only => Self::Ipv4,
             AddressFamily::Ipv6Only => Self::Ipv6,
-            _ => Self::Both,
+            AddressFamily::Any | AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => {
+                Self::Both
+            }
         }
     }
 
@@ -195,41 +226,84 @@ pub enum EndpointOutcome {
     Failed(AioductError),
 }
 
+pin_project! {
+    struct LimitedStream<Cl, S, T> {
+        clock: Cl,
+        end: Instant,
+        delivered: bool,
+        #[pin]
+        answers: Option<S>,
+        #[pin]
+        timer: Option<T>,
+    }
+}
+
+impl<Cl, S, T> Stream for LimitedStream<Cl, S, T>
+where
+    Cl: Clock,
+    S: Stream<Item = Result<EndpointAnswer, AioductError>>,
+    T: Future,
+{
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+        let Some(answers) = this.answers.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
+        };
+        // Also check after polling: a ready result can cross the deadline
+        // without the timer ever having registered a waker.
+        let mut expired = true;
+        if this.clock.now() < *this.end {
+            match answers.poll_next(cx) {
+                Poll::Ready(Some(item)) if this.clock.now() < *this.end => {
+                    *this.delivered = true;
+                    return Poll::Ready(Some(item));
+                }
+                Poll::Ready(None) => expired = false,
+                Poll::Pending
+                    if this
+                        .timer
+                        .as_mut()
+                        .as_pin_mut()
+                        .is_some_and(|timer| timer.poll(cx).is_pending()) =>
+                {
+                    return Poll::Pending;
+                }
+                _ => {}
+            }
+        }
+        this.answers.set(None);
+        this.timer.set(None);
+        // An optional replacement timing out cannot invalidate an answer
+        // already delivered. Omitted families remain unknown.
+        Poll::Ready((expired && !*this.delivered).then_some(Err(AioductError::Timeout)))
+    }
+}
+
 // The deadline and the primary's head start use the same monotonic clock.
 // Only the timer is executor-independent. The source can require its own runtime.
 pub(super) trait Clock: Copy + Send + 'static {
     fn now(self) -> Instant;
-    fn until(self, end: Instant) -> impl Future + Send + Unpin;
 
-    fn limit(self, deadline: Option<Instant>, answers: EndpointAnswers) -> EndpointAnswers {
-        let Some(end) = deadline else { return answers };
-        let mut active = Some((answers, self.until(end)));
-        let mut delivered = false;
-        Box::pin(stream::poll_fn(move |cx| {
-            let Some((answers, timer)) = &mut active else {
-                return Poll::Ready(None);
-            };
-            // Also check after polling: a ready result can cross the deadline
-            // without the timer ever having registered a waker.
-            if self.now() < end {
-                match answers.poll_next_unpin(cx) {
-                    Poll::Ready(Some(item)) if self.now() < end => {
-                        delivered = true;
-                        return Poll::Ready(Some(item));
-                    }
-                    Poll::Ready(None) => {
-                        active = None;
-                        return Poll::Ready(None);
-                    }
-                    Poll::Pending if Pin::new(timer).poll(cx).is_pending() => return Poll::Pending,
-                    _ => {}
-                }
-            }
-            active = None;
-            // An optional replacement timing out cannot invalidate an answer
-            // already delivered. Omitted families remain unknown.
-            Poll::Ready((!delivered).then_some(Err(AioductError::Timeout)))
-        }))
+    #[must_use = "the deadline cannot wake the caller unless the timer is polled"]
+    fn until(self, end: Instant) -> impl Future + Send + 'static;
+
+    fn limit<S>(self, deadline: Option<Instant>, answers: S) -> EndpointAnswers
+    where
+        S: Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
+    {
+        let Some(end) = deadline else {
+            return Box::pin(answers);
+        };
+        let timer = self.until(end);
+        Box::pin(LimitedStream {
+            clock: self,
+            end,
+            delivered: false,
+            answers: Some(answers),
+            timer: Some(timer),
+        })
     }
 }
 
@@ -241,23 +315,46 @@ impl Clock for MonotonicClock {
         Instant::now()
     }
 
-    fn until(self, end: Instant) -> impl Future + Send + Unpin {
+    fn until(self, end: Instant) -> impl Future + Send + 'static {
         Timer::at(end)
     }
 }
 
-pub(crate) fn with_deadline(
-    deadline: Option<Instant>,
-    answers: EndpointAnswers,
-) -> EndpointAnswers {
+pub(crate) fn with_deadline<S>(deadline: Option<Instant>, answers: S) -> EndpointAnswers
+where
+    S: Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
+{
     MonotonicClock.limit(deadline, answers)
 }
 
-// System resolve_all rejects empty OS lookups. Static overrides may
-// deliberately supply an empty list.
-pub(super) fn list_answers(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyListPolicy {
+    /// Static overrides may deliberately declare an empty address set.
+    AuthoritativeEmpty,
+    /// OS lookups cannot prove a negative answer; an empty post-filter address
+    /// list is an opaque failure.
+    OpaqueError,
+}
+
+pub(super) fn static_list_answers(
     lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
     query: EndpointQuery,
+) -> EndpointAnswers {
+    list_answers(lookup, query, EmptyListPolicy::AuthoritativeEmpty)
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+pub(super) fn system_list_answers(
+    lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+    query: EndpointQuery,
+) -> EndpointAnswers {
+    list_answers(lookup, query, EmptyListPolicy::OpaqueError)
+}
+
+fn list_answers(
+    lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+    query: EndpointQuery,
+    empty_policy: EmptyListPolicy,
 ) -> EndpointAnswers {
     let deadline = query.deadline;
     let answer = async move {
@@ -270,7 +367,7 @@ pub(super) fn list_answers(
         if let Some(current) = query.selection.scope() {
             if current.view == scope.view && current.fqdn.is_none() {
                 scope.families = current.families;
-            } else if matches!(query.selection, EndpointSelection::Pinned(_)) {
+            } else if query.selection.is_pinned() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     "unavailable pinned scope",
@@ -292,6 +389,13 @@ pub(super) fn list_answers(
         }
         let mut addresses = lookup.await?;
         addresses.retain(|addr| families.accepts(addr));
+        if addresses.is_empty() && empty_policy == EmptyListPolicy::OpaqueError {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no addresses matched the requested address family",
+            )
+            .into());
+        }
         Ok(EndpointAnswer {
             scope,
             families,
@@ -299,7 +403,7 @@ pub(super) fn list_answers(
             valid_until: None,
         })
     };
-    with_deadline(deadline, Box::pin(stream::once(answer)))
+    with_deadline(deadline, stream::once(answer))
 }
 
 #[cfg(test)]

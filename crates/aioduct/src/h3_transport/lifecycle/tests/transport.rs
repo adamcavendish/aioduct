@@ -577,8 +577,11 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         );
         failure.trigger(&controlled, &retained);
         failure.check(&within::<R, _>(sending).await.unwrap_err());
-        assert!(dropped.load(Ordering::SeqCst));
+        // The opener can observe the close cause while the driver is still
+        // dropping the revoked request outside the registry lock.
         within::<R, _>(group.drained()).await;
+        assert!(dropped.load(Ordering::SeqCst), "{failure:?}");
+        assert_eq!(sender.lifecycle.requests.active(), 0, "{failure:?}");
     }
 
     // Commit normal H3 shutdown, then fail QUIC's closing write. The persisted
