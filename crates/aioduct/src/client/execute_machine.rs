@@ -12,7 +12,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderMap, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HeaderMap, TRANSFER_ENCODING,
+};
 use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
@@ -39,6 +41,7 @@ use crate::observer::{
     ResponseSource, SendAttemptObserver,
 };
 use crate::pool::{ProtocolHint, RejectedAlias};
+use crate::redirect::RedirectPolicy;
 use crate::response::Response;
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::WriteTimeoutBody;
@@ -55,26 +58,21 @@ pub(super) enum PreparedBody {
 }
 
 impl PreparedBody {
-    fn into_request_body(self) -> RequestBody {
-        match self {
-            Self::Empty => RequestBody::Buffered(Bytes::new()),
-            Self::Buffered(bytes) => RequestBody::Buffered(bytes),
-            Self::Streaming(stream) => RequestBody::Streaming(stream),
-        }
-    }
-
     pub(super) fn into_send_body<R: RuntimePoll>(
         self,
         write_timeout: Option<Duration>,
     ) -> RequestBodySend {
-        match (self.into_request_body(), write_timeout) {
-            (body, None) => body.into_hyper_body(),
-            (RequestBody::Buffered(bytes), Some(duration)) => WriteTimeoutBody::<_, R>::new(
+        match (self, write_timeout) {
+            (Self::Empty, _) => RequestBody::empty_hyper_body(),
+            (Self::Buffered(bytes), _) if bytes.is_empty() => RequestBody::empty_hyper_body(),
+            (Self::Buffered(bytes), None) => RequestBody::Buffered(bytes).into_hyper_body(),
+            (Self::Streaming(stream), None) => stream,
+            (Self::Buffered(bytes), Some(duration)) => WriteTimeoutBody::<_, R>::new(
                 Full::new(bytes).map_err(|never| match never {}),
                 duration,
             )
             .boxed_unsync(),
-            (RequestBody::Streaming(stream), Some(duration)) => {
+            (Self::Streaming(stream), Some(duration)) => {
                 WriteTimeoutBody::<_, R>::new(stream, duration).boxed_unsync()
             }
         }
@@ -84,15 +82,16 @@ impl PreparedBody {
         self,
         write_timeout: Option<Duration>,
     ) -> RequestBodyLocal {
-        match (self.into_request_body(), write_timeout) {
-            (body, None) => body.into_local_body(),
-            (RequestBody::Buffered(bytes), Some(duration)) => {
-                Box::pin(WriteTimeoutBody::<_, R>::new(
-                    Full::new(bytes).map_err(|never| match never {}),
-                    duration,
-                ))
-            }
-            (RequestBody::Streaming(stream), Some(duration)) => {
+        match (self, write_timeout) {
+            (Self::Empty, _) => RequestBody::empty_local_body(),
+            (Self::Buffered(bytes), _) if bytes.is_empty() => RequestBody::empty_local_body(),
+            (Self::Buffered(bytes), None) => RequestBody::Buffered(bytes).into_local_body(),
+            (Self::Streaming(stream), None) => RequestBody::Streaming(stream).into_local_body(),
+            (Self::Buffered(bytes), Some(duration)) => Box::pin(WriteTimeoutBody::<_, R>::new(
+                Full::new(bytes).map_err(|never| match never {}),
+                duration,
+            )),
+            (Self::Streaming(stream), Some(duration)) => {
                 Box::pin(WriteTimeoutBody::<_, R>::new(stream, duration))
             }
         }
@@ -173,24 +172,30 @@ pub(super) struct PreparedDispatch {
     pub(super) body_replayability: BodyReplayability,
 }
 
+/// Payload for [`ExecuteAction::SignRequest`].
+pub(super) struct SignRequestAction {
+    pub(super) signature: PreparedAutomaticMessageSignature,
+    pub(super) deadline: Option<DispatchDeadline>,
+}
+
+/// Payload for [`ExecuteAction::DiscardBody`].
+pub(super) struct DiscardBodyAction {
+    pub(super) response: Response,
+    pub(super) attempt: u64,
+    pub(super) deadline: Option<DispatchDeadline>,
+}
+
 /// External asynchronous operation requested by [`ExecuteMachine::step`].
 pub(super) enum ExecuteAction {
     /// Sign the prepared request using RFC 9421 message signatures.
-    SignRequest {
-        signature: PreparedAutomaticMessageSignature,
-        deadline: Option<DispatchDeadline>,
-    },
+    SignRequest(Box<SignRequestAction>),
     /// Dispatch a single finalized request through the engine transport.
     Dispatch(PreparedDispatch),
     /// Drain and discard a superseded response body before continuing.
     ///
     /// The caller must wrap the async drain in `observer.cleanup(attempt)` so
     /// cleanup start/drain/abort events match the exact `.await` boundary.
-    DiscardBody {
-        response: Response,
-        attempt: u64,
-        deadline: Option<DispatchDeadline>,
-    },
+    DiscardBody(Box<DiscardBodyAction>),
     /// Execution terminated with a response or an error.
     Finish(Result<PendingResponse, AioductError>),
 }
@@ -205,12 +210,16 @@ pub(super) enum ExecuteEvent {
     BodyDiscarded(Result<u64, AioductError>),
 }
 
+struct CacheHopState {
+    entry: Option<CachedResponse>,
+    stale_if_error: Option<Duration>,
+    request_headers: HeaderMap,
+}
+
 struct HopState {
     body_for_replay: Option<RequestBody>,
     body_replayability: BodyReplayability,
-    cache_entry: Option<CachedResponse>,
-    stale_if_error: Option<Duration>,
-    cache_request_headers: HeaderMap,
+    cache: Option<Box<CacheHopState>>,
 }
 
 struct PreparedHop {
@@ -249,9 +258,16 @@ struct SigningDigestState<'a> {
     retry_request: Request<PreparedBody>,
 }
 
+struct DrainingRedirectState {
+    next_uri: Uri,
+    next_method: Method,
+    next_body: Option<RequestBody>,
+    next_fragment: Option<String>,
+}
+
 enum Phase<'a> {
     Init {
-        initial_error: Option<AioductError>,
+        initial_error: Option<Box<AioductError>>,
     },
     SigningInitial(Box<SigningInitialState>),
     WaitingInitialDispatch {
@@ -259,20 +275,13 @@ enum Phase<'a> {
         finalized_snapshot: Option<Box<FinalizedRequestSnapshot>>,
         selected_protocol_hint: ProtocolHint,
     },
-    DrainingStaleIfError {
-        cached: CachedResponse,
-    },
+    DrainingStaleIfError(Box<CachedResponse>),
     DrainingDigestChallenge(Box<DrainingDigestState<'a>>),
     SigningDigestRetry(Box<SigningDigestState<'a>>),
     WaitingDigestDispatch {
         hop: HopState,
     },
-    DrainingRedirect {
-        next_uri: Uri,
-        next_method: Method,
-        next_body: Option<RequestBody>,
-        next_fragment: Option<String>,
-    },
+    DrainingRedirect(Box<DrainingRedirectState>),
     Finished,
 }
 
@@ -285,13 +294,14 @@ pub(super) struct ExecuteMachine<'a, B> {
     read_timeout: Option<Duration>,
     no_decompression: bool,
     bypass_cache: bool,
+    defaults_deferred: bool,
     force_addr: Option<SocketAddr>,
     protocol_hint: ProtocolHint,
     automatic_content_digest: bool,
     original_fragment: Option<String>,
     finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
     counter: Option<&'a RequestAttemptCounter>,
-    site_for_cookies: String,
+    site_for_cookies: Option<Box<str>>,
     current_uri: Uri,
     current_method: Method,
     current_body: Option<RequestBody>,
@@ -399,16 +409,19 @@ impl<'a, B> ExecuteMachine<'a, B> {
             }
         }
 
-        let site_for_cookies = original_uri
-            .authority()
-            .map(|authority| authority.host().to_owned())
-            .unwrap_or_default();
+        let site_for_cookies = core.cookie_jar.is_some().then(|| {
+            original_uri
+                .authority()
+                .map(|authority| authority.host())
+                .unwrap_or_default()
+                .into()
+        });
 
         let current_uri = replay_snapshot
             .as_ref()
             .map(|snapshot| snapshot.effective_uri().clone())
             .unwrap_or_else(|| {
-                if initial_error.is_none() {
+                if initial_error.is_none() && core.hsts.is_some() {
                     core.maybe_upgrade_hsts(original_uri)
                 } else {
                     original_uri
@@ -418,15 +431,27 @@ impl<'a, B> ExecuteMachine<'a, B> {
             .as_ref()
             .map(|snapshot| snapshot.method().clone())
             .unwrap_or(method);
+        let needs_cache_headers = !bypass_cache && core.cache.is_some();
         // When replaying from a snapshot, `prepare_hop` populates
-        // `current_headers` directly from `snapshot.headers()`.
-        let mut current_headers = if replay_snapshot.is_some() {
-            HeaderMap::new()
+        // `current_headers` directly from `snapshot.headers()`. On a plain
+        // fresh hop with empty caller headers, defer populating
+        // `current_headers` until a redirect actually needs mutable headers.
+        let (mut current_headers, defaults_deferred) = if replay_snapshot.is_some() {
+            (HeaderMap::new(), false)
+        } else if initial_error.is_none()
+            && headers.is_empty()
+            && core.netrc.is_none()
+            && core.cookie_jar.is_none()
+            && core.message_signature.is_none()
+            && core.digest_auth.is_none()
+            && !needs_cache_headers
+        {
+            (HeaderMap::new(), true)
         } else {
-            headers
+            (headers, false)
         };
 
-        if initial_error.is_none() && replay_snapshot.is_none() {
+        if initial_error.is_none() && replay_snapshot.is_none() && !defaults_deferred {
             core.apply_default_headers_with(&mut current_headers, no_decompression);
         }
 
@@ -444,6 +469,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
             read_timeout,
             no_decompression,
             bypass_cache,
+            defaults_deferred,
             force_addr,
             protocol_hint,
             automatic_content_digest,
@@ -464,16 +490,35 @@ impl<'a, B> ExecuteMachine<'a, B> {
             rejected_alias,
             retry_token,
             initial_sign_deadline,
-            phase: Phase::Init { initial_error },
+            phase: Phase::Init {
+                initial_error: initial_error.map(Box::new),
+            },
         }
     }
 
     /// Current hop's effective URI for transport dispatch.
+    #[inline]
     pub(super) fn current_uri(&self) -> &Uri {
         &self.current_uri
     }
 
+    #[inline]
+    fn cache_enabled(&self) -> bool {
+        !self.bypass_cache && self.core.cache.is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_deferred_defaults(&mut self) {
+        self.defaults_deferred = false;
+        let defaults = self.core.default_headers_for(self.no_decompression);
+        if !defaults.is_empty() {
+            self.current_headers = defaults.clone();
+        }
+    }
+
     /// Advance the execution state machine with the outcome of the previous action.
+    #[inline]
     pub(super) fn step<O: AttemptExecutionObserver>(
         &mut self,
         event: ExecuteEvent,
@@ -503,7 +548,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
         match (phase, event) {
             (Phase::Init { initial_error }, ExecuteEvent::Start) => {
                 if let Some(error) = initial_error {
-                    return ExecuteAction::Finish(Err(error));
+                    return ExecuteAction::Finish(Err(*error));
                 }
                 self.prepare_hop()
             }
@@ -532,8 +577,8 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 selected_protocol_hint,
                 observer,
             ),
-            (Phase::DrainingStaleIfError { cached }, ExecuteEvent::BodyDiscarded(_)) => {
-                self.finish_stale_if_error(cached)
+            (Phase::DrainingStaleIfError(cached), ExecuteEvent::BodyDiscarded(_)) => {
+                self.finish_stale_if_error(*cached)
             }
             (Phase::DrainingDigestChallenge(state), ExecuteEvent::BodyDiscarded(result)) => {
                 let DrainingDigestState { retry, challenge } = *state;
@@ -557,15 +602,13 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 self.maybe_cache_alt_svc(&self.current_uri, &resp);
                 self.handle_post_execute(resp, hop, observer)
             }
-            (
-                Phase::DrainingRedirect {
+            (Phase::DrainingRedirect(state), ExecuteEvent::BodyDiscarded(_)) => {
+                let DrainingRedirectState {
                     next_uri,
                     next_method,
                     next_body,
                     next_fragment,
-                },
-                ExecuteEvent::BodyDiscarded(_),
-            ) => {
+                } = *state;
                 self.force_addr =
                     self.core
                         .redirected_force_addr(&self.current_uri, &next_uri, self.force_addr);
@@ -585,6 +628,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
         self.counter.map_or(0, RequestAttemptCounter::current)
     }
 
+    #[inline]
     fn maybe_cache_alt_svc(&self, uri: &Uri, resp: &Response) {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if self.cache_alt_svc_enabled && self.core.h3_endpoint.is_some() {
@@ -598,6 +642,8 @@ impl<'a, B> ExecuteMachine<'a, B> {
         let _ = (uri, resp);
     }
 
+    #[cold]
+    #[inline(never)]
     fn finish_stale_if_error(&self, cached: CachedResponse) -> ExecuteAction {
         let http_resp = cached.into_http_response();
         let mut response = Response::from_boxed(http_resp, self.current_uri.clone());
@@ -631,32 +677,39 @@ impl<'a, B> ExecuteMachine<'a, B> {
             }
         };
 
-        match self
-            .core
-            .prepare_final_request_signature(&self.current_uri, &mut request)
-        {
-            Ok(Some(signature)) => {
-                self.phase = Phase::SigningInitial(Box::new(SigningInitialState {
-                    request,
-                    hop,
-                    finalized_cache_state,
-                }));
-                ExecuteAction::SignRequest {
-                    signature,
-                    deadline: self.initial_sign_deadline,
+        if self.core.message_signature.is_some() {
+            match self
+                .core
+                .prepare_final_request_signature(&self.current_uri, &mut request)
+            {
+                Ok(Some(signature)) => {
+                    self.phase = Phase::SigningInitial(Box::new(SigningInitialState {
+                        request,
+                        hop,
+                        finalized_cache_state,
+                    }));
+                    return ExecuteAction::SignRequest(Box::new(SignRequestAction {
+                        signature,
+                        deadline: self.initial_sign_deadline,
+                    }));
                 }
+                Ok(None) => {}
+                Err(error) => return ExecuteAction::Finish(Err(error)),
             }
-            Ok(None) => self.finish_prepare_initial_dispatch(request, hop, finalized_cache_state),
-            Err(error) => ExecuteAction::Finish(Err(error)),
         }
+
+        self.finish_prepare_initial_dispatch(request, hop, finalized_cache_state)
     }
 
+    #[cold]
+    #[inline(never)]
     fn prepare_replay_hop(&mut self, snapshot: &FinalizedRequestSnapshot) -> PreparedHop {
+        self.defaults_deferred = false;
         self.current_uri = snapshot.effective_uri().clone();
         self.current_headers = snapshot.headers().clone();
         let applied_cookie_header = self.core.refresh_replay_headers(
             &self.current_uri,
-            Some(&self.site_for_cookies),
+            self.site_for_cookies.as_deref(),
             snapshot.applied_cookie_header(),
             &mut self.current_headers,
         );
@@ -665,13 +718,34 @@ impl<'a, B> ExecuteMachine<'a, B> {
         let finalized_cache_state = snapshot.cache_state();
         let cache_entry = finalized_cache_state.cache_entry();
         let stale_if_error = finalized_cache_state.stale_if_error();
-        let mut cache_request_headers = finalized_cache_state.request_headers().clone();
-        cache_request_headers.remove(COOKIE);
-        for cookie in self.current_headers.get_all(COOKIE) {
-            cache_request_headers.append(COOKIE, cookie.clone());
-        }
+        let needs_cache_headers = self.cache_enabled();
+        let cache = (needs_cache_headers || cache_entry.is_some() || stale_if_error.is_some())
+            .then(|| {
+                let request_headers = if needs_cache_headers {
+                    let mut headers = finalized_cache_state.request_headers().clone();
+                    headers.remove(COOKIE);
+                    for cookie in self.current_headers.get_all(COOKIE) {
+                        headers.append(COOKIE, cookie.clone());
+                    }
+                    headers
+                } else {
+                    HeaderMap::new()
+                };
+                Box::new(CacheHopState {
+                    entry: cache_entry,
+                    stale_if_error,
+                    request_headers,
+                })
+            });
         let mut request = snapshot.to_request(req_body);
-        *request.headers_mut() = self.current_headers.clone();
+        *request.headers_mut() = if self.redirects_remaining.is_none()
+            && self.core.digest_auth.is_none()
+            && !needs_cache_headers
+        {
+            std::mem::take(&mut self.current_headers)
+        } else {
+            self.current_headers.clone()
+        };
         if let Some(applied_cookie_header) = applied_cookie_header {
             request
                 .extensions_mut()
@@ -684,9 +758,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
             hop: HopState {
                 body_for_replay,
                 body_replayability: snapshot.body_replayability(),
-                cache_entry,
-                stale_if_error,
-                cache_request_headers,
+                cache,
             },
             finalized_cache_state: None,
         }
@@ -699,54 +771,66 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 .unwrap_or_else(|error| error.into_inner())
                 .clear_replay_snapshot();
         }
-        let applied_cookie_header = self.core.prepare_request_headers_tracking(
-            &self.current_uri,
-            Some(&self.site_for_cookies),
-            &mut self.current_headers,
-        );
+        let applied_cookie_header = if self.core.netrc.is_some()
+            || self.core.cookie_jar.is_some()
+            || self.core.message_signature.is_some()
+        {
+            self.core.prepare_request_headers_tracking(
+                &self.current_uri,
+                self.site_for_cookies.as_deref(),
+                &mut self.current_headers,
+            )
+        } else {
+            None
+        };
 
-        let (req_body, body_for_replay, digest_body, body_replayability) =
-            match self.current_body.take() {
-                Some(RequestBody::Buffered(body)) => {
-                    let body_clone = RequestBody::Buffered(body.clone());
-                    let digest_body = ContentDigestBody::Buffered(body.clone());
-                    (
-                        PreparedBody::Buffered(body),
-                        Some(body_clone),
-                        digest_body,
-                        BodyReplayability::Replayable,
-                    )
-                }
-                Some(RequestBody::Streaming(stream)) => (
-                    PreparedBody::Streaming(stream),
-                    None,
-                    ContentDigestBody::Unavailable,
-                    BodyReplayability::OneShot,
-                ),
-                None => (
-                    PreparedBody::Empty,
-                    None,
-                    ContentDigestBody::None,
-                    BodyReplayability::Empty,
-                ),
-            };
+        let (req_body, body_for_replay, body_replayability) = match self.current_body.take() {
+            Some(RequestBody::Buffered(body)) => {
+                let body_clone = RequestBody::Buffered(body.clone());
+                (
+                    PreparedBody::Buffered(body),
+                    Some(body_clone),
+                    BodyReplayability::Replayable,
+                )
+            }
+            Some(RequestBody::Streaming(stream)) => (
+                PreparedBody::Streaming(stream),
+                None,
+                BodyReplayability::OneShot,
+            ),
+            None => (PreparedBody::Empty, None, BodyReplayability::Empty),
+        };
 
-        let req_uri: Uri = match self.current_uri.path_and_query() {
+        let mut request = Request::new(req_body);
+        if self.current_method != Method::GET {
+            *request.method_mut() = self.current_method.clone();
+        }
+        *request.uri_mut() = match self.current_uri.path_and_query() {
             Some(path_and_query) => Uri::from(path_and_query.clone()),
             None => Uri::from_static("/"),
         };
-        let mut builder = Request::builder()
-            .method(self.current_method.clone())
-            .uri(req_uri);
         if let Some(version) = self.version {
-            builder = builder.version(version);
+            *request.version_mut() = version;
         }
 
-        let mut request = match builder.body(req_body) {
-            Ok(request) => request,
-            Err(error) => return FreshHopOutcome::Finish(ExecuteAction::Finish(Err(error.into()))),
+        let needs_cache_headers = self.cache_enabled();
+        let skip_framing_strip = if self.defaults_deferred {
+            let defaults = self.core.default_headers_for(self.no_decompression);
+            if !defaults.is_empty() {
+                *request.headers_mut() = defaults.clone();
+            }
+            !self.core.default_headers_has_framing
+        } else {
+            *request.headers_mut() = if self.redirects_remaining.is_none()
+                && self.core.digest_auth.is_none()
+                && !needs_cache_headers
+            {
+                std::mem::take(&mut self.current_headers)
+            } else {
+                self.current_headers.clone()
+            };
+            false
         };
-        *request.headers_mut() = self.current_headers.clone();
         if let Some(applied_cookie_header) = applied_cookie_header {
             request
                 .extensions_mut()
@@ -759,45 +843,63 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 .record_finalized(self.current_method.clone(), body_replayability, None);
         }
 
-        request.headers_mut().remove(TRANSFER_ENCODING);
-        request.headers_mut().remove(CONTENT_LENGTH);
-        if let Err(error) = self.core.apply_automatic_content_digest(
-            self.automatic_content_digest,
-            request.headers_mut(),
-            &digest_body,
-        ) {
-            return FreshHopOutcome::Finish(ExecuteAction::Finish(Err(error)));
+        if !skip_framing_strip {
+            request.headers_mut().remove(TRANSFER_ENCODING);
+            request.headers_mut().remove(CONTENT_LENGTH);
+        }
+        if self.automatic_content_digest {
+            let digest_body = match request.body() {
+                PreparedBody::Empty => ContentDigestBody::None,
+                PreparedBody::Buffered(bytes) => ContentDigestBody::Buffered(bytes.clone()),
+                PreparedBody::Streaming(_) => ContentDigestBody::Unavailable,
+            };
+            if let Err(error) =
+                self.core
+                    .apply_automatic_content_digest(true, request.headers_mut(), &digest_body)
+            {
+                return FreshHopOutcome::Finish(ExecuteAction::Finish(Err(error)));
+            }
         }
 
-        let (cache_state, stale_if_error) = if self.bypass_cache {
-            (CacheLookupOutcome::Miss, None)
-        } else {
-            self.core.cache_lookup(
+        let (cache_entry, stale_if_error) = if needs_cache_headers {
+            let (cache_state, stale_if_error) = self.core.cache_lookup(
                 &self.current_method,
                 &self.current_uri,
                 request.headers_mut(),
-            )
+            );
+            let cache_entry = match cache_state {
+                CacheLookupOutcome::Fresh(response) => {
+                    let mut response = *response;
+                    response.set_fragment(self.original_fragment.clone());
+                    return FreshHopOutcome::Finish(ExecuteAction::Finish(Ok(
+                        PendingResponse::ready(response, ResponseSource::CacheHit),
+                    )));
+                }
+                CacheLookupOutcome::Stale(entry) => Some(entry),
+                CacheLookupOutcome::Miss => None,
+            };
+            (cache_entry, stale_if_error)
+        } else {
+            (None, None)
         };
-        let cache_entry = match cache_state {
-            CacheLookupOutcome::Fresh(response) => {
-                let mut response = *response;
-                response.set_fragment(self.original_fragment.clone());
-                return FreshHopOutcome::Finish(ExecuteAction::Finish(Ok(PendingResponse::ready(
-                    response,
-                    ResponseSource::CacheHit,
-                ))));
-            }
-            CacheLookupOutcome::Stale(entry) => Some(entry),
-            CacheLookupOutcome::Miss => None,
-        };
-        let cache_request_headers = request.headers().clone();
+        let cache = needs_cache_headers.then(|| {
+            Box::new(CacheHopState {
+                entry: cache_entry,
+                stale_if_error,
+                request_headers: request.headers().clone(),
+            })
+        });
         let finalized_cache_state =
             (self.needs_replay_snapshot && body_replayability.can_reproduce()).then(|| {
-                FinalizedCacheState::new(
-                    cache_entry.clone(),
-                    stale_if_error,
-                    cache_request_headers.clone(),
-                )
+                let (entry, stale, headers) = match cache.as_deref() {
+                    Some(cache) => (
+                        cache.entry.clone(),
+                        cache.stale_if_error,
+                        cache.request_headers.clone(),
+                    ),
+                    None => (None, None, HeaderMap::new()),
+                };
+                FinalizedCacheState::new(entry, stale, headers)
             });
 
         FreshHopOutcome::Ready(PreparedHop {
@@ -805,9 +907,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
             hop: HopState {
                 body_for_replay,
                 body_replayability,
-                cache_entry,
-                stale_if_error,
-                cache_request_headers,
+                cache,
             },
             finalized_cache_state,
         })
@@ -816,7 +916,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
     fn finish_prepare_initial_dispatch(
         &mut self,
         mut request: Request<PreparedBody>,
-        hop: HopState,
+        mut hop: HopState,
         finalized_cache_state: Option<FinalizedCacheState>,
     ) -> ExecuteAction {
         if let Some(alias) = &self.rejected_alias {
@@ -828,9 +928,16 @@ impl<'a, B> ExecuteMachine<'a, B> {
         if let Some(observer) = &self.send_observer_extension {
             request.extensions_mut().insert(observer.clone());
         }
-        let replay_bytes_for_stale = match hop.body_for_replay.as_ref() {
-            Some(RequestBody::Buffered(bytes)) => Some(bytes.clone()),
-            _ => None,
+        let replay_bytes_for_stale = if matches!(self.core.redirect_policy, RedirectPolicy::None) {
+            match hop.body_for_replay.take() {
+                Some(RequestBody::Buffered(bytes)) => Some(bytes),
+                _ => None,
+            }
+        } else {
+            match hop.body_for_replay.as_ref() {
+                Some(RequestBody::Buffered(bytes)) => Some(bytes.clone()),
+                _ => None,
+            }
         };
         let finalized_snapshot = if let Some(mut snapshot) = self.replay_snapshot.take() {
             // Only a replay of this exact hop inherits its Digest challenge.
@@ -907,10 +1014,11 @@ impl<'a, B> ExecuteMachine<'a, B> {
             Ok(resp) => {
                 // A redirect, retry, or cached representation may consume this response.
                 self.maybe_cache_alt_svc(&self.current_uri, &resp);
-                if resp.status().is_server_error()
-                    && let Some(sie_duration) = hop.stale_if_error
-                    && let Some(cached) = hop
-                        .cache_entry
+                if let Some(ref mut cache) = hop.cache
+                    && resp.status().is_server_error()
+                    && let Some(sie_duration) = cache.stale_if_error
+                    && let Some(cached) = cache
+                        .entry
                         .take_if(|cached| cached.within_stale_window(sie_duration))
                 {
                     let attempt = self.current_attempt();
@@ -919,12 +1027,12 @@ impl<'a, B> ExecuteMachine<'a, B> {
                         transport_response_info(&resp),
                         ResponseDisposition::StaleIfError,
                     );
-                    self.phase = Phase::DrainingStaleIfError { cached };
-                    return ExecuteAction::DiscardBody {
+                    self.phase = Phase::DrainingStaleIfError(Box::new(cached));
+                    return ExecuteAction::DiscardBody(Box::new(DiscardBodyAction {
                         response: resp,
                         attempt,
                         deadline: None,
-                    };
+                    }));
                 }
                 resp
             }
@@ -934,9 +1042,10 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 if self.timeouts.request_timed_out(&error) {
                     return ExecuteAction::Finish(Err(error));
                 }
-                if let Some(sie_duration) = hop.stale_if_error
+                if let Some(cache) = hop.cache
+                    && let Some(sie_duration) = cache.stale_if_error
                     && allows_stale_on_error(&error)
-                    && let Some(cached) = hop.cache_entry
+                    && let Some(cached) = cache.entry
                     && cached.within_stale_window(sie_duration)
                 {
                     return self.finish_stale_if_error(cached);
@@ -945,15 +1054,21 @@ impl<'a, B> ExecuteMachine<'a, B> {
             }
         };
 
-        self.maybe_start_digest_retry(
-            resp,
-            hop,
-            finalized_snapshot,
-            selected_protocol_hint,
-            observer,
-        )
+        if self.core.digest_auth.is_some() {
+            return self.maybe_start_digest_retry(
+                resp,
+                hop,
+                finalized_snapshot,
+                selected_protocol_hint,
+                observer,
+            );
+        }
+
+        self.handle_post_execute(resp, hop, observer)
     }
 
+    #[cold]
+    #[inline(never)]
     fn maybe_start_digest_retry<O: AttemptExecutionObserver>(
         &mut self,
         resp: Response,
@@ -1008,13 +1123,15 @@ impl<'a, B> ExecuteMachine<'a, B> {
             },
             challenge,
         }));
-        ExecuteAction::DiscardBody {
+        ExecuteAction::DiscardBody(Box::new(DiscardBodyAction {
             response: resp,
             attempt,
             deadline: Some(deadline),
-        }
+        }))
     }
 
+    #[cold]
+    #[inline(never)]
     fn handle_digest_drained(
         &mut self,
         result: Result<u64, AioductError>,
@@ -1053,26 +1170,32 @@ impl<'a, B> ExecuteMachine<'a, B> {
             retry_request.extensions_mut().insert(observer.clone());
         }
 
-        match self
-            .core
-            .prepare_final_request_signature(retry.snapshot.effective_uri(), &mut retry_request)
-        {
-            Ok(Some(signature)) => {
-                let deadline = retry.deadline;
-                self.phase = Phase::SigningDigestRetry(Box::new(SigningDigestState {
-                    retry,
-                    retry_request,
-                }));
-                ExecuteAction::SignRequest {
-                    signature,
-                    deadline: Some(deadline),
+        if self.core.message_signature.is_some() {
+            match self
+                .core
+                .prepare_final_request_signature(retry.snapshot.effective_uri(), &mut retry_request)
+            {
+                Ok(Some(signature)) => {
+                    let deadline = retry.deadline;
+                    self.phase = Phase::SigningDigestRetry(Box::new(SigningDigestState {
+                        retry,
+                        retry_request,
+                    }));
+                    return ExecuteAction::SignRequest(Box::new(SignRequestAction {
+                        signature,
+                        deadline: Some(deadline),
+                    }));
                 }
+                Ok(None) => {}
+                Err(error) => return ExecuteAction::Finish(Err(error)),
             }
-            Ok(None) => self.finish_prepare_digest_dispatch(retry, retry_request),
-            Err(error) => ExecuteAction::Finish(Err(error)),
         }
+
+        self.finish_prepare_digest_dispatch(retry, retry_request)
     }
 
+    #[cold]
+    #[inline(never)]
     fn finish_prepare_digest_dispatch(
         &mut self,
         retry: DigestRetryState<'a>,
@@ -1120,8 +1243,26 @@ impl<'a, B> ExecuteMachine<'a, B> {
         mut hop: HopState,
         observer: &O,
     ) -> ExecuteAction {
-        if let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
-            hop.cache_request_headers.insert(AUTHORIZATION, value);
+        let cache_enabled = self.cache_enabled();
+        if cache_enabled && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
+            hop.cache
+                .get_or_insert_with(|| {
+                    Box::new(CacheHopState {
+                        entry: None,
+                        stale_if_error: None,
+                        request_headers: HeaderMap::new(),
+                    })
+                })
+                .request_headers
+                .insert(AUTHORIZATION, value);
+        }
+
+        if self.defaults_deferred
+            && resp.status().is_redirection()
+            && resp.status() != StatusCode::NOT_MODIFIED
+            && !matches!(self.core.redirect_policy, RedirectPolicy::None)
+        {
+            self.materialize_deferred_defaults();
         }
 
         let action = match self.core.post_execute(
@@ -1139,7 +1280,7 @@ impl<'a, B> ExecuteMachine<'a, B> {
         match action {
             PostExecuteAction::Done => {
                 if resp.status() == StatusCode::NOT_MODIFIED
-                    && let Some(cached) = hop.cache_entry
+                    && let Some(cached) = hop.cache.as_mut().and_then(|cache| cache.entry.take())
                 {
                     let attempt = self.current_attempt();
                     observer.response_disposition(
@@ -1161,19 +1302,32 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 final_resp.set_fragment(self.original_fragment.take());
                 let awaiting_handoff = final_resp.status() == StatusCode::SWITCHING_PROTOCOLS
                     || (self.current_method == Method::CONNECT && final_resp.status().is_success());
+                let needs_decompress = !self.no_decompression
+                    && !self.core.accept_encoding.is_empty()
+                    && self.current_method != Method::HEAD
+                    && final_resp.headers().contains_key(CONTENT_ENCODING);
+                let processing = (needs_decompress
+                    || self.read_timeout.is_some()
+                    || self.core.bandwidth_limiter.is_some()
+                    || cache_enabled)
+                    .then(|| {
+                        Box::new(ResponseProcessing {
+                            method: std::mem::replace(&mut self.current_method, Method::GET),
+                            uri: std::mem::take(&mut self.current_uri),
+                            request_headers: hop
+                                .cache
+                                .map_or_else(HeaderMap::new, |cache| cache.request_headers),
+                            read_timeout: self.read_timeout,
+                            no_decompression: self.no_decompression,
+                            bypass_cache: self.bypass_cache,
+                        })
+                    });
                 ExecuteAction::Finish(Ok(PendingResponse {
                     response: final_resp,
                     source: ResponseSource::Transport,
                     processing_timeout: None,
                     awaiting_handoff,
-                    processing: Some(ResponseProcessing {
-                        method: self.current_method.clone(),
-                        uri: self.current_uri.clone(),
-                        request_headers: hop.cache_request_headers,
-                        read_timeout: self.read_timeout,
-                        no_decompression: self.no_decompression,
-                        bypass_cache: self.bypass_cache,
-                    }),
+                    processing,
                 }))
             }
             PostExecuteAction::Redirect {
@@ -1191,17 +1345,17 @@ impl<'a, B> ExecuteMachine<'a, B> {
                 // Hop 0 already completed on the wire; do not carry its submitted
                 // coalesced retry token into subsequent redirect hops.
                 self.retry_token = None;
-                self.phase = Phase::DrainingRedirect {
+                self.phase = Phase::DrainingRedirect(Box::new(DrainingRedirectState {
                     next_uri: uri,
                     next_method: method,
                     next_body: body,
                     next_fragment: fragment,
-                };
-                ExecuteAction::DiscardBody {
+                }));
+                ExecuteAction::DiscardBody(Box::new(DiscardBodyAction {
                     response: resp,
                     attempt,
                     deadline: None,
-                }
+                }))
             }
         }
     }

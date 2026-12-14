@@ -53,6 +53,8 @@ fn empty_core() -> HttpEngineCore<()> {
         accept_encoding: AcceptEncoding::default(),
         accept_encoding_header: None,
         default_headers: Arc::new(HeaderMap::new()),
+        default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+        default_headers_has_framing: false,
         retry: None,
         cookie_jar: None,
         proxy: None,

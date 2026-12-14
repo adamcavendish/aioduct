@@ -617,8 +617,20 @@ impl std::fmt::Debug for RequestBody {
 }
 
 impl RequestBody {
+    pub(crate) fn empty_hyper_body() -> RequestBodySend {
+        http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn empty_local_body() -> RequestBodyLocal {
+        Box::pin(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}))
+    }
+
     pub(crate) fn into_hyper_body(self) -> RequestBodySend {
         match self {
+            RequestBody::Buffered(b) if b.is_empty() => Self::empty_hyper_body(),
             RequestBody::Buffered(b) => http_body_util::Full::new(b)
                 .map_err(|never| match never {})
                 .boxed_unsync(),
@@ -631,6 +643,7 @@ impl RequestBody {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn into_local_body(self) -> RequestBodyLocal {
         match self {
+            RequestBody::Buffered(b) if b.is_empty() => Self::empty_local_body(),
             RequestBody::Buffered(b) => {
                 Box::pin(http_body_util::Full::new(b).map_err(|never| match never {}))
             }

@@ -6,6 +6,7 @@ use crate::pool::ProtocolHint;
 
 /// Select the protocol for one finalized request without inspecting or
 /// buffering its body.
+#[inline]
 pub(super) fn select_protocol<B: Body>(
     config: Option<&AutoTuneConfig>,
     explicit_version: Option<Version>,

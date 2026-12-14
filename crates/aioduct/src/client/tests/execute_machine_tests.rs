@@ -8,8 +8,9 @@ use aioduct_test_support::random_password;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use http::header::{
-    AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, ETAG, HeaderMap,
-    HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, RANGE, SET_COOKIE, TRANSFER_ENCODING,
+    ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, RANGE,
+    SET_COOKIE, TRANSFER_ENCODING, USER_AGENT,
 };
 use http::{Method, StatusCode, Uri, Version};
 use http_body::Body;
@@ -20,7 +21,10 @@ use super::super::execute_machine::{
     ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, PreparedBody,
 };
 use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
-use super::super::{AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing};
+use super::super::{
+    AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing,
+    precompute_default_headers,
+};
 use crate::address_family::AddressFamily;
 use crate::body::{RequestBody, RequestBodySend};
 use crate::cache::{CacheLookup, HttpCache};
@@ -106,6 +110,8 @@ fn empty_core() -> HttpEngineCore<()> {
         accept_encoding: AcceptEncoding::default(),
         accept_encoding_header: None,
         default_headers: Arc::new(HeaderMap::new()),
+        default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+        default_headers_has_framing: false,
         retry: None,
         cookie_jar: None,
         proxy: None,
@@ -265,7 +271,7 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         b"redirect-1",
     );
     match machine.step(ExecuteEvent::Dispatched(Ok(resp1)), &observer) {
-        ExecuteAction::DiscardBody { deadline, .. } => assert!(deadline.is_none()),
+        ExecuteAction::DiscardBody(action) => assert!(action.deadline.is_none()),
         other => panic!("expected DiscardBody, got {}", action_name(&other)),
     }
 
@@ -288,7 +294,7 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(resp2)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
 
     let dispatch3 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
@@ -310,7 +316,7 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(resp3)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
         ExecuteAction::Finish(Err(AioductError::TooManyRedirects(limit))) => {
@@ -420,7 +426,7 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
     let server_err = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"oops");
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(server_err)), &observer),
-        ExecuteAction::DiscardBody { deadline: None, .. }
+        ExecuteAction::DiscardBody(action) if action.deadline.is_none()
     ));
 
     match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
@@ -585,7 +591,7 @@ fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_ad
         b"auth required",
     );
     match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
-        ExecuteAction::DiscardBody { deadline, .. } => assert!(deadline.is_some()),
+        ExecuteAction::DiscardBody(action) => assert!(action.deadline.is_some()),
         other => panic!("expected DiscardBody, got {}", action_name(&other)),
     }
 
@@ -655,7 +661,7 @@ fn execute_machine_dropping_during_digest_drain_refunds_retry_permit() {
         );
         assert!(matches!(
             machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-            ExecuteAction::DiscardBody { .. }
+            ExecuteAction::DiscardBody(_)
         ));
         // Budget token is currently withdrawn by the permit.
         assert!(!budget.try_withdraw());
@@ -699,12 +705,9 @@ fn execute_machine_signing_inserts_headers_before_dispatch() {
     let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
 
     let signature = match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::SignRequest {
-            signature,
-            deadline,
-        } => {
-            assert!(deadline.is_none());
-            signature
+        ExecuteAction::SignRequest(action) => {
+            assert!(action.deadline.is_none());
+            action.signature
         }
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
@@ -836,7 +839,7 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
 
     let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::SignRequest { signature, .. } => signature,
+        ExecuteAction::SignRequest(action) => action.signature,
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
     let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
@@ -855,19 +858,13 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody {
-            deadline: Some(_),
-            ..
-        }
+        ExecuteAction::DiscardBody(action) if action.deadline.is_some()
     ));
 
     let sig2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
-        ExecuteAction::SignRequest {
-            signature,
-            deadline,
-        } => {
-            assert!(deadline.is_some());
-            signature
+        ExecuteAction::SignRequest(action) => {
+            assert!(action.deadline.is_some());
+            action.signature
         }
         other => panic!("expected digest SignRequest, got {}", action_name(&other)),
     };
@@ -903,7 +900,7 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     {
         let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
         let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
-            ExecuteAction::SignRequest { signature, .. } => signature,
+            ExecuteAction::SignRequest(action) => action.signature,
             other => panic!("expected SignRequest, got {}", action_name(&other)),
         };
         let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
@@ -921,11 +918,11 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
         );
         assert!(matches!(
             machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-            ExecuteAction::DiscardBody { .. }
+            ExecuteAction::DiscardBody(_)
         ));
         assert!(matches!(
             machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
-            ExecuteAction::SignRequest { .. }
+            ExecuteAction::SignRequest(_)
         ));
         assert!(!budget.try_withdraw());
     }
@@ -945,7 +942,7 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     input.finalized_request = Some(&finalized);
     let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
     let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::SignRequest { signature, .. } => signature,
+        ExecuteAction::SignRequest(action) => action.signature,
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
     let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
@@ -963,11 +960,11 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
         machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
-        ExecuteAction::SignRequest { .. }
+        ExecuteAction::SignRequest(_)
     ));
     assert!(matches!(
         machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
@@ -997,7 +994,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::SignRequest { .. }
+        ExecuteAction::SignRequest(_)
     ));
     assert!(matches!(
         machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
@@ -1031,7 +1028,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
         machine.step(
@@ -1067,7 +1064,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
         machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
@@ -1175,7 +1172,7 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
 
     let hop2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
@@ -1319,7 +1316,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
     let err_503 = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"unavailable");
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(err_503)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     match machine.step(ExecuteEvent::BodyDiscarded(Ok(11)), &observer) {
         ExecuteAction::Finish(Ok(pending)) => {
@@ -1562,7 +1559,7 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
@@ -1605,7 +1602,7 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13)), &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
@@ -1630,7 +1627,7 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(see_other)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
@@ -1646,7 +1643,8 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
 
 #[test]
 fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_headers() {
-    let core = empty_core();
+    let mut core = empty_core();
+    core.cache = Some(HttpCache::new());
     let finalized = Mutex::new(FinalizedRequestState::new(
         Method::GET,
         BodyReplayability::Empty,
@@ -1800,6 +1798,7 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
 #[test]
 fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     let mut core = empty_core();
+    core.cache = Some(HttpCache::new());
     let jar = CookieJar::new();
     let mut set_old = HeaderMap::new();
     set_old.insert(SET_COOKIE, HeaderValue::from_static("sid=old; Path=/"));
@@ -1835,7 +1834,7 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     let auth_retry = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
@@ -2078,15 +2077,12 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         },
     );
     let sig = match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::SignRequest {
-            signature,
-            deadline,
-        } => {
+        ExecuteAction::SignRequest(action) => {
             assert!(
-                deadline.is_none(),
+                action.deadline.is_none(),
                 "normal Send initial signing must use deadline: None"
             );
-            signature
+            action.signature
         }
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
@@ -2115,10 +2111,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     );
     assert!(matches!(
         recovery_machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::SignRequest {
-            deadline: Some(_),
-            ..
-        }
+        ExecuteAction::SignRequest(action) if action.deadline.is_some()
     ));
 
     // 3. post_execute redirect error (https_only downgrade) -> Finish(Err(HttpsOnly)).
@@ -2401,7 +2394,7 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
     );
     assert!(matches!(
         machine1.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
-        ExecuteAction::DiscardBody { .. }
+        ExecuteAction::DiscardBody(_)
     ));
     let hop1 = match machine1.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
@@ -2446,11 +2439,304 @@ fn execute_machine_unauthorizable_digest_challenge_returns_401_directly() {
     }
 }
 
+#[test]
+fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(USER_AGENT, HeaderValue::from_static("aioduct-test/1.0"));
+    let mut secret = HeaderValue::from_static("secret-token");
+    secret.set_sensitive(true);
+    default_headers.insert(HeaderName::from_static("x-secret"), secret);
+    default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    default_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("99"));
+    default_headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    let ae = HeaderValue::from_static("gzip");
+    let (defaults, with_ae, has_framing) = precompute_default_headers(default_headers, Some(&ae));
+    assert!(has_framing);
+
+    let mut core = empty_core();
+    core.accept_encoding_header = Some(ae);
+    core.default_headers = defaults;
+    core.default_headers_with_accept_encoding = with_ae;
+    core.default_headers_has_framing = has_framing;
+
+    let observer = RecordingObserver::default();
+
+    // 1. Fresh POST with empty caller headers: deferred defaults populate wire
+    //    headers, include Accept-Encoding, and still strip framing headers.
+    let mut input = base_input(Method::POST, "http://origin.example/submit");
+    input.body = Some(RequestBody::from("payload"));
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        hop0.request.headers().get(USER_AGENT).unwrap(),
+        "aioduct-test/1.0"
+    );
+    assert_eq!(hop0.request.headers().get(ACCEPT_ENCODING).unwrap(), "gzip");
+    assert_eq!(
+        hop0.request.headers().get("x-secret").unwrap(),
+        "secret-token"
+    );
+    assert_eq!(
+        hop0.request.headers().get(CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert!(!hop0.request.headers().contains_key(CONTENT_LENGTH));
+    assert!(!hop0.request.headers().contains_key(TRANSFER_ENCODING));
+
+    // Cross-origin 303 redirect must materialize deferred defaults, rewrite POST->GET,
+    // strip Content-Type and sensitive X-Secret, and preserve User-Agent & Accept-Encoding.
+    let redirect = make_response(
+        StatusCode::SEE_OTHER,
+        &[(LOCATION.as_str(), "http://other.example/done")],
+        b"moved",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        ExecuteAction::DiscardBody(_)
+    ));
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop1.request.method(), Method::GET);
+    assert_eq!(
+        hop1.request.headers().get(USER_AGENT).unwrap(),
+        "aioduct-test/1.0"
+    );
+    assert_eq!(hop1.request.headers().get(ACCEPT_ENCODING).unwrap(), "gzip");
+    assert!(!hop1.request.headers().contains_key(CONTENT_TYPE));
+    assert!(!hop1.request.headers().contains_key("x-secret"));
+
+    // 2. Per-request no_decompression suppresses Accept-Encoding even with deferred defaults.
+    let mut no_decomp_input = base_input(Method::GET, "http://origin.example/raw");
+    no_decomp_input.no_decompression = true;
+    let mut machine = ExecuteMachine::new(&core, no_decomp_input, ExecuteMode::Local);
+    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        dispatch.request.headers().get(USER_AGENT).unwrap(),
+        "aioduct-test/1.0"
+    );
+    assert!(!dispatch.request.headers().contains_key(ACCEPT_ENCODING));
+
+    // 3. Default Range header suppresses automatic Accept-Encoding in pre-merged map.
+    let mut range_defaults = HeaderMap::new();
+    range_defaults.insert(RANGE, HeaderValue::from_static("bytes=0-10"));
+    let (defaults, with_ae, has_framing) =
+        precompute_default_headers(range_defaults, core.accept_encoding_header.as_ref());
+    assert!(!has_framing);
+    assert!(!with_ae.contains_key(ACCEPT_ENCODING));
+    assert_eq!(defaults.get(RANGE).unwrap(), "bytes=0-10");
+
+    // 4. Explicit default Accept-Encoding is preserved over automatic Accept-Encoding.
+    let mut explicit_ae = HeaderMap::new();
+    explicit_ae.insert(ACCEPT_ENCODING, HeaderValue::from_static("br"));
+    let (_, with_ae, _) =
+        precompute_default_headers(explicit_ae, core.accept_encoding_header.as_ref());
+    assert_eq!(with_ae.get(ACCEPT_ENCODING).unwrap(), "br");
+}
+
+#[test]
+fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused_processing() {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(USER_AGENT, HeaderValue::from_static("aioduct-test/1.0"));
+    let (defaults, with_ae, has_framing) = precompute_default_headers(default_headers, None);
+
+    let mut core = empty_core();
+    core.redirect_policy = RedirectPolicy::None;
+    core.accept_encoding = AcceptEncoding::none();
+    core.default_headers = defaults;
+    core.default_headers_with_accept_encoding = with_ae;
+    core.default_headers_has_framing = has_framing;
+
+    let observer = RecordingObserver::default();
+    let mut input = base_input(Method::GET, "http://origin.example/item");
+    input.headers.insert(
+        HeaderName::from_static("x-custom"),
+        HeaderValue::from_static("yes"),
+    );
+    input
+        .headers
+        .insert(CONTENT_LENGTH, HeaderValue::from_static("12"));
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(dispatch.request.headers().get("x-custom").unwrap(), "yes");
+    assert_eq!(
+        dispatch.request.headers().get(USER_AGENT).unwrap(),
+        "aioduct-test/1.0"
+    );
+    assert!(!dispatch.request.headers().contains_key(CONTENT_LENGTH));
+
+    let ok = make_response(StatusCode::OK, &[], b"plain");
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    assert!(
+        pending.processing.is_none(),
+        "plain response without cache/read-timeout/bandwidth/encoding must skip ResponseProcessing"
+    );
+}
+
+#[test]
+fn execute_machine_emits_response_processing_only_when_needed() {
+    let observer = RecordingObserver::default();
+
+    // 1. Read timeout requires ResponseProcessing.
+    let core = empty_core();
+    let mut input = base_input(Method::GET, "http://origin.example/rt");
+    input.read_timeout = Some(Duration::from_secs(5));
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let pending = match machine.step(
+        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    assert!(pending.processing.is_some());
+
+    // 2. Bandwidth limiter requires ResponseProcessing.
+    let mut bw_core = empty_core();
+    bw_core.bandwidth_limiter = Some(crate::bandwidth::BandwidthLimiter::new(1024));
+    let mut machine = ExecuteMachine::new(
+        &bw_core,
+        base_input(Method::GET, "http://origin.example/bw"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let pending = match machine.step(
+        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    assert!(pending.processing.is_some());
+
+    // 3. Enabled cache requires ResponseProcessing unless bypass_cache is set.
+    let mut cache_core = empty_core();
+    cache_core.cache = Some(HttpCache::new());
+    let mut machine = ExecuteMachine::new(
+        &cache_core,
+        base_input(Method::GET, "http://origin.example/cache"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let pending = match machine.step(
+        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    assert!(pending.processing.is_some());
+
+    let mut bypass_input = base_input(Method::GET, "http://origin.example/cache");
+    bypass_input.bypass_cache = true;
+    let mut machine = ExecuteMachine::new(&cache_core, bypass_input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let pending = match machine.step(
+        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    assert!(pending.processing.is_none());
+
+    // 4. Content-Encoding requires ResponseProcessing only when decompression is active
+    //    and the request method is not HEAD.
+    #[cfg(feature = "gzip")]
+    {
+        let gzip_core = empty_core();
+        let mut machine = ExecuteMachine::new(
+            &gzip_core,
+            base_input(Method::GET, "http://origin.example/gz"),
+            ExecuteMode::Local,
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let gz_resp = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"x");
+        let pending = match machine.step(ExecuteEvent::Dispatched(Ok(gz_resp)), &observer) {
+            ExecuteAction::Finish(Ok(pending)) => pending,
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        };
+        assert!(pending.processing.is_some());
+
+        let mut head_machine = ExecuteMachine::new(
+            &gzip_core,
+            base_input(Method::HEAD, "http://origin.example/gz"),
+            ExecuteMode::Local,
+        );
+        assert!(matches!(
+            head_machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let gz_head = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"");
+        let pending = match head_machine.step(ExecuteEvent::Dispatched(Ok(gz_head)), &observer) {
+            ExecuteAction::Finish(Ok(pending)) => pending,
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        };
+        assert!(pending.processing.is_none());
+
+        let mut no_decomp = base_input(Method::GET, "http://origin.example/gz");
+        no_decomp.no_decompression = true;
+        let mut no_decomp_machine = ExecuteMachine::new(&gzip_core, no_decomp, ExecuteMode::Local);
+        assert!(matches!(
+            no_decomp_machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let gz_resp = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"x");
+        let pending = match no_decomp_machine.step(ExecuteEvent::Dispatched(Ok(gz_resp)), &observer)
+        {
+            ExecuteAction::Finish(Ok(pending)) => pending,
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        };
+        assert!(pending.processing.is_none());
+    }
+}
+
+#[test]
+fn empty_bodies_produce_end_stream_zero_exact_bodies() {
+    let send_empty = RequestBody::Buffered(Bytes::new()).into_hyper_body();
+    assert!(send_empty.is_end_stream());
+    assert_eq!(send_empty.size_hint().exact(), Some(0));
+
+    let local_empty = RequestBody::Buffered(Bytes::new()).into_local_body();
+    assert!(local_empty.is_end_stream());
+    assert_eq!(local_empty.size_hint().exact(), Some(0));
+}
+
 fn action_name(action: &ExecuteAction) -> &'static str {
     match action {
-        ExecuteAction::SignRequest { .. } => "SignRequest",
+        ExecuteAction::SignRequest(_) => "SignRequest",
         ExecuteAction::Dispatch(_) => "Dispatch",
-        ExecuteAction::DiscardBody { .. } => "DiscardBody",
+        ExecuteAction::DiscardBody(_) => "DiscardBody",
         ExecuteAction::Finish(Ok(_)) => "Finish(Ok)",
         ExecuteAction::Finish(Err(_)) => "Finish(Err)",
     }

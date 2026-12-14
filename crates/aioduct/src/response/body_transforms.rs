@@ -18,11 +18,13 @@ impl Response {
     ) -> Result<Self, AioductError> {
         // RFC 9110 §15.3.5, §15.3.7, §15.4.5: 204/304 responses have no body, and
         // 206 Partial Content carries a byte range of the coded representation that
-        // is not independently decodable.
+        // is not independently decodable. Also skip boxing `Incoming` when no
+        // `Content-Encoding` header is present.
         if matches!(
             self.inner.status(),
             StatusCode::NO_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
-        ) {
+        ) || !self.inner.headers().contains_key(CONTENT_ENCODING)
+        {
             return Ok(self);
         }
         let (mut parts, body) = self.inner.into_parts();

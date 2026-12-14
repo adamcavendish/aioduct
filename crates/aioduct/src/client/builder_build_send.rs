@@ -8,7 +8,7 @@ use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
 use super::discovery::Discovery;
-use super::{HttpEngineCore, HttpEngineSend};
+use super::{HttpEngineCore, HttpEngineSend, precompute_default_headers};
 
 // ── Send path only (tower, h3, build) ────────────────────────────────────────
 
@@ -284,6 +284,10 @@ where
             None
         };
 
+        let accept_encoding_header = self_.accept_encoding.header_value();
+        let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
+            precompute_default_headers(self_.default_headers, accept_encoding_header.as_ref());
+
         Ok(HttpEngineSend {
             core: HttpEngineCore {
                 pool,
@@ -306,9 +310,11 @@ where
                 referer: self_.referer,
                 no_connection_reuse: self_.no_connection_reuse,
                 tcp_fast_open: self_.tcp_fast_open,
-                accept_encoding_header: self_.accept_encoding.header_value(),
+                accept_encoding_header,
                 accept_encoding: self_.accept_encoding,
-                default_headers: Arc::new(self_.default_headers),
+                default_headers,
+                default_headers_with_accept_encoding,
+                default_headers_has_framing,
                 retry: self_.retry,
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,

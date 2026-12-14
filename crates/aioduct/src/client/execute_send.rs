@@ -70,17 +70,13 @@ where
 
         loop {
             match machine.step(event, &attempt_observer) {
-                ExecuteAction::SignRequest {
-                    signature,
-                    deadline,
-                } => {
-                    let result = match deadline {
-                        Some(deadline) => deadline
-                            .before_dispatch(signature.sign_send())
-                            .await
-                            .flatten(),
-                        None => signature.sign_send().await,
-                    };
+                ExecuteAction::SignRequest(action) => {
+                    let result = action
+                        .deadline
+                        .unwrap_or_default()
+                        .before_dispatch(action.signature.sign_send())
+                        .await
+                        .flatten();
                     event = ExecuteEvent::Signed(result);
                 }
                 ExecuteAction::Dispatch(PreparedDispatch {
@@ -108,19 +104,15 @@ where
                         .await;
                     event = ExecuteEvent::Dispatched(result);
                 }
-                ExecuteAction::DiscardBody {
-                    response,
-                    attempt,
-                    deadline,
-                } => {
-                    let cleanup = attempt_observer.and_then(|observer| observer.cleanup(attempt));
-                    let result = match deadline {
-                        Some(deadline) => deadline
-                            .before_dispatch(response.discard_body())
-                            .await
-                            .flatten(),
-                        None => response.discard_body().await,
-                    };
+                ExecuteAction::DiscardBody(action) => {
+                    let cleanup =
+                        attempt_observer.and_then(|observer| observer.cleanup(action.attempt));
+                    let result = action
+                        .deadline
+                        .unwrap_or_default()
+                        .before_dispatch(action.response.discard_body())
+                        .await
+                        .flatten();
                     if let Some(cleanup) = cleanup {
                         cleanup.drained(&result);
                     }
