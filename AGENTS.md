@@ -1,0 +1,60 @@
+# AGENTS.md
+
+`aioduct` is an async-native, multi-runtime Rust HTTP client built directly on
+`hyper` 1.x (edition 2024, MSRV 1.97).
+
+## Standards and guardrails
+
+- Read and follow [docs/rust-coding-standards.md](docs/rust-coding-standards.md)
+  before writing, planning, or reviewing Rust changes.
+- Before editing code or reviewing a PR, check
+  [.agents/defensive-patterns.md](.agents/defensive-patterns.md) for the change
+  surface you touch.
+- Check vendored RFC texts under `references/rfc/` before fetching external
+  RFCs; treat any divergence from a governing RFC as a bug to fix.
+- While in `0.x`, prefer fixing public API shape and contracts cleanly over
+  adding compatibility shims or helper constructors.
+
+## Route by change surface
+
+Read the owning contract page before changing behavior, and update it in the
+same PR when observable behavior changes:
+
+| Changing                                             | Read first                                                     |
+| ---------------------------------------------------- | -------------------------------------------------------------- |
+| Overall crate architecture and layering              | [docs/src/architecture.md](docs/src/architecture.md)           |
+| Runtime traits, `Send` vs `Local`, DNS timing        | [docs/src/runtime.md](docs/src/runtime.md)                     |
+| WASM / WASI-P2 portable behavior and host adapter    | [docs/src/wasm_parity.md](docs/src/wasm_parity.md), [docs/src/wasmtime_host.md](docs/src/wasmtime_host.md) |
+| Feature flags and Cargo feature combinations         | [docs/src/feature_flags.md](docs/src/feature_flags.md)         |
+| Connection pool, H2/H3 reuse, limits                 | [docs/src/connection_pool.md](docs/src/connection_pool.md)     |
+| Request dispatch, retries, timeouts                  | [docs/src/request_dispatch.md](docs/src/request_dispatch.md), [docs/src/retry.md](docs/src/retry.md) |
+| Redirects, header stripping, body replay             | [docs/src/redirect.md](docs/src/redirect.md)                   |
+| TLS, HSTS, security controls, proxies                | [docs/src/tls.md](docs/src/tls.md), [docs/src/security_controls.md](docs/src/security_controls.md), [docs/src/proxy.md](docs/src/proxy.md) |
+| Streaming downloads/uploads, HTTP/3, forwarding      | [docs/src/streaming.md](docs/src/streaming.md), [docs/src/streaming_upload.md](docs/src/streaming_upload.md), [docs/src/http3.md](docs/src/http3.md) |
+| RFC traceability annotations and `.duvet/` snapshots | [.duvet/README.md](.duvet/README.md)                           |
+
+## Workspace layout
+
+```text
+crates/aioduct/               Core library crate and integration tests (tests/)
+crates/aioduct-test-server/   In-process H1/H2/H3/TLS/proxy test peers
+crates/aioduct-test-support/  Shared integration fixtures and contract test macros
+crates/aioduct-cli/           CLI binary
+xtask/                        Workspace verification gates (`cargo xtask ...`)
+docs/                         In-repo engineering standards (`docs/*.md`) and mdBook (`docs/src/`)
+references/rfc/               Vendored canonical RFC texts
+.duvet/                       Offline RFC traceability configuration and snapshot
+.agents/                      Agent-only checklists and workflow notes
+```
+
+## Verification gates
+
+Run the narrowest meaningful tests while iterating, then verify the gates
+relevant to your change before handing off:
+
+- Formatting and lints: `just fmt-check`, `just clippy`, `just clippy-all`
+- Workspace gates: `just check-docs-links`, `just check-feature-docs`,
+  `just check-test-matrix`, `just check-test-matrix-all`
+- RFC traceability: `just duvet-check`
+- Docs and MSRV: `just doc-check`, `just book`, `just msrv`
+- Suites: `just test-all`, `just test-wasm`, `just test-wasi-p2`, `just miri`

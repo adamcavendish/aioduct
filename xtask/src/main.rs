@@ -1,3 +1,5 @@
+mod docs_links;
+mod feature_docs;
 mod test_matrix;
 
 use std::env;
@@ -10,22 +12,26 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match command.as_str() {
-        "check-test-matrix" => match test_matrix::run(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::FAILURE
-            }
-        },
+    let result = match command.as_str() {
+        "check-test-matrix" => test_matrix::run(args),
+        "check-docs-links" => docs_links::run(args),
+        "check-feature-docs" => feature_docs::run(args),
         "-h" | "--help" | "help" => {
             print_usage();
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
         other => {
             eprintln!("error: unknown xtask subcommand `{other}`");
             print_usage();
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -37,7 +43,9 @@ Usage: cargo xtask <COMMAND> [OPTIONS]
 
 Commands:
   check-test-matrix    Verify multi-runtime contract test symmetry and discovery invariants
+  check-docs-links     Verify local Markdown links in AGENTS.md, README.md, docs/, and .agents/
+  check-feature-docs   Verify public Cargo features match docs/src/feature_flags.md
 
-Run `cargo xtask check-test-matrix --help` for command-specific options."
+Run `cargo xtask <COMMAND> --help` for command-specific options."
     );
 }
