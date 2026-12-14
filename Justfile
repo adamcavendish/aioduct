@@ -96,6 +96,20 @@ test-features features:
 check-test-matrix features=all_features_ring:
     cargo xtask check-test-matrix --features {{ features }}
 
+# Verify local Markdown links in AGENTS.md, README.md, .duvet/README.md, .agents/, and docs/
+check-docs-links:
+    cargo xtask check-docs-links
+
+# Verify public Cargo features match docs/src/feature_flags.md
+check-feature-docs:
+    cargo xtask check-feature-docs
+
+# Run xtask unit tests and fast workspace documentation/feature gates
+check-gates:
+    cargo test -p xtask
+    cargo xtask check-docs-links
+    cargo xtask check-feature-docs
+
 # Verify xtask unit tests and cross-profile baseline parity from saved nextest JSON files
 check-test-matrix-baseline dir:
     cargo test -p xtask
@@ -229,7 +243,7 @@ publish:
 # ---------- CI (run everything) ----------
 
 # Run the full CI pipeline locally
-ci: fmt-check clippy-all doc-check duvet-check book msrv check-test-matrix-all test-all test-wasm test-wasm-worker test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
+ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasm test-wasm-worker test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
 
 # Cross-check the CLI for all cargo-dist targets (requires cross-compilers)
 cross-check:
