@@ -44,6 +44,7 @@ xtask/                        Workspace verification gates (`cargo xtask ...`)
 docs/                         In-repo engineering standards (`docs/*.md`) and mdBook (`docs/src/`)
 references/rfc/               Vendored canonical RFC texts
 .duvet/                       Offline RFC traceability configuration and snapshot
+fuzz/                         Standalone nightly cargo-fuzz workspace (fuzz/README.md)
 .agents/                      Agent-only checklists and workflow notes
 ```
 

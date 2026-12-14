@@ -110,6 +110,14 @@ check-gates:
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
 
+# Build a standalone nightly fuzz target and replay its committed seeds (`-runs=0`)
+fuzz-check target:
+    cargo xtask fuzz check --target {{ target }}
+
+# Run bounded nightly fuzz exploration for a target using a temporary seeded corpus
+fuzz-explore target max_total_time="300":
+    cargo xtask fuzz explore --target {{ target }} --max-total-time {{ max_total_time }}
+
 # Verify xtask unit tests and cross-profile baseline parity from saved nextest JSON files
 check-test-matrix-baseline dir:
     cargo test -p xtask
