@@ -1,0 +1,1 @@
+req=("@method" "@path" "@query-param";name="foo" "example-dict";key="a" "x-custom";bs;tr);created;expires;nonce="n-1";alg="ed25519", resp=("@status" "@method";req "content-type";sf);keyid="k1";tag="v2"

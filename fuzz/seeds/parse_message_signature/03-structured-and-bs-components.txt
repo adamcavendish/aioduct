@@ -1,0 +1,3 @@
+*s.1
+*s.1=("@query-param";name="foo" "example-dict";sf "example-dict";key="a" "example-list";sf "example-item";sf "x-multi";bs);nonce="a\"b\\c";tag="t"
+*s.1=:dGVzdC1zaWduYXR1cmU=:

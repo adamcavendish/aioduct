@@ -1,0 +1,3 @@
+sig1
+sig1=();created=0;expires=999999999999999;ext="v";dec=1.25;flag=?0;bin=:AAAA:;dt=@1700000000;disp=%"hello%20world";tok=*abc/def:1
+sig1=::

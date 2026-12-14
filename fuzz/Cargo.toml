@@ -28,3 +28,17 @@ path = "fuzz_targets/parse_forwarded.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_accept_signature"
+path = "fuzz_targets/parse_accept_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_message_signature"
+path = "fuzz_targets/parse_message_signature.rs"
+test = false
+doc = false
+bench = false
