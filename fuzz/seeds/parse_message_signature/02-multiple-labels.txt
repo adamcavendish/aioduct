@@ -1,0 +1,3 @@
+sig2
+sig1=("@method");created=100, sig2=("@method" "@query" "x-multi");created=200;expires=300;keyid="k2"
+sig1=:AAAA:, sig2=:AQIDBAUGBwg=:

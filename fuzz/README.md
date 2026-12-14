@@ -19,6 +19,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `format_forwarded` (RFC 7239) with both arbitrary UTF-8 inputs (checking
   panic-freedom and non-empty round-trip idempotence) and structure-aware
   multi-hop element generators.
+- `parse_accept_signature`: fuzzes `aioduct::message_signatures::AcceptSignature`
+  (`parse` and `from_headers`, RFC 9421 §5 / RFC 9651) with raw single/multi-line
+  headers and structure-aware dictionary generators verifying canonical
+  round-trips, multi-header equivalence, and target fulfillment.
+- `parse_message_signature`: fuzzes `aioduct::message_signatures::MessageSignature`
+  (`from_headers` and signature base reconstruction, RFC 9421 §4 / RFC 9651) with
+  raw `Signature-Input`/`Signature` pairs and structure-aware multi-signature
+  generators verifying single- vs multi-header parity and exact signature base
+  equivalence.
 
 ## Common commands
 
@@ -28,10 +37,14 @@ Run from the repository root (`Justfile` delegates to `cargo xtask fuzz`):
 # Build a target and replay all committed seeds (`-runs=0`)
 just fuzz-check parse_link_headers
 just fuzz-check parse_forwarded
+just fuzz-check parse_accept_signature
+just fuzz-check parse_message_signature
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
 just fuzz-explore parse_forwarded 30
+just fuzz-explore parse_accept_signature 30
+just fuzz-explore parse_message_signature 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

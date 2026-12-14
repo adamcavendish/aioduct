@@ -8,6 +8,8 @@ on:
       - "xtask/src/fuzz.rs"
       - "crates/aioduct/src/link.rs"
       - "crates/aioduct/src/forwarded.rs"
+      - "crates/aioduct/src/message_signatures/**"
+      - "crates/aioduct/src/structured_fields/**"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -39,6 +41,8 @@ jobs:
         target:
           - parse_link_headers
           - parse_forwarded
+          - parse_accept_signature
+          - parse_message_signature
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
