@@ -99,6 +99,54 @@ async fn pooled_h1_rejection_recovers_exact_unsent_request() {
 }
 
 #[tokio::test]
+async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    drop(connection);
+    drop(server_io);
+
+    let mut pooled = PooledConnection::new_h1(sender);
+    let uri: http::Uri = "http://example.com:8080/upload".parse().unwrap();
+
+    // Synthesized Host is stripped on recovery without allocating Extensions.
+    let request = http::Request::get("/upload")
+        .body(test_request_body(b""))
+        .unwrap();
+    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection(
+        &mut pooled,
+        request,
+        uri.clone(),
+        crate::observer::NoopAttemptStartObserver,
+    )
+    .await
+    else {
+        panic!("closed H1 sender should recover unsent request");
+    };
+    assert!(!request.headers().contains_key(http::header::HOST));
+    assert!(request.extensions().is_empty());
+
+    // Explicit Host header is preserved on recovery.
+    let request = http::Request::get("/upload")
+        .header(http::header::HOST, "override.example")
+        .body(test_request_body(b""))
+        .unwrap();
+    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection(
+        &mut pooled,
+        request,
+        uri,
+        crate::observer::NoopAttemptStartObserver,
+    )
+    .await
+    else {
+        panic!("closed H1 sender should recover unsent request");
+    };
+    assert_eq!(request.headers()[http::header::HOST], "override.example");
+    assert!(request.extensions().is_empty());
+}
+
+#[tokio::test]
 async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {

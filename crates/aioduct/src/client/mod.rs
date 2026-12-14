@@ -252,6 +252,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
 /// Wraps [`HttpEngineCore`] with a `Send`-capable connector and optional tower layer.
 pub struct HttpEngineSend<R, C, O = crate::observer::NoopObserver> {
     pub(crate) core: HttpEngineCore<RequestBodySend>,
+    h1_returns: connection_lifecycle::SendH1Returns,
     pub(crate) connector: C,
     pub(crate) observer: Arc<O>,
     #[cfg(feature = "tower")]
@@ -263,6 +264,7 @@ impl<R, C: Clone, O> Clone for HttpEngineSend<R, C, O> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
+            h1_returns: self.h1_returns.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),
             #[cfg(feature = "tower")]

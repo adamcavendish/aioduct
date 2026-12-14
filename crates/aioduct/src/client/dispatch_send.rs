@@ -624,10 +624,12 @@ where
                     }
                     resp.set_remote_addr(conn.remote_addr);
                     resp.set_tls_info(conn.tls_info.clone());
-                    return Ok(DispatchOutcome::Response(
-                        self.core
-                            .finish_response_send::<R>(pool_key, conn, resp, &req_method),
-                    ));
+                    return Ok(DispatchOutcome::Response(self.finish_response_send(
+                        pool_key,
+                        conn,
+                        resp,
+                        &req_method,
+                    )));
                 }
                 Err(PooledSendError::Recovered {
                     error,
@@ -975,14 +977,12 @@ where
                     Ok(mut resp) => {
                         resp.set_remote_addr(pooled.remote_addr);
                         resp.set_tls_info(pooled.tls_info.clone());
-                        return Ok(DispatchOutcome::Response(
-                            self.core.finish_response_send::<R>(
-                                pool_key,
-                                pooled,
-                                resp,
-                                &req_method,
-                            ),
-                        ));
+                        return Ok(DispatchOutcome::Response(self.finish_response_send(
+                            pool_key,
+                            pooled,
+                            resp,
+                            &req_method,
+                        )));
                     }
                     Err(PooledSendError::Recovered { error, request }) => (error, Some(request)),
                     Err(PooledSendError::Failed(error)) => (error, None),
@@ -1097,10 +1097,12 @@ where
                     }
                     resp.set_remote_addr(conn.remote_addr);
                     resp.set_tls_info(conn.tls_info.clone());
-                    return Ok(DispatchOutcome::Response(
-                        self.core
-                            .finish_response_send::<R>(pool_key, conn, resp, &req_method),
-                    ));
+                    return Ok(DispatchOutcome::Response(self.finish_response_send(
+                        pool_key,
+                        conn,
+                        resp,
+                        &req_method,
+                    )));
                 }
                 Err(PooledSendError::Recovered {
                     error,
@@ -1646,10 +1648,12 @@ where
         }
         resp.set_remote_addr(pooled.remote_addr);
         resp.set_tls_info(pooled.tls_info.clone());
-        Ok(DispatchOutcome::Response(
-            self.core
-                .finish_response_send::<R>(pool_key, pooled, resp, &req_method),
-        ))
+        Ok(DispatchOutcome::Response(self.finish_response_send(
+            pool_key,
+            pooled,
+            resp,
+            &req_method,
+        )))
     }
 
     /// Direct singleton dials retain the configured Tower layer. Bound, racing,

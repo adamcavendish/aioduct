@@ -2,8 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::rc::{Rc, Weak};
-use std::task::Poll;
+use std::rc::Rc;
 
 use futures_channel::mpsc;
 use futures_core::Stream;
@@ -20,12 +19,16 @@ use crate::runtime::RuntimeLocal;
 /// hooks. Only a terminal message crosses that boundary. The pool and sender
 /// stay on their establishing runtime.
 #[derive(Clone, Default)]
-pub(in crate::client) struct LocalH1Returns(Rc<RefCell<Weak<Returns>>>);
+pub(in crate::client) struct LocalH1Returns(Rc<RefCell<Option<ActiveLocalReturns>>>);
+
+struct ActiveLocalReturns {
+    returns: Rc<Returns>,
+    send: mpsc::UnboundedSender<(u64, bool)>,
+}
 
 struct Returns {
     pending: RefCell<HashMap<u64, H1Return<RequestBodyLocal>>>,
     next: std::cell::Cell<u64>,
-    send: mpsc::UnboundedSender<(u64, bool)>,
     recv: RefCell<mpsc::UnboundedReceiver<(u64, bool)>>,
 }
 
@@ -41,14 +44,8 @@ impl Returns {
     }
 
     async fn run<R: RuntimeLocal>(&self) {
-        while let Some(event) = poll_fn(|cx| {
-            if self.pending.borrow().is_empty() {
-                Poll::Ready(None)
-            } else {
-                Pin::new(&mut *self.recv.borrow_mut()).poll_next(cx)
-            }
-        })
-        .await
+        while let Some(event) =
+            poll_fn(|cx| Pin::new(&mut *self.recv.borrow_mut()).poll_next(cx)).await
         {
             self.finish::<R>(event);
         }
@@ -59,7 +56,11 @@ impl LocalH1Returns {
     /// A sequential request can arrive before the return task's next poll.
     /// Apply completed exchanges synchronously before looking up a sender.
     pub(in crate::client) fn flush<R: RuntimeLocal>(&self) {
-        let returns = self.0.borrow().upgrade();
+        let returns = self
+            .0
+            .borrow()
+            .as_ref()
+            .map(|active| Rc::clone(&active.returns));
         if let Some(returns) = returns {
             loop {
                 let event = returns.recv.borrow_mut().try_recv();
@@ -69,25 +70,26 @@ impl LocalH1Returns {
         }
     }
 
-    fn attach<R: RuntimeLocal>(
+    pub(super) fn attach<R: RuntimeLocal>(
         &self,
         exchange: H1Return<RequestBodyLocal>,
         resp: Response,
     ) -> Response {
         let close = exchange.close_on_drop();
-        let existing = self.0.borrow().upgrade();
-        let start = existing.is_none();
-        let returns = existing.unwrap_or_else(|| {
-            let (send, recv) = mpsc::unbounded();
-            let returns = Rc::new(Returns {
-                pending: Default::default(),
-                next: Default::default(),
-                send,
-                recv: RefCell::new(recv),
+        let (returns, send, start) = {
+            let mut slot = self.0.borrow_mut();
+            let active = slot.get_or_insert_with(|| {
+                let (send, recv) = mpsc::unbounded();
+                let returns = Rc::new(Returns {
+                    pending: Default::default(),
+                    next: Default::default(),
+                    recv: RefCell::new(recv),
+                });
+                ActiveLocalReturns { returns, send }
             });
-            self.0.replace(Rc::downgrade(&returns));
-            returns
-        });
+            let start = Rc::strong_count(&active.returns) == 1;
+            (Rc::clone(&active.returns), active.send.clone(), start)
+        };
         let mut id = returns.next.get();
         let mut pending = returns.pending.borrow_mut();
         while pending.contains_key(&id) {
@@ -96,7 +98,6 @@ impl LocalH1Returns {
         returns.next.set(id.wrapping_add(1));
         pending.insert(id, exchange);
         drop(pending);
-        let send = returns.send.clone();
         if start {
             R::spawn_local(async move {
                 returns.run::<R>().await;

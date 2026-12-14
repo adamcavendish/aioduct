@@ -72,12 +72,16 @@ impl H2Recovery {
 }
 
 mod h1;
-pub(super) use h1::LocalH1Returns;
+pub(super) use h1::{LocalH1Returns, SendH1Returns};
 
 // A request recovered before serialization can be retried on another protocol.
-// Track only the transport-generated Host; explicit and signed fields stay intact.
-#[derive(Clone)]
-pub(super) struct AutomaticHost(http::HeaderValue);
+// Track only whether this attempt synthesized an HTTP/1 Host header so
+// explicit and signed fields stay intact without allocating Extensions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AutomaticHost {
+    None,
+    Synthesized,
+}
 
 pub(super) enum PooledSendError<B> {
     Recovered {
@@ -162,10 +166,11 @@ impl<B: 'static> HttpEngineCore<B> {
         uri: &http::Uri,
         local_observer: &impl crate::observer::AttemptStartObserver,
     ) {
-        if request
-            .extensions()
-            .get::<ObservationAttemptStarted>()
-            .is_some()
+        if request.extensions().is_empty()
+            || request
+                .extensions()
+                .get::<ObservationAttemptStarted>()
+                .is_some()
         {
             return;
         }
@@ -192,60 +197,64 @@ impl<B: 'static> HttpEngineCore<B> {
         request: &mut http::Request<ReqBody>,
         connection: &PooledConnection<B>,
     ) -> Result<(), AioductError> {
-        if let Some(target) = request
-            .extensions()
-            .get::<crate::forward::dispatch_plan::DeferredForwardTarget>()
-            .cloned()
-        {
-            target.apply(request, connection.version());
-        }
+        if !request.extensions().is_empty() {
+            if let Some(target) = request
+                .extensions()
+                .get::<crate::forward::dispatch_plan::DeferredForwardTarget>()
+                .cloned()
+            {
+                target.apply(request, connection.version());
+            }
 
-        if let Some(deferred_te) = request
-            .extensions()
-            .get::<crate::forward::dispatch_plan::DeferredTe>()
-            .copied()
-        {
-            request.headers_mut().remove(http::header::TE);
-            if connection.is_h2_or_h3() {
-                match deferred_te {
-                    crate::forward::dispatch_plan::DeferredTe::Trailers
-                    | crate::forward::dispatch_plan::DeferredTe::TrailersForH2OrH3 => {
-                        request
-                            .headers_mut()
-                            .insert(http::header::TE, http::HeaderValue::from_static("trailers"));
+            if let Some(deferred_te) = request
+                .extensions()
+                .get::<crate::forward::dispatch_plan::DeferredTe>()
+                .copied()
+            {
+                request.headers_mut().remove(http::header::TE);
+                if connection.is_h2_or_h3() {
+                    match deferred_te {
+                        crate::forward::dispatch_plan::DeferredTe::Trailers
+                        | crate::forward::dispatch_plan::DeferredTe::TrailersForH2OrH3 => {
+                            request.headers_mut().insert(
+                                http::header::TE,
+                                http::HeaderValue::from_static("trailers"),
+                            );
+                        }
+                        crate::forward::dispatch_plan::DeferredTe::InvalidForH2OrH3 => {
+                            return Err(AioductError::InvalidHeader(
+                                "HTTP/2 and HTTP/3 TE fields may contain only `trailers`"
+                                    .to_owned(),
+                            ));
+                        }
                     }
-                    crate::forward::dispatch_plan::DeferredTe::InvalidForH2OrH3 => {
-                        return Err(AioductError::InvalidHeader(
-                            "HTTP/2 and HTTP/3 TE fields may contain only `trailers`".to_owned(),
+                } else {
+                    if deferred_te == crate::forward::dispatch_plan::DeferredTe::TrailersForH2OrH3
+                        && request.headers().contains_key("signature-input")
+                    {
+                        return Err(AioductError::Unsupported(
+                            "a negotiated HTTP/1.1 forward cannot retain a signature generated over an HTTP/2-only TE field"
+                                .to_owned(),
                         ));
                     }
-                }
-            } else {
-                if deferred_te == crate::forward::dispatch_plan::DeferredTe::TrailersForH2OrH3
-                    && request.headers().contains_key("signature-input")
-                {
-                    return Err(AioductError::Unsupported(
-                        "a negotiated HTTP/1.1 forward cannot retain a signature generated over an HTTP/2-only TE field"
-                            .to_owned(),
-                    ));
-                }
-                if deferred_te == crate::forward::dispatch_plan::DeferredTe::Trailers {
-                    crate::forward::restore_h1_te_trailers(request.headers_mut());
+                    if deferred_te == crate::forward::dispatch_plan::DeferredTe::Trailers {
+                        crate::forward::restore_h1_te_trailers(request.headers_mut());
+                    }
                 }
             }
-        }
-        if let Some(framing) = request
-            .extensions()
-            .get::<crate::forward::dispatch_plan::DeferredForwardFraming>()
-            .copied()
-        {
-            framing.apply(request.headers_mut(), connection.version())?;
-        }
-        if let Some(trailers) = request
-            .extensions()
-            .get::<crate::forward::dispatch_plan::DeferredForwardTrailers>()
-        {
-            trailers.apply(connection.version());
+            if let Some(framing) = request
+                .extensions()
+                .get::<crate::forward::dispatch_plan::DeferredForwardFraming>()
+                .copied()
+            {
+                framing.apply(request.headers_mut(), connection.version())?;
+            }
+            if let Some(trailers) = request
+                .extensions()
+                .get::<crate::forward::dispatch_plan::DeferredForwardTrailers>()
+            {
+                trailers.apply(connection.version());
+            }
         }
         crate::forward::validate_final_forward_request_headers(
             connection.version(),
@@ -258,18 +267,19 @@ impl<B: 'static> HttpEngineCore<B> {
         request: &mut http::Request<ReqBody>,
         connection: &PooledConnection<B>,
         full_uri: &Uri,
-    ) -> Result<(), AioductError> {
-        prepare_automatic_host(request, full_uri, connection.is_h1())?;
+    ) -> Result<AutomaticHost, AioductError> {
+        let automatic_host = prepare_automatic_host(request, full_uri, connection.is_h1())?;
         match &connection.conn {
-            HttpConnection::H1(_) => prepare_h1_request_target(request),
+            HttpConnection::H1(_) => prepare_h1_request_target(request)?,
             HttpConnection::H2(_) => {
-                prepare_h2_or_h3_request_target(request, full_uri, http::Version::HTTP_2)
+                prepare_h2_or_h3_request_target(request, full_uri, http::Version::HTTP_2)?
             }
             #[cfg(all(feature = "http3", feature = "rustls"))]
             HttpConnection::H3(_) => {
-                prepare_h2_or_h3_request_target(request, full_uri, http::Version::HTTP_3)
+                prepare_h2_or_h3_request_target(request, full_uri, http::Version::HTTP_3)?
             }
         }
+        Ok(automatic_host)
     }
 
     #[cfg(feature = "rustls")]
@@ -482,7 +492,7 @@ impl<B: 'static> HttpEngineCore<B> {
             .map_err(PooledSendError::into_error);
         }
         Self::finalize_deferred_request_headers(&mut request, conn)?;
-        Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
+        let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
 
         #[cfg(feature = "tracing")]
         let proto = match &conn.conn {
@@ -590,7 +600,7 @@ impl<B: 'static> HttpEngineCore<B> {
     {
         Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendError::Failed)?;
-        Self::prepare_request_target_for_connection(&mut request, conn, &url)
+        let automatic_host = Self::prepare_request_target_for_connection(&mut request, conn, &url)
             .map_err(PooledSendError::Failed)?;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -626,10 +636,13 @@ impl<B: 'static> HttpEngineCore<B> {
                         let request = error.take_message();
                         let error = AioductError::Hyper(error.into_error());
                         match request {
-                            Some(request) => Err(PooledSendError::Recovered {
-                                error,
-                                request: Box::new(request),
-                            }),
+                            Some(mut request) => {
+                                strip_automatic_host(&mut request, &url, automatic_host);
+                                Err(PooledSendError::Recovered {
+                                    error,
+                                    request: Box::new(request),
+                                })
+                            }
                             None => Err(PooledSendError::Failed(error)),
                         }
                     }
@@ -744,7 +757,7 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
         return_to: Option<crate::h3_transport::ReturnRequest>,
     ) -> Result<Response, AioductError> {
         Self::finalize_deferred_request_headers(&mut request, conn)?;
-        Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
+        let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
 
         // Validate the final wire authority before h3 builds HEADERS. h3 0.0.8
         // turns a local authority/Host conflict into a connection-wide error.
@@ -878,13 +891,7 @@ fn prepare_automatic_host<B>(
     request: &mut http::Request<B>,
     full_uri: &Uri,
     is_h1: bool,
-) -> Result<(), AioductError> {
-    if let Some(AutomaticHost(previous)) = request.extensions_mut().remove::<AutomaticHost>()
-        && request.headers().get(http::header::HOST) == Some(&previous)
-        && request.headers().get_all(http::header::HOST).iter().count() == 1
-    {
-        request.headers_mut().remove(http::header::HOST);
-    }
+) -> Result<AutomaticHost, AioductError> {
     // Forwarding owns its authority/Host policy, including authority-omitted
     // targets. Do not synthesize headers on top of that policy.
     if is_h1
@@ -898,12 +905,28 @@ fn prepare_automatic_host<B>(
         let host = http::HeaderValue::from_str(authority.as_str()).map_err(|error| {
             AioductError::InvalidHeader(format!("invalid Host authority: {error}"))
         })?;
-        request
-            .headers_mut()
-            .insert(http::header::HOST, host.clone());
-        request.extensions_mut().insert(AutomaticHost(host));
+        request.headers_mut().insert(http::header::HOST, host);
+        return Ok(AutomaticHost::Synthesized);
     }
-    Ok(())
+    Ok(AutomaticHost::None)
+}
+
+fn strip_automatic_host<B>(
+    request: &mut http::Request<B>,
+    full_uri: &Uri,
+    automatic_host: AutomaticHost,
+) {
+    if automatic_host == AutomaticHost::Synthesized
+        && let Some(authority) = full_uri.authority()
+        && request
+            .headers()
+            .get(http::header::HOST)
+            .map(http::HeaderValue::as_bytes)
+            == Some(authority.as_str().as_bytes())
+        && request.headers().get_all(http::header::HOST).iter().count() == 1
+    {
+        request.headers_mut().remove(http::header::HOST);
+    }
 }
 
 fn prepare_h1_request_target<B>(request: &mut http::Request<B>) -> Result<(), AioductError> {

@@ -1,0 +1,285 @@
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Waker};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_channel::mpsc;
+use http_body_util::{BodyExt, Full, StreamBody};
+
+use super::{AfterResponse, H1Return, LocalH1Returns, SendH1Returns};
+use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
+use crate::response::{Response, ResponseBodySend};
+use crate::runtime::task_group::TaskGroup;
+use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+
+type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+type BoxLocalTask = Pin<Box<dyn Future<Output = ()>>>;
+
+static SEND_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+static SEND_TASKS: Mutex<Vec<BoxSendTask>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LOCAL_SPAWNS: RefCell<usize> = const { RefCell::new(0) };
+    static LOCAL_TASKS: RefCell<Vec<BoxLocalTask>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CountingRuntime;
+
+impl RuntimeCompletion for CountingRuntime {
+    type Sleep = std::future::Ready<()>;
+
+    fn sleep(_duration: Duration) -> Self::Sleep {
+        std::future::ready(())
+    }
+
+    fn block_on<F: Future>(_future: F) -> Result<F::Output, crate::AioductError> {
+        unreachable!("tests drive spawned tasks directly")
+    }
+}
+
+impl RuntimePoll for CountingRuntime {
+    fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
+        SEND_SPAWNS.fetch_add(1, Ordering::SeqCst);
+        SEND_TASKS.lock().unwrap().push(Box::pin(future));
+    }
+}
+
+impl RuntimeLocal for CountingRuntime {
+    fn spawn_local<F: Future<Output = ()> + 'static>(future: F) {
+        LOCAL_SPAWNS.with(|count| *count.borrow_mut() += 1);
+        LOCAL_TASKS.with(|tasks| tasks.borrow_mut().push(Box::pin(future)));
+    }
+}
+
+fn non_empty_response(payload: &'static [u8]) -> Response {
+    let body: RequestBodySend = Full::new(Bytes::from_static(payload))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let inner = http::Response::new(ResponseBodySend::from_boxed(body));
+    Response::new(inner, "http://example.com/".parse().unwrap())
+}
+
+#[test]
+fn send_h1_returns_reuses_single_worker_and_stops_on_drop() {
+    SEND_SPAWNS.store(0, Ordering::SeqCst);
+    SEND_TASKS.lock().unwrap().clear();
+
+    let returns = SendH1Returns::default();
+    let first = returns.sender::<CountingRuntime>();
+    let second = returns.sender::<CountingRuntime>();
+    let third = returns.sender::<CountingRuntime>();
+
+    assert_eq!(
+        SEND_SPAWNS.load(Ordering::SeqCst),
+        1,
+        "SendH1Returns must spawn at most one shared worker task"
+    );
+
+    let mut worker = SEND_TASKS.lock().unwrap().pop().unwrap();
+    assert!(SEND_TASKS.lock().unwrap().is_empty());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+
+    drop(first);
+    drop(second);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+
+    drop(returns);
+    assert!(
+        worker.as_mut().poll(&mut cx).is_pending(),
+        "an outstanding response sender keeps the worker alive"
+    );
+
+    drop(third);
+    assert!(
+        worker.as_mut().poll(&mut cx).is_ready(),
+        "worker must exit once the engine and all response senders drop"
+    );
+}
+
+#[tokio::test]
+async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags() {
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server = tokio::spawn(async move {
+        let mut io = server_io;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let _ = io.read(&mut buf).await.unwrap();
+        // Reply immediately before reading the rest of the streaming request body.
+        io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone")
+            .await
+            .unwrap();
+        io.flush().await.unwrap();
+        // Drain the trailing upload bytes so Hyper marks the H1 connection ready.
+        while let Ok(n) = io.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let (body_tx, body_rx) =
+        mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
+    let request_body: RequestBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request = http::Request::post("/upload")
+        .header(http::header::HOST, "example.com")
+        .header(http::header::TRANSFER_ENCODING, "chunked")
+        .body(request_body)
+        .unwrap();
+
+    let raw = sender.send_request(request).await.unwrap();
+    let resp = Response::new(
+        raw.map(ResponseBodySend::from_incoming),
+        "http://example.com/upload".parse().unwrap(),
+    );
+
+    let pool = ConnectionPool::<RequestBodySend>::new();
+    let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
+    let exchange = H1Return {
+        pool: pool.clone(),
+        after_response: AfterResponse::Reuse(key.clone()),
+        connection: PooledConnection::new_h1(sender),
+    };
+    assert!(
+        !exchange.ready_to_finish(),
+        "upload is still open so exchange is not ready yet"
+    );
+
+    let returns = SendH1Returns::default();
+    let deferred = returns.sender::<TokioRuntime>();
+    let resp = exchange.body(resp, move |exchange, complete| {
+        if complete {
+            if exchange.ready_to_finish() {
+                exchange.finish();
+            } else {
+                let _ = deferred.unbounded_send(exchange);
+            }
+        }
+    });
+
+    // Consume the response body on an OS thread with NO Tokio runtime context.
+    let bytes = std::thread::spawn(move || smol::block_on(resp.bytes()))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, Bytes::from_static(b"done"));
+
+    // Connection must not be checked in while the request upload is still open.
+    tokio::task::yield_now().await;
+    assert!(pool.checkout(&key).is_none());
+
+    // Finish the request upload; the shared worker must check the connection in.
+    body_tx
+        .unbounded_send(Ok(http_body::Frame::data(Bytes::from_static(b"tail"))))
+        .unwrap();
+    drop(body_tx);
+
+    let mut checked_in = false;
+    for _ in 0..50 {
+        if pool.checkout(&key).is_some() {
+            checked_in = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        checked_in,
+        "deferred H1 connection must be checked into the pool after upload finishes"
+    );
+
+    drop(returns);
+    drop(pool);
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn early_h1_body_drop_closes_task_group_without_checkin() {
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    let group = TaskGroup::default();
+    let tracked = group.track(async move {
+        let _ = conn.await;
+    });
+    if let Some(task) = tracked {
+        tokio::spawn(task);
+    }
+
+    let pool = ConnectionPool::<RequestBodySend>::new();
+    let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
+    let mut pooled = PooledConnection::new_h1(sender);
+    pooled.task_group = Some(group.clone());
+
+    let exchange = H1Return {
+        pool: pool.clone(),
+        after_response: AfterResponse::Reuse(key.clone()),
+        connection: pooled,
+    };
+    let resp = exchange.body(non_empty_response(b"partial"), move |exchange, complete| {
+        if complete && exchange.ready_to_finish() {
+            exchange.finish();
+        }
+    });
+
+    drop(resp);
+    assert!(group.is_closing());
+    assert!(pool.checkout(&key).is_none());
+}
+
+#[tokio::test]
+async fn local_h1_returns_reuses_single_worker_across_sequential_responses() {
+    LOCAL_SPAWNS.with(|count| *count.borrow_mut() = 0);
+    LOCAL_TASKS.with(|tasks| tasks.borrow_mut().clear());
+
+    let returns = LocalH1Returns::default();
+    let pool = ConnectionPool::<RequestBodyLocal>::new();
+
+    for _ in 0..3 {
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let (sender, _conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("h1 handshake");
+        let exchange = H1Return {
+            pool: pool.clone(),
+            after_response: AfterResponse::Close,
+            connection: PooledConnection::new_h1(sender),
+        };
+        let resp = returns.attach::<CountingRuntime>(exchange, non_empty_response(b"ok"));
+        assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"ok"));
+        returns.flush::<CountingRuntime>();
+    }
+
+    assert_eq!(
+        LOCAL_SPAWNS.with(|count| *count.borrow()),
+        1,
+        "LocalH1Returns must reuse one worker across sequential H1 responses"
+    );
+
+    let mut worker = LOCAL_TASKS.with(|tasks| tasks.borrow_mut().pop().unwrap());
+    assert!(LOCAL_TASKS.with(|tasks| tasks.borrow().is_empty()));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+
+    drop(returns);
+    assert!(
+        worker.as_mut().poll(&mut cx).is_ready(),
+        "local return worker must exit once LocalH1Returns and all responses drop"
+    );
+}
