@@ -7,8 +7,14 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 const DEFAULT_PACKAGE: &str = "aioduct";
-const DEFAULT_REQUIRED_SUITES: &[&str] =
-    &["basic_requests", "decompression", "redirects", "transport"];
+const DEFAULT_REQUIRED_SUITES: &[&str] = &[
+    "basic_requests",
+    "decompression",
+    "redirects",
+    "retry",
+    "timeouts",
+    "transport",
+];
 const CONTRACT_SEGMENT: &str = "contract";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

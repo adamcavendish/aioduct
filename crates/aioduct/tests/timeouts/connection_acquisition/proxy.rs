@@ -4,7 +4,7 @@ use super::{
 };
 #[cfg(feature = "rustls")]
 use super::{start_connect_then_stall, start_tls_connect_then_stall};
-use crate::RecordingObserver;
+use aioduct_test_support::observation::TestObserver as RecordingObserver;
 
 #[cfg(feature = "rustls")]
 #[tokio::test]
