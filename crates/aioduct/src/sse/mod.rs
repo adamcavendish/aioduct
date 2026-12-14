@@ -63,9 +63,9 @@ impl DecodeStatistics for crate::observer::SseStatisticsSnapshot {
 #[derive(Debug, Clone)]
 pub struct SseDecoder {
     last_event_id: Arc<str>,
-    staged_last_event_id: Arc<str>,
     max_payload_size: usize,
     bom_stripped: bool,
+    skip_next_lf: bool,
     draining: Option<DrainingOversized>,
     scan_pos: usize,
 }
@@ -81,9 +81,9 @@ impl SseDecoder {
     pub fn with_max_payload_size(max: usize) -> Self {
         Self {
             last_event_id: Arc::from(""),
-            staged_last_event_id: Arc::from(""),
             max_payload_size: max,
             bom_stripped: false,
+            skip_next_lf: false,
             draining: None,
             scan_pos: 0,
         }
@@ -119,37 +119,51 @@ impl SseDecoder {
         buf: &mut BytesMut,
         statistics: &mut S,
     ) -> Option<Result<SseEvent, AioductError>> {
-        self.strip_bom(buf);
+        if !self.strip_bom(buf) {
+            return None;
+        }
 
         if let Some(state) = &mut self.draining {
-            let (boundary, consumed) = state.scan(buf);
+            let (boundary_found, consumed) = state.scan(buf, &mut self.skip_next_lf);
             buf.advance(consumed);
-            if boundary.is_some() {
+            if boundary_found {
                 self.draining = None;
                 self.scan_pos = 0;
-            }
-            if self.draining.is_some() {
+            } else {
                 return None;
             }
         }
 
         loop {
+            if self.skip_next_lf {
+                if buf.is_empty() {
+                    return None;
+                }
+                self.skip_next_lf = false;
+                if buf[0] == b'\n' {
+                    buf.advance(1);
+                    self.scan_pos = 0;
+                }
+            }
+
+            if self.consume_leading_blank_lines(buf) {
+                self.scan_pos = 0;
+            }
+            if buf.is_empty() {
+                return None;
+            }
+
             let boundary = match find_event_boundary_from(&buf[..], self.scan_pos) {
                 Some(boundary) => boundary,
                 None => {
                     if self.max_payload_size > 0
                         && exceeds_payload_limit(buf, self.max_payload_size)
                     {
+                        self.scan_pos = 0;
                         let mut state = DrainingOversized::new();
-                        let (boundary, consumed) = state.scan(buf);
+                        let (boundary_found, consumed) = state.scan(buf, &mut self.skip_next_lf);
                         buf.advance(consumed);
-                        if boundary.is_some() {
-                            self.draining = None;
-                            return Some(Err(AioductError::SseEventTooLarge {
-                                limit_bytes: self.max_payload_size,
-                            }));
-                        }
-                        self.draining = Some(state);
+                        self.draining = (!boundary_found).then_some(state);
                         return Some(Err(AioductError::SseEventTooLarge {
                             limit_bytes: self.max_payload_size,
                         }));
@@ -165,6 +179,7 @@ impl SseDecoder {
 
             if self.max_payload_size > 0 && block_end > self.max_payload_size {
                 buf.advance(consume);
+                self.skip_next_lf = boundary.trailing_cr;
                 return Some(Err(AioductError::SseEventTooLarge {
                     limit_bytes: self.max_payload_size,
                 }));
@@ -173,6 +188,7 @@ impl SseDecoder {
             let block_str = String::from_utf8_lossy(&buf[..block_end]).into_owned();
 
             buf.advance(consume);
+            self.skip_next_lf = boundary.trailing_cr;
 
             let mut event_type: Option<String> = None;
             let mut data_lines: Vec<String> = Vec::new();
@@ -207,13 +223,10 @@ impl SseDecoder {
                         "retry"
                             if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
                         {
-                            retry = match value.parse() {
-                                Ok(interval) => {
-                                    statistics.retry();
-                                    Some(interval)
-                                }
-                                Err(_) => None,
-                            };
+                            if let Ok(interval) = value.parse() {
+                                statistics.retry();
+                                retry = Some(interval);
+                            }
                         }
                         _ => {}
                     }
@@ -230,31 +243,21 @@ impl SseDecoder {
                 }
             }
 
-            if let Some(id_val) = &id {
-                self.staged_last_event_id = Arc::from(&**id_val);
-            }
-
-            if let Some(retry_val) = retry
-                && !has_data_field
-                && event_type.is_none()
-                && id.is_none()
-            {
-                self.last_event_id = self.staged_last_event_id.clone();
-                return Some(Ok(SseEvent::Retry(retry_val)));
+            if let Some(id_val) = id {
+                self.last_event_id = Arc::from(id_val);
             }
 
             if !has_data_field {
-                self.last_event_id = self.staged_last_event_id.clone();
                 if let Some(retry_val) = retry {
                     return Some(Ok(SseEvent::Retry(retry_val)));
                 }
                 continue;
             }
 
-            self.last_event_id = self.staged_last_event_id.clone();
-
             let data = data_lines.join("\n");
-            let event = event_type.unwrap_or_else(|| "message".to_owned());
+            let event = event_type
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "message".to_owned());
 
             return Some(Ok(SseEvent::Message(SseMessage {
                 event,
@@ -264,20 +267,51 @@ impl SseDecoder {
         }
     }
 
-    fn strip_bom(&mut self, buf: &mut BytesMut) {
-        if self.bom_stripped || buf.is_empty() {
-            return;
+    fn strip_bom(&mut self, buf: &mut BytesMut) -> bool {
+        if self.bom_stripped {
+            return true;
+        }
+        if buf.is_empty() {
+            return false;
         }
         if buf.len() < 3 {
-            if !b"\xef\xbb\xbf".starts_with(buf) {
-                self.bom_stripped = true;
+            if b"\xef\xbb\xbf".starts_with(buf) {
+                return false;
             }
-            return;
+            self.bom_stripped = true;
+            return true;
         }
-        if buf.len() >= 3 && &buf[..3] == b"\xef\xbb\xbf" {
+        if &buf[..3] == b"\xef\xbb\xbf" {
             buf.advance(3);
         }
         self.bom_stripped = true;
+        true
+    }
+
+    fn consume_leading_blank_lines(&mut self, buf: &mut BytesMut) -> bool {
+        let mut consumed = 0;
+        while consumed < buf.len() {
+            match buf[consumed] {
+                b'\n' => consumed += 1,
+                b'\r' => {
+                    if consumed + 1 < buf.len() && buf[consumed + 1] == b'\n' {
+                        consumed += 2;
+                    } else {
+                        consumed += 1;
+                        if consumed == buf.len() {
+                            self.skip_next_lf = true;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if consumed > 0 {
+            buf.advance(consumed);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -291,30 +325,39 @@ impl DrainingOversized {
         Self { line_start: false }
     }
 
-    /// Consume complete lines until the oversized event's blank-line boundary.
-    /// A trailing CR is retained so a split CRLF is resolved by the next call.
-    fn scan(&mut self, buf: &[u8]) -> (Option<usize>, usize) {
+    /// Consume bytes until the oversized event's blank-line boundary.
+    ///
+    /// Updates `skip_next_lf` whenever a trailing CR may be followed by an LF
+    /// in the next chunk so split CRLFs never leak a stray LF into the next event.
+    fn scan(&mut self, buf: &[u8], skip_next_lf: &mut bool) -> (bool, usize) {
         let mut i = 0;
+        if *skip_next_lf && !buf.is_empty() {
+            *skip_next_lf = false;
+            if buf[0] == b'\n' {
+                i = 1;
+            }
+        }
         while i < buf.len() {
-            let (width, is_line_end) = match buf[i] {
-                b'\r' if i + 1 == buf.len() => break,
-                b'\r' if buf[i + 1] == b'\n' => (2, true),
-                b'\r' => (1, true),
-                b'\n' => (1, true),
-                _ => (1, false),
+            let (width, is_line_end, trailing_cr) = match buf[i] {
+                b'\r' if i + 1 < buf.len() && buf[i + 1] == b'\n' => (2, true, false),
+                b'\r' => (1, true, i + 1 == buf.len()),
+                b'\n' => (1, true, false),
+                _ => (1, false, false),
             };
+            i += width;
             if !is_line_end {
                 self.line_start = false;
-                i += width;
                 continue;
             }
+            if trailing_cr {
+                *skip_next_lf = true;
+            }
             if self.line_start {
-                return (Some(i + width), i + width);
+                return (true, i);
             }
             self.line_start = true;
-            i += width;
         }
-        (None, i)
+        (false, i)
     }
 }
 
@@ -327,6 +370,7 @@ impl Default for SseDecoder {
 struct EventBoundary {
     block_end: usize,
     consume: usize,
+    trailing_cr: bool,
 }
 
 #[allow(dead_code)]
@@ -350,9 +394,11 @@ fn find_event_boundary_from(bytes: &[u8], mut pos: usize) -> Option<EventBoundar
         let b = bytes[next_start];
         if b == b'\n' || b == b'\r' {
             let (_, consume_end) = consume_line_ending(bytes, next_start);
+            let trailing_cr = b == b'\r' && next_start + 1 == bytes.len();
             return Some(EventBoundary {
                 block_end,
                 consume: consume_end,
+                trailing_cr,
             });
         }
 
@@ -529,7 +575,7 @@ mod tests {
 
     #[test]
     fn parse_event_field_only_name() {
-        assert_eq!(decode_one(b"event\ndata: x\n\n"), msg("", "x"));
+        assert_eq!(decode_one(b"event\ndata: x\n\n"), msg("message", "x"));
     }
 
     #[test]
@@ -991,5 +1037,263 @@ mod tests {
         let b = b.unwrap();
         assert_eq!(b.block_end, 7);
         assert_eq!(b.consume, 9);
+    }
+
+    fn decode_chunked(
+        input: &[u8],
+        chunk_size: usize,
+        max_payload_size: usize,
+    ) -> (Vec<Result<SseEvent, AioductError>>, Arc<str>, BytesMut) {
+        let mut decoder = SseDecoder::with_max_payload_size(max_payload_size);
+        let mut buf = BytesMut::new();
+        let mut events = Vec::new();
+        for chunk in input.chunks(chunk_size) {
+            buf.extend_from_slice(chunk);
+            while let Some(event) = decoder.decode(&mut buf) {
+                events.push(event);
+            }
+        }
+        (events, decoder.last_event_id().clone(), buf)
+    }
+
+    #[test]
+    fn event_empty_value_defaults_to_message() {
+        assert_eq!(decode_one(b"event:\ndata: x\n\n"), msg("message", "x"));
+        assert_eq!(decode_one(b"event: \ndata: x\n\n"), msg("message", "x"));
+        assert_eq!(
+            decode_one(b"event: custom\nevent:\ndata: x\n\n"),
+            msg("message", "x")
+        );
+        assert_eq!(
+            decode_one(b"event: custom\nevent\ndata: x\n\n"),
+            msg("message", "x")
+        );
+    }
+
+    #[test]
+    fn retry_overflow_does_not_clobber_earlier_valid_retry() {
+        assert_eq!(
+            decode_one(b"retry: 3\nretry: 4\nretry: invalid\nretry: 18446744073709551616\n\n"),
+            SseEvent::Retry(4)
+        );
+        assert_eq!(decode_one(b"retry: 0\n\n"), SseEvent::Retry(0));
+        assert_eq!(
+            decode_one(b"retry: 18446744073709551615\n\n"),
+            SseEvent::Retry(u64::MAX)
+        );
+        assert!(decode_all(b"retry: +100\n\n").is_empty());
+        assert!(decode_all(b"retry:  100\n\n").is_empty());
+        assert!(decode_all(b"retry:\t100\n\n").is_empty());
+        assert!(decode_all(b"retry: 100 \n\n").is_empty());
+        assert!(decode_all(b"retry\n\n").is_empty());
+    }
+
+    #[test]
+    fn split_crlf_at_event_boundary_does_not_leave_stray_lf() {
+        let mut decoder = SseDecoder::with_max_payload_size(7);
+        let mut buf = BytesMut::from(&b"data: a\r\n\r"[..]);
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap().unwrap(),
+            msg("message", "a")
+        );
+        assert!(buf.is_empty());
+
+        buf.extend_from_slice(b"\n");
+        assert!(decoder.decode(&mut buf).is_none());
+        assert!(buf.is_empty(), "stray LF remained in buffer: {buf:?}");
+
+        buf.extend_from_slice(b"data: b\r\n\r\n");
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap().unwrap(),
+            msg("message", "b")
+        );
+        assert!(buf.is_empty());
+
+        for input in [
+            &b"data: a\r\n\r\ndata: b\r\n\r\n"[..],
+            &b"data: a\n\r\ndata: b\n\n"[..],
+            &b"data: a\r\r\ndata: b\r\r"[..],
+        ] {
+            let (events, _, rem) = decode_chunked(input, 1, 7);
+            assert_eq!(events.len(), 2, "input={input:?}, events={events:?}");
+            assert_eq!(events[0].as_ref().unwrap(), &msg("message", "a"));
+            assert_eq!(events[1].as_ref().unwrap(), &msg("message", "b"));
+            assert!(rem.is_empty(), "input={input:?}, rem={rem:?}");
+        }
+    }
+
+    #[test]
+    fn leading_blank_lines_do_not_count_against_payload_limit() {
+        for input in [
+            &b"\ndata: ok\n\n"[..],
+            &b"\r\ndata: ok\r\n\r\n"[..],
+            &b"\rdata: ok\r\r"[..],
+            &b"\n\n\ndata: ok\n\n"[..],
+        ] {
+            for chunk_size in [input.len(), 1, 2] {
+                let (events, _, rem) = decode_chunked(input, chunk_size, 8);
+                assert_eq!(
+                    events.len(),
+                    1,
+                    "input={input:?}, chunk_size={chunk_size}, events={events:?}"
+                );
+                assert_eq!(events[0].as_ref().unwrap(), &msg("message", "ok"));
+                assert!(rem.is_empty());
+            }
+        }
+
+        let (events, _, rem) = decode_chunked(b"data: a\n\n\ndata: ok\n\n", 1, 8);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_ref().unwrap(), &msg("message", "a"));
+        assert_eq!(events[1].as_ref().unwrap(), &msg("message", "ok"));
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn bom_split_across_chunks_with_small_payload_limit() {
+        let mut decoder = SseDecoder::with_max_payload_size(1);
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"\xef");
+        assert!(decoder.decode(&mut buf).is_none());
+        buf.extend_from_slice(b"\xbb");
+        assert!(decoder.decode(&mut buf).is_none());
+        buf.extend_from_slice(b"\xbf:\n\n");
+        assert!(decoder.decode(&mut buf).is_none());
+        assert!(buf.is_empty());
+
+        let (events, _, rem) = decode_chunked(b"\xef\xbb\xbfdata: hi\n\n", 1, 8);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap(), &msg("message", "hi"));
+        assert!(rem.is_empty());
+
+        // Only one leading BOM is stripped; a second BOM becomes part of the first field name.
+        assert!(decode_all(b"\xef\xbb\xbf\xef\xbb\xbfdata: hi\n\n").is_empty());
+        // BOM after a leading newline is not at stream start and must not be stripped.
+        assert!(decode_all(b"\n\xef\xbb\xbfdata: hi\n\n").is_empty());
+    }
+
+    #[test]
+    fn oversized_event_with_split_crlf_boundary_recovers_cleanly() {
+        let input = b"data: 123456789\r\n\r\ndata: ok\r\n\r\n";
+        for split in 0..=input.len() {
+            let mut decoder = SseDecoder::with_max_payload_size(8);
+            let mut buf = BytesMut::new();
+            let mut events = Vec::new();
+            for part in [&input[..split], &input[split..]] {
+                buf.extend_from_slice(part);
+                while let Some(event) = decoder.decode(&mut buf) {
+                    events.push(event);
+                }
+            }
+            assert_eq!(events.len(), 2, "split={split}, events={events:?}");
+            assert!(matches!(
+                events[0],
+                Err(AioductError::SseEventTooLarge { limit_bytes: 8 })
+            ));
+            assert_eq!(events[1].as_ref().unwrap(), &msg("message", "ok"));
+            assert!(buf.is_empty(), "split={split}, rem={buf:?}");
+        }
+
+        let (events, _, rem) = decode_chunked(input, 1, 8);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            Err(AioductError::SseEventTooLarge { limit_bytes: 8 })
+        ));
+        assert_eq!(events[1].as_ref().unwrap(), &msg("message", "ok"));
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn whatwg_field_and_eof_edge_cases() {
+        // Tab after colon is NOT stripped (only one U+0020 space).
+        assert_eq!(decode_one(b"data:\thello\n\n"), msg("message", "\thello"));
+        // NUL is allowed in data, rejected only in id.
+        assert_eq!(decode_one(b"data: a\0b\n\n"), msg("message", "a\0b"));
+        // Invalid NUL id after valid id in same block preserves earlier valid id.
+        assert_eq!(
+            decode_one(b"id: keep\nid: drop\0me\ndata: x\n\n"),
+            msg_with_id("message", "x", "keep")
+        );
+        // Empty id field resets last_event_id.
+        let events = decode_all(b"id: first\ndata: a\n\nid:\ndata: b\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &msg_with_id("message", "a", "first")
+        );
+        assert_eq!(
+            events[1].as_ref().unwrap(),
+            &msg_with_id("message", "b", "")
+        );
+        // id-only block commits last_event_id without dispatching a message.
+        let mut decoder = SseDecoder::new();
+        let mut buf = BytesMut::from(&b"id: committed\n\n"[..]);
+        assert!(decoder.decode(&mut buf).is_none());
+        assert_eq!(&**decoder.last_event_id(), "committed");
+        // Incomplete event before EOF does NOT commit last_event_id.
+        buf.extend_from_slice(b"id: uncommitted\ndata: partial\n");
+        assert!(decoder.decode(&mut buf).is_none());
+        assert_eq!(&**decoder.last_event_id(), "committed");
+        // Empty data lines preserve exact LF count per WHATWG.
+        assert_eq!(decode_one(b"data:\ndata:\n\n"), msg("message", "\n"));
+        assert_eq!(decode_one(b"data: a\ndata:\n\n"), msg("message", "a\n"));
+        assert_eq!(decode_one(b"data:\ndata: a\n\n"), msg("message", "\na"));
+        // event-only block does not leak event type into next block.
+        let events = decode_all(b"event: leaked\n\ndata: clean\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap(), &msg("message", "clean"));
+    }
+
+    #[test]
+    fn chunk_boundary_invariance_across_all_splits() {
+        let input = concat!(
+            "\u{feff}",
+            "\r\n",
+            ": comment\r\n",
+            "id: 1\r\n",
+            "event: custom\r\n",
+            "event:\r\n",
+            "data: 你好\r\n",
+            "data:\t世界\r\n",
+            "\r\n",
+            "retry: 10\r",
+            "retry: 18446744073709551616\r",
+            "\r",
+            "data: 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789\r\n",
+            "\r\n",
+            "id: bad\0id\n",
+            "data: after\n",
+            "\r\n",
+        )
+        .as_bytes();
+
+        let (baseline_events, baseline_id, baseline_rem) = decode_chunked(input, input.len(), 70);
+        assert_eq!(baseline_events.len(), 4);
+        assert_eq!(
+            baseline_events[0].as_ref().unwrap(),
+            &msg_with_id("message", "你好\n\t世界", "1")
+        );
+        assert_eq!(baseline_events[1].as_ref().unwrap(), &SseEvent::Retry(10));
+        assert!(matches!(
+            baseline_events[2],
+            Err(AioductError::SseEventTooLarge { limit_bytes: 70 })
+        ));
+        assert_eq!(
+            baseline_events[3].as_ref().unwrap(),
+            &msg_with_id("message", "after", "1")
+        );
+        assert!(baseline_rem.is_empty());
+
+        for chunk_size in [1, 2, 3, 5, 7, 13] {
+            let (events, id, rem) = decode_chunked(input, chunk_size, 70);
+            assert_eq!(
+                format!("{events:?}"),
+                format!("{baseline_events:?}"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(id, baseline_id, "chunk_size={chunk_size}");
+            assert_eq!(rem, baseline_rem, "chunk_size={chunk_size}");
+        }
     }
 }
