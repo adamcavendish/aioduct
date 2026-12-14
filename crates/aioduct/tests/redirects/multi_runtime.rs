@@ -1,16 +1,9 @@
-use aioduct::{AioductError, HttpClient, RequestBuilderExt, ResponseExt, RuntimeCompletion};
+use aioduct::{AioductError, HttpClient, RequestBuilderExt, ResponseExt};
 use aioduct_test_server::h1::{H1Server, hello};
 use bytes::Bytes;
 use http::header::{ETAG, IF_NONE_MATCH, LOCATION};
 use http::{Response, StatusCode};
 use http_body_util::Full;
-
-aioduct_test_support::native_client_tests!(
-    follows_absolute_302,
-    follows_relative_302,
-    cross_origin_303_changes_post_to_get,
-    not_modified_is_not_a_redirect,
-);
 
 pub(super) fn redirect(status: StatusCode, location: String) -> H1Server {
     H1Server::spawn(move |_| {
@@ -116,67 +109,156 @@ async fn rejects_loop(client: impl HttpClient) {
     );
 }
 
-macro_rules! configured_redirects {
-    ($name:ident, $runtime:ident, $client:ident, $build:ident) => {
-        mod $name {
-            use super::*;
-            use aioduct::runtime::$runtime;
-            use aioduct::$client as Client;
+#[cfg(feature = "rustls")]
+struct HttpsDowngradeFixture {
+    origin: H1Server,
+    target: H1Server,
+    tls: aioduct::tls::RustlsConnector,
+}
 
-            #[test]
-            fn redirect_limit() {
-                $runtime::block_on(async {
-                    let client = Client::builder().max_redirects(3).$build().unwrap();
-                    rejects_loop(client).await;
-                })
-                .unwrap();
+#[cfg(feature = "rustls")]
+impl HttpsDowngradeFixture {
+    fn spawn() -> Self {
+        let target = H1Server::spawn(hello);
+        let location = format!("http://{}/landing", target.addr);
+        let (origin, cert) = H1Server::spawn_tls(move |_| {
+            let location = location.clone();
+            async move {
+                Ok(Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, location)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap())
+            }
+        });
+        let tls =
+            aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
+        Self {
+            origin,
+            target,
+            tls,
+        }
+    }
+
+    fn tls_connector(&self) -> aioduct::tls::RustlsConnector {
+        self.tls.clone()
+    }
+
+    async fn assert_rejected(&self, client: impl HttpClient) {
+        let url = format!("https://localhost:{}/start", self.origin.addr.port());
+        let Err(error) = client.get(&url).unwrap().send().await else {
+            panic!("expected HttpsOnly error for downgrade redirect");
+        };
+        assert!(
+            matches!(error.inner().unwrap_or(&error), AioductError::HttpsOnly(_)),
+            "{error:?}"
+        );
+        assert_eq!(self.origin.counter.requests(), 1);
+        assert_eq!(self.target.counter.connections(), 0);
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+macro_rules! send_redirect_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod core {
+                use aioduct::RuntimeCompletion as _;
+
+                aioduct_test_support::native_client_cases!(
+                    $runtime,
+                    $client;
+                    follows_absolute_302,
+                    follows_relative_302,
+                    cross_origin_303_changes_post_to_get,
+                    not_modified_is_not_a_redirect,
+                );
+
+                #[test]
+                fn redirect_limit() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let client = aioduct::$client::builder().max_redirects(3).build().unwrap();
+                        super::super::super::rejects_loop(client).await;
+                    })
+                    .unwrap();
+                }
             }
 
             #[cfg(feature = "rustls")]
-            #[test]
-            fn https_only_rejects_downgrade_before_contacting_http_target() {
-                $runtime::block_on(async {
-                    let target = H1Server::spawn(hello);
-                    let location = format!("http://{}/landing", target.addr);
-                    let (origin, cert) = H1Server::spawn_tls(move |_| {
-                        let location = location.clone();
-                        async move {
-                            Ok(Response::builder()
-                                .status(StatusCode::FOUND)
-                                .header(LOCATION, location)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap())
-                        }
-                    });
-                    let tls = aioduct_test_server::tls::make_client_config(&cert);
-                    let client = Client::builder()
-                        .tls(aioduct::tls::RustlsConnector::new(tls))
-                        .https_only(true)
-                        .address_family(aioduct::AddressFamily::Ipv4Only)
-                        .$build()
-                        .unwrap();
-                    let url = format!("https://localhost:{}/start", origin.addr.port());
-                    let error = HttpClient::get(&client, &url)
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap_err();
-                    assert!(
-                        matches!(error.inner().unwrap_or(&error), AioductError::HttpsOnly(_)),
-                        "{error:?}"
-                    );
-                    assert_eq!(origin.counter.requests(), 1);
-                    assert_eq!(target.counter.connections(), 0);
-                })
-                .unwrap();
+            mod tls {
+                use aioduct::RuntimeCompletion as _;
+
+                #[test]
+                fn https_only_rejects_downgrade_before_contacting_http_target() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let fixture = super::super::super::HttpsDowngradeFixture::spawn();
+                        let client = aioduct::$client::builder()
+                            .tls(fixture.tls_connector())
+                            .https_only(true)
+                            .address_family(aioduct::AddressFamily::Ipv4Only)
+                            .build()
+                            .unwrap();
+                        fixture.assert_rejected(client).await;
+                    })
+                    .unwrap();
+                }
             }
         }
     };
 }
 
-#[cfg(feature = "tokio")]
-configured_redirects!(tokio, TokioRuntime, TokioClient, build);
-#[cfg(feature = "smol")]
-configured_redirects!(smol, SmolRuntime, SmolClient, build);
-#[cfg(feature = "compio")]
-configured_redirects!(compio, CompioRuntime, CompioClient, build_local);
+mod contract {
+    #[cfg(feature = "tokio")]
+    send_redirect_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    send_redirect_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    mod compio {
+        mod core {
+            use aioduct::RuntimeCompletion as _;
+
+            aioduct_test_support::native_client_cases!(
+                CompioRuntime,
+                CompioClient;
+                follows_absolute_302,
+                follows_relative_302,
+                cross_origin_303_changes_post_to_get,
+                not_modified_is_not_a_redirect,
+            );
+
+            #[test]
+            fn redirect_limit() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let client = aioduct::CompioClient::builder()
+                        .max_redirects(3)
+                        .build_local()
+                        .unwrap();
+                    super::super::super::rejects_loop(client).await;
+                })
+                .unwrap();
+            }
+        }
+
+        #[cfg(feature = "rustls")]
+        mod tls {
+            use aioduct::RuntimeCompletion as _;
+
+            #[test]
+            fn https_only_rejects_downgrade_before_contacting_http_target() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let fixture = super::super::super::HttpsDowngradeFixture::spawn();
+                    let client = aioduct::CompioClient::builder()
+                        .tls(fixture.tls_connector())
+                        .https_only(true)
+                        .address_family(aioduct::AddressFamily::Ipv4Only)
+                        .build_local()
+                        .unwrap();
+                    fixture.assert_rejected(client).await;
+                })
+                .unwrap();
+            }
+        }
+    }
+}

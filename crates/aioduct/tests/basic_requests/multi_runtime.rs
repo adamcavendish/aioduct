@@ -11,14 +11,6 @@ use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT
 use http::{Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 
-aioduct_test_support::native_client_tests!(
-    basic_get,
-    reuses_connection_after_reading_body,
-    head_has_headers_without_body,
-    multiple_values_for_one_header,
-    connection_refused,
-);
-
 async fn basic_get(client: impl HttpClient) {
     let server = H1Server::spawn(hello);
     let response = client
@@ -114,25 +106,263 @@ fn echo_header(name: HeaderName) -> H1Server {
     })
 }
 
-// These cases exercise concrete request methods and native response metadata.
-macro_rules! native_requests {
-    ($name:ident, $runtime:ident, $client:ident, $build:ident, $get:ident, $post:ident) => {
+fn spawn_post_echo_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        assert_eq!(req.method(), http::Method::POST);
+        Ok(Response::new(Full::new(
+            req.collect().await.unwrap().to_bytes(),
+        )))
+    })
+}
+
+fn spawn_proxy_auth_fixture() -> (H1Server, H1Server, ProxyConfig) {
+    let target = H1Server::spawn(hello);
+    let password = aioduct_test_support::random_password();
+    let credentials = STANDARD.encode(format!("user:{password}"));
+    let proxy = H1Server::connect_proxy(target.addr, format!("Basic {credentials}"));
+    let config = ProxyConfig::http(&format!("http://{}", proxy.addr))
+        .unwrap()
+        .basic_auth("user", &password);
+    (target, proxy, config)
+}
+
+fn spawn_fixed_length_server(len: usize) -> H1Server {
+    H1Server::spawn(
+        move |_| async move { Ok(Response::new(Full::new(Bytes::from("x".repeat(len))))) },
+    )
+}
+
+fn spawn_not_found_server() -> H1Server {
+    H1Server::spawn(|_| async {
+        Ok(Response::builder()
+            .status(404)
+            .body(Full::new(Bytes::from("not found")))
+            .unwrap())
+    })
+}
+
+fn assert_https_only_error(error: &AioductError, server: &H1Server) {
+    assert!(matches!(
+        error.inner().unwrap_or(error),
+        AioductError::HttpsOnly(_)
+    ));
+    assert!(error.to_string().to_lowercase().contains("https"));
+    assert_eq!(server.counter.connections(), 0);
+}
+
+// These cases exercise concrete HttpEngineSend request methods and native response metadata.
+#[cfg(any(feature = "tokio", feature = "smol"))]
+macro_rules! send_basic_request_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
-            use super::*;
-            use aioduct::runtime::$runtime;
-            use aioduct::$client as Client;
+            mod core {
+                use super::super::super::*;
+                use aioduct::$client as Client;
+                use aioduct::runtime::$runtime;
+
+                aioduct_test_support::native_client_cases!(
+                    $runtime,
+                    $client;
+                    basic_get,
+                    reuses_connection_after_reading_body,
+                    head_has_headers_without_body,
+                    multiple_values_for_one_header,
+                    connection_refused,
+                );
+
+                #[test]
+                fn post_echo() {
+                    $runtime::block_on(async {
+                        let server = spawn_post_echo_server();
+                        let response = Client::new()
+                            .post(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .body("echo me")
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "echo me");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn default_headers() {
+                    $runtime::block_on(async {
+                        let server = echo_header(HeaderName::from_static("x-default"));
+                        let mut headers = HeaderMap::new();
+                        headers.insert("x-default", HeaderValue::from_static("from-client"));
+                        let client = Client::builder().default_headers(headers).build().unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.text().await.unwrap(), "from-client");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn request_header_overrides_default() {
+                    $runtime::block_on(async {
+                        let server = echo_header(AUTHORIZATION);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(AUTHORIZATION, HeaderValue::from_static("default-token"));
+                        let client = Client::builder().default_headers(headers).build().unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .header(AUTHORIZATION, HeaderValue::from_static("override-token"))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.text().await.unwrap(), "override-token");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn custom_header() {
+                    $runtime::block_on(async {
+                        let server = echo_header(HeaderName::from_static("x-custom"));
+                        let response = Client::new()
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .header_str("x-custom", "test-value")
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.text().await.unwrap(), "test-value");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn user_agent_from_builder() {
+                    $runtime::block_on(async {
+                        let server = echo_header(USER_AGENT);
+                        let client = Client::builder()
+                            .user_agent("aioduct-test-agent")
+                            .build()
+                            .unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.text().await.unwrap(), "aioduct-test-agent");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn https_only_rejects_http_before_connecting() {
+                    $runtime::block_on(async {
+                        let server = H1Server::spawn(hello);
+                        let client = Client::builder().https_only(true).build().unwrap();
+                        let error = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert_https_only_error(&error, &server);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn proxy_auth_for_plain_http() {
+                    $runtime::block_on(async {
+                        let (target, proxy, config) = spawn_proxy_auth_fixture();
+                        let client = Client::builder().proxy(config).build().unwrap();
+                        let response = client
+                            .get(&format!("http://{}/test", target.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        assert_eq!(proxy.counter.requests(), 1);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn remote_addr_and_content_length() {
+                    $runtime::block_on(async {
+                        let server = spawn_fixed_length_server(42);
+                        let response = Client::new()
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.remote_addr(), Some(server.addr));
+                        assert_eq!(response.content_length(), Some(42));
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn error_for_status() {
+                    $runtime::block_on(async {
+                        let server = spawn_not_found_server();
+                        let response = Client::new()
+                            .get(&format!("http://{}/missing", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                        assert_eq!(
+                            response.error_for_status().unwrap_err().status(),
+                            Some(StatusCode::NOT_FOUND)
+                        );
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    send_basic_request_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    send_basic_request_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    mod compio {
+        mod core {
+            use super::super::super::*;
+            use aioduct::CompioClient as Client;
+            use aioduct::runtime::CompioRuntime;
+
+            aioduct_test_support::native_client_cases!(
+                CompioRuntime,
+                CompioClient;
+                basic_get,
+                reuses_connection_after_reading_body,
+                head_has_headers_without_body,
+                multiple_values_for_one_header,
+                connection_refused,
+            );
 
             #[test]
             fn post_echo() {
-                $runtime::block_on(async {
-                    let server = H1Server::spawn(|req| async move {
-                        assert_eq!(req.method(), http::Method::POST);
-                        Ok(Response::new(Full::new(
-                            req.collect().await.unwrap().to_bytes(),
-                        )))
-                    });
+                CompioRuntime::block_on(async {
+                    let server = spawn_post_echo_server();
                     let response = Client::new()
-                        .$post(&format!("http://{}/", server.addr))
+                        .post_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .body("echo me")
                         .send()
@@ -146,13 +376,16 @@ macro_rules! native_requests {
 
             #[test]
             fn default_headers() {
-                $runtime::block_on(async {
+                CompioRuntime::block_on(async {
                     let server = echo_header(HeaderName::from_static("x-default"));
                     let mut headers = HeaderMap::new();
                     headers.insert("x-default", HeaderValue::from_static("from-client"));
-                    let client = Client::builder().default_headers(headers).$build().unwrap();
+                    let client = Client::builder()
+                        .default_headers(headers)
+                        .build_local()
+                        .unwrap();
                     let response = client
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -164,13 +397,16 @@ macro_rules! native_requests {
 
             #[test]
             fn request_header_overrides_default() {
-                $runtime::block_on(async {
+                CompioRuntime::block_on(async {
                     let server = echo_header(AUTHORIZATION);
                     let mut headers = HeaderMap::new();
                     headers.insert(AUTHORIZATION, HeaderValue::from_static("default-token"));
-                    let client = Client::builder().default_headers(headers).$build().unwrap();
+                    let client = Client::builder()
+                        .default_headers(headers)
+                        .build_local()
+                        .unwrap();
                     let response = client
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .header(AUTHORIZATION, HeaderValue::from_static("override-token"))
                         .send()
@@ -183,10 +419,10 @@ macro_rules! native_requests {
 
             #[test]
             fn custom_header() {
-                $runtime::block_on(async {
+                CompioRuntime::block_on(async {
                     let server = echo_header(HeaderName::from_static("x-custom"));
                     let response = Client::new()
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .header_str("x-custom", "test-value")
                         .unwrap()
@@ -200,14 +436,14 @@ macro_rules! native_requests {
 
             #[test]
             fn user_agent_from_builder() {
-                $runtime::block_on(async {
+                CompioRuntime::block_on(async {
                     let server = echo_header(USER_AGENT);
                     let client = Client::builder()
                         .user_agent("aioduct-test-agent")
-                        .$build()
+                        .build_local()
                         .unwrap();
                     let response = client
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -219,39 +455,27 @@ macro_rules! native_requests {
 
             #[test]
             fn https_only_rejects_http_before_connecting() {
-                $runtime::block_on(async {
+                CompioRuntime::block_on(async {
                     let server = H1Server::spawn(hello);
-                    let client = Client::builder().https_only(true).$build().unwrap();
+                    let client = Client::builder().https_only(true).build_local().unwrap();
                     let error = client
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
                         .unwrap_err();
-                    assert!(matches!(
-                        error.inner().unwrap_or(&error),
-                        AioductError::HttpsOnly(_)
-                    ));
-                    assert!(error.to_string().to_lowercase().contains("https"));
-                    assert_eq!(server.counter.connections(), 0);
+                    assert_https_only_error(&error, &server);
                 })
                 .unwrap();
             }
 
             #[test]
             fn proxy_auth_for_plain_http() {
-                $runtime::block_on(async {
-                    let target = H1Server::spawn(hello);
-                    let password = aioduct_test_support::random_password();
-                    let credentials = STANDARD.encode(format!("user:{password}"));
-                    let proxy =
-                        H1Server::connect_proxy(target.addr, format!("Basic {credentials}"));
-                    let config = ProxyConfig::http(&format!("http://{}", proxy.addr))
-                        .unwrap()
-                        .basic_auth("user", &password);
-                    let client = Client::builder().proxy(config).$build().unwrap();
+                CompioRuntime::block_on(async {
+                    let (target, proxy, config) = spawn_proxy_auth_fixture();
+                    let client = Client::builder().proxy(config).build_local().unwrap();
                     let response = client
-                        .$get(&format!("http://{}/test", target.addr))
+                        .get_local(&format!("http://{}/test", target.addr))
                         .unwrap()
                         .send()
                         .await
@@ -265,12 +489,10 @@ macro_rules! native_requests {
 
             #[test]
             fn remote_addr_and_content_length() {
-                $runtime::block_on(async {
-                    let server = H1Server::spawn(|_| async {
-                        Ok(Response::new(Full::new(Bytes::from("x".repeat(42)))))
-                    });
+                CompioRuntime::block_on(async {
+                    let server = spawn_fixed_length_server(42);
                     let response = Client::new()
-                        .$get(&format!("http://{}/", server.addr))
+                        .get_local(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -283,15 +505,10 @@ macro_rules! native_requests {
 
             #[test]
             fn error_for_status() {
-                $runtime::block_on(async {
-                    let server = H1Server::spawn(|_| async {
-                        Ok(Response::builder()
-                            .status(404)
-                            .body(Full::new(Bytes::from("not found")))
-                            .unwrap())
-                    });
+                CompioRuntime::block_on(async {
+                    let server = spawn_not_found_server();
                     let response = Client::new()
-                        .$get(&format!("http://{}/missing", server.addr))
+                        .get_local(&format!("http://{}/missing", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -305,19 +522,5 @@ macro_rules! native_requests {
                 .unwrap();
             }
         }
-    };
+    }
 }
-
-#[cfg(feature = "tokio")]
-native_requests!(tokio, TokioRuntime, TokioClient, build, get, post);
-#[cfg(feature = "smol")]
-native_requests!(smol, SmolRuntime, SmolClient, build, get, post);
-#[cfg(feature = "compio")]
-native_requests!(
-    compio,
-    CompioRuntime,
-    CompioClient,
-    build_local,
-    get_local,
-    post_local
-);

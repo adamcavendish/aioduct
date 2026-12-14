@@ -12,39 +12,63 @@ pub fn random_password() -> String {
     format!("{:032x}", u128::from_be_bytes(secret))
 }
 
-/// Run each async case with a fresh native client on its own executor.
+/// Expand `#[test]` functions for `impl HttpClient` cases inside a runtime's
+/// `contract::<runtime>::core` module.
+#[macro_export]
+macro_rules! native_client_cases {
+    ($runtime:ident, $client:ident; $($case:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                use aioduct::RuntimeCompletion as _;
+                aioduct::runtime::$runtime::block_on(async {
+                    super::super::super::$case(aioduct::$client::new()).await;
+                })
+                .unwrap();
+            }
+        )+
+    };
+}
+
+/// Run each `impl HttpClient` async case with a fresh native client on its own executor,
+/// organized under the canonical `contract::<runtime>::core::<case>` module topology.
 /// Feature gates expand in the integration test, where client features are selected.
 #[macro_export]
 macro_rules! native_client_tests {
     ($($case:ident),+ $(,)?) => {
-        $(
-            mod $case {
-                use aioduct::RuntimeCompletion as _;
-
-                #[cfg(feature = "tokio")]
-                #[test]
-                fn tokio() {
-                    aioduct::runtime::TokioRuntime::block_on(async {
-                        super::$case(aioduct::TokioClient::new()).await;
-                    }).unwrap();
-                }
-
-                #[cfg(feature = "smol")]
-                #[test]
-                fn smol() {
-                    aioduct::runtime::SmolRuntime::block_on(async {
-                        super::$case(aioduct::SmolClient::new()).await;
-                    }).unwrap();
-                }
-
-                #[cfg(feature = "compio")]
-                #[test]
-                fn compio() {
-                    aioduct::runtime::CompioRuntime::block_on(async {
-                        super::$case(aioduct::CompioClient::new()).await;
-                    }).unwrap();
+        mod contract {
+            #[cfg(feature = "tokio")]
+            mod tokio {
+                mod core {
+                    $crate::native_client_cases!(
+                        TokioRuntime,
+                        TokioClient;
+                        $($case),+
+                    );
                 }
             }
-        )+
+
+            #[cfg(feature = "smol")]
+            mod smol {
+                mod core {
+                    $crate::native_client_cases!(
+                        SmolRuntime,
+                        SmolClient;
+                        $($case),+
+                    );
+                }
+            }
+
+            #[cfg(feature = "compio")]
+            mod compio {
+                mod core {
+                    $crate::native_client_cases!(
+                        CompioRuntime,
+                        CompioClient;
+                        $($case),+
+                    );
+                }
+            }
+        }
     };
 }
