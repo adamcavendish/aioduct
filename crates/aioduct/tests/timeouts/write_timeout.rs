@@ -1,9 +1,13 @@
-use super::{
-    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-    h1_server_with,
-};
+use std::convert::Infallible;
+use std::time::Duration;
 
-use http_body_util::{BodyExt, StreamBody};
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::h1_server_with;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::Response;
 use hyper::body::Frame;
 
 async fn echo_body(

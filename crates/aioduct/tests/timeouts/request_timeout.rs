@@ -1,7 +1,13 @@
-use super::{
-    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-    h1_server, h1_server_with,
-};
+use std::convert::Infallible;
+use std::time::Duration;
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::{h1_server, h1_server_with};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
 
 #[tokio::test]
 async fn test_request_timeout_triggers() {
