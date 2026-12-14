@@ -1,42 +1,36 @@
 #[cfg(feature = "rustls")]
 mod alias;
 
-use bytes::Bytes;
-use http::Uri;
 use std::time::Duration;
 
-use super::connection_lifecycle::{DispatchOutcome, H2Recovery, PooledSendError};
-use super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
-use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
-use super::{BodyReplayability, FreshConnectionRequired, HttpEngineCore, HttpEngineSend};
+use bytes::Bytes;
+use http::Uri;
+
+use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
+use super::dispatch_machine::{
+    AdaptiveProxyPlan, DirectConnectAction, DirectConnectComplete, DirectConnectEvent,
+    DirectConnectMachine, DirectDialTarget, DirectOriginProtocol, DispatchMode, DispatchRouteInput,
+    DispatchRoutePlan, FreshSendDecision, PooledSendContext, PooledSendDecision, ProxyPlan,
+    capture_fresh_replay_head, classify_fresh_send_result, classify_pooled_send_result,
+    configure_tcp_socket, finalize_direct_connection, observe_connection_acquired,
+    observe_pool_lookup_result, observe_pool_lookup_start, select_direct_protocol,
+};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::replay::ReplayReason;
+use super::replay::StaleReplayBudget;
+use super::request_replay::{ReplayableRequestHead, replay_request_send};
+use super::{
+    AttemptTimeouts, BodyReplayability, ConnectionDeadline, DispatchDeadline,
+    FreshConnectionRequired, HttpEngineCore, HttpEngineSend,
+};
 use crate::body::RequestBodySend;
 use crate::error::AioductError;
-use crate::h2c_probe::H2cProbeAction;
 use crate::observer;
-use crate::pool::{
-    HttpConnection, PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse,
-};
+use crate::pool::{Candidate, PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::response::Response;
 use crate::runtime::transport::DialTicket;
-use crate::runtime::{ConnectorSend, RuntimePoll, SocketConfig};
+use crate::runtime::{ConnectorSend, RuntimePoll};
 use crate::timeout::{FirstByte, UploadProgress};
-
-use super::request_replay::{ReplayableRequestHead, replay_request_send};
-
-fn claim_dispatch_replay(
-    budget: &mut StaleReplayBudget,
-    policy: RequestReplayPolicy,
-    reason: ReplayReason,
-    allow_h3_version_fallback: bool,
-) -> bool {
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    if reason == ReplayReason::VersionFallback && !allow_h3_version_fallback {
-        return false;
-    }
-    #[cfg(not(all(feature = "http3", feature = "rustls")))]
-    let _ = allow_h3_version_fallback;
-    budget.claim(policy, reason)
-}
 
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
 
@@ -221,126 +215,60 @@ where
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
         stale_replay_budget: &mut StaleReplayBudget,
     ) -> Result<DispatchOutcome<RequestBodySend>, AioductError> {
-        // Transport recovery re-enters admission with the original deadline.
-        let recovery_deadline = || timeouts.recovery_deadline(first_byte_timeout);
-        let mut recovery = if stale_replay_budget.reason().is_some()
-            || request
-                .extensions()
-                .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
-                .is_some()
-        {
-            recovery_deadline()
-        } else {
-            DispatchDeadline::default()
-        };
-        recovery.check()?;
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let version_fallback = stale_replay_budget.reason() == Some(ReplayReason::VersionFallback);
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let version_fallback = false;
-        let protocol = if version_fallback {
-            ProtocolHint::Http1
-        } else {
-            protocol
-        };
-        let proxy_dispatch_route = crate::proxy::ProxyDispatchRoute::resolve(
-            original_uri,
-            self.core.proxy_chain.as_ref(),
-            self.core.proxy.as_ref(),
-            protocol.for_request_version(request.version())?,
-            None,
+        let fresh_connection_required = request
+            .extensions()
+            .get::<FreshConnectionRequired>()
+            .is_some();
+        let has_rejected_alias = request
+            .extensions()
+            .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
+            .is_some();
+        let plan = DispatchRoutePlan::resolve(
+            &self.core,
+            DispatchRouteInput {
+                original_uri,
+                request_method: request.method(),
+                request_version: request.version(),
+                fresh_connection_required,
+                has_rejected_alias,
+                protocol_hint: protocol,
+                force_addr,
+                body_replayability,
+                budget: stale_replay_budget,
+                timeouts,
+                first_byte_timeout,
+                mode: DispatchMode::Send,
+            },
         )?;
-        self.core
-            .check_load_balancing_route(&proxy_dispatch_route, force_addr)?;
-        let destination = proxy_dispatch_route.destination();
-        let scheme = destination.scheme();
+        let is_https = plan.is_https();
+        let DispatchRoutePlan {
+            mut recovery,
+            version_fallback,
+            destination,
+            is_proxied,
+            effective_protocol,
+            h2c_probe_key,
+            proxy_plan,
+            mut pool_key,
+            replay_policy,
+            can_stale_retry,
+            can_use_pooled_connection,
+        } = plan;
+        #[cfg(not(feature = "rustls"))]
+        let _ = is_proxied;
+        #[cfg(not(any(
+            feature = "rustls",
+            all(unix, any(feature = "tokio", feature = "smol"))
+        )))]
+        let _ = effective_protocol;
         let authority = destination.authority();
-        let is_https = scheme == &http::uri::Scheme::HTTPS;
-        let through_proxy = proxy_dispatch_route.is_proxied();
         #[cfg(unix)]
         let unix_socket = self.core.unix_socket.as_ref();
         #[cfg(not(unix))]
         let unix_socket: Option<&std::path::PathBuf> = None;
 
         #[cfg(feature = "rustls")]
-        let direct_https = is_https && !through_proxy && unix_socket.is_none();
-        let use_adaptive_h2c =
-            protocol == ProtocolHint::AdaptiveH2c && !(through_proxy && is_https);
-        let effective_protocol = if use_adaptive_h2c {
-            ProtocolHint::AdaptiveH2c
-        } else {
-            proxy_dispatch_route.protocol_hint()
-        };
-        let h2c_probe_key = if effective_protocol == ProtocolHint::AdaptiveH2c && !is_https {
-            Some(crate::h2c_probe::H2cProbeKey::new(
-                scheme.clone(),
-                authority.clone(),
-                proxy_dispatch_route.pool_identity(),
-                force_addr,
-            ))
-        } else {
-            None
-        };
-        let proxy_establishment_plan = proxy_dispatch_route.establishment_plan_with_protocol(
-            if through_proxy && effective_protocol == ProtocolHint::AdaptiveH2c {
-                ProtocolHint::H2c
-            } else {
-                effective_protocol
-            },
-        )?;
-        let proxy_h1_fallback_plan =
-            if through_proxy && effective_protocol == ProtocolHint::AdaptiveH2c {
-                proxy_dispatch_route.establishment_plan_with_protocol(ProtocolHint::Auto)?
-            } else {
-                None
-            };
-        let proxy_route = proxy_dispatch_route.pool_identity();
-        if effective_protocol == ProtocolHint::Http3 {
-            #[cfg(unix)]
-            if self.core.unix_socket.is_some() {
-                return Err(AioductError::Unsupported(
-                    "HTTP/3 cannot use a Unix domain stream socket".to_owned(),
-                ));
-            }
-            if through_proxy {
-                return Err(AioductError::Unsupported(
-                    "HTTP/3 through a proxy requires CONNECT-UDP and is not supported".to_owned(),
-                ));
-            }
-            if !is_https {
-                return Err(AioductError::Unsupported(
-                    "HTTP/3 requires an HTTPS origin".to_owned(),
-                ));
-            }
-            #[cfg(not(all(feature = "http3", feature = "rustls")))]
-            return Err(AioductError::Unsupported(
-                "HTTP/3 support is not enabled".to_owned(),
-            ));
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            if self.core.h3_endpoint.is_none() {
-                return Err(AioductError::Unsupported(
-                    "HTTP/3 requires a client configured with http3(true) or alt_svc_h3(true)"
-                        .to_owned(),
-                ));
-            }
-        }
-
-        let mut pool_key = PoolKey::with_hint_and_route(
-            scheme.clone(),
-            authority.clone(),
-            match effective_protocol {
-                // The selected QUIC endpoint already separates H3 from TCP.
-                // A version on an ordinary request can reuse its usual H3 pool.
-                ProtocolHint::Http3 => protocol,
-                other => other,
-            },
-            proxy_route.clone(),
-        );
-        pool_key.forced_addr = force_addr;
-        let fresh_connection_required = request
-            .extensions()
-            .get::<FreshConnectionRequired>()
-            .is_some();
+        let direct_https = is_https && !is_proxied && unix_socket.is_none();
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut h3_alt_svc = if direct_https {
             self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
@@ -363,7 +291,6 @@ where
                     && (self.core.prefer_h3 || h3_alt_svc.is_some())));
         #[cfg(all(feature = "rustls", not(feature = "http3")))]
         let h3_dispatch_selected = false;
-        let replay_policy = RequestReplayPolicy::new(request.method(), body_replayability);
         #[cfg(all(feature = "http3", feature = "rustls"))]
         // Only replay a wire head that the HTTP/1.1 sender can encode.
         let allow_h3_version_fallback = effective_protocol == ProtocolHint::Auto
@@ -372,22 +299,11 @@ where
             && h3_alt_svc.is_some();
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let allow_h3_version_fallback = false;
-        let can_stale_retry = stale_replay_budget.reason().is_none()
-            && !self.core.no_connection_reuse
-            && replay_policy.permits(ReplayReason::ProvenUnprocessed);
-        let can_use_pooled_connection =
-            !self.core.no_connection_reuse && !fresh_connection_required;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if h3_dispatch_selected {
             pool_key.select_h3_endpoint(authority, h3_alt_svc.as_ref());
         }
 
-        if !can_use_pooled_connection && let Some(observer) = attempt_observer.as_ref() {
-            observer.acquisition_skipped(
-                observer::ConnectionAcquisitionPhase::PoolLookup,
-                observer::PhaseSkipReason::BypassedByConfiguration,
-            );
-        }
         let wait_h1 = self.core.pool.h1_wait_enabled(&pool_key);
         #[cfg(unix)]
         let wait_h1 = wait_h1 && self.core.unix_socket.is_none();
@@ -402,12 +318,7 @@ where
             Some(owner) => TcpReuse::Http1Fallback(owner),
             None => TcpReuse::from(can_use_pooled_connection),
         };
-        if can_use_pooled_connection
-            && let Some(observer) = attempt_observer.as_ref()
-            && observer.acquisition_enabled()
-        {
-            observer.acquisition_started(observer::ConnectionAcquisitionPhase::PoolLookup);
-        }
+        observe_pool_lookup_start(can_use_pooled_connection, &attempt_observer);
         let pooled_connection = can_use_pooled_connection
             .then(|| {
                 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -417,17 +328,11 @@ where
                 self.core.pool.checkout_tcp(&pool_key, tcp_reuse)
             })
             .flatten();
-        if can_use_pooled_connection
-            && let Some(observer) = attempt_observer.as_ref()
-            && observer.acquisition_enabled()
-        {
-            observer.acquisition_completed(observer::ConnectionAcquisitionPhase::PoolLookup);
-            observer.pool_lookup(if pooled_connection.is_some() {
-                observer::PoolLookupResult::Hit
-            } else {
-                observer::PoolLookupResult::Miss
-            });
-        }
+        observe_pool_lookup_result(
+            can_use_pooled_connection,
+            pooled_connection.is_some(),
+            &attempt_observer,
+        );
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut connection_deadline =
             prior_dial.unwrap_or_else(|| timeouts.start_connection_for(recovery));
@@ -576,33 +481,15 @@ where
         let mut fresh_after_pooled_recovery = false;
         if let Some(mut conn) = pooled_connection {
             let coalesced = self.record_pooled_checkout(&conn, &pool_key, attempt_observer);
-
-            let saved_request = if can_stale_retry {
-                Some(ReplayableRequestHead::capture(&request))
-            } else {
-                None
-            };
-
+            let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
-            if let Some(observer) = attempt_observer.as_ref()
-                && observer.acquisition_enabled()
-            {
-                observer.acquisition_acquired(
-                    if conn.is_h2_or_h3() {
-                        observer::ConnectionAcquisitionResource::Stream
-                    } else {
-                        observer::ConnectionAcquisitionResource::Connection
-                    },
-                    conn.metrics.association(),
-                    conn.version(),
-                );
-            }
+            observe_connection_acquired(&conn, &attempt_observer);
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if conn.is_h3() {
                 recovery.guard_h3_opening(&mut request);
             }
             recovery.check()?;
-            match self
+            let send_result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
                     &mut conn,
                     request,
@@ -610,20 +497,32 @@ where
                     write_timeout,
                     first_byte_timeout,
                 )
-                .await
-            {
-                Ok(mut resp) => {
-                    if coalesced && resp.status() == http::StatusCode::MISDIRECTED_REQUEST {
-                        let rejected = self.core.pool.reject_alias(&conn, &pool_key);
-                        resp.extensions_mut().insert(rejected);
-                    }
+                .await;
+            let ctx = PooledSendContext {
+                original_uri,
+                host: authority.host(),
+                pool_key: &pool_key,
+                coalesced,
+                allow_h3_version_fallback,
+                replay_policy,
+                timeouts,
+                first_byte_timeout,
+            };
+            match classify_pooled_send_result(
+                &self.core,
+                &mut conn,
+                send_result,
+                saved_request,
+                stale_replay_budget,
+                &ctx,
+                &attempt_observer,
+            )? {
+                PooledSendDecision::Response(resp) => {
                     if let Some(owner) = auto_h1_owner
                         && conn.key.as_ref() == Some(&owner)
                     {
                         pool_key = owner;
                     }
-                    resp.set_remote_addr(conn.remote_addr);
-                    resp.set_tls_info(conn.tls_info.clone());
                     return Ok(DispatchOutcome::Response(self.finish_response_send(
                         pool_key,
                         conn,
@@ -631,75 +530,33 @@ where
                         &req_method,
                     )));
                 }
-                Err(PooledSendError::Recovered {
-                    error,
+                PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
+                PooledSendDecision::RecoverH2(h2_recovery) => {
+                    return Ok(DispatchOutcome::RecoverH2(h2_recovery));
+                }
+                PooledSendDecision::ContinueFresh {
                     request: recovered,
-                }) if stale_replay_budget.claim_returned(replay_policy, conn.version()) => {
-                    recovery = recovery_deadline();
+                    recovery: next_recovery,
+                    clear_h3_alt_svc,
+                } => {
                     #[cfg(all(feature = "http3", feature = "rustls"))]
-                    if conn.is_h3() {
-                        if crate::h3_transport::replay_evidence(&error)
-                            == Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed)
-                        {
-                            recovery.check()?;
-                            self.core.pool.record_stale_reuse_retry();
-                            return Ok(DispatchOutcome::Retry(*recovered));
-                        }
-                        if crate::h3_transport::is_endpoint_failure(&error) {
-                            // Recover this unsent request on the origin route.
-                            h3_alt_svc = None;
-                        }
+                    if clear_h3_alt_svc {
+                        h3_alt_svc = None;
                     }
-                    HttpEngineCore::withdraw_rejected_sender(&conn, original_uri, &error);
-                    recovery.check()?;
-                    self.core.pool.record_stale_reuse_retry();
-                    if matches!(conn.conn, HttpConnection::H2(_)) {
-                        return Ok(DispatchOutcome::Retry(*recovered));
-                    }
-                    request = *recovered;
+                    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                    let _ = clear_h3_alt_svc;
+                    request = recovered;
+                    recovery = next_recovery;
                 }
-                Err(PooledSendError::Failed(error))
-                    if HttpEngineCore::is_h2_refusal(&conn, &error) =>
-                {
-                    return H2Recovery::dispatch(
-                        error,
-                        saved_request,
-                        ReplayReason::ProvenUnprocessed,
-                    );
-                }
-                Err(PooledSendError::Failed(e))
-                    if saved_request.is_some()
-                        && HttpEngineCore::<RequestBodySend>::stale_replay_reason(&conn, &e)
-                            .is_some_and(|reason| {
-                                claim_dispatch_replay(
-                                    stale_replay_budget,
-                                    replay_policy,
-                                    reason,
-                                    allow_h3_version_fallback,
-                                )
-                            }) =>
-                {
-                    if HttpEngineCore::should_evict_after_send_failure(&conn, &e) {
-                        conn.retire_multiplex_transport();
-                    }
-                    recovery = recovery_deadline();
-                    recovery.check()?;
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        host = authority.host(),
-                        error = %e,
-                        "connection.pool.stale — retrying on fresh connection"
-                    );
-                    self.core.pool.record_stale_reuse_retry();
-                    if let Some(observer) = attempt_observer.as_ref() {
-                        observer.transport_retry(&e, observer::RetryReason::StaleConnection);
-                    }
-                    let Some(saved_request) = saved_request else {
-                        return Err(e);
-                    };
+                PooledSendDecision::RebuildAndRetry {
+                    saved_request,
+                    recovery: next_recovery,
+                    return_as_retry,
+                } => {
+                    recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
-                            saved_request,
+                            *saved_request,
                             replay_body,
                             original_uri,
                             attempt_observer,
@@ -707,27 +564,9 @@ where
                             recovery,
                         )
                         .await?;
-                    #[cfg(all(feature = "http3", feature = "rustls"))]
-                    if conn.is_h3() {
-                        use crate::h3_transport::H3ReplayEvidence;
-                        if matches!(
-                            crate::h3_transport::replay_evidence(&e),
-                            Some(
-                                H3ReplayEvidence::VersionFallback
-                                    | H3ReplayEvidence::ProvenUnprocessed
-                            )
-                        ) {
-                            return Ok(DispatchOutcome::Retry(request));
-                        }
+                    if return_as_retry {
+                        return Ok(DispatchOutcome::Retry(request));
                     }
-                }
-                Err(error) => {
-                    let e = error.into_error();
-                    if HttpEngineCore::<RequestBodySend>::should_evict_after_send_failure(&conn, &e)
-                    {
-                        conn.retire_multiplex_transport();
-                    }
-                    return Err(e);
                 }
             }
             fresh_after_pooled_recovery = true;
@@ -949,19 +788,7 @@ where
                     self.core.pool.ensure_reaper::<R>();
                 }
                 let req_method = request.method().clone();
-                if let Some(observer) = attempt_observer.as_ref()
-                    && observer.acquisition_enabled()
-                {
-                    observer.acquisition_acquired(
-                        if pooled.is_h2_or_h3() {
-                            observer::ConnectionAcquisitionResource::Stream
-                        } else {
-                            observer::ConnectionAcquisitionResource::Connection
-                        },
-                        pooled.metrics.association(),
-                        pooled.version(),
-                    );
-                }
+                observe_connection_acquired(&pooled, &attempt_observer);
                 recovery.guard_h3_opening(&mut request);
                 let result = self
                     .try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1006,7 +833,7 @@ where
                 if !stale_replay_budget.claim(replay_policy, reason) {
                     return Err(error);
                 }
-                recovery = recovery_deadline();
+                recovery = timeouts.recovery_deadline(first_byte_timeout);
                 recovery.check()?;
                 if let Some(original) = original {
                     return Ok(DispatchOutcome::Retry(*original));
@@ -1060,25 +887,9 @@ where
         };
         if let Some(mut conn) = waited {
             let coalesced = self.record_pooled_checkout(&conn, &pool_key, attempt_observer);
-            let saved_request = if can_stale_retry {
-                Some(ReplayableRequestHead::capture(&request))
-            } else {
-                None
-            };
+            let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
-            if let Some(observer) = attempt_observer.as_ref()
-                && observer.acquisition_enabled()
-            {
-                observer.acquisition_acquired(
-                    if conn.is_h2_or_h3() {
-                        observer::ConnectionAcquisitionResource::Stream
-                    } else {
-                        observer::ConnectionAcquisitionResource::Connection
-                    },
-                    conn.metrics.association(),
-                    conn.version(),
-                );
-            }
+            observe_connection_acquired(&conn, &attempt_observer);
             recovery.check()?;
             let result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1089,14 +900,26 @@ where
                     first_byte_timeout,
                 )
                 .await;
-            match result {
-                Ok(mut resp) => {
-                    if coalesced && resp.status() == http::StatusCode::MISDIRECTED_REQUEST {
-                        resp.extensions_mut()
-                            .insert(self.core.pool.reject_alias(&conn, &pool_key));
-                    }
-                    resp.set_remote_addr(conn.remote_addr);
-                    resp.set_tls_info(conn.tls_info.clone());
+            let ctx = PooledSendContext {
+                original_uri,
+                host: authority.host(),
+                pool_key: &pool_key,
+                coalesced,
+                allow_h3_version_fallback,
+                replay_policy,
+                timeouts,
+                first_byte_timeout,
+            };
+            match classify_pooled_send_result(
+                &self.core,
+                &mut conn,
+                result,
+                saved_request,
+                stale_replay_budget,
+                &ctx,
+                &attempt_observer,
+            )? {
+                PooledSendDecision::Response(resp) => {
                     return Ok(DispatchOutcome::Response(self.finish_response_send(
                         pool_key,
                         conn,
@@ -1104,60 +927,28 @@ where
                         &req_method,
                     )));
                 }
-                Err(PooledSendError::Recovered {
-                    error,
+                PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
+                PooledSendDecision::RecoverH2(h2_recovery) => {
+                    return Ok(DispatchOutcome::RecoverH2(h2_recovery));
+                }
+                PooledSendDecision::ContinueFresh {
                     request: recovered,
-                }) if stale_replay_budget.claim_returned(replay_policy, conn.version()) => {
-                    recovery = recovery_deadline();
-                    HttpEngineCore::withdraw_rejected_sender(&conn, original_uri, &error);
-                    recovery.check()?;
-                    self.core.pool.record_stale_reuse_retry();
-                    if matches!(conn.conn, HttpConnection::H2(_)) {
-                        return Ok(DispatchOutcome::Retry(*recovered));
-                    }
-                    request = *recovered;
+                    recovery: next_recovery,
+                    ..
+                } => {
+                    request = recovered;
+                    recovery = next_recovery;
                     connection_deadline = timeouts.start_connection_for(recovery);
                 }
-                Err(PooledSendError::Failed(error))
-                    if HttpEngineCore::is_h2_refusal(&conn, &error) =>
-                {
-                    return H2Recovery::dispatch(
-                        error,
-                        saved_request,
-                        ReplayReason::ProvenUnprocessed,
-                    );
-                }
-                Err(PooledSendError::Failed(e))
-                    if saved_request.is_some()
-                        && HttpEngineCore::<RequestBodySend>::stale_replay_reason(&conn, &e)
-                            .is_some_and(|reason| {
-                                claim_dispatch_replay(
-                                    stale_replay_budget,
-                                    replay_policy,
-                                    reason,
-                                    allow_h3_version_fallback,
-                                )
-                            }) =>
-                {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        host = authority.host(),
-                        error = %e,
-                        "connection.pool.stale (h2 wait path) — retrying on fresh connection"
-                    );
-                    conn.retire_multiplex_transport();
-                    recovery = recovery_deadline();
-                    recovery.check()?;
-                    self.core.pool.record_stale_reuse_retry();
-                    if let Some(observer) = attempt_observer.as_ref() {
-                        observer.transport_retry(&e, observer::RetryReason::StaleConnection);
-                    }
-                    let Some(saved_request) = saved_request else {
-                        return Err(e);
-                    };
+                PooledSendDecision::RebuildAndRetry {
+                    saved_request,
+                    recovery: next_recovery,
+                    ..
+                } => {
+                    recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
-                            saved_request,
+                            *saved_request,
                             replay_body,
                             original_uri,
                             attempt_observer,
@@ -1166,14 +957,6 @@ where
                         )
                         .await?;
                     connection_deadline = timeouts.start_connection_for(recovery);
-                }
-                Err(error) => {
-                    let e = error.into_error();
-                    if HttpEngineCore::<RequestBodySend>::should_evict_after_send_failure(&conn, &e)
-                    {
-                        conn.retire_multiplex_transport();
-                    }
-                    return Err(e);
                 }
             }
         }
@@ -1277,43 +1060,41 @@ where
             };
             active_reservation = active;
             record_admission(connection_deadline)?;
-            if let Some(plan) = proxy_establishment_plan.as_ref() {
-                let connect_fut = async {
-                    if effective_protocol == ProtocolHint::AdaptiveH2c {
-                        let fallback_plan = proxy_h1_fallback_plan.as_ref().ok_or_else(|| {
-                            AioductError::Other(
-                                "adaptive proxy probe is missing its H1 fallback plan".into(),
-                            )
-                        })?;
-                        let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                            AioductError::Other(
-                                "adaptive proxy probe is missing its route identity".into(),
-                            )
-                        })?;
-                        self.connect_via_proxy_plan_adaptive_h2c_send(
-                            &dials,
-                            plan,
-                            fallback_plan,
-                            force_addr,
+            if let Some(proxy_plan) = proxy_plan.as_ref() {
+                match proxy_plan {
+                    ProxyPlan::AdaptiveH2c(adaptive) => {
+                        let AdaptiveProxyPlan {
+                            h2_plan,
+                            h1_plan,
                             probe_key,
-                            attempt_observer,
-                            connection_deadline,
-                        )
-                        .await
-                    } else {
-                        self.connect_via_proxy_plan_send(
-                            &dials,
-                            plan,
-                            force_addr,
-                            super::h2_peer_settings::H2PeerSettingsRequirement::NotRequired,
-                            attempt_observer,
-                            connection_deadline,
-                        )
-                        .await
-                        .map(|connection| (connection, None))
+                        } = adaptive.as_ref();
+                        let (conn, token) = self
+                            .connect_via_proxy_plan_adaptive_h2c_send(
+                                &dials,
+                                h2_plan,
+                                h1_plan,
+                                force_addr,
+                                probe_key,
+                                attempt_observer,
+                                connection_deadline,
+                            )
+                            .await?;
+                        (conn, token.map(Box::new))
                     }
-                };
-                connect_fut.await?
+                    ProxyPlan::Standard(plan) => {
+                        let conn = self
+                            .connect_via_proxy_plan_send(
+                                &dials,
+                                plan,
+                                force_addr,
+                                super::h2_peer_settings::H2PeerSettingsRequirement::NotRequired,
+                                attempt_observer,
+                                connection_deadline,
+                            )
+                            .await?;
+                        (conn, None)
+                    }
+                }
             } else {
                 let host = authority.host();
                 let port = destination.effective_port();
@@ -1338,15 +1119,10 @@ where
                     }
                     resolved?
                 } else {
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseStarted {
-                            phase: observer::ConnectionEstablishmentPhase::Dns,
-                            at: observer::Instant::now(),
-                        });
+                    if let Some(observation) = connection_observation.as_ref() {
+                        observation.emit_establishment_phase_started(
+                            observer::ConnectionEstablishmentPhase::Dns,
+                        );
                     }
                     let mut dns_acquisition = attempt_observer.as_ref().and_then(|observer| {
                         observer.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns)
@@ -1365,206 +1141,225 @@ where
                             return Err(error);
                         }
                     };
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseCompleted {
-                            phase: observer::ConnectionEstablishmentPhase::Dns,
-                            at: observer::Instant::now(),
-                        });
+                    if let Some(observation) = connection_observation.as_ref() {
+                        observation.emit_establishment_phase_completed(
+                            observer::ConnectionEstablishmentPhase::Dns,
+                        );
                     }
                     addrs
                 };
 
-                connection_deadline.check()?;
-                let effective_protocol =
-                    dials.direct_protocol(&addrs, &mut active_reservation, |peer| {
-                        h2c_probe_key.as_ref().is_none_or(|route| {
-                            self.core.h2c_probe_cache.can_follow_h1(route, peer)
-                        })
-                    });
-                let tcp_keepalive = self.core.tcp_keepalive;
-                let tcp_keepalive_interval = self.core.tcp_keepalive_interval;
-                let tcp_keepalive_retries = self.core.tcp_keepalive_retries;
-                let tcp_fast_open = self.core.tcp_fast_open;
-                #[cfg(target_os = "linux")]
-                let interface = self.core.interface.as_deref();
+                if let Err(error) = connection_deadline.check() {
+                    if let Some(establishment) = &establishment {
+                        establishment.failed(&error);
+                    }
+                    return Err(error);
+                }
+                let effective_protocol = select_direct_protocol(
+                    &self.core,
+                    &mut dials,
+                    &addrs,
+                    &mut active_reservation,
+                    h2c_probe_key.as_deref(),
+                );
 
                 let mut tcp_acquisition = attempt_observer.as_ref().and_then(|observer| {
                     observer.acquisition_scope(observer::ConnectionAcquisitionPhase::TcpConnect)
                 });
-                let mut tls_acquisition = crate::observer::AcquisitionPhases::new(attempt_observer);
+                let mut tls_acquisition = observer::AcquisitionPhases::new(attempt_observer);
                 let mut fallback_establishment = None;
                 let connect_fut = async {
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseStarted {
-                            phase: observer::ConnectionEstablishmentPhase::TcpConnect,
-                            at: observer::Instant::now(),
-                        });
-                    }
-                    #[cfg(feature = "tracing")]
-                    tracing::trace!(addrs = ?addrs, "tcp.connect.start");
+                    let mut machine = DirectConnectMachine::new(
+                        &self.core,
+                        &addrs,
+                        host,
+                        is_https,
+                        effective_protocol,
+                        h2c_probe_key.as_deref(),
+                    );
+                    let mut event = DirectConnectEvent::Start;
+                    let mut current_stream = None;
+                    let mut current_candidate: Option<
+                        Candidate<PooledConnection<RequestBodySend>>,
+                    > = None;
+                    let mut current_observation = connection_observation.take();
 
-                    let ((tcp_stream, mut candidate), addr) = self
-                        .dial_candidates(
-                            &dials,
-                            &addrs,
-                            Some(original_uri),
-                            connection_observation.as_ref(),
-                        )
-                        .await?;
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseCompleted {
-                            phase: observer::ConnectionEstablishmentPhase::TcpConnect,
-                            at: observer::Instant::now(),
-                        });
-                    }
-                    if let Some(acquisition) = &mut tcp_acquisition {
-                        acquisition.complete();
-                    }
-
-                    #[cfg(target_os = "linux")]
-                    if let Some(iface) = interface {
-                        tcp_stream
-                            .bind_device(iface)
-                            .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
-                    }
-                    if let Some(time) = tcp_keepalive {
-                        tcp_stream
-                            .set_keepalive(time, tcp_keepalive_interval, tcp_keepalive_retries)
-                            .map_err(|e| AioductError::Io(e).with_remote_addr(addr))?;
-                    }
-                    if tcp_fast_open {
-                        let _ = tcp_stream.set_fast_open();
-                    }
-                    #[cfg(feature = "tracing")]
-                    tracing::trace!(addr = %addr, "tcp.connect.done");
-
-                    let mut pending_h1_probe = None;
-                    let mut conn = if is_https {
-                        tls_acquisition.start(observer::ConnectionAcquisitionPhase::TlsHandshake);
-                        self.connect_tls_with_hint_observed_with_owner(
-                            tcp_stream,
-                            authority.host(),
-                            effective_protocol,
-                            connection_observation.take(),
-                            candidate.group(),
-                            |_, _| tls_acquisition.complete(),
-                        )
-                        .await
-                        .map_err(|e| e.with_remote_addr(addr))?
-                    } else if matches!(effective_protocol, ProtocolHint::AdaptiveH2c) {
-                        let probe_key = h2c_probe_key.as_ref().ok_or_else(|| {
-                            AioductError::Other(
-                                "adaptive h2c probe is missing its route identity".into(),
-                            )
-                        })?;
-                        match self
-                            .core
-                            .h2c_probe_cache
-                            .begin_endpoint_probe(probe_key.endpoint(addr))
-                        {
-                            H2cProbeAction::UseH1 => {
-                                candidate.commit_h1();
-                                self.connect_h1_with_observation(
-                                    tcp_stream,
-                                    connection_observation.take(),
-                                    candidate.group(),
-                                )
-                                .await
-                                .map_err(|e| e.with_remote_addr(addr))?
-                            }
-                            H2cProbeAction::Probe(mut token) => {
-                                let h2c = self
-                                    .connect_h2_prior_knowledge_confirmed_with_observation(
-                                        tcp_stream,
-                                        connection_observation.take(),
-                                        candidate.group(),
+                    loop {
+                        match machine.step(event) {
+                            DirectConnectAction::DialTcp(DirectDialTarget::Initial(addrs)) => {
+                                if let Some(observation) = current_observation.as_ref() {
+                                    observation.emit_establishment_phase_started(
+                                        observer::ConnectionEstablishmentPhase::TcpConnect,
+                                    );
+                                }
+                                #[cfg(feature = "tracing")]
+                                tracing::trace!(addrs = ?addrs, "tcp.connect.start");
+                                let dial = self
+                                    .dial_candidates(
+                                        &dials,
+                                        addrs,
+                                        Some(original_uri),
+                                        current_observation.as_ref(),
                                     )
-                                    .await
-                                    .ok();
-                                if let Some(connection) = h2c {
-                                    self.core.h2c_probe_cache.confirm_h2c_endpoint(*token);
-                                    connection
-                                } else {
-                                    self.core.h2c_probe_cache.reject_h2c_endpoint(&mut token);
-                                    let mut fallback_observation =
-                                        self.begin_connection_observation();
-                                    fallback_establishment = fallback_observation
-                                        .as_ref()
-                                        .and_then(|owner| owner.establishment_scope());
-                                    tls_acquisition
-                                        .start(observer::ConnectionAcquisitionPhase::TcpConnect);
-                                    drop(candidate);
-                                    let ((stream2, fallback), _) = self
-                                        .dial_candidates(
-                                            &dials.h1_redial(),
-                                            &[addr],
-                                            Some(original_uri),
-                                            fallback_observation.as_ref(),
-                                        )
-                                        .await?;
-                                    candidate = fallback;
-                                    tls_acquisition.complete();
-                                    #[cfg(target_os = "linux")]
-                                    if let Some(iface) = interface {
-                                        stream2.bind_device(iface).map_err(|e| {
-                                            AioductError::Io(e).with_remote_addr(addr)
-                                        })?;
+                                    .await;
+                                event = match dial {
+                                    Ok(((tcp_stream, candidate), addr)) => {
+                                        if let Some(observation) = current_observation.as_ref() {
+                                            observation.emit_establishment_phase_completed(
+                                                observer::ConnectionEstablishmentPhase::TcpConnect,
+                                            );
+                                        }
+                                        if let Some(acquisition) = &mut tcp_acquisition {
+                                            acquisition.complete();
+                                        }
+                                        match configure_tcp_socket(&self.core, &tcp_stream, addr) {
+                                            Ok(()) => {
+                                                #[cfg(feature = "tracing")]
+                                                tracing::trace!(addr = %addr, "tcp.connect.done");
+                                                current_stream = Some(tcp_stream);
+                                                current_candidate = Some(candidate);
+                                                DirectConnectEvent::Dialed(Ok(addr))
+                                            }
+                                            Err(error) => DirectConnectEvent::Dialed(Err(error)),
+                                        }
                                     }
-                                    if let Some(time) = tcp_keepalive {
-                                        stream2
-                                            .set_keepalive(
-                                                time,
-                                                tcp_keepalive_interval,
-                                                tcp_keepalive_retries,
-                                            )
-                                            .map_err(|e| {
-                                                AioductError::Io(e).with_remote_addr(addr)
-                                            })?;
+                                    Err(error) => DirectConnectEvent::Dialed(Err(error)),
+                                };
+                            }
+                            DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(addr)) => {
+                                let fallback_observation = self.begin_connection_observation();
+                                fallback_establishment = fallback_observation
+                                    .as_ref()
+                                    .and_then(|owner| owner.establishment_scope());
+                                tls_acquisition
+                                    .start(observer::ConnectionAcquisitionPhase::TcpConnect);
+                                current_candidate = None;
+                                current_stream = None;
+                                let dial = self
+                                    .dial_candidates(
+                                        &dials.h1_redial(),
+                                        &[addr],
+                                        Some(original_uri),
+                                        fallback_observation.as_ref(),
+                                    )
+                                    .await;
+                                event = match dial {
+                                    Ok(((stream2, fallback), _)) => {
+                                        tls_acquisition.complete();
+                                        match configure_tcp_socket(&self.core, &stream2, addr) {
+                                            Ok(()) => {
+                                                current_stream = Some(stream2);
+                                                current_candidate = Some(fallback);
+                                                current_observation = fallback_observation;
+                                                DirectConnectEvent::Dialed(Ok(addr))
+                                            }
+                                            Err(error) => DirectConnectEvent::Dialed(Err(error)),
+                                        }
                                     }
-                                    if tcp_fast_open {
-                                        let _ = stream2.set_fast_open();
-                                    }
-                                    let mut c = self
-                                        .connect_h1_with_observation(
-                                            stream2,
-                                            fallback_observation.take(),
-                                            candidate.group(),
+                                    Err(error) => DirectConnectEvent::Dialed(Err(error)),
+                                };
+                            }
+                            DirectConnectAction::EstablishProtocol {
+                                protocol,
+                                remote_addr,
+                            } => {
+                                let (Some(tcp_stream), Some(candidate)) =
+                                    (current_stream.take(), current_candidate.as_ref())
+                                else {
+                                    return Err(AioductError::Other(
+                                        "direct TCP stream or candidate unexpectedly missing"
+                                            .into(),
+                                    ));
+                                };
+                                let group = candidate.group();
+                                let observation = current_observation.take();
+                                let established = match protocol {
+                                    DirectOriginProtocol::Tls {
+                                        server_name,
+                                        protocol_hint,
+                                    } => {
+                                        tls_acquisition.start(
+                                            observer::ConnectionAcquisitionPhase::TlsHandshake,
+                                        );
+                                        self.connect_tls_with_hint_observed_with_owner(
+                                            tcp_stream,
+                                            server_name,
+                                            protocol_hint,
+                                            observation,
+                                            group,
+                                            |_, _| tls_acquisition.complete(),
                                         )
                                         .await
-                                        .map_err(|e| e.with_remote_addr(addr))?;
-                                    c.remote_addr = Some(addr);
-                                    pending_h1_probe = Some(*token);
-                                    c
+                                    }
+                                    DirectOriginProtocol::Http1 { commit_h1 } => {
+                                        if commit_h1 {
+                                            candidate.commit_h1();
+                                        }
+                                        self.connect_h1_with_observation(
+                                            tcp_stream,
+                                            observation,
+                                            group,
+                                        )
+                                        .await
+                                    }
+                                    DirectOriginProtocol::Http2 { settings } => {
+                                        self.handshake_h2(tcp_stream, observation, settings, group)
+                                            .await
+                                    }
                                 }
+                                .map_err(|error| error.with_remote_addr(remote_addr));
+                                event = match established {
+                                    Ok(mut conn) => {
+                                        match machine
+                                            .step(DirectConnectEvent::ProtocolEstablished(Ok(())))
+                                        {
+                                            DirectConnectAction::Finish(Ok(
+                                                DirectConnectComplete {
+                                                    remote_addr,
+                                                    pending_h1_probe,
+                                                },
+                                            )) => {
+                                                let Some(candidate) = current_candidate.take()
+                                                else {
+                                                    return Err(AioductError::Other(
+                                                        "direct candidate unexpectedly missing at completion"
+                                                            .into(),
+                                                    ));
+                                                };
+                                                finalize_direct_connection(
+                                                    &mut conn,
+                                                    candidate,
+                                                    remote_addr,
+                                                );
+                                                return Ok::<_, AioductError>((
+                                                    conn,
+                                                    pending_h1_probe,
+                                                ));
+                                            }
+                                            DirectConnectAction::Finish(Err(error)) => {
+                                                return Err(error);
+                                            }
+                                            _ => {
+                                                return Err(AioductError::Other(
+                                                    "unexpected direct connect action after protocol establish"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        DirectConnectEvent::ProtocolEstablished(Err(error))
+                                    }
+                                };
+                            }
+                            DirectConnectAction::Finish(Err(error)) => return Err(error),
+                            DirectConnectAction::Finish(Ok(_)) => {
+                                return Err(AioductError::Other(
+                                    "direct connect finished without protocol establishment".into(),
+                                ));
                             }
                         }
-                    } else {
-                        self.connect_plaintext_with_hint_observed(
-                            tcp_stream,
-                            matches!(effective_protocol, ProtocolHint::Http2 | ProtocolHint::H2c),
-                            connection_observation.take(),
-                            candidate.group(),
-                        )
-                        .await
-                        .map_err(|e| e.with_remote_addr(addr))?
-                    };
-                    if conn.remote_addr.is_none() {
-                        conn.remote_addr = Some(addr);
                     }
-                    candidate.attach(&mut conn);
-                    Ok::<_, AioductError>((conn, pending_h1_probe))
                 };
 
                 let result = connection_deadline.run::<R, _, _>(connect_fut).await;
@@ -1578,8 +1373,7 @@ where
                 if let Some(establishment) = &establishment {
                     establishment.result(&result);
                 }
-                let (conn, pending_h1_probe) = result?;
-                (conn, pending_h1_probe)
+                result?
             }
         };
 
@@ -1602,24 +1396,10 @@ where
         active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
-        if let Some(observer) = attempt_observer.as_ref()
-            && observer.acquisition_enabled()
-        {
-            observer.acquisition_acquired(
-                if pooled.is_h2_or_h3() {
-                    observer::ConnectionAcquisitionResource::Stream
-                } else {
-                    observer::ConnectionAcquisitionResource::Connection
-                },
-                pooled.metrics.association(),
-                pooled.version(),
-            );
-        }
+        observe_connection_acquired(&pooled, &attempt_observer);
         recovery.check()?;
-        let saved_request = (pooled.version() == http::Version::HTTP_2
-            && stale_replay_budget.reason().is_none()
-            && replay_policy.permits(ReplayReason::ProvenUnprocessed))
-        .then(|| ReplayableRequestHead::capture(&request));
+        let saved_request =
+            capture_fresh_replay_head(&pooled, &request, stale_replay_budget, replay_policy);
         let result = self
             .send_on_connection_with_first_byte_timeout(
                 &mut pooled,
@@ -1629,31 +1409,20 @@ where
                 first_byte_timeout,
             )
             .await;
-        let mut resp = match result {
-            Err(error) if HttpEngineCore::is_h2_refusal(&pooled, &error) => {
-                return H2Recovery::dispatch(error, saved_request, ReplayReason::ProvenUnprocessed);
+        match classify_fresh_send_result(
+            &self.core,
+            &mut pooled,
+            result,
+            saved_request,
+            pending_h1_probe,
+        )? {
+            FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
+                self.finish_response_send(pool_key, pooled, resp, &req_method),
+            )),
+            FreshSendDecision::RecoverH2(h2_recovery) => {
+                Ok(DispatchOutcome::RecoverH2(h2_recovery))
             }
-            Err(error) if HttpEngineCore::is_h2_goaway(&pooled, &error) => {
-                pooled.retire_multiplex_transport();
-                return H2Recovery::dispatch(
-                    error,
-                    saved_request,
-                    ReplayReason::AmbiguousTransportFailure,
-                );
-            }
-            result => result?,
-        };
-        if let Some(token) = pending_h1_probe {
-            self.core.h2c_probe_cache.confirm_h1_endpoint(token);
         }
-        resp.set_remote_addr(pooled.remote_addr);
-        resp.set_tls_info(pooled.tls_info.clone());
-        Ok(DispatchOutcome::Response(self.finish_response_send(
-            pool_key,
-            pooled,
-            resp,
-            &req_method,
-        )))
     }
 
     /// Direct singleton dials retain the configured Tower layer. Bound, racing,

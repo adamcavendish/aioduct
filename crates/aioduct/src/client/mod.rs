@@ -10,6 +10,7 @@ mod connection_deadline;
 mod connection_lifecycle;
 mod discovery;
 mod dispatch_local;
+mod dispatch_machine;
 mod dispatch_send;
 mod engine_local;
 mod engine_send;

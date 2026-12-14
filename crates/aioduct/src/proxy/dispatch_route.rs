@@ -146,6 +146,10 @@ impl ProxyDispatchRoute {
         &self.destination
     }
 
+    pub(crate) fn into_destination(self) -> ProxyDestination {
+        self.destination
+    }
+
     pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self.selection, ProxySelection::Direct)
     }

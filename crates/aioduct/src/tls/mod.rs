@@ -144,6 +144,15 @@ impl TlsInfo {
     pub fn cipher_suite(&self) -> Option<&str> {
         self.cipher_suite.as_deref()
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn for_test(tls_version: &str, cipher_suite: &str) -> Self {
+        Self {
+            peer_certificate: None,
+            tls_version: Some(tls_version.to_owned()),
+            cipher_suite: Some(cipher_suite.to_owned()),
+        }
+    }
 }
 
 #[cfg(feature = "rustls")]

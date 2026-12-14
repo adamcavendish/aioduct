@@ -1,4 +1,6 @@
+#[cfg(all(test, feature = "compio"))]
 use std::future::Future;
+#[cfg(all(test, feature = "compio"))]
 use std::pin::Pin;
 
 use crate::body::RequestBodyLocal;
@@ -21,7 +23,7 @@ where
         LocalConnectionObservationOwner::local(&*self.observer)
     }
 
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "compio"))]
     pub(crate) fn connect_plaintext_local_with_hint<S>(
         &self,
         stream: S,
@@ -38,6 +40,7 @@ where
         )
     }
 
+    #[cfg(all(test, feature = "compio"))]
     pub(crate) fn connect_plaintext_local_with_hint_observed<S>(
         &self,
         stream: S,
@@ -195,7 +198,7 @@ where
         .await
     }
 
-    async fn handshake_h2_local<S>(
+    pub(super) async fn handshake_h2_local<S>(
         &self,
         stream: S,
         observation: Option<LocalConnectionObservationOwner>,
