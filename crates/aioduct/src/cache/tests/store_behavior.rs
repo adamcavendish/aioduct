@@ -402,6 +402,11 @@ fn test_with_store_stale_revalidation() {
     }
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.5
+//= type=test
+//# The no-store response directive indicates that a cache MUST NOT store
+//# any part of either the immediate request or the response and MUST NOT
+//# use the response to satisfy any other request.
 #[test]
 fn test_with_store_no_store_directive_skips_put() {
     use std::sync::atomic::{AtomicUsize, Ordering};

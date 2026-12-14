@@ -46,6 +46,10 @@ pub struct CacheEntry {
 }
 
 impl CacheEntry {
+    //= references/rfc/rfc9111.txt#section-5.3
+    //# A cache recipient MUST interpret invalid date formats, especially the
+    //# value "0", as representing a time in the past (i.e., "already
+    //# expired").
     fn staleness(&self, age: Duration) -> Option<Duration> {
         age.checked_sub(self.max_age.unwrap_or_default())
     }
@@ -156,10 +160,21 @@ impl HttpCache {
         };
 
         let captured_at = Instant::now();
+        //= references/rfc/rfc9111.txt#section-1.2.2
+        //# If a cache receives a delta-seconds value
+        //# greater than the greatest integer it can represent, or if any of its
+        //# subsequent calculations overflows, the cache MUST consider the value
+        //# to be 2147483648 (2^31) or the greatest positive integer it can
+        //# conveniently represent.
         let age = entry
             .initial_age
             .saturating_add(captured_at.saturating_duration_since(entry.stored_at));
         let staleness = entry.staleness(age);
+        //= references/rfc/rfc9111.txt#section-5.2.2.4
+        //# The no-cache response directive, in its unqualified form (without an
+        //# argument), indicates that the response MUST NOT be used to satisfy
+        //# any other request without forwarding it for validation and receiving
+        //# a successful response; see Section 4.3.
         let reusable = !entry.no_cache
             && (staleness.is_none()
                 || entry
@@ -206,11 +221,25 @@ impl HttpCache {
 
         let directives = parse_cache_control(headers);
 
+        //= references/rfc/rfc9111.txt#section-5.2.2.5
+        //# The no-store response directive indicates that a cache MUST NOT store
+        //# any part of either the immediate request or the response and MUST NOT
+        //# use the response to satisfy any other request.
+        //
+        //= references/rfc/rfc9111.txt#section-5.2.2.7
+        //# The unqualified private response directive indicates that a shared
+        //# cache MUST NOT store the response (i.e., the response is intended for
+        //# a single user).
         if directives.no_store || directives.private {
             return;
         }
 
         let has_validators = headers.contains_key(ETAG) || headers.contains_key(LAST_MODIFIED);
+        //= references/rfc/rfc9111.txt#section-5.2.2.4
+        //# The no-cache response directive, in its unqualified form (without an
+        //# argument), indicates that the response MUST NOT be used to satisfy
+        //# any other request without forwarding it for validation and receiving
+        //# a successful response; see Section 4.3.
         if directives.no_cache && !has_validators {
             return;
         }

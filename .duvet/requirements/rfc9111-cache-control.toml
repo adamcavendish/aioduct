@@ -1,0 +1,92 @@
+# Curated RFC 9111 Cache-Control and Expires requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-1.2.2"
+level = "MUST"
+quote = '''
+If a cache receives a delta-seconds value
+greater than the greatest integer it can represent, or if any of its
+subsequent calculations overflows, the cache MUST consider the value
+to be 2147483648 (2^31) or the greatest positive integer it can
+conveniently represent.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.4"
+level = "MUST"
+quote = '''
+A cache MUST NOT generate a stale response if it is prohibited by an
+explicit in-protocol directive (e.g., by a no-cache response
+directive, a must-revalidate response directive, or an applicable
+s-maxage or proxy-revalidate response directive; see Section 5.2.2).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.2.4"
+level = "MUST"
+quote = '''
+The no-cache response directive, in its unqualified form (without an
+argument), indicates that the response MUST NOT be used to satisfy
+any other request without forwarding it for validation and receiving
+a successful response; see Section 4.3.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.2.5"
+level = "MUST"
+quote = '''
+The no-store response directive indicates that a cache MUST NOT store
+any part of either the immediate request or the response and MUST NOT
+use the response to satisfy any other request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.2.7"
+level = "MUST"
+quote = '''
+The unqualified private response directive indicates that a shared
+cache MUST NOT store the response (i.e., the response is intended for
+a single user).
+'''
+
+# Carries the MUST strength from the introductory sentence of RFC 9111 Section 5.2.2:
+# "This section defines cache response directives. A cache MUST obey the Cache-Control
+# directives defined in this section."
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.2.10"
+level = "MUST"
+quote = '''
+The s-maxage response directive indicates that, for a shared cache,
+the maximum age specified by this directive overrides the maximum age
+specified by either the max-age directive or the Expires header
+field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.3"
+level = "MUST"
+quote = '''
+A cache MUST ignore unrecognized
+cache directives.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.3"
+level = "MUST"
+quote = '''
+A cache recipient MUST interpret invalid date formats, especially the
+value "0", as representing a time in the past (i.e., "already
+expired").
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.3"
+level = "MUST"
+quote = '''
+If a response includes a Cache-Control header field with the max-age
+directive (Section 5.2.2.1), a recipient MUST ignore the Expires
+header field.  Likewise, if a response includes the s-maxage
+directive (Section 5.2.2.10), a shared cache recipient MUST ignore
+the Expires header field.
+'''

@@ -58,3 +58,53 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:       |  received a complete representation.  Thus, clients cannot
     TEXT[implementation,test]:       |  depend on receiving a 416 (Range Not Satisfiable) response even
     TEXT[implementation,test]:       |  when it is most appropriate.
+
+SPECIFICATION: references/rfc/rfc9111.txt
+  SECTION: [Delta Seconds](#section-1.2.2)
+    TEXT[!MUST,implementation,todo]: If a cache receives a delta-seconds value
+    TEXT[!MUST,implementation,todo]:    greater than the greatest integer it can represent, or if any of its
+    TEXT[!MUST,implementation,todo]:    subsequent calculations overflows, the cache MUST consider the value
+    TEXT[!MUST,implementation,todo]:    to be 2147483648 (2^31) or the greatest positive integer it can
+    TEXT[!MUST,implementation,todo]:    conveniently represent.
+
+  SECTION: [Serving Stale Responses](#section-4.2.4)
+    TEXT[!MUST,implementation,test]:    A cache MUST NOT generate a stale response if it is prohibited by an
+    TEXT[!MUST,implementation,test]:    explicit in-protocol directive (e.g., by a no-cache response
+    TEXT[!MUST,implementation,test]:    directive, a must-revalidate response directive, or an applicable
+    TEXT[!MUST,implementation,test]:    s-maxage or proxy-revalidate response directive; see Section 5.2.2).
+
+  SECTION: [no-cache](#section-5.2.2.4)
+    TEXT[!MUST,implementation,test]:    The no-cache response directive, in its unqualified form (without an
+    TEXT[!MUST,implementation,test]:    argument), indicates that the response MUST NOT be used to satisfy
+    TEXT[!MUST,implementation,test]:    any other request without forwarding it for validation and receiving
+    TEXT[!MUST,implementation,test]:    a successful response; see Section 4.3.
+
+  SECTION: [no-store](#section-5.2.2.5)
+    TEXT[!MUST,implementation,test]:    The no-store response directive indicates that a cache MUST NOT store
+    TEXT[!MUST,implementation,test]:    any part of either the immediate request or the response and MUST NOT
+    TEXT[!MUST,implementation,test]:    use the response to satisfy any other request.
+
+  SECTION: [private](#section-5.2.2.7)
+    TEXT[!MUST,implementation,test]:    The unqualified private response directive indicates that a shared
+    TEXT[!MUST,implementation,test]:    cache MUST NOT store the response (i.e., the response is intended for
+    TEXT[!MUST,implementation,test]:    a single user).
+
+  SECTION: [s-maxage](#section-5.2.2.10)
+    TEXT[!MUST,implementation,test,todo]:    The s-maxage response directive indicates that, for a shared cache,
+    TEXT[!MUST,implementation,test,todo]:    the maximum age specified by this directive overrides the maximum age
+    TEXT[!MUST,implementation,test,todo]:    specified by either the max-age directive or the Expires header
+    TEXT[!MUST,implementation,test,todo]:    field.
+
+  SECTION: [Extension Directives](#section-5.2.3)
+    TEXT[!MUST,implementation,test]: A cache MUST ignore unrecognized
+    TEXT[!MUST,implementation,test]:    cache directives.
+
+  SECTION: [Expires](#section-5.3)
+    TEXT[!MUST,implementation,todo]:    A cache recipient MUST interpret invalid date formats, especially the
+    TEXT[!MUST,implementation,todo]:    value "0", as representing a time in the past (i.e., "already
+    TEXT[!MUST,implementation,todo]:    expired").
+    TEXT[!MUST,implementation,todo]:    If a response includes a Cache-Control header field with the max-age
+    TEXT[!MUST,implementation,todo]:    directive (Section 5.2.2.1), a recipient MUST ignore the Expires
+    TEXT[!MUST,implementation,todo]:    header field.  Likewise, if a response includes the s-maxage
+    TEXT[!MUST,implementation,todo]:    directive (Section 5.2.2.10), a shared cache recipient MUST ignore
+    TEXT[!MUST,implementation,todo]:    the Expires header field.

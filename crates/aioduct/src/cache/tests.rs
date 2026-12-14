@@ -40,6 +40,11 @@ fn test_cache_store_and_fresh_lookup() {
     }
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.5
+//= type=test
+//# The no-store response directive indicates that a cache MUST NOT store
+//# any part of either the immediate request or the response and MUST NOT
+//# use the response to satisfy any other request.
 #[test]
 fn test_cache_no_store() {
     let cache = HttpCache::new();
@@ -172,6 +177,11 @@ fn test_cache_config_default() {
     assert_eq!(config.max_entries, 256);
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.7
+//= type=test
+//# The unqualified private response directive indicates that a shared
+//# cache MUST NOT store the response (i.e., the response is intended for
+//# a single user).
 #[test]
 fn test_cache_private_not_stored() {
     let cache = HttpCache::new();
@@ -189,6 +199,13 @@ fn test_cache_private_not_stored() {
     assert!(cache.is_empty());
 }
 
+//= references/rfc/rfc9111.txt#section-4.2.4
+//= type=test
+//= reason=Contrast case: must-revalidate still allows reusing a response while it is fresh.
+//# A cache MUST NOT generate a stale response if it is prohibited by an
+//# explicit in-protocol directive (e.g., by a no-cache response
+//# directive, a must-revalidate response directive, or an applicable
+//# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
 #[test]
 fn must_revalidate_allows_fresh_reuse() {
     let cache = HttpCache::new();
@@ -214,6 +231,12 @@ fn must_revalidate_allows_fresh_reuse() {
     ));
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.4
+//= type=test
+//# The no-cache response directive, in its unqualified form (without an
+//# argument), indicates that the response MUST NOT be used to satisfy
+//# any other request without forwarding it for validation and receiving
+//# a successful response; see Section 4.3.
 #[test]
 fn test_cache_no_cache_forces_revalidation() {
     let cache = HttpCache::new();
@@ -236,6 +259,11 @@ fn test_cache_no_cache_forces_revalidation() {
     }
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.3
+//= type=test
+//= reason=Unrecognized extension directives like immutable are ignored without breaking freshness.
+//# A cache MUST ignore unrecognized
+//# cache directives.
 #[test]
 fn test_cache_immutable() {
     let cache = HttpCache::new();
@@ -949,6 +977,12 @@ fn test_cache_no_header_returns_default_directives() {
     assert!(!directives.must_revalidate);
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.10
+//= type=test
+//# The s-maxage response directive indicates that, for a shared cache,
+//# the maximum age specified by this directive overrides the maximum age
+//# specified by either the max-age directive or the Expires header
+//# field.
 #[test]
 fn test_s_maxage_takes_precedence_over_max_age() {
     let mut headers = HeaderMap::new();
@@ -957,6 +991,12 @@ fn test_s_maxage_takes_precedence_over_max_age() {
     assert_eq!(directives.max_age, Some(Duration::from_secs(3600)));
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.10
+//= type=test
+//# The s-maxage response directive indicates that, for a shared cache,
+//# the maximum age specified by this directive overrides the maximum age
+//# specified by either the max-age directive or the Expires header
+//# field.
 #[test]
 fn test_s_maxage_precedence_reverse_order() {
     let mut headers = HeaderMap::new();
@@ -965,6 +1005,12 @@ fn test_s_maxage_precedence_reverse_order() {
     assert_eq!(directives.max_age, Some(Duration::from_secs(3600)));
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.4
+//= type=test
+//# The no-cache response directive, in its unqualified form (without an
+//# argument), indicates that the response MUST NOT be used to satisfy
+//# any other request without forwarding it for validation and receiving
+//# a successful response; see Section 4.3.
 #[test]
 fn test_no_cache_without_validators_not_stored() {
     let cache = HttpCache::new();
@@ -1007,6 +1053,16 @@ fn test_no_cache_with_etag_is_stored() {
     );
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.3
+//= type=test
+//# A cache MUST ignore unrecognized
+//# cache directives.
+//
+//= references/rfc/rfc9111.txt#section-5.2.2.5
+//= type=test
+//# The no-store response directive indicates that a cache MUST NOT store
+//# any part of either the immediate request or the response and MUST NOT
+//# use the response to satisfy any other request.
 #[test]
 fn cache_control_combines_lines_and_respects_quoted_pairs() {
     let mut headers = HeaderMap::new();
@@ -1021,6 +1077,24 @@ fn cache_control_combines_lines_and_respects_quoted_pairs() {
     assert!(!is_response_cacheable(StatusCode::OK, &headers));
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.5
+//= type=test
+//# The no-store response directive indicates that a cache MUST NOT store
+//# any part of either the immediate request or the response and MUST NOT
+//# use the response to satisfy any other request.
+//
+//= references/rfc/rfc9111.txt#section-5.2.2.7
+//= type=test
+//# The unqualified private response directive indicates that a shared
+//# cache MUST NOT store the response (i.e., the response is intended for
+//# a single user).
+//
+//= references/rfc/rfc9111.txt#section-5.2.2.4
+//= type=test
+//# The no-cache response directive, in its unqualified form (without an
+//# argument), indicates that the response MUST NOT be used to satisfy
+//# any other request without forwarding it for validation and receiving
+//# a successful response; see Section 4.3.
 #[test]
 fn cache_respects_restrictions_across_field_lines() {
     let uri = "http://example.com/".parse().unwrap();
@@ -1118,6 +1192,12 @@ fn cache_dates_handle_pre_epoch_and_invalid_days() {
     assert!(httpdate_parse("Sun, 00 Mar 2020 00:00:00 GMT").is_none());
 }
 
+//= references/rfc/rfc9111.txt#section-4.2.4
+//= type=test
+//# A cache MUST NOT generate a stale response if it is prohibited by an
+//# explicit in-protocol directive (e.g., by a no-cache response
+//# directive, a must-revalidate response directive, or an applicable
+//# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
 #[test]
 fn stale_reuse_obeys_revalidation_directives_and_time_since_expiry() {
     let uri = "https://example.com/".parse().unwrap();
