@@ -18,7 +18,7 @@ pub(crate) use config::ProxyRouteIdentity;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use config::ProxyScheme;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use dispatch_route::ProxyDispatchRoute;
+pub(crate) use dispatch_route::{ProxyDestination, ProxyDispatchRoute};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use establishment_plan::{ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan};
 

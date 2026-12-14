@@ -1,4 +1,12 @@
+#[cfg(any(
+    all(test, feature = "tokio"),
+    all(unix, any(feature = "tokio", feature = "smol"))
+))]
 use std::future::Future;
+#[cfg(any(
+    all(test, feature = "tokio"),
+    all(unix, any(feature = "tokio", feature = "smol"))
+))]
 use std::pin::Pin;
 
 use crate::body::RequestBodySend;
@@ -23,8 +31,7 @@ where
         ConnectionObservationOwner::send(&*self.observer)
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn connect_plaintext_with_hint<S>(
         &self,
         stream: S,
@@ -47,6 +54,10 @@ where
         )
     }
 
+    #[cfg(any(
+        all(test, feature = "tokio"),
+        all(unix, any(feature = "tokio", feature = "smol"))
+    ))]
     pub(crate) fn connect_plaintext_with_hint_observed<S>(
         &self,
         stream: S,
@@ -189,7 +200,7 @@ where
         .await
     }
 
-    async fn handshake_h2<S>(
+    pub(super) async fn handshake_h2<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,

@@ -41,6 +41,136 @@ pub(crate) trait AttemptExecutionObserver {
     fn stop_cleanup(&self, attempt: u64);
 }
 
+pub(crate) trait AttemptDispatchObserver {
+    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>);
+
+    fn acquisition_enabled(&self) -> bool;
+
+    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase);
+
+    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase);
+
+    fn acquisition_skipped(
+        &self,
+        phase: super::ConnectionAcquisitionPhase,
+        reason: super::PhaseSkipReason,
+    );
+
+    fn pool_lookup(&self, result: super::PoolLookupResult);
+
+    fn acquisition_acquired(
+        &self,
+        resource: super::ConnectionAcquisitionResource,
+        connection: super::ConnectionAssociation,
+        version: http::Version,
+    );
+}
+
+impl<T: AttemptDispatchObserver + ?Sized> AttemptDispatchObserver for &T {
+    #[inline]
+    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
+        (**self).transport_retry(error, reason);
+    }
+
+    #[inline]
+    fn acquisition_enabled(&self) -> bool {
+        (**self).acquisition_enabled()
+    }
+
+    #[inline]
+    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
+        (**self).acquisition_started(phase);
+    }
+
+    #[inline]
+    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
+        (**self).acquisition_completed(phase);
+    }
+
+    #[inline]
+    fn acquisition_skipped(
+        &self,
+        phase: super::ConnectionAcquisitionPhase,
+        reason: super::PhaseSkipReason,
+    ) {
+        (**self).acquisition_skipped(phase, reason);
+    }
+
+    #[inline]
+    fn pool_lookup(&self, result: super::PoolLookupResult) {
+        (**self).pool_lookup(result);
+    }
+
+    #[inline]
+    fn acquisition_acquired(
+        &self,
+        resource: super::ConnectionAcquisitionResource,
+        connection: super::ConnectionAssociation,
+        version: http::Version,
+    ) {
+        (**self).acquisition_acquired(resource, connection, version);
+    }
+}
+
+impl<T: AttemptDispatchObserver> AttemptDispatchObserver for Option<T> {
+    #[inline]
+    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
+        if let Some(observer) = self {
+            observer.transport_retry(error, reason);
+        }
+    }
+
+    #[inline]
+    fn acquisition_enabled(&self) -> bool {
+        self.as_ref()
+            .is_some_and(AttemptDispatchObserver::acquisition_enabled)
+    }
+
+    #[inline]
+    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
+        if let Some(observer) = self {
+            observer.acquisition_started(phase);
+        }
+    }
+
+    #[inline]
+    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
+        if let Some(observer) = self {
+            observer.acquisition_completed(phase);
+        }
+    }
+
+    #[inline]
+    fn acquisition_skipped(
+        &self,
+        phase: super::ConnectionAcquisitionPhase,
+        reason: super::PhaseSkipReason,
+    ) {
+        if let Some(observer) = self {
+            observer.acquisition_skipped(phase, reason);
+        }
+    }
+
+    #[inline]
+    fn pool_lookup(&self, result: super::PoolLookupResult) {
+        if let Some(observer) = self {
+            observer.pool_lookup(result);
+        }
+    }
+
+    #[inline]
+    fn acquisition_acquired(
+        &self,
+        resource: super::ConnectionAcquisitionResource,
+        connection: super::ConnectionAssociation,
+        version: http::Version,
+    ) {
+        if let Some(observer) = self {
+            observer.acquisition_acquired(resource, connection, version);
+        }
+    }
+}
+
 impl<T: AttemptExecutionObserver> AttemptExecutionObserver for Option<&T> {
     fn response_disposition(
         &self,
@@ -460,6 +590,52 @@ macro_rules! attempt_diagnostics {
                 if let Some(cleanup) = self.cleanup(attempt) {
                     cleanup.finish(super::CleanupState::Stopped, None);
                 }
+            }
+        }
+
+        impl AttemptDispatchObserver for $ty {
+            #[inline]
+            fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
+                <$ty>::transport_retry(self, error, reason);
+            }
+
+            #[inline]
+            fn acquisition_enabled(&self) -> bool {
+                <$ty>::acquisition_enabled(self)
+            }
+
+            #[inline]
+            fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
+                <$ty>::acquisition_started(self, phase);
+            }
+
+            #[inline]
+            fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
+                <$ty>::acquisition_completed(self, phase);
+            }
+
+            #[inline]
+            fn acquisition_skipped(
+                &self,
+                phase: super::ConnectionAcquisitionPhase,
+                reason: super::PhaseSkipReason,
+            ) {
+                <$ty>::acquisition_skipped(self, phase, reason);
+            }
+
+            #[inline]
+            fn pool_lookup(&self, result: super::PoolLookupResult) {
+                <$ty>::pool_lookup(self, result);
+            }
+
+            #[inline]
+            fn acquisition_acquired(
+                &self,
+                resource: super::ConnectionAcquisitionResource,
+                connection: super::ConnectionAssociation,
+                version: http::Version,
+            ) {
+                <$ty>::acquisition_acquired(self, resource, connection, version);
             }
         }
     };

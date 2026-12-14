@@ -25,17 +25,17 @@ pub(super) struct H2Recovery {
 }
 
 impl H2Recovery {
-    pub(super) fn dispatch<B>(
+    pub(super) fn new(
         error: AioductError,
         head: Option<ReplayableRequestHead>,
         reason: ReplayReason,
-    ) -> Result<DispatchOutcome<B>, AioductError> {
+    ) -> Result<Self, AioductError> {
         let Some(head) = head else { return Err(error) };
-        Ok(DispatchOutcome::RecoverH2(Self {
+        Ok(Self {
             reason,
             error,
             head: Box::new(head),
-        }))
+        })
     }
 
     pub(super) fn claim<B: 'static>(
