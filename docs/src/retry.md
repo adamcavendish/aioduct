@@ -62,17 +62,32 @@ The classifier can decline recovery. `max_retries` and the shared retry budget a
 
 ### Endpoint discovery errors
 
-With retries enabled, the default classifier treats
-`AioductError::EndpointDiscovery` as retryable for timeouts, Hickory
-`SERVFAIL` and transient I/O failures.
-The error retains the resolver source and matches `is_dns()`.
+`AioductError::EndpointDiscovery { kind, message }` reports a failed initial
+lookup and matches `is_dns()`. Match `EndpointDiscoveryErrorKind` to decide
+what to do. The diagnostic `message` is for display.
+
+| Kind | Default behavior when retries are enabled |
+| --- | --- |
+| `Io(kind)` | Retry transient I/O errors. `Io(ErrorKind::TimedOut)` also matches `is_timeout()`. |
+| `Timeout` | Retry. Also matches `is_timeout()`. |
+| `ServFail` or `Transient` | Retry, subject to the normal request policy and budget. |
+| `Permanent` | Stop, including for unclassified failures. |
+
+Code that previously matched `EndpointDiscovery { source }` should use
+`kind` instead. Each caller receives its own message and request context.
+The error chain ends at `EndpointDiscovery`. Direct calls to
+`Resolve::resolve_endpoints` still return the original resolver errors.
+
 `NoAvailableEndpoints` stops default retries. Its `NoEndpointsReason`
 distinguishes a confirmed empty answer, expired stale addresses, failed
 readiness checks, isolation and an address-family mismatch.
 
 [Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
 does not start discovery. Requests requiring endpoint selection currently
-return `Unsupported`, which the default classifier does not retry.
+return `Unsupported`, which the default classifier does not retry. A resolver
+that cannot support discovery also returns `Unsupported`. For a managed
+origin this error prevents a cached response from masking the failure
+through `stale-if-error`.
 
 ## Custom Classifier
 

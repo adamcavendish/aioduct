@@ -7,6 +7,7 @@ use crate::runtime::{ConnectorSend, RuntimePoll};
 use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
+use super::discovery::Discovery;
 use super::{HttpEngineCore, HttpEngineSend};
 
 // ── Send path only (tower, h3, build) ────────────────────────────────────────
@@ -312,7 +313,10 @@ where
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,
                 proxy_chain: self_.proxy_chain,
-                client_side_load_balancing: self_.client_side_load_balancing.map(Arc::new),
+                client_side_load_balancing: self_
+                    .client_side_load_balancing
+                    .map(Discovery::new)
+                    .map(Arc::new),
                 resolver,
                 auto_tune: self_.auto_tune,
                 http2: self_.http2,

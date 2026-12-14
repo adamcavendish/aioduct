@@ -1360,3 +1360,42 @@ async fn evict_does_not_affect_other_keys() {
 }
 
 mod max_active_per_host;
+
+#[test]
+fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resumes() {
+    let pool = ConnectionPool::<RequestBodySend>::new()
+        .without_reaper()
+        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .unwrap();
+    let _active = pool.wait_for_discovery(key("infer.test:80"), None).unwrap();
+    let _expired = pool
+        .wait_for_discovery(key("other.test:80"), Some(Instant::now()))
+        .unwrap();
+    let stats = pool.snapshot();
+    assert_eq!(stats.waiters, 1);
+    assert_eq!(stats.hosts.len(), 1);
+    assert_eq!(stats.hosts[0].authority, "infer.test:80");
+    assert_eq!(stats.hosts[0].waiters, 1);
+}
+
+#[tokio::test]
+async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_this_origin() {
+    let pool = ConnectionPool::<RequestBodySend>::new()
+        .without_reaper()
+        .with_idle_timeout(Duration::from_secs(10))
+        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .unwrap();
+    let cached = pool.discovery_activity();
+    let k = key("infer.test:80");
+    let mut forced = k.clone();
+    forced.forced_addr = Some("127.0.0.1:80".parse().unwrap());
+    pool.checkin(forced, make_h1_conn().await);
+    assert!(!cached(&k.origin, Instant::now()));
+    pool.checkin(k.clone(), make_h1_conn().await);
+    let now = Instant::now();
+    assert!(cached(&k.origin, now));
+    assert!(!cached(&key("infer.test:8080").origin, now));
+    assert!(!cached(&k.origin, now + Duration::from_secs(11)));
+    drop(pool);
+    assert!(!cached(&k.origin, now));
+}

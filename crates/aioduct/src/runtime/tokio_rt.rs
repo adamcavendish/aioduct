@@ -9,6 +9,7 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
+use super::executor::Session;
 use super::system_resolver::discover;
 use super::tcp_transport::TcpTransport;
 use super::{
@@ -76,7 +77,9 @@ impl BlockingRuntime for TokioRuntime {
             .1
             .lock()
             .map_err(|_| crate::error::AioductError::BlockingSessionPoisoned)?;
-        Ok(session.0.0.block_on(future))
+        Ok(Session::enter(&session.0.0, || {
+            session.0.0.block_on(future)
+        }))
     }
 }
 

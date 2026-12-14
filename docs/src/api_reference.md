@@ -929,7 +929,7 @@ use aioduct::AioductError;
 // AioductError::Tls(_)          — TLS errors
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
 // AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
-// AioductError::EndpointDiscovery { source } — initial endpoint discovery failed
+// AioductError::EndpointDiscovery { kind, message } — initial endpoint discovery failed
 // AioductError::NoAvailableEndpoints { reason } — no eligible endpoint in the service view
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
 // AioductError::PoolWaitTimeout — the pool wait deadline elapsed

@@ -443,7 +443,7 @@ pub struct PoolStats {
     pub in_flight_requests: usize,
     /// Transports withdrawing from HTTP reuse or waiting for final disposal.
     pub draining_connections: usize,
-    /// Queued or assigned pool tickets awaiting claim.
+    /// Queued or assigned pool tickets and unexpired discovery followers.
     pub waiters: usize,
     /// Per-host breakdown, sorted by (scheme, authority).
     pub hosts: Vec<PoolHostStats>,
@@ -468,7 +468,7 @@ pub struct PoolHostStats {
     pub in_flight_requests: usize,
     /// Transports withdrawing from HTTP reuse or waiting for final disposal.
     pub draining_connections: usize,
-    /// Queued or assigned pool tickets awaiting claim.
+    /// Queued or assigned pool tickets and unexpired discovery followers.
     pub waiters: usize,
 }
 
@@ -801,6 +801,14 @@ impl<B: 'static> ConnectionPool<B> {
             start_wait_reaper: None,
             counters,
         }
+    }
+
+    pub(crate) fn discovery_activity(&self) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .physical
+            .discovery_activity()
     }
 
     pub(crate) fn without_connection_reuse(mut self) -> Self {

@@ -72,6 +72,25 @@ impl<B: 'static> ConnectionPool<B> {
         })
     }
 
+    pub(crate) fn wait_for_discovery(
+        &self,
+        key: PoolKey,
+        deadline: Option<Instant>,
+    ) -> Result<impl Drop + use<B>, AioductError> {
+        let scheduler = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .physical
+            .clone();
+        scheduler
+            .wait_for_discovery(key, deadline)
+            .ok_or(AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxWaiters,
+                limit: Some(self.max_waiters),
+            })
+    }
+
     pub(crate) fn with_tcp_wait(
         mut self,
         timeout: Option<Duration>,

@@ -188,7 +188,7 @@ pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
-pub use error::{AioductError, NoEndpointsReason, PoolLimitKind};
+pub use error::{AioductError, EndpointDiscoveryErrorKind, NoEndpointsReason, PoolLimitKind};
 pub use forwarded::ForwardedElement;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub use h3_transport::H3UdpSocketFactory;

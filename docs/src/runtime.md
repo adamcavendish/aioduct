@@ -134,6 +134,35 @@ named origin. Transient network failures retain normal cache behavior.
 | `min_refresh_interval` | 1 second | Minimum time between refresh starts, even at TTL zero. Must be positive. It does not extend the answer's validity. |
 | `max_stale` | No age limit | How long to keep confirmed addresses after a failed refresh, measured from each family's original refresh due time. Zero disables stale use. |
 
+### Shared refresh lifecycle
+
+The native discovery driver is internal. HTTP dispatch still returns
+`Unsupported` where endpoint selection is required. The driver keeps one
+membership table per client and origin, shared by client clones. Callers
+without an eligible address join one lookup and retain their own deadlines.
+The first useful family can wake them while the other family is pending.
+Cancelling one request leaves the lookup available to the others. If one
+blocking session pauses, another session using a clone of the same client
+can continue that lookup with the same deadline.
+
+Each lookup has an independent five-second deadline shared by all resolver
+branches. Failures trigger exponential backoff with jitter capped at 30 seconds.
+Neither backoff nor the minimum refresh interval moves a family's stale
+cutoff. Confirmed empty answers survive failures and pin subsequent queries
+to the same DNS scope. Before the next check is due, callers receive
+`NoEndpointsReason::ConfirmedEmpty` immediately. Once it is due, they wait
+for the shared recheck.
+
+The driver checks the request URI against proxy rules before each lookup.
+Different paths on the same origin can have different routes. Periodic
+refresh pauses when no requests or unexpired direct connections remain.
+On resuming, callers can use an eligible member immediately while DNS
+refreshes. If all members have aged out, callers wait for a shared refresh.
+This also applies if the first family expires while the other family is
+still pending. A failed refresh of the expired addresses yields
+`NoEndpointsReason::MaxStaleExceeded`.
+Dropping the last client stops the driver and prevents late publications.
+
 ## Endpoint discovery for native resolvers
 
 Ordinary DNS resolution still uses `Resolve::resolve` and `resolve_all`.

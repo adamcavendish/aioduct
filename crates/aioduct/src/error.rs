@@ -1,8 +1,6 @@
 use http::Uri;
 use std::net::SocketAddr;
 
-use crate::endpoint_discovery::DiscoveryFailure;
-
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
@@ -103,11 +101,15 @@ pub enum AioductError {
     IncompatibleAddressFamily,
 
     /// Initial endpoint discovery failed without a usable answer.
-    #[error("endpoint discovery failed: {source}")]
+    ///
+    /// Each caller receives its own diagnostic. The original resolver error
+    /// is available only to direct callers of `Resolve::resolve_endpoints`.
+    #[error("endpoint discovery failed: {message}")]
     EndpointDiscovery {
-        /// The original resolver error, including its typed dependency source.
-        #[source]
-        source: Box<AioductError>,
+        /// Machine-readable classification used for timeouts and retries.
+        kind: EndpointDiscoveryErrorKind,
+        /// Diagnostic text from the resolver. Do not parse it for policy decisions.
+        message: String,
     },
 
     /// No member of the selected service can accept a new request.
@@ -242,6 +244,22 @@ impl BuilderError {
             Self::Unsupported(message) => AioductError::Unsupported(message),
         }
     }
+}
+
+/// Why initial endpoint discovery failed, independent of the DNS backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EndpointDiscoveryErrorKind {
+    /// An I/O failure, including [`std::io::ErrorKind::TimedOut`].
+    Io(std::io::ErrorKind),
+    /// A lookup deadline elapsed without an I/O error.
+    Timeout,
+    /// The DNS server returned `SERVFAIL`.
+    ServFail,
+    /// Another retryable resolver failure, such as an overloaded resolver.
+    Transient,
+    /// A non-retryable or unclassified failure.
+    Permanent,
 }
 
 /// Why no endpoint is eligible for a new request.
@@ -424,9 +442,11 @@ impl AioductError {
     /// Returns `true` if the error is a timeout.
     pub fn is_timeout(&self) -> bool {
         match self {
-            AioductError::EndpointDiscovery { source } => {
-                DiscoveryFailure::classify(source) == DiscoveryFailure::Timeout
-            }
+            AioductError::EndpointDiscovery { kind, .. } => matches!(
+                kind,
+                EndpointDiscoveryErrorKind::Timeout
+                    | EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut)
+            ),
             AioductError::Timeout
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout

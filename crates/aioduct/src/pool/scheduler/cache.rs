@@ -21,8 +21,8 @@ use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 use crate::pool::coalescing::{AliasCandidate, RejectedAlias, Rejections};
 use crate::pool::{
-    ExchangeBudget, IdleConnection, PoolCounters, PoolInner, PoolKey, PooledConnection,
-    ProtocolHint, RetiredIdle, SanIndex,
+    ExchangeBudget, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin, PooledConnection,
+    ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
 };
 
 /// Snapshot of pool cache limits passed into [`Scheduler`] cache methods.
@@ -87,6 +87,28 @@ enum KeyMatch {
 }
 
 impl<B> Scheduler<PooledConnection<B>> {
+    pub(in crate::pool) fn discovery_activity(
+        &self,
+    ) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
+        let pool = Arc::downgrade(&self.0);
+        move |origin, now| {
+            let Some(pool) = pool.upgrade() else {
+                return false;
+            };
+            let state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            state.cached.iter().any(|(key, entries)| {
+                &key.origin == origin
+                    && key.proxy_route == ProxyRoute::DIRECT
+                    && key.forced_addr.is_none()
+                    && entries.iter().any(|entry| {
+                        entry
+                            .expiry(now, state.limits.idle_timeout, state.limits.lifetime)
+                            .is_none()
+                    })
+            })
+        }
+    }
+
     pub(in crate::pool) fn remove_idle_transport(
         &self,
         key: &PoolKey,
