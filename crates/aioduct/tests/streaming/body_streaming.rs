@@ -897,6 +897,10 @@ async fn test_chunk_download_consumes_200_to_range_request_once() {
     assert_eq!(result.data, Bytes::from(data));
 }
 
+//= references/rfc/rfc9110.txt#section-15.3.7
+//# A client MUST inspect a 206 response's Content-Type and Content-Range
+//# field(s) to determine what parts are enclosed and whether additional
+//# requests are needed.
 #[tokio::test]
 async fn test_chunk_download_rejects_mismatched_content_range() {
     const DATA: &[u8] = b"AAAABBBBCCCC";
@@ -954,6 +958,15 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
     );
 }
 
+//= references/rfc/rfc9110.txt#section-15.3.7
+//# A client MUST inspect a 206 response's Content-Type and Content-Range
+//# field(s) to determine what parts are enclosed and whether additional
+//# requests are needed.
+//
+//= references/rfc/rfc9110.txt#section-15.3.7.2
+//# A
+//# client that cannot process a "multipart/byteranges" response MUST NOT
+//# generate a request that asks for multiple ranges.
 #[tokio::test]
 async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
     const DATA: &[u8] = b"AAAABBBBCCCC";
