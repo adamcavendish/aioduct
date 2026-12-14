@@ -37,7 +37,7 @@ pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, Dispat
 pub(crate) struct PendingResponse {
     pub(crate) response: crate::response::Response,
     pub(crate) source: crate::observer::ResponseSource,
-    pub(crate) processing: Option<ResponseProcessing>,
+    pub(crate) processing: Option<Box<ResponseProcessing>>,
     pub(crate) processing_timeout: Option<std::time::Duration>,
     pub(crate) awaiting_handoff: bool,
 }
@@ -157,6 +157,8 @@ pub struct HttpEngineCore<B> {
     pub(crate) accept_encoding: crate::decompress::AcceptEncoding,
     pub(crate) accept_encoding_header: Option<http::HeaderValue>,
     pub(crate) default_headers: Arc<HeaderMap>,
+    pub(crate) default_headers_with_accept_encoding: Arc<HeaderMap>,
+    pub(crate) default_headers_has_framing: bool,
     pub(crate) retry: Option<RetryConfig>,
     pub(crate) cookie_jar: Option<CookieJar>,
     pub(crate) proxy: Option<ProxySettings>,
@@ -212,6 +214,8 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
             accept_encoding: self.accept_encoding.clone(),
             accept_encoding_header: self.accept_encoding_header.clone(),
             default_headers: self.default_headers.clone(),
+            default_headers_with_accept_encoding: self.default_headers_with_accept_encoding.clone(),
+            default_headers_has_framing: self.default_headers_has_framing,
             retry: self.retry.clone(),
             cookie_jar: self.cookie_jar.clone(),
             proxy: self.proxy.clone(),
@@ -331,6 +335,27 @@ impl<R, C, O> HttpEngineLocal<R, C, O> {
 }
 
 // ── Shared free functions ────────────────────────────────────────────────────
+
+pub(super) fn precompute_default_headers(
+    default_headers: HeaderMap,
+    accept_encoding_header: Option<&http::HeaderValue>,
+) -> (Arc<HeaderMap>, Arc<HeaderMap>, bool) {
+    let has_framing = default_headers.contains_key(http::header::TRANSFER_ENCODING)
+        || default_headers.contains_key(http::header::CONTENT_LENGTH);
+    let default_headers = Arc::new(default_headers);
+    let with_accept_encoding = match accept_encoding_header {
+        Some(value)
+            if !default_headers.contains_key(http::header::RANGE)
+                && !default_headers.contains_key(http::header::ACCEPT_ENCODING) =>
+        {
+            let mut merged = (*default_headers).clone();
+            merged.insert(http::header::ACCEPT_ENCODING, value.clone());
+            Arc::new(merged)
+        }
+        _ => Arc::clone(&default_headers),
+    };
+    (default_headers, with_accept_encoding, has_framing)
+}
 
 /// Extract the URL fragment from a raw URL string.
 ///

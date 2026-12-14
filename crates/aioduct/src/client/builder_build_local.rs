@@ -8,7 +8,7 @@ use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
 use super::discovery::Discovery;
-use super::{HttpEngineCore, HttpEngineLocal};
+use super::{HttpEngineCore, HttpEngineLocal, precompute_default_headers};
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     HttpEngineBuilder<R, C, O>
@@ -178,6 +178,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             connector
         };
 
+        let accept_encoding_header = self.accept_encoding.header_value();
+        let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
+            precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
+
         Ok(HttpEngineLocal {
             h1_returns: Default::default(),
             core: HttpEngineCore {
@@ -201,9 +205,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 referer: self.referer,
                 no_connection_reuse: self.no_connection_reuse,
                 tcp_fast_open: self.tcp_fast_open,
-                accept_encoding_header: self.accept_encoding.header_value(),
+                accept_encoding_header,
                 accept_encoding: self.accept_encoding,
-                default_headers: Arc::new(self.default_headers),
+                default_headers,
+                default_headers_with_accept_encoding,
+                default_headers_has_framing,
                 retry: self.retry,
                 cookie_jar: self.cookie_jar,
                 proxy: self.proxy,

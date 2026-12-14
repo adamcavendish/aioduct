@@ -87,6 +87,8 @@ impl std::fmt::Debug for PostExecuteAction {
 // ── Shared helpers (no runtime/connector bounds) ─────────────────────────────
 
 impl<B> HttpEngineCore<B> {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_automatic_content_digest(
         &self,
         enabled: bool,
@@ -113,6 +115,8 @@ impl<B> HttpEngineCore<B> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn prepare_final_request_signature<ReqBody>(
         &self,
         target_uri: &Uri,
@@ -159,6 +163,8 @@ impl<B> HttpEngineCore<B> {
         (from == to).then_some(addr)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn maybe_upgrade_hsts(&self, uri: Uri) -> Uri {
         if let Some(ref hsts) = self.hsts
             && uri.scheme() == Some(&http::uri::Scheme::HTTP)
@@ -188,6 +194,15 @@ impl<B> HttpEngineCore<B> {
         self.apply_default_headers_with(headers, false);
     }
 
+    #[inline]
+    pub(super) fn default_headers_for(&self, skip_accept_encoding: bool) -> &HeaderMap {
+        if skip_accept_encoding {
+            &self.default_headers
+        } else {
+            &self.default_headers_with_accept_encoding
+        }
+    }
+
     /// Apply default headers; when `skip_accept_encoding` is set or the request
     /// carries a `Range` header, the automatic `Accept-Encoding` header is not
     /// added (per-request `no_decompression` or RFC 9110 byte-range safety).
@@ -196,9 +211,18 @@ impl<B> HttpEngineCore<B> {
         headers: &mut HeaderMap,
         skip_accept_encoding: bool,
     ) {
-        for (name, value) in self.default_headers.iter() {
-            if !headers.contains_key(name) {
-                headers.insert(name, value.clone());
+        if headers.is_empty() {
+            let defaults = self.default_headers_for(skip_accept_encoding);
+            if !defaults.is_empty() {
+                *headers = defaults.clone();
+            }
+            return;
+        }
+        if !self.default_headers.is_empty() {
+            for (name, value) in self.default_headers.iter() {
+                if !headers.contains_key(name) {
+                    headers.insert(name, value.clone());
+                }
             }
         }
         if skip_accept_encoding || headers.contains_key(http::header::RANGE) {
@@ -244,6 +268,8 @@ impl<B> HttpEngineCore<B> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn prepare_request_headers_tracking(
         &self,
         uri: &Uri,
@@ -298,6 +324,7 @@ impl<B> HttpEngineCore<B> {
         self.prepare_request_headers_tracking(uri, site_for_cookies, headers)
     }
 
+    #[inline]
     pub(super) fn post_execute<RB>(
         &self,
         resp: &Response<RB>,
@@ -359,6 +386,8 @@ impl<B> HttpEngineCore<B> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn process_redirect<RB>(
         &self,
         resp: &Response<RB>,
@@ -492,6 +521,7 @@ impl<B> HttpEngineCore<B> {
     /// RFC 9110 §9.3.2: HEAD responses carry representation metadata without a
     /// body; do not strip `Content-Encoding` or `Content-Length` by running
     /// decompression.
+    #[inline]
     pub(super) fn decompress_response_if_needed(
         &self,
         resp: Response,
@@ -499,13 +529,18 @@ impl<B> HttpEngineCore<B> {
         no_decompression: bool,
         max_download_bytes: Option<u64>,
     ) -> Result<Response, AioductError> {
-        if !no_decompression && !self.accept_encoding.is_empty() && *method != Method::HEAD {
+        if !no_decompression
+            && !self.accept_encoding.is_empty()
+            && *method != Method::HEAD
+            && resp.headers().contains_key(CONTENT_ENCODING)
+        {
             resp.decompress(&self.accept_encoding, max_download_bytes)
         } else {
             Ok(resp)
         }
     }
 
+    #[inline]
     pub(super) fn should_cache_response(
         &self,
         bypass_cache: bool,

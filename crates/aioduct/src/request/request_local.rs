@@ -646,7 +646,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                             client
                                 .finalize_response_local(
                                     pending.response,
-                                    processing,
+                                    *processing,
                                     max_download_bytes,
                                 )
                                 .await

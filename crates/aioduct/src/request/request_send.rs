@@ -719,7 +719,7 @@ where
                             client
                                 .finalize_response_send(
                                     pending.response,
-                                    processing,
+                                    *processing,
                                     max_download_bytes,
                                 )
                                 .await
