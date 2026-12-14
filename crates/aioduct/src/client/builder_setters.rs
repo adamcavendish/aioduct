@@ -8,6 +8,7 @@ use std::time::Duration;
 use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::auto_tune::AutoTuneConfig;
+use crate::endpoint_discovery::EndpointDiscovery;
 use crate::error::BuilderError;
 use crate::http2::Http2Config;
 use crate::proxy::{ProxyConfig, ProxySettings};
@@ -48,6 +49,39 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         }
         self.base_url = Some(Arc::new(parsed));
         Ok(self)
+    }
+
+    /// Register an endpoint discovery policy for one exact HTTP or HTTPS origin.
+    ///
+    /// Call once per service. A string uses [`EndpointDiscovery`](crate::EndpointDiscovery)
+    /// defaults. The final builder rejects duplicate origins, credentials,
+    /// IP literals, non-root paths, queries, fragments and incompatible bind
+    /// settings. Registration does not start DNS queries.
+    ///
+    /// Background refresh and client-side load balancing are not yet available.
+    /// Requests to registered origins return [`Unsupported`](crate::AioductError::Unsupported)
+    /// before pool checkout. Direct requests with an explicit `force_addr` stay pinned.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "tokio")]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// use aioduct::{EndpointDiscovery, TokioClient};
+    /// use std::time::Duration;
+    ///
+    /// let client = TokioClient::builder()
+    ///     .endpoint_discovery("https://infer.example.com")
+    ///     .endpoint_discovery(
+    ///         EndpointDiscovery::new("http://jobs:8080").max_stale(Duration::from_secs(60)),
+    ///     )
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "tokio"))]
+    /// # fn main() {}
+    /// ```
+    pub fn endpoint_discovery(mut self, origin: impl Into<EndpointDiscovery>) -> Self {
+        self.endpoint_discovery.push(origin.into());
+        self
     }
 
     /// Set the idle connection timeout (default: 90s).

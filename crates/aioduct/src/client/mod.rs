@@ -112,6 +112,7 @@ use crate::body::RequestBodyLocal;
 use crate::body::RequestBodySend;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
+use crate::endpoint_discovery::Origins;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
 use crate::http2::Http2Config;
@@ -159,6 +160,7 @@ pub struct HttpEngineCore<B> {
     pub(crate) cookie_jar: Option<CookieJar>,
     pub(crate) proxy: Option<ProxySettings>,
     pub(crate) proxy_chain: Option<ProxyChain>,
+    endpoint_discovery: Option<Arc<Origins>>,
     pub(crate) resolver: Option<Arc<dyn Resolve>>,
     pub(crate) auto_tune: Option<crate::auto_tune::AutoTuneConfig>,
     pub(crate) http2: Option<Http2Config>,
@@ -213,6 +215,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
             cookie_jar: self.cookie_jar.clone(),
             proxy: self.proxy.clone(),
             proxy_chain: self.proxy_chain.clone(),
+            endpoint_discovery: self.endpoint_discovery.clone(),
             resolver: self.resolver.clone(),
             auto_tune: self.auto_tune,
             http2: self.http2.clone(),

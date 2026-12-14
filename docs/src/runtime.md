@@ -78,6 +78,56 @@ Its `RuntimeCompletion::Sleep` future does not need to be `Send`.
 
 Implemented by `CompioRuntime`.
 
+## Endpoint Discovery and Client-side Load Balancing
+
+Endpoint discovery tracks which addresses belong to an HTTP origin.
+Client-side load balancing chooses an eligible address for each request.
+Both use the original URL, so the application can keep using the service name.
+
+**Only registration and validation are available today.** A native client
+stores the discovery policy without starting lookups or background refresh.
+Requests that require endpoint selection return `AioductError::Unsupported`
+before pool checkout. Leave the origin unregistered for ordinary requests.
+
+Call `endpoint_discovery` once per origin. Pass a string for the defaults or
+an `EndpointDiscovery` policy to customize one service. Here, only the jobs
+service has a 60-second limit on stale addresses.
+
+```rust
+use aioduct::{EndpointDiscovery, TokioClient};
+use std::time::Duration;
+
+# fn build() -> Result<(), aioduct::AioductError> {
+let client = TokioClient::builder()
+    .endpoint_discovery("https://infer.example.com")
+    .endpoint_discovery(
+        EndpointDiscovery::new("http://jobs:8080").max_stale(Duration::from_secs(60)),
+    )
+    .build()?;
+# Ok(())
+# }
+```
+
+Each registration uses the scheme, case-insensitive DNS host and effective
+port ([RFC 9110 §4.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.3.1)).
+`https://EXAMPLE.com:443/` and `https://example.com` name the same origin.
+Use an ASCII DNS name, including Punycode for internationalized labels.
+An absolute DNS name with a final dot keeps that dot.
+
+`build()` and `build_local()` reject duplicate origins, credentials, IP
+literals, non-root paths, queries, fragments and incompatible
+`local_address` and `address_family` settings. Clones and blocking wrappers
+share the registrations. Unix sockets, Fetch and WASI HTTP reject this
+option at build time. A proxy route to a registered origin returns
+`Unsupported` at dispatch. A direct request with an explicit `force_addr`
+keeps that address.
+
+| Policy | Default | Meaning |
+| --- | --- | --- |
+| `refresh_interval` | 5 seconds | Refresh interval for answers without an expiry. Must be positive. |
+| `min_refresh_interval` | 1 second | Minimum time between refresh starts, even at TTL zero. Must be positive. It does not extend the answer's validity. |
+| `max_stale` | No age limit | How long to keep confirmed addresses after a failed refresh, measured from each family's original refresh due time. Zero disables stale use. |
+
 ## Endpoint discovery for native resolvers
 
 Ordinary DNS resolution still uses `Resolve::resolve` and `resolve_all`.

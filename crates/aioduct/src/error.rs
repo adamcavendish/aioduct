@@ -1,6 +1,8 @@
 use http::Uri;
 use std::net::SocketAddr;
 
+use crate::endpoint_discovery::DiscoveryFailure;
+
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
@@ -93,6 +95,25 @@ pub enum AioductError {
     /// Writing the request body timed out.
     #[error("write timeout")]
     WriteTimeout,
+
+    /// An origin registered for endpoint discovery or its bind settings are invalid.
+    #[error("invalid endpoint discovery configuration: {0}")]
+    InvalidEndpointDiscovery(&'static str),
+
+    /// Initial endpoint discovery failed without a usable answer.
+    #[error("endpoint discovery failed: {source}")]
+    EndpointDiscovery {
+        /// The original resolver error, including its typed dependency source.
+        #[source]
+        source: Box<AioductError>,
+    },
+
+    /// No member of the selected service can accept a new request.
+    #[error("no available endpoints: {reason}")]
+    NoAvailableEndpoints {
+        /// Why the service has no eligible endpoints.
+        reason: NoEndpointsReason,
+    },
 
     /// The URL is invalid or cannot be resolved.
     #[error("invalid URL: {0}")]
@@ -218,6 +239,37 @@ impl BuilderError {
             #[cfg(any(feature = "wasm", feature = "wasi-p2"))]
             Self::Unsupported(message) => AioductError::Unsupported(message),
         }
+    }
+}
+
+/// Why no endpoint is eligible for a new request.
+///
+/// A failed lookup without an established view is reported separately as
+/// [`AioductError::EndpointDiscovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NoEndpointsReason {
+    /// The selected DNS view confirmed that the service has no addresses.
+    ConfirmedEmpty,
+    /// All previously confirmed addresses exceeded the configured stale limit.
+    MaxStaleExceeded,
+    /// All members failed active readiness checks.
+    AllUnready,
+    /// Passive failure isolation excludes every member.
+    AllIsolated,
+    /// No address matches the client's effective address family.
+    AddressFamilyMismatch,
+}
+
+impl std::fmt::Display for NoEndpointsReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ConfirmedEmpty => "DNS confirmed an empty address set",
+            Self::MaxStaleExceeded => "all addresses exceeded max_stale",
+            Self::AllUnready => "all endpoints are unready",
+            Self::AllIsolated => "all endpoints are isolated",
+            Self::AddressFamilyMismatch => "no address matches the configured address family",
+        })
     }
 }
 
@@ -370,6 +422,9 @@ impl AioductError {
     /// Returns `true` if the error is a timeout.
     pub fn is_timeout(&self) -> bool {
         match self {
+            AioductError::EndpointDiscovery { source } => {
+                DiscoveryFailure::classify(source) == DiscoveryFailure::Timeout
+            }
             AioductError::Timeout
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout
@@ -439,6 +494,7 @@ impl AioductError {
     /// Returns `true` if the error was caused by a DNS resolution failure.
     pub fn is_dns(&self) -> bool {
         match self {
+            AioductError::EndpointDiscovery { .. } => true,
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()

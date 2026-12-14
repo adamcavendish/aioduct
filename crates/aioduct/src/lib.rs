@@ -58,6 +58,7 @@ pub mod cookie;
 mod decompress;
 mod digest_auth;
 mod digest_fields;
+mod endpoint_discovery;
 /// Error types for HTTP operations.
 pub mod error;
 /// Forwarded header builder and parser (RFC 7239).
@@ -185,7 +186,8 @@ pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
-pub use error::{AioductError, PoolLimitKind};
+pub use endpoint_discovery::EndpointDiscovery;
+pub use error::{AioductError, NoEndpointsReason, PoolLimitKind};
 pub use forwarded::ForwardedElement;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub use h3_transport::H3UdpSocketFactory;

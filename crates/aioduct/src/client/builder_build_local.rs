@@ -69,6 +69,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             ));
         }
 
+        let endpoint_discovery = self.build_endpoint_discovery()?;
         let resolver = self.build_resolver();
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
@@ -207,6 +208,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 cookie_jar: self.cookie_jar,
                 proxy: self.proxy,
                 proxy_chain: self.proxy_chain,
+                endpoint_discovery,
                 resolver,
                 auto_tune: self.auto_tune,
                 http2: self.http2,

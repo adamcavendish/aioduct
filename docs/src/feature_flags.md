@@ -40,6 +40,10 @@ The timer and `SystemResolver` work on any native executor. Hickory and
 Tokio's default resolver require a Tokio context. Browser and WASI targets
 use host-managed resolution.
 
+[Registering an origin for endpoint discovery](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+requires no additional native feature. Fetch and WASI HTTP reject registration
+at build time.
+
 ## TLS Provider Features
 
 Use `rustls` for the HTTPS backend and choose exactly one rustls crypto provider: `rustls-ring` or `rustls-aws-lc-rs`. The backend and provider flags are separate so future TLS backends, such as a reserved `native-tls`/OpenSSL backend, can compose with higher-level HTTP features without changing the rustls provider model. `rustls-native-roots` is provider-neutral: it enables the rustls backend and composes with either provider.

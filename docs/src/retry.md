@@ -60,6 +60,19 @@ These status rules apply to idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS 
 
 The classifier can decline recovery. `max_retries` and the shared retry budget apply. With no configured retry policy, the client returns the original 421. In every case the pool remembers which connection rejected that origin. [Connection coalescing](connection_pool.md#connection-coalescing)
 
+### Endpoint discovery errors
+
+With retries enabled, the default classifier treats
+`AioductError::EndpointDiscovery` as retryable for timeouts, Hickory
+`SERVFAIL` and transient I/O failures.
+The error retains the resolver source and matches `is_dns()`.
+`NoAvailableEndpoints` stops default retries. Its `NoEndpointsReason`
+distinguishes a confirmed empty answer, expired stale addresses, failed
+readiness checks, isolation and an address-family mismatch.
+
+[Registering an origin](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+alone does not start discovery or enable client-side load balancing.
+
 ## Custom Classifier
 
 For policies the built-in rules do not cover, attach a classifier with

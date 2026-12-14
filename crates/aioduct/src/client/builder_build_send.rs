@@ -150,6 +150,7 @@ where
                     .to_owned(),
             ));
         }
+        let endpoint_discovery = this.build_endpoint_discovery()?;
         let resolver = this.build_resolver();
         let self_ = this;
 
@@ -312,6 +313,7 @@ where
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,
                 proxy_chain: self_.proxy_chain,
+                endpoint_discovery,
                 resolver,
                 auto_tune: self_.auto_tune,
                 http2: self_.http2,
