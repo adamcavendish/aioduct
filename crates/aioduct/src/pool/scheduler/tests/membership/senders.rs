@@ -1,0 +1,445 @@
+#[cfg(feature = "rustls")]
+use std::future::ready;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+#[cfg(feature = "rustls")]
+use std::task::Poll;
+
+#[cfg(feature = "rustls")]
+use aioduct_test_server::tls::generate_self_signed;
+
+use super::*;
+use crate::body::RequestBodySend;
+use crate::pool::PooledConnection;
+use crate::pool::scheduler::Assignment;
+use crate::pool::tests_tokio::{make_h1_conn, make_h2_conn};
+#[cfg(feature = "rustls")]
+use crate::pool::{AliasAdmission, AliasResolution};
+use crate::runtime::TokioRuntime;
+use crate::runtime::task_group::TaskGroup;
+use crate::runtime::transport::TransportLifetime;
+#[cfg(feature = "rustls")]
+use crate::tls::{Certificate, RustlsConnector};
+
+type Pool = ConnectionPool<RequestBodySend>;
+type Connection = PooledConnection<RequestBodySend>;
+
+fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
+    Pool::new()
+        .with_max_active_per_host(NonZeroUsize::new(cap))
+        .with_max_active_streams_per_connection(NonZeroUsize::new(streams))
+        .with_tcp_wait(Some(Duration::from_secs(30)), expand, 8, |_| {})
+        .unwrap()
+}
+
+async fn establish(
+    pool: &Pool,
+    key: &PoolKey,
+    selected: Member,
+    mut conn: Connection,
+) -> Connection {
+    let TcpAdmission::Dial(dials, mut active) = acquire::<TokioRuntime, _>(pool, key, selected)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a fresh member connection")
+    };
+    assert_eq!(dials.member_address(), Some(selected.address));
+    let (candidate, _ticket, _receipt) = dials.start().await.unwrap();
+    conn.remote_addr = Some(selected.address);
+    conn.task_group = Some(candidate.group());
+    assert!(candidate.attach(&mut conn));
+    pool.attach_active_reservation(&mut conn, &mut active);
+    if conn.is_h1() {
+        active.established(&conn);
+        return conn;
+    }
+    conn.sans = Arc::from(["other.test".to_owned()]);
+    tokio::spawn(pool.track_exchanges(key, &mut conn, true));
+    let permit = conn.take_active_stream_permit();
+    let first = conn.clone_multiplex_sender(permit).unwrap();
+    conn.key = None;
+    pool.checkin(key.clone(), conn);
+    active.established(&first);
+    first
+}
+
+async fn reuse(pool: &Pool, key: &PoolKey, selected: Member) -> Connection {
+    let TcpAdmission::Reuse(conn) = acquire::<TokioRuntime, _>(pool, key, selected)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a reusable connection")
+    };
+    assert_eq!(conn.remote_addr, Some(selected.address));
+    conn
+}
+
+#[tokio::test]
+async fn tokio_h2_publication_and_reuse_are_per_member_across_protocol_hints() {
+    for cap in [0, 2] {
+        let pool = pool(cap, 1, 2);
+        let key = key();
+        let mut explicit = key.clone();
+        explicit.protocol = ProtocolHint::Http2;
+        let (a, b) = (member(1, 1), member(2, 2));
+        pool.publish_tcp_members(&key.origin, &[a, b]);
+        let first = establish(&pool, &key, a, make_h2_conn().await).await;
+        let second = establish(&pool, &explicit, b, make_h2_conn().await).await;
+        assert_ne!(first.physical_id, second.physical_id);
+        assert!(pool.inner.lock().unwrap().san_index.is_empty());
+        assert!(pool.checkout(&key).is_none());
+        pool.publish_tcp_members(&key.origin, &[b, a]);
+        for _ in 0..3 {
+            assert_eq!(
+                reuse(&pool, &explicit, a).await.physical_id,
+                first.physical_id
+            );
+            assert_eq!(reuse(&pool, &key, b).await.physical_id, second.physical_id);
+        }
+        assert_eq!(pool.snapshot().connections, 2);
+        let group = second.task_group.clone().unwrap();
+        pool.publish_tcp_members(&key.origin, &[a]);
+        assert!(!group.is_closing());
+        assert_eq!(pool.snapshot().draining_connections, 1);
+        assert_eq!(pool.snapshot().in_flight_requests, 2);
+        assert_eq!(reuse(&pool, &key, a).await.physical_id, first.physical_id);
+        drop(second);
+        assert!(group.is_closing());
+    }
+}
+
+#[tokio::test]
+async fn tokio_h2_expansion_shares_a_physical_limit_and_reassigns_a_stream_offer() {
+    let pool = pool(3, 2, 1);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let first = establish(&pool, &key, a, make_h2_conn().await).await;
+    let second = establish(&pool, &key, b, make_h2_conn().await).await;
+    let extra = establish(&pool, &key, a, make_h2_conn().await).await;
+    let mut older = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, b));
+    let mut younger = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let tickets = physical.lock().waiter_deadlines.clone();
+    assert_eq!(tickets.len(), 2);
+    assert_eq!(pool.snapshot().connections, 3);
+    let old_id = second.physical_id.unwrap();
+    drop(second);
+    let mut effects = Default::default();
+    physical.lock().schedule_key(&key, None, &mut effects);
+    effects.run();
+    assert!(
+        matches!(physical.lock().waiters.first_key_value().unwrap().1.assignment,
+        Some(Assignment::Stream(id, _)) if id == old_id)
+    );
+    pool.publish_tcp_members(&key.origin, &[a]);
+    assert_eq!(physical.lock().waiter_deadlines, tickets);
+    assert_eq!(pool.snapshot().in_flight_requests, 2);
+    let expected = first.physical_id;
+    drop(first);
+    assert!(poll(&mut younger).is_pending());
+    let TcpAdmission::Reuse(claimed) = older.await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(claimed.physical_id, expected);
+    assert_eq!(claimed.remote_addr, Some(a.address));
+    assert_eq!(pool.snapshot().waiters, 1);
+    drop(extra);
+    assert!(matches!(younger.await, Ok(TcpAdmission::Reuse(_))));
+}
+
+#[tokio::test]
+async fn tokio_h1_withdrawal_reclaims_handoffs_and_rejects_a_late_return() {
+    let pool = pool(2, 1, 1);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let first = establish(&pool, &key, a, make_h1_conn().await).await;
+    let second = establish(&pool, &key, b, make_h1_conn().await).await;
+    let group = second.task_group.clone().unwrap();
+    let mut waiting = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, b));
+    assert!(poll(&mut waiting).is_pending());
+    tokio::task::yield_now().await;
+    pool.checkin(key.clone(), second);
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    assert!(matches!(
+        physical
+            .lock()
+            .waiters
+            .first_key_value()
+            .unwrap()
+            .1
+            .assignment,
+        Some(Assignment::Reuse(_))
+    ));
+    let tickets = physical.lock().waiter_deadlines.clone();
+    pool.publish_tcp_members(&key.origin, &[a]);
+    assert_eq!(physical.lock().waiter_deadlines, tickets);
+    assert!(group.is_closing());
+    let first_id = first.physical_id;
+    pool.checkin(key.clone(), first);
+    let TcpAdmission::Reuse(claimed) = waiting.await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(claimed.physical_id, first_id);
+    let group = claimed.task_group.clone().unwrap();
+    pool.publish_tcp_members(&key.origin, &[member(1, 3)]);
+    assert!(!group.is_closing());
+    assert_eq!(pool.snapshot().in_flight_requests, 1);
+    pool.checkin(key, claimed);
+    assert!(group.is_closing());
+    assert!(physical.lock().cached.is_empty());
+}
+
+#[tokio::test]
+async fn tokio_withdrawal_before_first_claim_and_peer_mismatch_reject_the_handshake() {
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    for withdrawn in [true, false] {
+        let pool = pool(1, 1, 2);
+        pool.publish_tcp_members(&key.origin, &[a, b]);
+        let TcpAdmission::Dial(dials, _active) =
+            acquire::<TokioRuntime, _>(&pool, &key, b).await.unwrap()
+        else {
+            panic!()
+        };
+        let (candidate, _ticket, receipt) = dials.start().await.unwrap();
+        let mut conn = make_h2_conn().await;
+        conn.remote_addr = Some(if withdrawn { b.address } else { a.address });
+        if withdrawn {
+            pool.publish_tcp_members(&key.origin, &[a, member(2, 3)]);
+        }
+        assert!(!candidate.attach(&mut conn));
+        assert!(conn.physical_id.is_none());
+        assert_eq!(pool.snapshot().in_flight_requests, 0);
+        receipt.await;
+        assert_eq!(pool.snapshot().connections, 0);
+    }
+}
+
+#[tokio::test]
+async fn tokio_waiting_for_local_credit_preserves_another_members_idle_sender() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let _held = establish(&pool, &key, a, make_h2_conn().await).await;
+    let spare = establish(&pool, &key, b, make_h2_conn().await).await;
+    let id = spare.physical_id;
+    drop(spare);
+    let mut waiting = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    assert!(poll(&mut waiting).is_pending());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    assert_eq!(reuse(&pool, &key, b).await.physical_id, id);
+}
+
+#[tokio::test]
+async fn tokio_h1_cache_shares_its_idle_limit_and_withdraws_only_the_old_generation() {
+    let pool = pool(0, 1, 1).with_max_idle_per_host(2);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
+    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    let first = establish(&pool, &key, a, make_h1_conn().await).await;
+    let second = establish(&pool, &key, b, make_h1_conn().await).await;
+    let third = establish(&pool, &key, c, make_h1_conn().await).await;
+    tokio::task::yield_now().await;
+    let group_a = first.task_group.clone().unwrap();
+    let group_b = second.task_group.clone().unwrap();
+    let id_c = third.physical_id;
+    pool.checkin(key.clone(), first);
+    pool.checkin(key.clone(), second);
+    pool.checkin(key.clone(), third);
+    assert!(group_a.is_closing());
+    assert!(!group_b.is_closing());
+    assert_eq!(pool.snapshot().reusable_connections, 2);
+    assert!(pool.checkout(&key).is_none());
+    let returned = reuse(&pool, &key, b).await;
+    pool.checkin(key.clone(), returned);
+    pool.publish_tcp_members(&key.origin, &[member(2, 4), c]);
+    assert!(group_b.is_closing());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    assert_eq!(reuse(&pool, &key, c).await.physical_id, id_c);
+}
+
+async fn cache_h1(
+    pool: &Pool,
+    key: &PoolKey,
+    selected: Member,
+) -> (
+    TaskGroup,
+    TransportLifetime,
+    impl Future<Output = ()> + use<>,
+) {
+    let TcpAdmission::Dial(dials, mut active) = acquire::<TokioRuntime, _>(pool, key, selected)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an H1 dial");
+    };
+    let (candidate, ticket, receipt) = dials.start().await.unwrap();
+    let (lifetime, returned) = ticket.start().unwrap();
+    let mut spare = make_h1_conn().await;
+    spare.remote_addr = Some(selected.address);
+    spare.task_group = Some(candidate.group());
+    let group = candidate.group();
+    assert!(candidate.attach(&mut spare));
+    pool.attach_active_reservation(&mut spare, &mut active);
+    active.established(&spare);
+    tokio::task::yield_now().await;
+    pool.checkin(key.clone(), spare);
+
+    returned.send(()).unwrap();
+    (group, lifetime, receipt)
+}
+
+#[tokio::test]
+async fn tokio_failed_disposal_keeps_its_charge_but_another_spare_can_retire() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
+    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    let (first, failed, first_receipt) = cache_h1(&pool, &key, a).await;
+    let (second, closed, second_receipt) = cache_h1(&pool, &key, b).await;
+    let mut waiter = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, c));
+    assert!(poll(&mut waiter).is_pending());
+    assert!(first.is_closing());
+    assert!(!second.is_closing());
+    drop(failed);
+    first_receipt.await;
+    assert!(poll(&mut waiter).is_pending());
+    assert!(second.is_closing());
+    assert_eq!(pool.snapshot().connections, 2);
+    closed.finish(Ok(()));
+    second_receipt.await;
+    assert!(matches!(waiter.await, Ok(TcpAdmission::Dial(..))));
+    assert_eq!(pool.snapshot().connections, 1);
+}
+
+#[tokio::test]
+async fn tokio_retargeted_waiter_reclaims_an_idle_slot_and_waits_for_disposal() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let held = establish(&pool, &key, a, make_h2_conn().await).await;
+    let (group, lifetime, receipt) = cache_h1(&pool, &key, b).await;
+    let mut waiter = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    assert!(poll(&mut waiter).is_pending());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    let scheduler = pool.inner.lock().unwrap().physical.clone();
+    let tickets = scheduler.lock().waiter_deadlines.clone();
+    // A keeps its claimed exchange. The same ticket now needs a physical slot for C.
+    pool.publish_tcp_members(&key.origin, &[c, b]);
+    assert!(poll(&mut waiter).is_pending());
+    assert!(group.is_closing(), "B must retire without another arrival");
+    assert!(!held.task_group.as_ref().unwrap().is_closing());
+    assert_eq!(scheduler.lock().waiter_deadlines, tickets);
+    assert_eq!(pool.snapshot().connections, 2);
+    lifetime.finish(Ok(()));
+    receipt.await;
+    let TcpAdmission::Dial(next, _active) = waiter.await.unwrap() else {
+        panic!("expected a dial for C");
+    };
+    assert_eq!(next.member_address(), Some(c.address));
+    assert_eq!(pool.snapshot().waiters, 0);
+}
+
+#[tokio::test]
+async fn tokio_pending_disposal_covers_one_cold_negotiation_across_hints() {
+    let pool = pool(3, 1, 1);
+    let key = key();
+    let mut explicit = key.clone();
+    explicit.protocol = ProtocolHint::Http2;
+    let (a, b, c, d, e) = (
+        member(1, 1),
+        member(2, 2),
+        member(3, 3),
+        member(4, 4),
+        member(5, 5),
+    );
+    pool.publish_tcp_members(&key.origin, &[a, b, c, d, e]);
+    let _held = establish(&pool, &key, a, make_h2_conn().await).await;
+    let spare_b = establish(&pool, &key, b, make_h2_conn().await).await;
+    let spare_c = establish(&pool, &key, c, make_h2_conn().await).await;
+    drop((spare_b, spare_c));
+    assert_eq!(pool.snapshot().reusable_connections, 2);
+    let mut cold = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, d));
+    assert!(poll(&mut cold).is_pending());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    assert_eq!(pool.snapshot().draining_connections, 1);
+    // Neither a local credit waiter nor a follower of D needs another slot.
+    let mut local = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    assert!(poll(&mut local).is_pending());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    let mut follower = Box::pin(acquire::<TokioRuntime, _>(&pool, &explicit, d));
+    assert!(poll(&mut follower).is_pending());
+    assert!(poll(&mut cold).is_pending());
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    let mut independent = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, e));
+    assert!(poll(&mut independent).is_pending());
+    assert_eq!(pool.snapshot().draining_connections, 2);
+    assert_eq!(pool.snapshot().connections, 3);
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
+    let pool = pool(1, 1, 1);
+    let owner = key();
+    let alias = PoolKey::new(Scheme::HTTPS, "alias.test".parse().unwrap());
+    let selected = member(1, 1);
+    let addr = member(2, 2).address;
+    let cert = generate_self_signed(&["service.test", "alias.test"]);
+    let tls = Arc::new(RustlsConnector::with_extra_roots(&[Certificate::from_der(
+        cert.cert_der.to_vec(),
+    )]));
+    let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
+    let (candidate, _ticket, _completion) = dials.start().await.unwrap();
+    let mut conn = make_h2_conn().await;
+    conn.task_group = Some(candidate.group());
+    conn.remote_addr = Some(addr);
+    assert!(candidate.attach(&mut conn));
+    conn.sans = Arc::from(["alias.test".to_owned()]);
+    conn.peer_chain = Some(Arc::from([cert.cert_der]));
+    let _notify = tokio::spawn(pool.track_exchanges(&owner, &mut conn, true));
+    let first = conn.take_active_stream_permit();
+    let id = conn.physical_id;
+    pool.checkin(owner.clone(), conn);
+    pool.publish_tcp_members(&owner.origin, &[selected]);
+    let _busy = pool.reserve_tcp(&alias).unwrap();
+    let mut managed = Box::pin(acquire::<TokioRuntime, _>(&pool, &owner, selected));
+    assert!(poll(&mut managed).is_pending());
+    let mut timeout = AttemptTimeouts::default().start_connection();
+    let mut other = Box::pin(pool.acquire_routed::<TokioRuntime, SendAttemptObserver>(
+        &alias,
+        true,
+        &mut timeout,
+        None,
+        None,
+        ready(AliasResolution::Resolved(AliasAdmission {
+            target: alias.clone(),
+            addrs: vec![addr],
+            alternate: false,
+            excluded: None,
+            tls,
+        })),
+    ));
+    assert!(poll(&mut other).is_pending());
+    drop(first);
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let mut effects = Default::default();
+    physical.lock().schedule_key(&owner, id, &mut effects);
+    effects.run();
+    assert!(
+        poll(&mut managed).is_pending(),
+        "managed ticket claimed an untagged connection"
+    );
+    assert!(matches!(
+        poll(&mut other),
+        Poll::Ready(Ok(Some(TcpAdmission::Reuse(_))))
+    ));
+}

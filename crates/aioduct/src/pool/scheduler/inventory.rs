@@ -69,13 +69,14 @@ impl<B> Scheduler<PooledConnection<B>> {
         key: &PoolKey,
         budget: Arc<ExchangeBudget>,
     ) {
-        if let Some(record) = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .physical
-            .get_mut(&id)
+        let mut state = self.lock_state();
+        if let Some(record) = state.physical.get(&id)
+            && !state.current_member(key, record.member)
         {
+            // Withdrawal between the first claim and sender publication.
+            budget.withdraw();
+        }
+        if let Some(record) = state.physical.get_mut(&id) {
             record.lookup = key.clone();
             record.http = HttpUse::Multiplex(budget);
         }
@@ -95,7 +96,7 @@ impl<B> Scheduler<PooledConnection<B>> {
             let row = rows.entry(record.lookup.clone()).or_default();
             row.connections += 1;
             let closing = record.phase == Phase::Closing || record.group.is_closing();
-            let mut draining = closing;
+            let mut draining = closing || !state.current_member(&record.lookup, record.member);
             let entry = cached.get(id);
             match &record.http {
                 HttpUse::Establishing | HttpUse::H1Establishing => {}

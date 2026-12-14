@@ -16,6 +16,8 @@ mod h3_waiters;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod hyper;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod membership;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod tcp;
 
 fn key(host: &str) -> PoolKey {
@@ -155,7 +157,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let mut attach = Effects::default();
     scheduler.attach_h1(target_id, &target, &mut attach);
     attach.run();
-    scheduler.finish_negotiation(&target, target_id, Some(addr));
+    scheduler.finish_negotiation(&target, target_id, None, Some(addr));
     assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
     count.0.store(0, Ordering::SeqCst);
 
