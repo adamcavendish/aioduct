@@ -36,7 +36,7 @@ jobs:
           shared-key: benchmark
 
       - name: Restore benchmark history
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .benchmark-cache
           key: ${{ runner.os }}-benchmark-${{ github.ref_name }}-${{ github.run_id }}
@@ -70,7 +70,7 @@ jobs:
           alert-threshold: "200%"
 
       - name: Save benchmark history
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .benchmark-cache
           key: ${{ runner.os }}-benchmark-${{ github.ref_name }}-${{ github.run_id }}
