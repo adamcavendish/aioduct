@@ -222,27 +222,25 @@ impl ConnectionDeadline {
             .await?
     }
 
-    /// Keep target/endpoint failure classification inside a proxy attempt,
-    /// while expiry of the shared connection budget remains a fatal timeout.
-    pub(super) async fn run_proxy<R, F, T>(
-        self,
-        future: F,
-    ) -> Result<T, super::proxy_connect::ProxyAttemptError>
+    /// Run a single proxy establishment step under the shared connection budget,
+    /// distinguishing deadline expiry from an inner step error so the proxy state
+    /// machine can classify non-deadline failures by endpoint owner.
+    pub(super) async fn run_proxy_step<R, F, T, E>(self, future: F) -> ProxyStepResult<T, E>
     where
         R: RuntimeCompletion,
-        F: Future<Output = Result<T, super::proxy_connect::ProxyAttemptError>>,
+        F: Future<Output = Result<T, E>>,
     {
         let future = std::pin::pin!(future);
-        // Keep the proxy's endpoint attribution inside the result. A deadline
-        // expiring before a handshake poll is fatal for the whole acquisition.
-        let result = self.run::<R, _, _>(async { Ok(future.await) }).await?;
-        match result {
-            Err(error) if matches!(error.error(), AioductError::Timeout) => {
-                Err(AioductError::ConnectTimeout.into())
-            }
-            other => other,
+        match self.run::<R, _, _>(async { Ok(future.await) }).await {
+            Ok(result) => ProxyStepResult::Ready(result),
+            Err(error) => ProxyStepResult::DeadlineExpired(error),
         }
     }
+}
+
+pub(super) enum ProxyStepResult<T, E> {
+    Ready(Result<T, E>),
+    DeadlineExpired(AioductError),
 }
 
 #[cfg(test)]
@@ -359,5 +357,52 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn run_proxy_step_distinguishes_ready_results_from_deadline_expiry() {
+        use crate::runtime::TokioRuntime;
+
+        let deadline =
+            AttemptTimeouts::new(Some(Duration::from_millis(200)), None).start_connection();
+        let ready_ok = deadline
+            .run_proxy_step::<TokioRuntime, _, _, AioductError>(async { Ok::<_, AioductError>(42) })
+            .await;
+        assert!(matches!(ready_ok, ProxyStepResult::Ready(Ok(42))));
+
+        let inner_timeout = deadline
+            .run_proxy_step::<TokioRuntime, _, (), AioductError>(async {
+                Err(AioductError::Timeout)
+            })
+            .await;
+        assert!(matches!(
+            inner_timeout,
+            ProxyStepResult::Ready(Err(AioductError::Timeout))
+        ));
+
+        let expired_connect =
+            AttemptTimeouts::new(Some(Duration::from_millis(10)), None).start_connection();
+        let connect_expired = expired_connect
+            .run_proxy_step::<TokioRuntime, _, (), AioductError>(std::future::pending())
+            .await;
+        assert!(matches!(
+            connect_expired,
+            ProxyStepResult::DeadlineExpired(AioductError::ConnectTimeout)
+        ));
+
+        let expired_request = AttemptTimeouts::new(None, Some(Duration::ZERO)).start_connection();
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let request_expired = expired_request
+            .run_proxy_step::<TokioRuntime, _, (), AioductError>(async {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            request_expired,
+            ProxyStepResult::DeadlineExpired(AioductError::Timeout)
+        ));
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

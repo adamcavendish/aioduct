@@ -11,23 +11,23 @@ use crate::socks4::Socks4HandshakeError;
 use crate::socks5::{Socks5Dns, Socks5HandshakeError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::client) struct ProxyTargetAttempt {
-    pub(in crate::client) first_target_addr: Option<SocketAddr>,
-    pub(in crate::client) second_target_addr: Option<SocketAddr>,
+pub(super) struct ProxyTargetAttempt {
+    pub(super) first_target_addr: Option<SocketAddr>,
+    pub(super) second_target_addr: Option<SocketAddr>,
 }
 
-pub(super) struct ProxyTargetTraversal<'a> {
-    first_target_addrs: &'a [Option<SocketAddr>],
-    second_target_addrs: &'a [Option<SocketAddr>],
+pub(super) struct ProxyTargetTraversal {
+    first_target_addrs: Vec<Option<SocketAddr>>,
+    second_target_addrs: Vec<Option<SocketAddr>>,
     first_target_index: usize,
     second_target_index: usize,
     last_error: Option<AioductError>,
 }
 
-impl<'a> ProxyTargetTraversal<'a> {
+impl ProxyTargetTraversal {
     pub(super) fn new(
-        first_target_addrs: &'a [Option<SocketAddr>],
-        second_target_addrs: &'a [Option<SocketAddr>],
+        first_target_addrs: Vec<Option<SocketAddr>>,
+        second_target_addrs: Vec<Option<SocketAddr>>,
     ) -> Self {
         Self {
             first_target_addrs,
@@ -54,13 +54,17 @@ impl<'a> ProxyTargetTraversal<'a> {
         }
     }
 
+    pub(super) fn take_last_error(&mut self) -> Option<AioductError> {
+        self.last_error.take()
+    }
+
     pub(super) fn into_exhausted_error(self) -> AioductError {
         self.last_error
             .unwrap_or_else(|| AioductError::Other("proxy target fallback exhausted".into()))
     }
 }
 
-impl Iterator for ProxyTargetTraversal<'_> {
+impl Iterator for ProxyTargetTraversal {
     type Item = ProxyTargetAttempt;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -81,7 +85,7 @@ impl Iterator for ProxyTargetTraversal<'_> {
 }
 
 #[derive(Debug)]
-pub(in crate::client) enum ProxyAttemptError {
+pub(super) enum ProxyAttemptError {
     Fatal(AioductError),
     AdaptiveH2cRejected(AioductError),
     FirstProxyEndpoint {
@@ -95,7 +99,7 @@ pub(in crate::client) enum ProxyAttemptError {
 }
 
 impl ProxyAttemptError {
-    pub(in crate::client) fn error(&self) -> &AioductError {
+    pub(super) fn error(&self) -> &AioductError {
         match self {
             Self::Fatal(error)
             | Self::AdaptiveH2cRejected(error)
@@ -104,7 +108,16 @@ impl ProxyAttemptError {
         }
     }
 
-    pub(in crate::client) fn local_target(hop: usize, source: io::Error) -> Self {
+    pub(super) fn into_error(self) -> AioductError {
+        match self {
+            Self::Fatal(error)
+            | Self::AdaptiveH2cRejected(error)
+            | Self::FirstProxyEndpoint { source: error, .. }
+            | Self::LocalTarget { source: error, .. } => error,
+        }
+    }
+
+    pub(super) fn local_target(hop: usize, source: io::Error) -> Self {
         Self::local_target_error(hop, AioductError::Io(source))
     }
 
@@ -114,7 +127,7 @@ impl ProxyAttemptError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::client) enum ProxyEndpointFailureOwner {
+pub(super) enum ProxyEndpointFailureOwner {
     FirstProxy(SocketAddr),
     LocalTarget(usize),
 }
@@ -138,7 +151,7 @@ impl From<AioductError> for ProxyAttemptError {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::client) struct ProxyHopTransition<'a> {
+pub(super) struct ProxyHopTransition<'a> {
     hop: &'a ProxyHopPlan,
     target: &'a ProxyEndpoint,
     hop_index: usize,
@@ -146,26 +159,23 @@ pub(in crate::client) struct ProxyHopTransition<'a> {
 }
 
 impl<'a> ProxyHopTransition<'a> {
-    pub(in crate::client) fn transport(self) -> ProxyHopTransport<'a> {
+    pub(super) fn transport(self) -> ProxyHopTransport<'a> {
         ProxyHopTransport::for_hop(self.hop)
     }
 
-    pub(in crate::client) fn negotiation(self) -> Result<ProxyNegotiation<'a>, ProxyAttemptError> {
+    pub(super) fn negotiation(self) -> Result<ProxyNegotiation<'a>, ProxyAttemptError> {
         ProxyNegotiation::for_transition(self)
     }
 
-    pub(in crate::client) fn local_target_hop(self) -> Option<usize> {
+    pub(super) fn local_target_hop(self) -> Option<usize> {
         self.resolved_addr.map(|_| self.hop_index)
     }
 
-    pub(in crate::client) fn classify_target_setup_error(
-        self,
-        error: AioductError,
-    ) -> ProxyAttemptError {
+    pub(super) fn classify_target_setup_error(self, error: AioductError) -> ProxyAttemptError {
         classify_pre_request_target_error(self.local_target_hop(), error)
     }
 
-    pub(in crate::client) fn classify_adaptive_h2c_setup_error(
+    pub(super) fn classify_adaptive_h2c_setup_error(
         self,
         error: AioductError,
     ) -> ProxyAttemptError {
@@ -173,18 +183,20 @@ impl<'a> ProxyHopTransition<'a> {
             error @ (ProxyAttemptError::FirstProxyEndpoint { .. }
             | ProxyAttemptError::LocalTarget { .. }) => error,
             ProxyAttemptError::Fatal(error) => ProxyAttemptError::AdaptiveH2cRejected(error),
-            ProxyAttemptError::AdaptiveH2cRejected(_) => unreachable!(),
+            ProxyAttemptError::AdaptiveH2cRejected(error) => {
+                ProxyAttemptError::AdaptiveH2cRejected(error)
+            }
         }
     }
 }
 
-pub(in crate::client) struct ProxyConnectionTransitions<'a> {
+pub(super) struct ProxyConnectionTransitions<'a> {
     first: ProxyHopTransition<'a>,
     second: Option<ProxyHopTransition<'a>>,
 }
 
 impl<'a> ProxyConnectionTransitions<'a> {
-    pub(in crate::client) fn new(
+    pub(super) fn new(
         plan: &'a ProxyEstablishmentPlan,
         first_target_addr: Option<SocketAddr>,
         second_target_addr: Option<SocketAddr>,
@@ -208,23 +220,23 @@ impl<'a> ProxyConnectionTransitions<'a> {
         Self { first, second }
     }
 
-    pub(in crate::client) fn first(&self) -> ProxyHopTransition<'a> {
+    pub(super) fn first(&self) -> ProxyHopTransition<'a> {
         self.first
     }
 
-    pub(in crate::client) fn second(&self) -> Option<ProxyHopTransition<'a>> {
+    pub(super) fn second(&self) -> Option<ProxyHopTransition<'a>> {
         self.second
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::client) enum ProxyHopTransport<'a> {
+pub(super) enum ProxyHopTransport<'a> {
     Plain,
     Tls { server_name: &'a str },
 }
 
 impl<'a> ProxyHopTransport<'a> {
-    pub(in crate::client) fn for_hop(hop: &'a ProxyHopPlan) -> Self {
+    pub(super) fn for_hop(hop: &'a ProxyHopPlan) -> Self {
         if hop.scheme() == &ProxyScheme::Https {
             Self::Tls {
                 server_name: hop.endpoint().host(),
@@ -327,7 +339,7 @@ impl<'a> ProxyNegotiation<'a> {
     }
 }
 
-pub(in crate::client) fn classify_socks4_error(
+pub(super) fn classify_socks4_error(
     target_fallback_hop: Option<usize>,
     endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
     error: Socks4HandshakeError,
@@ -349,7 +361,7 @@ pub(in crate::client) fn classify_socks4_error(
     }
 }
 
-pub(in crate::client) fn classify_socks5_error(
+pub(super) fn classify_socks5_error(
     target_fallback_hop: Option<usize>,
     endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
     error: Socks5HandshakeError,
@@ -371,7 +383,7 @@ pub(in crate::client) fn classify_socks5_error(
     }
 }
 
-pub(in crate::client) fn classify_pre_request_target_error(
+fn classify_pre_request_target_error(
     fallback_hop: Option<usize>,
     error: AioductError,
 ) -> ProxyAttemptError {
@@ -381,7 +393,7 @@ pub(in crate::client) fn classify_pre_request_target_error(
     )
 }
 
-pub(in crate::client) fn classify_first_proxy_endpoint_error(
+pub(super) fn classify_first_proxy_endpoint_error(
     remote_addr: SocketAddr,
     error: AioductError,
 ) -> ProxyAttemptError {
@@ -391,7 +403,7 @@ pub(in crate::client) fn classify_first_proxy_endpoint_error(
     )
 }
 
-pub(in crate::client) fn classify_pre_request_endpoint_error(
+pub(super) fn classify_pre_request_endpoint_error(
     owner: Option<ProxyEndpointFailureOwner>,
     error: AioductError,
 ) -> ProxyAttemptError {
@@ -492,12 +504,12 @@ mod tests {
 
     #[test]
     fn target_traversal_applies_hop_scoped_fallback() {
-        let first_target_addrs = [Some(addr("192.0.2.1:8080")), Some(addr("192.0.2.2:8080"))];
-        let second_target_addrs = [
+        let first_target_addrs = vec![Some(addr("192.0.2.1:8080")), Some(addr("192.0.2.2:8080"))];
+        let second_target_addrs = vec![
             Some(addr("198.51.100.1:443")),
             Some(addr("198.51.100.2:443")),
         ];
-        let mut traversal = ProxyTargetTraversal::new(&first_target_addrs, &second_target_addrs);
+        let mut traversal = ProxyTargetTraversal::new(first_target_addrs, second_target_addrs);
 
         assert_eq!(
             traversal.next(),
@@ -537,9 +549,10 @@ mod tests {
 
     #[test]
     fn target_traversal_preserves_fatal_and_last_fallback_errors() {
-        let first_target_addrs = [None];
-        let second_target_addrs = [None];
-        let mut traversal = ProxyTargetTraversal::new(&first_target_addrs, &second_target_addrs);
+        let first_target_addrs = vec![None];
+        let second_target_addrs = vec![None];
+        let mut traversal =
+            ProxyTargetTraversal::new(first_target_addrs.clone(), second_target_addrs.clone());
         assert!(traversal.next().is_some());
         traversal
             .record_failure(ProxyAttemptError::local_target(
@@ -553,7 +566,7 @@ mod tests {
             matches!(error, AioductError::Io(error) if error.kind() == io::ErrorKind::ConnectionRefused)
         );
 
-        let mut traversal = ProxyTargetTraversal::new(&first_target_addrs, &second_target_addrs);
+        let mut traversal = ProxyTargetTraversal::new(first_target_addrs, second_target_addrs);
         let error = traversal
             .record_failure(ProxyAttemptError::Fatal(AioductError::Unsupported(
                 "fatal".to_owned(),
@@ -744,6 +757,34 @@ mod tests {
                 remote_addr,
                 ..
             } if remote_addr == addr("192.0.2.10:1080")
+        ));
+    }
+
+    #[test]
+    fn proxy_attempt_error_into_error_unwraps_all_variants() {
+        assert!(matches!(
+            ProxyAttemptError::Fatal(AioductError::ConnectTimeout).into_error(),
+            AioductError::ConnectTimeout
+        ));
+        assert!(matches!(
+            ProxyAttemptError::AdaptiveH2cRejected(AioductError::Timeout).into_error(),
+            AioductError::Timeout
+        ));
+        assert!(matches!(
+            ProxyAttemptError::FirstProxyEndpoint {
+                remote_addr: addr("192.0.2.1:8080"),
+                source: AioductError::Other("proxy failed".into()),
+            }
+            .into_error(),
+            AioductError::Other(err) if err.to_string() == "proxy failed"
+        ));
+        assert!(matches!(
+            ProxyAttemptError::local_target(
+                0,
+                io::Error::new(io::ErrorKind::ConnectionRefused, "target refused"),
+            )
+            .into_error(),
+            AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionRefused
         ));
     }
 }

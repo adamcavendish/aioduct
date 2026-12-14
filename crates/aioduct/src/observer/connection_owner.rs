@@ -72,6 +72,30 @@ macro_rules! establishment_receiver {
                     .contains(Interest::CONNECTION_ESTABLISHMENT)
                     .then(|| EstablishmentScope(self.clone()))
             }
+
+            pub(crate) fn emit_establishment_phase_started(
+                &self,
+                phase: super::ConnectionEstablishmentPhase,
+            ) {
+                if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
+                    self.emit(&ConnectionObservationEvent::PhaseStarted {
+                        phase,
+                        at: Instant::now(),
+                    });
+                }
+            }
+
+            pub(crate) fn emit_establishment_phase_completed(
+                &self,
+                phase: super::ConnectionEstablishmentPhase,
+            ) {
+                if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
+                    self.emit(&ConnectionObservationEvent::PhaseCompleted {
+                        phase,
+                        at: Instant::now(),
+                    });
+                }
+            }
         }
     };
 }

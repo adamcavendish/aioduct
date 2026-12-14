@@ -1,22 +1,23 @@
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 
 use crate::error::AioductError;
 use crate::proxy::{ProxyEndpoint, ProxyEstablishmentPlan, ProxyScheme};
 use crate::runtime::SocketConfig;
+use crate::socks4::{socks4_handshake_async, socks4a_handshake_async};
+use crate::socks5::socks5_handshake_async;
 
 use super::HttpEngineCore;
+use super::connect_handshake::do_connect_handshake;
 
+mod machine;
 mod policy;
 
-use policy::ProxyTargetTraversal;
-pub(super) use policy::{
-    ProxyAttemptError, ProxyConnectionTransitions, ProxyEndpointFailureOwner, ProxyHopTransition,
-    ProxyHopTransport, ProxyNegotiation, ProxyOriginProtocol, ProxyTargetAttempt,
-    classify_first_proxy_endpoint_error, classify_pre_request_endpoint_error,
-    classify_socks4_error, classify_socks5_error,
+pub(super) use machine::{
+    ProxyConnectAction, ProxyConnectComplete, ProxyConnectEvent, ProxyConnectMachine,
+    ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
 };
+pub(super) use policy::{ProxyNegotiation, ProxyOriginProtocol};
 
 pub(super) struct ProxyConnectCandidates {
     pub(super) first_proxy_addrs: Vec<SocketAddr>,
@@ -55,40 +56,49 @@ impl ProxyConnectCandidates {
             second_target_addrs,
         })
     }
+}
 
-    pub(super) async fn try_each_target<T, F, Fut>(&self, mut attempt: F) -> Result<T, AioductError>
-    where
-        F: FnMut(Vec<SocketAddr>, ProxyTargetAttempt) -> Fut,
-        Fut: Future<Output = Result<T, ProxyAttemptError>>,
-    {
-        let mut traversal =
-            ProxyTargetTraversal::new(&self.first_target_addrs, &self.second_target_addrs);
-        let mut remaining_first_proxy_addrs = self.first_proxy_addrs.clone();
-        while let Some(targets) = traversal.next() {
-            loop {
-                match attempt(remaining_first_proxy_addrs.clone(), targets).await {
-                    Ok(connection) => return Ok(connection),
-                    Err(ProxyAttemptError::FirstProxyEndpoint {
-                        remote_addr,
-                        source,
-                    }) => {
-                        let previous_len = remaining_first_proxy_addrs.len();
-                        remaining_first_proxy_addrs.retain(|candidate| *candidate != remote_addr);
-                        if remaining_first_proxy_addrs.is_empty()
-                            || remaining_first_proxy_addrs.len() == previous_len
-                        {
-                            return Err(source);
-                        }
-                    }
-                    Err(error) => {
-                        traversal.record_failure(error)?;
-                        break;
-                    }
-                }
-            }
+/// Run a single HTTP CONNECT, SOCKS4, SOCKS4a, or SOCKS5 handshake over any
+/// `hyper::rt` byte stream (`ProxyStreamSend` or `ProxyStreamLocal`).
+pub(super) async fn negotiate_proxy_stream<S>(
+    mut stream: S,
+    negotiation: ProxyNegotiation<'_>,
+) -> Result<S, ProxyNegotiationError>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    match negotiation {
+        ProxyNegotiation::HttpConnect {
+            proxy,
+            connect_target,
+        } => do_connect_handshake(stream, proxy, connect_target.as_ref())
+            .await
+            .map_err(ProxyNegotiationError::HttpConnect),
+        ProxyNegotiation::Socks4Local { address, auth, .. } => {
+            socks4_handshake_async(&mut stream, *address.ip(), address.port(), auth)
+                .await
+                .map_err(ProxyNegotiationError::Socks4)?;
+            Ok(stream)
         }
-
-        Err(traversal.into_exhausted_error())
+        ProxyNegotiation::Socks4aRemote { host, port, auth } => {
+            socks4a_handshake_async(&mut stream, host, port, auth)
+                .await
+                .map_err(ProxyNegotiationError::Socks4)?;
+            Ok(stream)
+        }
+        ProxyNegotiation::Socks5 {
+            host,
+            port,
+            auth,
+            dns,
+            resolved_addr,
+            ..
+        } => {
+            socks5_handshake_async(&mut stream, host, port, auth, dns, resolved_addr)
+                .await
+                .map_err(ProxyNegotiationError::Socks5)?;
+            Ok(stream)
+        }
     }
 }
 

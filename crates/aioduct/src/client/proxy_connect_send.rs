@@ -1,444 +1,362 @@
 use std::net::SocketAddr;
 
-use crate::body::RequestBodySend;
-use crate::error::AioductError;
-use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
-use crate::observer::ConnectionObservationOwner;
-use crate::pool::PooledConnection;
-use crate::proxy::ProxyEstablishmentPlan;
-use crate::runtime::{ConnectorSend, RuntimePoll};
-
 use super::HttpEngineSend;
-use super::connection_deadline::ConnectionDeadline;
+use super::connection_deadline::{ConnectionDeadline, ProxyStepResult};
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::proxy_connect::{
-    ProxyAttemptError, ProxyConnectCandidates, ProxyConnectionTransitions,
-    ProxyEndpointFailureOwner, ProxyHopTransition, ProxyHopTransport, ProxyNegotiation,
-    ProxyOriginProtocol, ProxyTargetAttempt, classify_first_proxy_endpoint_error,
-    classify_pre_request_endpoint_error, classify_socks4_error, classify_socks5_error,
-    configure_proxy_socket,
+    ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
+    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
+    ProxyOriginProtocol, configure_proxy_socket, negotiate_proxy_stream,
 };
 use super::proxy_stream::ProxyStreamSend;
+use crate::body::RequestBodySend;
+use crate::error::AioductError;
+use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
+use crate::observer::{
+    AcquisitionPhases, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
+    ConnectionObservationOwner, Observer, SendAttemptObserver,
+};
+use crate::pool::{Candidate, DialCandidates, PooledConnection};
+use crate::proxy::ProxyEstablishmentPlan;
+use crate::runtime::task_group::TaskGroup;
+use crate::runtime::{ConnectorSend, RuntimePoll};
+
+#[cfg(not(feature = "rustls"))]
+const SEND_TLS_MISSING_ERROR: &str =
+    "HTTPS origins and proxies require the `rustls` TLS backend feature";
 
 impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
 where
-    O: crate::observer::Observer + Send + Sync + 'static,
+    O: Observer + Send + Sync + 'static,
     O::ConnectionObservation: Send + Sync,
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_via_proxy_plan_adaptive_h2c_send(
         &self,
-        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
+        dials: &DialCandidates<PooledConnection<RequestBodySend>>,
         h2_plan: &ProxyEstablishmentPlan,
         h1_plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         probe_key: &H2cProbeKey,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
+        attempt_observer: Option<&SendAttemptObserver>,
+        deadline: ConnectionDeadline,
+    ) -> Result<(PooledConnection<RequestBodySend>, Option<H2cProbeToken>), AioductError> {
+        self.drive_proxy_connect_send(
+            dials,
+            ProxyConnectMode::AdaptiveH2c {
+                h2_plan,
+                h1_plan,
+                probe_key,
+            },
+            force_addr,
+            attempt_observer,
+            deadline,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_via_proxy_plan_send(
+        &self,
+        dials: &DialCandidates<PooledConnection<RequestBodySend>>,
+        plan: &ProxyEstablishmentPlan,
+        force_addr: Option<SocketAddr>,
+        h2_peer_settings: H2PeerSettingsRequirement,
+        attempt_observer: Option<&SendAttemptObserver>,
+        deadline: ConnectionDeadline,
+    ) -> Result<PooledConnection<RequestBodySend>, AioductError> {
+        let (connection, _) = self
+            .drive_proxy_connect_send(
+                dials,
+                ProxyConnectMode::Standard {
+                    plan,
+                    h2_peer_settings,
+                },
+                force_addr,
+                attempt_observer,
+                deadline,
+            )
+            .await?;
+        Ok(connection)
+    }
+
+    async fn drive_proxy_connect_send(
+        &self,
+        dials: &DialCandidates<PooledConnection<RequestBodySend>>,
+        mode: ProxyConnectMode<'_>,
+        force_addr: Option<SocketAddr>,
+        attempt_observer: Option<&SendAttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<RequestBodySend>, Option<H2cProbeToken>), AioductError> {
         #[cfg(feature = "rustls")]
-        if h2_plan.requires_tls() && self.core.tls.is_none() {
-            return Err(AioductError::Tls("no TLS connector configured".into()));
-        }
-        #[cfg(feature = "rustls")]
-        if let Some(connector) = self.core.tls.as_deref() {
-            super::proxy_tls::preflight_https_proxy_hops(connector, h2_plan)?;
-            super::proxy_tls::preflight_https_proxy_hops(connector, h1_plan)?;
-        }
+        let tls_missing_error = None;
         #[cfg(not(feature = "rustls"))]
-        if h2_plan.requires_tls() || h1_plan.requires_tls() {
-            return Err(AioductError::Tls(
-                "HTTPS origins and proxies require the `rustls` TLS backend feature".into(),
-            ));
-        }
+        let tls_missing_error = Some(SEND_TLS_MISSING_ERROR);
 
-        let mut acquisition = attempt_observer.and_then(|observer| {
-            observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::Dns)
-        });
-        let resolved = deadline
-            .run::<R, _, _>(ProxyConnectCandidates::resolve(
-                &self.core, h2_plan, force_addr,
-            ))
-            .await;
-        if let Some(acquisition) = &mut acquisition {
-            acquisition.result(&resolved);
-        }
-        let candidates = resolved?;
-        candidates
-            .try_each_target(|first_proxy_addrs, targets| {
-                self.connect_via_proxy_attempt_adaptive_h2c_send(
-                    dials,
-                    h2_plan,
-                    h1_plan,
-                    first_proxy_addrs,
-                    targets,
-                    probe_key,
-                    attempt_observer,
-                    deadline,
-                )
-            })
-            .await
-    }
+        let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error);
+        let mut event = ProxyConnectEvent::Start;
 
-    pub(crate) async fn connect_via_proxy_plan_send(
-        &self,
-        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
-        plan: &ProxyEstablishmentPlan,
-        force_addr: Option<SocketAddr>,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
-        deadline: ConnectionDeadline,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError> {
-        #[cfg(feature = "rustls")]
-        if plan.requires_tls() && self.core.tls.is_none() {
-            return Err(AioductError::Tls("no TLS connector configured".into()));
-        }
-        #[cfg(feature = "rustls")]
-        if let Some(connector) = self.core.tls.as_deref() {
-            super::proxy_tls::preflight_https_proxy_hops(connector, plan)?;
-        }
-        #[cfg(not(feature = "rustls"))]
-        if plan.requires_tls() {
-            return Err(AioductError::Tls(
-                "HTTPS origins and proxies require the `rustls` TLS backend feature".into(),
-            ));
-        }
+        let mut current_observation: Option<ConnectionObservationOwner> = None;
+        let mut current_establishment = None;
+        let mut acquisition = AcquisitionPhases::new(attempt_observer);
+        let mut current_candidate: Option<Candidate<PooledConnection<RequestBodySend>>> = None;
+        let mut current_stream: Option<ProxyStreamSend> = None;
+        let mut established_connection: Option<PooledConnection<RequestBodySend>> = None;
 
-        let mut acquisition = attempt_observer.and_then(|observer| {
-            observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::Dns)
-        });
-        let resolved = deadline
-            .run::<R, _, _>(ProxyConnectCandidates::resolve(
-                &self.core, plan, force_addr,
-            ))
-            .await;
-        if let Some(acquisition) = &mut acquisition {
-            acquisition.result(&resolved);
-        }
-        let candidates = resolved?;
-        candidates
-            .try_each_target(|first_proxy_addrs, targets| {
-                self.connect_via_proxy_attempt_send(
-                    dials,
-                    plan,
-                    first_proxy_addrs,
-                    targets,
-                    h2_peer_settings,
-                    attempt_observer,
-                    deadline,
-                )
-            })
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_via_proxy_attempt_send(
-        &self,
-        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
-        plan: &ProxyEstablishmentPlan,
-        first_proxy_addrs: Vec<SocketAddr>,
-        targets: ProxyTargetAttempt,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
-        deadline: ConnectionDeadline,
-    ) -> Result<PooledConnection<RequestBodySend>, ProxyAttemptError> {
-        let connection_observation = self.begin_connection_observation();
-        let establishment = connection_observation
-            .as_ref()
-            .and_then(|owner| owner.establishment_scope());
-        let mut tcp_acquisition = attempt_observer.and_then(|observer| {
-            observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
-        });
-        let transport = deadline
-            .run::<R, _, _>(self.connect_first_proxy_send(
-                dials,
-                &first_proxy_addrs,
-                connection_observation.clone(),
-            ))
-            .await;
-        if let Some(acquisition) = &mut tcp_acquisition {
-            acquisition.result(&transport);
-        }
-        if let Some(establishment) = &establishment {
-            establishment.result(&transport);
-        }
-        let ((stream, candidate), remote_addr) = transport?;
-        let mut acquisition = crate::observer::AcquisitionPhases::new(attempt_observer);
-        let result = deadline
-            .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
-                candidate,
-                stream,
-                remote_addr,
-                plan,
-                targets,
-                h2_peer_settings,
-                connection_observation,
-                &mut acquisition,
-            ))
-            .await;
-        acquisition.finish(result.as_ref().err().map(ProxyAttemptError::error));
-        if let (Err(error), Some(establishment)) = (&result, &establishment) {
-            establishment.failed(error.error());
-        }
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_via_proxy_attempt_adaptive_h2c_send(
-        &self,
-        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
-        h2_plan: &ProxyEstablishmentPlan,
-        h1_plan: &ProxyEstablishmentPlan,
-        first_proxy_addrs: Vec<SocketAddr>,
-        targets: ProxyTargetAttempt,
-        probe_key: &H2cProbeKey,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
-        deadline: ConnectionDeadline,
-    ) -> Result<(PooledConnection<RequestBodySend>, Option<H2cProbeToken>), ProxyAttemptError> {
-        let connection_observation = self.begin_connection_observation();
-        let establishment = connection_observation
-            .as_ref()
-            .and_then(|owner| owner.establishment_scope());
-        let mut tcp_acquisition = attempt_observer.and_then(|observer| {
-            observer.acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
-        });
-        let transport = deadline
-            .run::<R, _, _>(self.connect_first_proxy_send(
-                dials,
-                &first_proxy_addrs,
-                connection_observation.clone(),
-            ))
-            .await;
-        if let Some(acquisition) = &mut tcp_acquisition {
-            acquisition.result(&transport);
-        }
-        if let Some(establishment) = &establishment {
-            establishment.result(&transport);
-        }
-        let ((stream, candidate), remote_addr) = transport?;
-        let mut acquisition = crate::observer::AcquisitionPhases::new(attempt_observer);
-        let endpoint_key = probe_key.proxy_endpoint(
-            remote_addr,
-            targets.first_target_addr,
-            targets.second_target_addr,
-        );
-        let mut probe_token = match self.core.h2c_probe_cache.begin_endpoint_probe(endpoint_key) {
-            H2cProbeAction::UseH1 => {
-                candidate.commit_h1();
-                let result = deadline
-                    .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
-                        candidate,
-                        stream,
-                        remote_addr,
-                        h1_plan,
-                        targets,
-                        H2PeerSettingsRequirement::NotRequired,
-                        connection_observation,
-                        &mut acquisition,
-                    ))
-                    .await;
-                acquisition.finish(result.as_ref().err().map(ProxyAttemptError::error));
-                if let (Err(error), Some(establishment)) = (&result, &establishment) {
-                    establishment.failed(error.error());
-                }
-                return result.map(|connection| (connection, None));
-            }
-            H2cProbeAction::Probe(token) => *token,
-        };
-        let result = deadline
-            .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
-                candidate,
-                stream,
-                remote_addr,
-                h2_plan,
-                targets,
-                H2PeerSettingsRequirement::Required,
-                connection_observation,
-                &mut acquisition,
-            ))
-            .await;
-        acquisition.finish(result.as_ref().err().map(ProxyAttemptError::error));
-        if let (Err(error), Some(establishment)) = (&result, &establishment) {
-            establishment.failed(error.error());
-        }
-        match result {
-            Ok(connection) => {
-                self.core.h2c_probe_cache.confirm_h2c_endpoint(probe_token);
-                Ok((connection, None))
-            }
-            Err(ProxyAttemptError::AdaptiveH2cRejected(_)) => {
-                self.core
-                    .h2c_probe_cache
-                    .reject_h2c_endpoint(&mut probe_token);
-                let fallback_observation = self.begin_connection_observation();
-                let fallback_establishment = fallback_observation
-                    .as_ref()
-                    .and_then(|owner| owner.establishment_scope());
-                let mut tcp_acquisition = attempt_observer.and_then(|observer| {
-                    observer
-                        .acquisition_scope(crate::observer::ConnectionAcquisitionPhase::TcpConnect)
-                });
-                let transport = deadline
-                    .run::<R, _, _>(self.connect_first_proxy_send(
-                        &dials.h1_redial(),
-                        &[remote_addr],
-                        fallback_observation.clone(),
-                    ))
-                    .await;
-                if let Some(acquisition) = &mut tcp_acquisition {
-                    acquisition.result(&transport);
-                }
-                if let Some(establishment) = &fallback_establishment {
-                    establishment.result(&transport);
-                }
-                let ((stream, candidate), fallback_addr) = transport
-                    .map_err(|error| classify_first_proxy_endpoint_error(remote_addr, error))?;
-                debug_assert_eq!(fallback_addr, remote_addr);
-                let result = deadline
-                    .run_proxy::<R, _, _>(self.connect_via_proxy_stream_send(
-                        candidate,
-                        stream,
-                        fallback_addr,
-                        h1_plan,
-                        targets,
-                        H2PeerSettingsRequirement::NotRequired,
-                        fallback_observation,
-                        &mut acquisition,
-                    ))
-                    .await;
-                acquisition.finish(result.as_ref().err().map(ProxyAttemptError::error));
-                if let (Err(error), Some(establishment)) = (&result, &fallback_establishment) {
-                    establishment.failed(error.error());
-                }
-                result.map(|connection| (connection, Some(probe_token)))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_via_proxy_stream_send(
-        &self,
-        candidate: crate::pool::Candidate<PooledConnection<RequestBodySend>>,
-        stream: C::Stream,
-        remote_addr: SocketAddr,
-        plan: &ProxyEstablishmentPlan,
-        targets: ProxyTargetAttempt,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut crate::observer::AcquisitionPhases<
-            '_,
-            crate::observer::SendAttemptObserver,
-        >,
-    ) -> Result<PooledConnection<RequestBodySend>, ProxyAttemptError> {
-        let group = candidate.group();
-        let mut connection = match ProxyHopTransport::for_hop(plan.first()) {
-            ProxyHopTransport::Tls {
-                server_name: _server_name,
-            } => {
-                #[cfg(feature = "rustls")]
-                {
-                    let connector =
-                        self.core.tls.as_deref().ok_or_else(|| {
-                            AioductError::Tls("no TLS connector configured".into())
-                        })?;
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(
-                            &crate::observer::ConnectionObservationEvent::PhaseStarted {
-                                phase: crate::observer::ConnectionEstablishmentPhase::TlsHandshake,
-                                at: crate::observer::Instant::now(),
-                            },
-                        );
+        loop {
+            match machine.step(event) {
+                ProxyConnectAction::ResolveCandidates { plan } => {
+                    let mut dns_acquisition = attempt_observer.and_then(|observer| {
+                        observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
+                    });
+                    let resolved = deadline
+                        .run::<R, _, _>(ProxyConnectCandidates::resolve(
+                            &self.core, plan, force_addr,
+                        ))
+                        .await;
+                    if let Some(scope) = &mut dns_acquisition {
+                        scope.result(&resolved);
                     }
-                    acquisition.start(crate::observer::ConnectionAcquisitionPhase::TlsHandshake);
-                    let stream = super::proxy_tls::connect_send(
-                        connector,
-                        _server_name,
-                        ProxyStreamSend::new(stream),
-                    )
-                    .await
-                    .map_err(|error| {
-                        let error = classify_first_proxy_endpoint_error(remote_addr, error);
-                        if let Some(connection_observation) = connection_observation.as_ref() {
-                            connection_observation.establishment_failed(error.error());
+                    event = ProxyConnectEvent::CandidatesResolved(resolved);
+                }
+                ProxyConnectAction::DialFirstProxy(target) => {
+                    let observation = self.begin_connection_observation();
+                    let establishment = observation
+                        .as_ref()
+                        .and_then(|owner| owner.establishment_scope());
+                    let mut tcp_acquisition = attempt_observer.and_then(|observer| {
+                        observer.acquisition_scope(ConnectionAcquisitionPhase::TcpConnect)
+                    });
+                    let redial_addr;
+                    let (addrs, redial) = match target {
+                        ProxyDialTarget::FirstProxy(addrs) => (addrs, None),
+                        ProxyDialTarget::H1Redial(addr) => {
+                            redial_addr = [addr];
+                            (&redial_addr[..], Some(dials.h1_redial()))
                         }
-                        error
-                    })?;
-                    acquisition.complete();
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(
-                            &crate::observer::ConnectionObservationEvent::PhaseCompleted {
-                                phase: crate::observer::ConnectionEstablishmentPhase::TlsHandshake,
-                                at: crate::observer::Instant::now(),
-                            },
-                        );
+                    };
+                    let active_dials = redial.as_ref().unwrap_or(dials);
+                    let transport = deadline
+                        .run::<R, _, _>(self.connect_first_proxy_send(
+                            active_dials,
+                            addrs,
+                            observation.clone(),
+                        ))
+                        .await;
+                    if let Some(scope) = &mut tcp_acquisition {
+                        scope.result(&transport);
                     }
-                    self.connect_after_first_proxy_send(
-                        group,
-                        ProxyStreamSend::new(stream),
-                        remote_addr,
-                        plan,
-                        targets,
-                        h2_peer_settings,
-                        connection_observation,
-                        acquisition,
-                    )
-                    .await?
+                    if let Some(scope) = &establishment {
+                        scope.result(&transport);
+                    }
+                    match transport {
+                        Ok(((stream, candidate), remote_addr)) => {
+                            current_observation = observation;
+                            current_establishment = establishment;
+                            current_candidate = Some(candidate);
+                            current_stream = Some(ProxyStreamSend::new(stream));
+                            event = ProxyConnectEvent::Dialed(Ok(remote_addr));
+                        }
+                        Err(error) => {
+                            current_observation = None;
+                            current_establishment = None;
+                            current_candidate = None;
+                            current_stream = None;
+                            event = ProxyConnectEvent::Dialed(Err(error));
+                        }
+                    }
                 }
-                #[cfg(not(feature = "rustls"))]
-                unreachable!()
-            }
-            ProxyHopTransport::Plain => {
-                self.connect_after_first_proxy_send(
-                    group,
-                    ProxyStreamSend::new(stream),
-                    remote_addr,
-                    plan,
-                    targets,
+                ProxyConnectAction::CommitH1 => {
+                    if let Some(candidate) = &current_candidate {
+                        candidate.commit_h1();
+                    }
+                    event = ProxyConnectEvent::CommittedH1;
+                }
+                ProxyConnectAction::WrapProxyTls { server_name } => {
+                    let Some(stream) = current_stream.take() else {
+                        event = ProxyConnectEvent::ProxyTls(Err(AioductError::Other(
+                            "proxy stream unexpectedly missing before TLS handshake".into(),
+                        )));
+                        continue;
+                    };
+                    #[cfg(feature = "rustls")]
+                    {
+                        let Some(connector) = self.core.tls.as_deref() else {
+                            event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
+                                "no TLS connector configured".into(),
+                            )));
+                            continue;
+                        };
+                        let step = deadline
+                            .run_proxy_step::<R, _, _, _>(async {
+                                if let Some(observation) = current_observation.as_ref() {
+                                    observation.emit_establishment_phase_started(
+                                        ConnectionEstablishmentPhase::TlsHandshake,
+                                    );
+                                }
+                                acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
+                                super::proxy_tls::connect_send(connector, server_name, stream).await
+                            })
+                            .await;
+                        event = match step {
+                            ProxyStepResult::Ready(Ok(tls_stream)) => {
+                                acquisition.complete();
+                                if let Some(observation) = current_observation.as_ref() {
+                                    observation.emit_establishment_phase_completed(
+                                        ConnectionEstablishmentPhase::TlsHandshake,
+                                    );
+                                }
+                                current_stream = Some(ProxyStreamSend::new(tls_stream));
+                                ProxyConnectEvent::ProxyTls(Ok(()))
+                            }
+                            ProxyStepResult::Ready(Err(error)) => {
+                                ProxyConnectEvent::ProxyTls(Err(error))
+                            }
+                            ProxyStepResult::DeadlineExpired(error) => {
+                                ProxyConnectEvent::StepDeadlineExpired(error)
+                            }
+                        };
+                    }
+                    #[cfg(not(feature = "rustls"))]
+                    {
+                        let _ = (server_name, stream);
+                        event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
+                            SEND_TLS_MISSING_ERROR.into(),
+                        )));
+                    }
+                }
+                ProxyConnectAction::NegotiateProxy(negotiation) => {
+                    let Some(stream) = current_stream.take() else {
+                        event = ProxyConnectEvent::Negotiated(Err(
+                            ProxyNegotiationError::HttpConnect(AioductError::Other(
+                                "proxy stream unexpectedly missing before negotiation".into(),
+                            )),
+                        ));
+                        continue;
+                    };
+                    let step = deadline
+                        .run_proxy_step::<R, _, _, _>(async {
+                            acquisition.start(ConnectionAcquisitionPhase::ProxyConnect);
+                            if let Some(observation) = current_observation.as_ref() {
+                                observation.emit_establishment_phase_started(
+                                    ConnectionEstablishmentPhase::ProxyConnect,
+                                );
+                            }
+                            negotiate_proxy_stream(stream, negotiation).await
+                        })
+                        .await;
+                    event = match step {
+                        ProxyStepResult::Ready(Ok(stream)) => {
+                            acquisition.complete();
+                            if let Some(observation) = current_observation.as_ref() {
+                                observation.emit_establishment_phase_completed(
+                                    ConnectionEstablishmentPhase::ProxyConnect,
+                                );
+                            }
+                            current_stream = Some(stream);
+                            ProxyConnectEvent::Negotiated(Ok(()))
+                        }
+                        ProxyStepResult::Ready(Err(error)) => {
+                            ProxyConnectEvent::Negotiated(Err(error))
+                        }
+                        ProxyStepResult::DeadlineExpired(error) => {
+                            ProxyConnectEvent::StepDeadlineExpired(error)
+                        }
+                    };
+                }
+                ProxyConnectAction::EstablishOrigin {
+                    protocol,
                     h2_peer_settings,
-                    connection_observation,
-                    acquisition,
-                )
-                .await?
+                } => {
+                    let (Some(stream), Some(candidate)) =
+                        (current_stream.take(), current_candidate.as_ref())
+                    else {
+                        event = ProxyConnectEvent::OriginEstablished(Err(AioductError::Other(
+                            "proxy stream or candidate unexpectedly missing before origin setup"
+                                .into(),
+                        )));
+                        continue;
+                    };
+                    let group = candidate.group();
+                    let observation = current_observation.take();
+                    let step = deadline
+                        .run_proxy_step::<R, _, _, _>(self.connect_proxy_origin_send(
+                            group,
+                            stream,
+                            protocol,
+                            h2_peer_settings,
+                            observation,
+                            &mut acquisition,
+                        ))
+                        .await;
+                    event = match step {
+                        ProxyStepResult::Ready(Ok(connection)) => {
+                            acquisition.finish(None);
+                            established_connection = Some(connection);
+                            ProxyConnectEvent::OriginEstablished(Ok(()))
+                        }
+                        ProxyStepResult::Ready(Err(error)) => {
+                            ProxyConnectEvent::OriginEstablished(Err(error))
+                        }
+                        ProxyStepResult::DeadlineExpired(error) => {
+                            ProxyConnectEvent::StepDeadlineExpired(error)
+                        }
+                    };
+                }
+                ProxyConnectAction::AbortAttempt { error } => {
+                    current_stream = None;
+                    current_candidate = None;
+                    current_observation = None;
+                    established_connection = None;
+                    acquisition.finish(Some(&error));
+                    if let Some(establishment) = current_establishment.take() {
+                        establishment.failed(&error);
+                    }
+                    event = ProxyConnectEvent::AttemptAborted;
+                }
+                ProxyConnectAction::Finish(Ok(ProxyConnectComplete {
+                    remote_addr,
+                    probe_token,
+                })) => {
+                    let (Some(mut connection), Some(candidate)) =
+                        (established_connection.take(), current_candidate.take())
+                    else {
+                        return Err(AioductError::Other(
+                            "proxy connection unexpectedly missing at completion".into(),
+                        ));
+                    };
+                    candidate.attach(&mut connection);
+                    connection.remote_addr = Some(remote_addr);
+                    return Ok((connection, probe_token));
+                }
+                ProxyConnectAction::Finish(Err(error)) => {
+                    drop(current_stream);
+                    drop(current_candidate);
+                    drop(current_observation);
+                    drop(established_connection);
+                    acquisition.finish(Some(&error));
+                    if let Some(establishment) = current_establishment.take() {
+                        establishment.failed(&error);
+                    }
+                    return Err(error);
+                }
             }
-        };
-        candidate.attach(&mut connection);
-        connection.remote_addr = Some(remote_addr);
-        Ok(connection)
+        }
     }
 
     async fn connect_first_proxy_send(
         &self,
-        dials: &crate::pool::DialCandidates<PooledConnection<RequestBodySend>>,
+        dials: &DialCandidates<PooledConnection<RequestBodySend>>,
         addrs: &[SocketAddr],
         observation: Option<ConnectionObservationOwner>,
     ) -> Result<
         (
-            (
-                C::Stream,
-                crate::pool::Candidate<PooledConnection<RequestBodySend>>,
-            ),
+            (C::Stream, Candidate<PooledConnection<RequestBodySend>>),
             SocketAddr,
         ),
         AioductError,
     > {
-        if let Some(observation) = observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            observation.emit(&crate::observer::ConnectionObservationEvent::PhaseStarted {
-                phase: crate::observer::ConnectionEstablishmentPhase::TcpConnect,
-                at: crate::observer::Instant::now(),
-            });
+        if let Some(observation) = observation.as_ref() {
+            observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
         }
         let connect = self
             .dial_candidates(dials, addrs, None, observation.as_ref())
@@ -448,18 +366,9 @@ where
                 observation.establishment_failed(error);
             }
         })?;
-
-        if let Some(observation) = observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            observation.emit(
-                &crate::observer::ConnectionObservationEvent::PhaseCompleted {
-                    phase: crate::observer::ConnectionEstablishmentPhase::TcpConnect,
-                    at: crate::observer::Instant::now(),
-                },
-            );
+        if let Some(observation) = observation.as_ref() {
+            observation
+                .emit_establishment_phase_completed(ConnectionEstablishmentPhase::TcpConnect);
         }
 
         if let Err(error) = configure_proxy_socket(&self.core, &stream) {
@@ -472,314 +381,44 @@ where
         Ok(((stream, candidate), remote_addr))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_after_first_proxy_send(
-        &self,
-        group: crate::runtime::task_group::TaskGroup,
-        stream: ProxyStreamSend,
-        first_proxy_addr: SocketAddr,
-        plan: &ProxyEstablishmentPlan,
-        targets: ProxyTargetAttempt,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut crate::observer::AcquisitionPhases<
-            '_,
-            crate::observer::SendAttemptObserver,
-        >,
-    ) -> Result<PooledConnection<RequestBodySend>, ProxyAttemptError> {
-        let transitions = ProxyConnectionTransitions::new(
-            plan,
-            targets.first_target_addr,
-            targets.second_target_addr,
-        );
-        let first = transitions.first();
-        let stream = self
-            .negotiate_proxy_send(
-                stream,
-                first.negotiation()?,
-                Some(ProxyEndpointFailureOwner::FirstProxy(first_proxy_addr)),
-                connection_observation.clone(),
-                acquisition,
-            )
-            .await?;
-        let Some(second) = transitions.second() else {
-            return self
-                .connect_proxy_origin_send(
-                    group,
-                    stream,
-                    plan,
-                    h2_peer_settings,
-                    connection_observation,
-                    acquisition,
-                )
-                .await
-                .map_err(|error| {
-                    if h2_peer_settings.is_required() {
-                        first.classify_adaptive_h2c_setup_error(error)
-                    } else {
-                        first.classify_target_setup_error(error)
-                    }
-                });
-        };
-
-        match second.transport() {
-            ProxyHopTransport::Tls {
-                server_name: _server_name,
-            } => {
-                #[cfg(feature = "rustls")]
-                {
-                    let connector =
-                        self.core.tls.as_deref().ok_or_else(|| {
-                            AioductError::Tls("no TLS connector configured".into())
-                        })?;
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(
-                            &crate::observer::ConnectionObservationEvent::PhaseStarted {
-                                phase: crate::observer::ConnectionEstablishmentPhase::TlsHandshake,
-                                at: crate::observer::Instant::now(),
-                            },
-                        );
-                    }
-                    acquisition.start(crate::observer::ConnectionAcquisitionPhase::TlsHandshake);
-                    let stream = super::proxy_tls::connect_send(connector, _server_name, stream)
-                        .await
-                        .map_err(|error| {
-                            let error = first.classify_target_setup_error(error);
-                            if let Some(connection_observation) = connection_observation.as_ref() {
-                                connection_observation.establishment_failed(error.error());
-                            }
-                            error
-                        })?;
-                    acquisition.complete();
-                    if let Some(observation) = connection_observation.as_ref()
-                        && observation
-                            .interest()
-                            .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-                    {
-                        observation.emit(
-                            &crate::observer::ConnectionObservationEvent::PhaseCompleted {
-                                phase: crate::observer::ConnectionEstablishmentPhase::TlsHandshake,
-                                at: crate::observer::Instant::now(),
-                            },
-                        );
-                    }
-                    self.connect_final_proxy_send(
-                        group,
-                        ProxyStreamSend::new(stream),
-                        second,
-                        first
-                            .local_target_hop()
-                            .map(ProxyEndpointFailureOwner::LocalTarget),
-                        plan,
-                        h2_peer_settings,
-                        connection_observation,
-                        acquisition,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "rustls"))]
-                unreachable!()
-            }
-            ProxyHopTransport::Plain => {
-                self.connect_final_proxy_send(
-                    group,
-                    stream,
-                    second,
-                    first
-                        .local_target_hop()
-                        .map(ProxyEndpointFailureOwner::LocalTarget),
-                    plan,
-                    h2_peer_settings,
-                    connection_observation,
-                    acquisition,
-                )
-                .await
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_final_proxy_send(
-        &self,
-        group: crate::runtime::task_group::TaskGroup,
-        stream: ProxyStreamSend,
-        transition: ProxyHopTransition<'_>,
-        endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
-        plan: &ProxyEstablishmentPlan,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut crate::observer::AcquisitionPhases<
-            '_,
-            crate::observer::SendAttemptObserver,
-        >,
-    ) -> Result<PooledConnection<RequestBodySend>, ProxyAttemptError> {
-        let stream = self
-            .negotiate_proxy_send(
-                stream,
-                transition.negotiation()?,
-                endpoint_failure_owner,
-                connection_observation.clone(),
-                acquisition,
-            )
-            .await?;
-        self.connect_proxy_origin_send(
-            group,
-            stream,
-            plan,
-            h2_peer_settings,
-            connection_observation,
-            acquisition,
-        )
-        .await
-        .map_err(|error| {
-            if h2_peer_settings.is_required() {
-                transition.classify_adaptive_h2c_setup_error(error)
-            } else {
-                transition.classify_target_setup_error(error)
-            }
-        })
-    }
-
-    async fn negotiate_proxy_send(
-        &self,
-        mut stream: ProxyStreamSend,
-        negotiation: ProxyNegotiation<'_>,
-        endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut crate::observer::AcquisitionPhases<
-            '_,
-            crate::observer::SendAttemptObserver,
-        >,
-    ) -> Result<ProxyStreamSend, ProxyAttemptError> {
-        acquisition.start(crate::observer::ConnectionAcquisitionPhase::ProxyConnect);
-        if let Some(observation) = connection_observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            observation.emit(&crate::observer::ConnectionObservationEvent::PhaseStarted {
-                phase: crate::observer::ConnectionEstablishmentPhase::ProxyConnect,
-                at: crate::observer::Instant::now(),
-            });
-        }
-        let result = match negotiation {
-            ProxyNegotiation::HttpConnect {
-                proxy,
-                connect_target,
-            } => super::connect_handshake::do_connect_handshake(
-                stream,
-                proxy,
-                connect_target.as_ref(),
-            )
-            .await
-            .map_err(|error| classify_pre_request_endpoint_error(endpoint_failure_owner, error)),
-            ProxyNegotiation::Socks4Local {
-                address,
-                auth,
-                fallback_hop,
-            } => {
-                crate::socks4::socks4_handshake_async(
-                    &mut stream,
-                    *address.ip(),
-                    address.port(),
-                    auth,
-                )
-                .await
-                .map_err(|error| {
-                    classify_socks4_error(Some(fallback_hop), endpoint_failure_owner, error)
-                })?;
-                Ok(stream)
-            }
-            ProxyNegotiation::Socks4aRemote { host, port, auth } => {
-                crate::socks4::socks4a_handshake_async(&mut stream, host, port, auth)
-                    .await
-                    .map_err(|error| classify_socks4_error(None, endpoint_failure_owner, error))?;
-                Ok(stream)
-            }
-            ProxyNegotiation::Socks5 {
-                host,
-                port,
-                auth,
-                dns,
-                resolved_addr,
-                fallback_hop,
-            } => {
-                crate::socks5::socks5_handshake_async(
-                    &mut stream,
-                    host,
-                    port,
-                    auth,
-                    dns,
-                    resolved_addr,
-                )
-                .await
-                .map_err(|error| {
-                    classify_socks5_error(fallback_hop, endpoint_failure_owner, error)
-                })?;
-                Ok(stream)
-            }
-        };
-        match result {
-            Ok(stream) => {
-                acquisition.complete();
-                if let Some(observation) = connection_observation.as_ref()
-                    && observation
-                        .interest()
-                        .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-                {
-                    observation.emit(
-                        &crate::observer::ConnectionObservationEvent::PhaseCompleted {
-                            phase: crate::observer::ConnectionEstablishmentPhase::ProxyConnect,
-                            at: crate::observer::Instant::now(),
-                        },
-                    );
-                }
-                Ok(stream)
-            }
-            Err(error) => {
-                if let Some(observation) = connection_observation.as_ref() {
-                    observation.establishment_failed(error.error());
-                }
-                Err(error)
-            }
-        }
-    }
-
     async fn connect_proxy_origin_send(
         &self,
-        group: crate::runtime::task_group::TaskGroup,
+        group: TaskGroup,
         stream: ProxyStreamSend,
-        plan: &ProxyEstablishmentPlan,
+        protocol: ProxyOriginProtocol<'_>,
         h2_peer_settings: H2PeerSettingsRequirement,
         connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut crate::observer::AcquisitionPhases<
-            '_,
-            crate::observer::SendAttemptObserver,
-        >,
+        acquisition: &mut AcquisitionPhases<'_, SendAttemptObserver>,
     ) -> Result<PooledConnection<RequestBodySend>, AioductError> {
-        match ProxyOriginProtocol::for_plan(plan)? {
+        match protocol {
             ProxyOriginProtocol::Tls {
-                server_name: _server_name,
-                protocol_hint: _protocol_hint,
+                server_name,
+                protocol_hint,
             } => {
-                acquisition.start(crate::observer::ConnectionAcquisitionPhase::TlsHandshake);
+                acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
                 #[cfg(feature = "rustls")]
-                return self
-                    .connect_tls_with_hint_observed_with_owner(
+                {
+                    self.connect_tls_with_hint_observed_with_owner(
                         stream,
-                        _server_name,
-                        _protocol_hint,
+                        server_name,
+                        protocol_hint,
                         connection_observation,
                         group,
                         |_, _| acquisition.complete(),
                     )
-                    .await;
+                    .await
+                }
                 #[cfg(not(feature = "rustls"))]
-                unreachable!();
+                {
+                    let _ = (
+                        group,
+                        stream,
+                        server_name,
+                        protocol_hint,
+                        connection_observation,
+                    );
+                    Err(AioductError::Tls(SEND_TLS_MISSING_ERROR.into()))
+                }
             }
             ProxyOriginProtocol::Http1 => {
                 self.connect_h1_with_observation(stream, connection_observation, group)
