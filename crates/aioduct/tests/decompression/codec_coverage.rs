@@ -1,10 +1,20 @@
+use std::convert::Infallible;
 #[cfg(feature = "gzip")]
-use super::{Arc, AtomicU32, Ordering};
-use super::{
-    Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
-};
+use std::sync::Arc;
+#[cfg(feature = "gzip")]
+use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(any(feature = "gzip", feature = "deflate", feature = "brotli"))]
-use super::{Duration, raw_streaming_server};
+use std::time::Duration;
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::h1_server_with;
+#[cfg(any(feature = "gzip", feature = "deflate", feature = "brotli"))]
+use aioduct_test_server::raw::raw_streaming_server;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
 
 #[cfg(feature = "gzip")]
 mod gzip_tests {

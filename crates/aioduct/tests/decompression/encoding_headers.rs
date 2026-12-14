@@ -1,4 +1,9 @@
-use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+use std::time::Duration;
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::raw::raw_streaming_server;
 
 // Stacked encodings must be decoded in order instead of treating the complete
 // Content-Encoding value as one token.
@@ -54,11 +59,13 @@ async fn stacked_content_encoding_not_handled() {
 
 #[cfg(feature = "gzip")]
 mod case_insensitive_encoding {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+    use std::io::Write;
+
     use flate2::Compression;
     use flate2::write::GzEncoder;
-    use std::io::Write;
     use tokio::io::AsyncWriteExt;
+
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
 
     fn gzip_compress(input: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
