@@ -136,10 +136,8 @@ pub(super) struct Check<T> {
 
 impl<T> Check<T> {
     pub(super) fn run(self, effects: &mut Effects<T>) {
-        let verified = self
-            .admission
-            .tls
-            .verifies_origin(&self.chain, &self.admission.target.origin.host);
+        let host = self.admission.target.origin.host_str();
+        let verified = self.admission.tls.verifies_origin(&self.chain, &host);
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
@@ -157,7 +155,7 @@ impl<T> Check<T> {
                 .get_mut(&self.ticket)
                 .and_then(|w| w.waker.take())
             {
-                effects.wake.push(waker);
+                effects.push_wake(waker);
             }
         } else {
             state.unlink_alias(self.id, self.ticket, effects);
@@ -292,7 +290,7 @@ impl AliasWaiters {
                         if key.matches_alias_route(&waiter.key, alternate)
                             && let Some(waker) = waiter.waker.take()
                         {
-                            effects.wake.push(waker);
+                            effects.push_wake(waker);
                         }
                     } else {
                         self.link(ticket, key, conn, rejections);
@@ -336,8 +334,8 @@ impl<T> State<T> {
             && let Some(Assignment::Stream(_, stream)) = waiter.assignment.take()
         {
             self.aliases.retry(ticket);
-            effects.dispose.push(stream);
-            effects.changed.insert(CapacityKey::from(&waiter.key));
+            effects.push_dispose(stream);
+            effects.insert_changed(CapacityKey::from(&waiter.key));
         }
     }
 
@@ -421,7 +419,7 @@ impl<T> State<T> {
                         unreachable!("alias index references a registered waiter")
                     });
                 sub.checking = Some(id);
-                effects.alias_checks.push(Check {
+                effects.push_alias_check(Check {
                     pool: self.this.clone(),
                     ticket,
                     id,
@@ -429,7 +427,7 @@ impl<T> State<T> {
                     chain: aliases.chain.clone(),
                 });
             } else if let Some(waker) = waiter.waker.take() {
-                effects.wake.push(waker);
+                effects.push_wake(waker);
             }
         }
     }

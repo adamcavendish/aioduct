@@ -123,7 +123,7 @@ impl<T> State<T> {
             waiter.member = Some(next);
         }
         if let Some(waker) = waiter.waker.take() {
-            effects.wake.push(waker);
+            effects.push_wake(waker);
         }
         if let Some(assignment) = waiter.assignment.take() {
             self.return_assignment(assignment, effects);
@@ -209,7 +209,7 @@ impl<B> TcpPublisher<B> {
                         endpoint: None,
                     })
                 {
-                    effects.notify.push(event);
+                    effects.push_notify(event);
                 }
                 if withdrawn {
                     state.withdraw_members(
@@ -328,9 +328,9 @@ impl<B> State<PooledConnection<B>> {
                 continue;
             }
             if let Some(waker) = waiter.waker.take() {
-                effects.wake.push(waker);
+                effects.push_wake(waker);
             }
-            effects.changed.insert(CapacityKey::from(&waiter.key));
+            effects.insert_changed(CapacityKey::from(&waiter.key));
         }
         self.schedule(now, effects);
     }

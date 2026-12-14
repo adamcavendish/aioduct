@@ -21,8 +21,9 @@ pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::iter::once;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +32,9 @@ use std::time::{Duration, Instant};
 
 use http::uri::{Authority, Scheme};
 
-use self::scheduler::{CacheCheckout, CacheMetadata, CachePolicy, Effects, Scheduler, TcpMember};
+use self::scheduler::{
+    CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, TcpMember,
+};
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
 
@@ -148,10 +151,110 @@ impl ProxyRouteDiagnostics {
     }
 }
 
+const INLINE_HOST_MAX: usize = 22;
+
+/// Canonical host representation that avoids heap allocation for IP literals
+/// and short domain names, and uses O(1) `Arc<str>` cloning for longer names.
+#[derive(Clone, Debug)]
+enum PoolHost {
+    Ip(IpAddr),
+    Inline { len: u8, buf: [u8; INLINE_HOST_MAX] },
+    Heap(Arc<str>),
+}
+
+impl PoolHost {
+    fn from_host(host: &str) -> Self {
+        let bytes = host.as_bytes();
+        let maybe_ip = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'[')
+            || bytes.contains(&b':');
+        if maybe_ip {
+            let literal = host
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(host);
+            if let Ok(ip) = literal.parse::<IpAddr>() {
+                return Self::Ip(ip);
+            }
+        }
+        if bytes.len() <= INLINE_HOST_MAX {
+            let mut buf = [0u8; INLINE_HOST_MAX];
+            for (dst, &src) in buf.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else if !bytes.iter().any(u8::is_ascii_uppercase) {
+            Self::Heap(Arc::from(host))
+        } else {
+            Self::Heap(Arc::from(host.to_ascii_lowercase()))
+        }
+    }
+
+    fn as_cow(&self) -> Cow<'_, str> {
+        match self {
+            Self::Ip(ip) => Cow::Owned(ip.to_string()),
+            Self::Inline { len, buf } => {
+                Cow::Borrowed(std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default())
+            }
+            Self::Heap(host) => Cow::Borrowed(host),
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn matches_canonical_str(&self, canonical: &str) -> bool {
+        match self {
+            Self::Ip(ip) => canonical.parse::<IpAddr>().ok() == Some(*ip),
+            Self::Inline { len, buf } => canonical.as_bytes() == &buf[..usize::from(*len)],
+            Self::Heap(host) => canonical == &**host,
+        }
+    }
+}
+
+impl PartialEq for PoolHost {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ip(a), Self::Ip(b)) => a == b,
+            (Self::Inline { len: la, buf: ba }, Self::Inline { len: lb, buf: bb }) => {
+                la == lb && ba[..usize::from(*la)] == bb[..usize::from(*lb)]
+            }
+            (Self::Heap(a), Self::Heap(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PoolHost {}
+
+impl Hash for PoolHost {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Ip(IpAddr::V4(v4)) => {
+                state.write_u64((1u64 << 32) | u64::from(u32::from_ne_bytes(v4.octets())));
+            }
+            Self::Ip(IpAddr::V6(v6)) => {
+                state.write_u8(2);
+                state.write(&v6.octets());
+            }
+            Self::Inline { len, buf } => {
+                state.write_u8(3);
+                state.write(&buf[..usize::from(*len)]);
+            }
+            Self::Heap(host) => {
+                state.write_u8(3);
+                state.write(host.as_bytes());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) struct PoolOrigin {
     scheme: Scheme,
-    host: String,
+    host: PoolHost,
     port: Option<u16>,
 }
 
@@ -162,7 +265,7 @@ impl PoolOrigin {
             value if value.eq_ignore_ascii_case("https") => Scheme::HTTPS,
             _ => scheme,
         };
-        let host = canonical_host(authority.host());
+        let host = PoolHost::from_host(authority.host());
         let port = match authority.port_u16() {
             Some(port) => Some(port),
             None if authority.as_str() != authority.host() => None,
@@ -173,32 +276,58 @@ impl PoolOrigin {
         Self { scheme, host, port }
     }
 
+    #[cfg(test)]
+    pub(super) fn from_parts(scheme: Scheme, host: &str, port: Option<u16>) -> Self {
+        Self {
+            scheme,
+            host: PoolHost::from_host(host),
+            port,
+        }
+    }
+
+    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    pub(super) fn host_str(&self) -> Cow<'_, str> {
+        self.host.as_cow()
+    }
+
     fn authority(&self) -> String {
-        let host = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        match self.port {
-            Some(port) => format!("{host}:{port}"),
-            None => host,
+        match &self.host {
+            PoolHost::Ip(IpAddr::V6(ip)) => match self.port {
+                Some(port) => format!("[{ip}]:{port}"),
+                None => format!("[{ip}]"),
+            },
+            PoolHost::Ip(IpAddr::V4(ip)) => match self.port {
+                Some(port) => format!("{ip}:{port}"),
+                None => ip.to_string(),
+            },
+            other => {
+                let host = other.as_cow();
+                let bracketed = host.contains(':') && !host.starts_with('[');
+                match (bracketed, self.port) {
+                    (true, Some(port)) => format!("[{host}]:{port}"),
+                    (true, None) => format!("[{host}]"),
+                    (false, Some(port)) => format!("{host}:{port}"),
+                    (false, None) => host.into_owned(),
+                }
+            }
         }
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn canonical_host(host: &str) -> String {
     let literal = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
     literal
-        .parse::<std::net::IpAddr>()
+        .parse::<IpAddr>()
         .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string())
 }
 
 /// Connection pool key identifying a connection's origin, protocol, route,
 /// and effective transport endpoint.
-#[derive(Clone, Hash, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct PoolKey {
     pub(crate) origin: PoolOrigin,
     /// Protocol hint for pool segregation.
@@ -210,6 +339,41 @@ pub(crate) struct PoolKey {
     pub(crate) forced_addr: Option<SocketAddr>,
     /// Effective HTTP/3 transport endpoint, including an Alt-Svc override.
     pub(crate) h3_endpoint: Option<(String, u16)>,
+}
+
+impl Hash for PoolKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let scheme_tag: u64 = if self.origin.scheme == Scheme::HTTP {
+            1
+        } else if self.origin.scheme == Scheme::HTTPS {
+            2
+        } else {
+            0
+        };
+        let port_bits: u64 = match self.origin.port {
+            Some(port) => (1u64 << 16) | u64::from(port),
+            None => 0,
+        };
+        let proto_bits: u64 = self.protocol as u64;
+        let flags: u64 = u64::from(!matches!(self.proxy_route, ProxyRoute::Direct))
+            | (u64::from(self.forced_addr.is_some()) << 1)
+            | (u64::from(self.h3_endpoint.is_some()) << 2);
+        let header = (scheme_tag << 40) | (port_bits << 16) | (proto_bits << 8) | flags;
+        state.write_u64(header);
+        if scheme_tag == 0 {
+            self.origin.scheme.hash(state);
+        }
+        self.origin.host.hash(state);
+        if let ProxyRoute::Proxied(route) = &self.proxy_route {
+            route.hash(state);
+        }
+        if let Some(addr) = &self.forced_addr {
+            addr.hash(state);
+        }
+        if let Some(endpoint) = &self.h3_endpoint {
+            endpoint.hash(state);
+        }
+    }
 }
 
 impl std::fmt::Debug for PoolKey {
@@ -238,7 +402,7 @@ impl PoolKey {
             .map_or((None, self.origin.port.unwrap_or(443)), |(host, port)| {
                 (host.as_deref(), *port)
             });
-        let key_host = host.map_or_else(|| self.origin.host.clone(), canonical_host);
+        let key_host = host.map_or_else(|| self.origin.host.as_cow().into_owned(), canonical_host);
         self.h3_endpoint = Some((key_host, port));
         (host.unwrap_or_else(|| authority.host()), port)
     }
@@ -303,7 +467,7 @@ impl PoolKey {
             .is_some_and(|(selected, selected_port)| {
                 port == *selected_port
                     && host.map_or_else(
-                        || selected == &self.origin.host,
+                        || self.origin.host.matches_canonical_str(selected),
                         |host| {
                             selected.eq_ignore_ascii_case(host) || *selected == canonical_host(host)
                         },
@@ -481,7 +645,7 @@ struct IdleConnection<T> {
     idle_since: Instant,
 }
 
-enum Expiry {
+pub(super) enum Expiry {
     Idle,
     Lifetime,
 }
@@ -598,6 +762,7 @@ impl<B> RetiredIdle<B> {
 }
 
 pub(crate) struct PoolInner<B> {
+    this: Weak<Mutex<Self>>,
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
     next_expiry: Option<Instant>,
@@ -621,24 +786,6 @@ impl<B> PoolInner<B> {
             max_lifetime: self.max_lifetime,
             max_idle_per_host: self.max_idle_per_host,
             max_active_per_host: self.max_active_per_host,
-        }
-    }
-
-    fn cache_parts(&mut self) -> (&Scheduler<PooledConnection<B>>, CacheMetadata<'_>) {
-        let meta = CacheMetadata::new(self.cache_policy(), &self.counters, &mut self.san_index);
-        (&self.physical, meta)
-    }
-
-    fn schedule_expiry(
-        &mut self,
-        end: Option<Instant>,
-        effects: &mut Effects<PooledConnection<B>>,
-    ) {
-        if let Some(end) = end
-            && self.next_expiry.is_none_or(|at| end < at)
-        {
-            self.next_expiry = Some(end);
-            self.physical.wake_reaper(effects);
         }
     }
 
@@ -731,7 +878,11 @@ pub(crate) fn decrement_active<B>(inner: &mut PoolInner<B>, key: &PoolKey) {
     if let Some(count) = inner.active.get_mut(key) {
         *count = count.saturating_sub(1);
         if *count == 0 {
-            inner.active.remove(key);
+            if inner.active.len() == 1 {
+                inner.active.clear();
+            } else {
+                inner.active.remove(key);
+            }
         }
     }
 }
@@ -777,25 +928,28 @@ impl<B: 'static> ConnectionPool<B> {
             wait_timeout: None,
             max_waiters: DEFAULT_MAX_WAITERS,
             exchange_limit_override: None,
-            inner: Arc::new(Mutex::new(PoolInner {
-                next_expiry: None,
-                counters: counters.clone(),
-                physical: scheduler::Scheduler::new(scheduler::Limits {
-                    connections: 0,
-                    idle: DEFAULT_MAX_IDLE_PER_HOST,
-                    waiters: 0,
+            inner: Arc::new_cyclic(|this| {
+                Mutex::new(PoolInner {
+                    this: this.clone(),
+                    next_expiry: None,
+                    counters: counters.clone(),
+                    physical: scheduler::Scheduler::new(scheduler::Limits {
+                        connections: 0,
+                        idle: DEFAULT_MAX_IDLE_PER_HOST,
+                        waiters: 0,
+                        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                        lifetime: None,
+                    }),
+                    san_index: HashMap::new(),
+                    rejected_aliases: Default::default(),
+                    max_idle_per_host: DEFAULT_MAX_IDLE_PER_HOST,
+                    max_active_per_host: None,
                     idle_timeout: DEFAULT_IDLE_TIMEOUT,
-                    lifetime: None,
-                }),
-                san_index: HashMap::new(),
-                rejected_aliases: Default::default(),
-                max_idle_per_host: DEFAULT_MAX_IDLE_PER_HOST,
-                max_active_per_host: None,
-                idle_timeout: DEFAULT_IDLE_TIMEOUT,
-                max_lifetime: None,
-                active: HashMap::new(),
-                route_diagnostics: ProxyRouteDiagnostics::new(),
-            })),
+                    max_lifetime: None,
+                    active: HashMap::new(),
+                    route_diagnostics: ProxyRouteDiagnostics::new(),
+                })
+            }),
             reaper_spawned: Arc::new(AtomicBool::new(false)),
             reap_idle: true,
             start_wait_reaper: None,
@@ -1039,9 +1193,16 @@ impl<B: 'static> ConnectionPool<B> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let (physical, mut meta) = inner.cache_parts();
-        let handoff_deadline = physical.offer_cached_h1(key, &mut meta, retired, effects);
-        inner.schedule_expiry(handoff_deadline, effects);
+        let mut meta =
+            CacheMetadata::new(inner.cache_policy(), &inner.counters, &mut inner.san_index);
+        inner.physical.offer_cached_h1(
+            key,
+            &inner.this,
+            &mut meta,
+            &mut inner.next_expiry,
+            retired,
+            effects,
+        );
     }
 
     fn checkout_locked(
@@ -1052,25 +1213,17 @@ impl<B: 'static> ConnectionPool<B> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) -> Option<PooledConnection<B>> {
-        let pool_weak = Arc::downgrade(&self.inner);
-        let (result, handoff_deadline) = {
-            let mut ctx = CacheCheckout {
-                pool_weak: &pool_weak,
-                meta: CacheMetadata::new(
-                    inner.cache_policy(),
-                    &self.counters,
-                    &mut inner.san_index,
-                ),
-                active: &mut inner.active,
-                matches,
-                exchange_limit: |version| self.exchange_limit(version),
-            };
-            inner
-                .physical
-                .checkout_cached(key, &mut ctx, retired, effects)
+        let mut ctx = CacheCheckout {
+            pool_weak: &inner.this,
+            meta: CacheMetadata::new(inner.cache_policy(), &self.counters, &mut inner.san_index),
+            active: &mut inner.active,
+            next_expiry: &mut inner.next_expiry,
+            matches,
+            exchange_limit: |version| self.exchange_limit(version),
         };
-        inner.schedule_expiry(handoff_deadline, effects);
-        result
+        inner
+            .physical
+            .checkout_cached(key, &mut ctx, retired, effects)
     }
 
     /// Return a connection to the pool for future reuse.
@@ -1104,18 +1257,7 @@ impl<B: 'static> ConnectionPool<B> {
         let expired = connection
             .lifetime_deadline(inner.max_lifetime)
             .is_some_and(|end| now >= end);
-        let mut displaced = Vec::new();
-        if expired
-            || (multiplexed && !connection.is_ready())
-            || (multiplexed
-                && key.allows_tcp_h2()
-                && !inner.physical.admit_h2_sender(
-                    &key,
-                    connection.member,
-                    &mut inner.san_index,
-                    &mut displaced,
-                ))
-        {
+        if expired || (multiplexed && !connection.is_ready()) {
             // Busy multiplexed senders and FIFO handoffs allow reuse at idle limit zero.
             if expired && (max != 0 || multiplexed || connection.physical_id.is_some()) {
                 Expiry::Lifetime.record(&inner.counters);
@@ -1135,79 +1277,42 @@ impl<B: 'static> ConnectionPool<B> {
             return;
         }
         let mut effects = Effects::default();
-        if connection.is_h1()
-            && let Some(id) = connection.physical_id
-        {
-            connection.pool = Arc::downgrade(pool);
-            let offer = inner
-                .physical
-                .offer_h1(id, &key, connection, since, now, &mut effects);
-            match offer {
-                scheduler::H1Offer::Transferred(end) => {
-                    inner.schedule_expiry(end, &mut effects);
-                    drop(guard);
-                    effects.run();
-                    return;
-                }
-                scheduler::H1Offer::Retire(connection) => {
-                    let retired = RetiredIdle::new(connection, &inner.physical);
-                    drop(guard);
-                    retired.dispose();
-                    effects.run();
-                    return;
-                }
-                scheduler::H1Offer::Idle(idle) => connection = idle,
-            }
-        }
-        if max == 0 && connection.exchange_budget.is_none() {
-            let retired = RetiredIdle::new(connection, &inner.physical);
-            drop(guard);
-            retired.dispose();
-            effects.run();
-            return;
-        }
-
-        if connection.member.is_none() && connection.is_h2_or_h3() {
-            for san in connection.sans.iter() {
-                *inner
-                    .san_index
-                    .entry(san.clone())
-                    .or_default()
-                    .entry(key.clone())
-                    .or_default() += 1;
-            }
-        }
-
-        let admitted = connection.metrics.reserve_eligibility(true);
-        let can_multiplex = key.allows_multiplex();
-        let stream_id = connection.physical_id.filter(|_| multiplexed);
-        let entry = IdleConnection {
-            stream_id,
-            connection,
-            idle_since: since,
-        };
-        inner.schedule_expiry(
-            entry.deadline(inner.idle_timeout, inner.max_lifetime),
-            &mut effects,
-        );
         let mut meta =
             CacheMetadata::new(inner.cache_policy(), &inner.counters, &mut inner.san_index);
-        let evicted = inner.physical.insert_cached_and_publish(
+        let outcome = inner.physical.checkin_cached(
+            pool,
             key,
-            entry,
-            can_multiplex,
+            connection,
+            since,
+            now,
             &mut meta,
+            &mut inner.next_expiry,
             #[cfg(feature = "rustls")]
             &mut inner.rejected_aliases,
             &mut effects,
         );
         drop(guard);
-        effects.run();
-        if let Some(change) = admitted {
-            change.dispatch();
-        }
-        for entry in displaced.into_iter().chain(evicted) {
-            entry.dispose();
+        match outcome {
+            CheckinResult::Transferred => {
+                effects.run();
+            }
+            CheckinResult::Retire(retired) => {
+                retired.dispose();
+                effects.run();
+            }
+            CheckinResult::Cached {
+                admitted,
+                displaced,
+                evicted,
+            } => {
+                effects.run();
+                if let Some(change) = admitted {
+                    change.dispatch();
+                }
+                for entry in displaced.into_iter().chain(evicted) {
+                    entry.dispose();
+                }
+            }
         }
     }
 
@@ -1286,18 +1391,20 @@ impl<B: 'static> ConnectionPool<B> {
                 let retired = {
                     let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
                     let inner = &mut *inner;
-                    let (physical, mut meta) = inner.cache_parts();
-                    let retired = physical.reconcile_multiplex_cache(
+                    let mut meta = CacheMetadata::new(
+                        inner.cache_policy(),
+                        &inner.counters,
+                        &mut inner.san_index,
+                    );
+                    let retired = inner.physical.reconcile_multiplex_cache(
                         &key,
                         id,
                         &budget,
                         withdraw,
                         &mut meta,
+                        &mut inner.next_expiry,
                         &mut effects,
                     );
-                    if !withdraw && let Some(since) = budget.idle_since() {
-                        inner.schedule_expiry(since.checked_add(inner.idle_timeout), &mut effects);
-                    }
                     retired.or_else(|| Self::take_spare(inner, &key))
                 };
                 effects.run();
@@ -1596,5 +1703,102 @@ mod tests_sync {
             result.is_none(),
             "checkout_coalesced on poisoned mutex should return None"
         );
+    }
+
+    #[test]
+    fn pool_host_layout_and_canonicalization_invariants() {
+        use std::collections::hash_map::DefaultHasher;
+
+        assert!(
+            std::mem::size_of::<PoolHost>() <= std::mem::size_of::<String>(),
+            "PoolHost should not exceed String size"
+        );
+
+        let hash_of = |origin: &PoolOrigin| {
+            let mut hasher = DefaultHasher::new();
+            origin.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        // IPv4 & IPv6 canonicalization without heap allocation.
+        let v4 = PoolOrigin::new(Scheme::HTTP, &"127.0.0.1:8080".parse().unwrap());
+        assert!(matches!(v4.host, PoolHost::Ip(IpAddr::V4(_))));
+        assert_eq!(v4.authority(), "127.0.0.1:8080");
+
+        let v6_short = PoolOrigin::new(Scheme::HTTPS, &"[::1]:443".parse().unwrap());
+        let v6_long = PoolOrigin::new(Scheme::HTTPS, &"[0:0:0:0:0:0:0:1]".parse().unwrap());
+        assert!(matches!(v6_short.host, PoolHost::Ip(IpAddr::V6(_))));
+        assert_eq!(v6_short, v6_long);
+        assert_eq!(hash_of(&v6_short), hash_of(&v6_long));
+        assert_eq!(v6_short.authority(), "[::1]:443");
+
+        // Inline short domains (<= 22 bytes), including digit-prefixed names.
+        let short_upper = PoolOrigin::new(Scheme::HTTPS, &"Origin.Example.COM".parse().unwrap());
+        let short_lower =
+            PoolOrigin::new(Scheme::HTTPS, &"origin.example.com:443".parse().unwrap());
+        assert!(matches!(short_upper.host, PoolHost::Inline { .. }));
+        assert_eq!(short_upper, short_lower);
+        assert_eq!(hash_of(&short_upper), hash_of(&short_lower));
+        assert_eq!(short_upper.authority(), "origin.example.com:443");
+
+        let digit_domain = PoolOrigin::new(Scheme::HTTP, &"123.example.com".parse().unwrap());
+        assert!(matches!(digit_domain.host, PoolHost::Inline { .. }));
+        assert_eq!(digit_domain.authority(), "123.example.com:80");
+
+        // Longer domains (> 22 bytes) share Heap(Arc<str>) canonically.
+        let long_upper = PoolOrigin::new(
+            Scheme::HTTPS,
+            &"Very-Long-Subdomain.Example.COM:8443".parse().unwrap(),
+        );
+        let long_lower = PoolOrigin::new(
+            Scheme::HTTPS,
+            &"very-long-subdomain.example.com:8443".parse().unwrap(),
+        );
+        assert!(matches!(long_upper.host, PoolHost::Heap(_)));
+        assert_eq!(long_upper, long_lower);
+        assert_eq!(hash_of(&long_upper), hash_of(&long_lower));
+        assert_eq!(
+            long_upper.authority(),
+            "very-long-subdomain.example.com:8443"
+        );
+
+        // Custom PoolKey::Hash must agree with PartialEq across all key fields.
+        let key_hash = |k: &PoolKey| {
+            let mut hasher = DefaultHasher::new();
+            k.hash(&mut hasher);
+            hasher.finish()
+        };
+        let k_http_a = PoolKey::new(Scheme::HTTP, "127.0.0.1".parse().unwrap());
+        let k_http_b = PoolKey::new(Scheme::HTTP, "127.0.0.1:80".parse().unwrap());
+        assert_eq!(k_http_a, k_http_b);
+        assert_eq!(key_hash(&k_http_a), key_hash(&k_http_b));
+
+        let custom_scheme: Scheme = "ws".parse().unwrap();
+        let k_custom_a = PoolKey::new(custom_scheme.clone(), "Example.COM:9000".parse().unwrap());
+        let k_custom_b = PoolKey::new(custom_scheme, "example.com:9000".parse().unwrap());
+        assert_eq!(k_custom_a, k_custom_b);
+        assert_eq!(key_hash(&k_custom_a), key_hash(&k_custom_b));
+
+        let mut k_forced = k_http_a.clone();
+        k_forced.forced_addr = Some("127.0.0.1:8080".parse().unwrap());
+        assert_ne!(k_http_a, k_forced);
+
+        let mut k_h3 = k_http_a.clone();
+        k_h3.h3_endpoint = Some(("alt.example".to_owned(), 443));
+        assert_ne!(k_http_a, k_h3);
+
+        for hint in [
+            ProtocolHint::Auto,
+            ProtocolHint::Http1,
+            ProtocolHint::Http2,
+            ProtocolHint::Http3,
+            ProtocolHint::H2c,
+            ProtocolHint::AdaptiveH2c,
+        ] {
+            let a = PoolKey::with_hint(Scheme::HTTPS, "Example.COM".parse().unwrap(), hint);
+            let b = PoolKey::with_hint(Scheme::HTTPS, "example.com:443".parse().unwrap(), hint);
+            assert_eq!(a, b);
+            assert_eq!(key_hash(&a), key_hash(&b));
+        }
     }
 }

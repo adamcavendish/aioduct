@@ -40,11 +40,7 @@ impl RejectedAlias {
     pub(crate) fn for_test(host: &str) -> Self {
         Self {
             connection: ConnectionAssociation::allocate(),
-            origin: PoolOrigin {
-                scheme: Scheme::HTTPS,
-                host: host.to_owned(),
-                port: Some(443),
-            },
+            origin: PoolOrigin::from_parts(Scheme::HTTPS, host, Some(443)),
         }
     }
 }
@@ -76,18 +72,16 @@ pub(crate) struct AliasRoute<'a> {
     pub(crate) excluded: Option<&'a Arc<RejectedAlias>>,
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(feature = "rustls")]
 impl PoolKey {
-    pub(super) fn wildcard_name(&self) -> Option<String> {
-        self.origin
-            .host
-            .split_once('.')
+    fn wildcard_name(&self) -> Option<String> {
+        let host = self.origin.host_str();
+        host.split_once('.')
             .map(|(_, suffix)| format!("*.{suffix}"))
     }
 
-    #[cfg(feature = "rustls")]
     pub(super) fn names(&self) -> impl Iterator<Item = String> {
-        once(self.origin.host.clone()).chain(self.wildcard_name())
+        once(self.origin.host_str().into_owned()).chain(self.wildcard_name())
     }
 }
 
@@ -95,11 +89,19 @@ impl PoolKey {
 pub(super) struct Rejections(VecDeque<Arc<RejectedAlias>>);
 
 impl Rejections {
+    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn contains(
         &mut self,
         connection: ConnectionAssociation,
         origin: &PoolOrigin,
     ) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
         let Some(index) = self
             .0
             .iter()
@@ -226,10 +228,11 @@ impl<B: 'static> ConnectionPool<B> {
         excluded: Option<&RejectedAlias>,
         tls: &RustlsConnector,
     ) -> Option<PooledConnection<B>> {
+        let host = target.origin.host_str();
         self.checkout_alias(target, addrs, alternate, excluded, |c| {
             c.chain
                 .as_deref()
-                .is_some_and(|chain| tls.verifies_origin(chain, &target.origin.host))
+                .is_some_and(|chain| tls.verifies_origin(chain, &host))
         })
     }
 
@@ -310,7 +313,11 @@ impl<B: 'static> ConnectionPool<B> {
                 .physical
                 .checkout_alias_candidate(&candidate, &ctx, &mut effects);
             if stream.is_some() {
-                *inner.active.entry(key.clone()).or_default() += 1;
+                if let Some(count) = inner.active.get_mut(key) {
+                    *count += 1;
+                } else {
+                    inner.active.insert(key.clone(), 1);
+                }
             }
             drop(inner);
             effects.run();

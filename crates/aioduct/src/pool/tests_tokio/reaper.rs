@@ -262,3 +262,41 @@ async fn h2_becoming_idle_records_the_capacity_eviction_once() {
     assert_eq!(stats.max_lifetime_evictions, 0);
     assert_eq!(stats.checkout_not_ready_evictions, 0);
 }
+
+#[tokio::test]
+async fn h2_rearms_reaper_when_becoming_idle_after_sweep_during_active_exchange() {
+    let pool = ConnectionPool::new()
+        .with_max_idle_per_host(4)
+        .with_idle_timeout(Duration::from_millis(80));
+    pool.ensure_reaper::<TokioRuntime>();
+    let key = key_https("rearm.example");
+    let mut conn = make_h2_conn().await;
+    tokio::spawn(pool.track_exchanges(&key, &mut conn, true));
+    let first = conn.take_active_stream_permit().unwrap();
+    pool.checkin(key.clone(), conn);
+
+    // Let first exchange finish so track_exchanges arms next_expiry and clears reconcile_on_idle.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Checkout a second exchange and hold it across a reaper sweep so prune_expired sees live > 0
+    // and resets next_expiry = None while re-arming reconcile_on_idle.
+    let second = pool.checkout(&key).expect("reusable H2 connection");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        pool.inner.lock().unwrap().physical.lock().cached[&key].len(),
+        1,
+        "busy H2 connection must survive reaper sweep"
+    );
+
+    // Dropping the active exchange must wake track_exchanges and re-arm the reaper.
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !pool.inner.lock().unwrap().physical.lock().cached.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reaper must evict H2 connection after it returns to idle following a busy sweep");
+    assert_eq!(pool.snapshot().idle_timeout_evictions, 1);
+}

@@ -41,6 +41,7 @@ struct Counts {
     abandoned: bool,
     idle_since: Instant,
     last_handoff: u64,
+    reconcile_on_idle: bool,
 }
 
 /// Only a full, accepting sender counts toward the HTTP/2 expansion limit.
@@ -80,6 +81,7 @@ impl ExchangeBudget {
                 abandoned: false,
                 idle_since: Instant::now(),
                 last_handoff: 0,
+                reconcile_on_idle: true,
             }),
             changed: AtomicBool::new(false),
             waker: Default::default(),
@@ -126,9 +128,54 @@ impl ExchangeBudget {
         })
     }
 
+    pub(super) fn reserve_checked(
+        self: &Arc<Self>,
+        now: Instant,
+        idle_timeout: Duration,
+        lifetime_deadline: Option<Instant>,
+    ) -> Option<ActiveStreamPermit> {
+        let mut state = self.state.lock();
+        if (state.live == 0
+            && state.accepting
+            && now.saturating_duration_since(state.idle_since) >= idle_timeout)
+            || lifetime_deadline.is_some_and(|end| now >= end)
+            || !self.eligible_at(&state, Some(now))
+            || (state.live == 0 && self.handoff_only.is_some())
+            || state.charged >= self.limit.get()
+        {
+            return None;
+        }
+        state.charged += 1;
+        state.live += 1;
+        Some(self.lease())
+    }
+
     pub(super) fn idle_since(&self) -> Option<Instant> {
         let state = self.state.lock();
         (state.live == 0 && state.accepting).then_some(state.idle_since)
+    }
+
+    /// Sample `idle_since` during a reaper sweep, arming idle reconciliation
+    /// whenever the connection is currently busy so the next idle transition
+    /// re-registers an expiry deadline.
+    pub(super) fn idle_since_and_mark_reconcile(&self) -> Option<Instant> {
+        let mut state = self.state.lock();
+        if state.live == 0 && state.accepting {
+            Some(state.idle_since)
+        } else {
+            state.reconcile_on_idle = true;
+            None
+        }
+    }
+
+    pub(super) fn mark_reconcile_on_idle(&self) {
+        self.state.lock().reconcile_on_idle = true;
+    }
+
+    pub(super) fn clear_reconcile_on_idle(&self) {
+        if self.handoff_only.is_none() && self.expires.is_none() && !self.idle_timeout.is_zero() {
+            self.state.lock().reconcile_on_idle = false;
+        }
     }
 
     // Sample the charge, admission state and spare capacity under one lock.
@@ -146,13 +193,23 @@ impl ExchangeBudget {
     }
 
     fn eligible(&self, state: &Counts) -> bool {
-        let now = Instant::now();
-        state.accepting
-            && !self
+        self.eligible_at(state, None)
+    }
+
+    fn eligible_at(&self, state: &Counts, now: Option<Instant>) -> bool {
+        if !state.accepting
+            || self
                 .h2_driver
                 .as_ref()
                 .is_some_and(|driver| driver.is_draining())
-            && self.expires.is_none_or(|end| now < end)
+        {
+            return false;
+        }
+        if self.expires.is_none() && state.live != 0 {
+            return true;
+        }
+        let now = now.unwrap_or_else(Instant::now);
+        self.expires.is_none_or(|end| now < end)
             && (state.live != 0
                 || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
     }
@@ -193,7 +250,9 @@ impl ExchangeBudget {
         let close = state.live == 0 && (!state.accepting || state.abandoned || exhausted);
         // Only a full budget can have requests waiting for local credit.
         // A wake covers all slots released before the scheduler runs.
-        let notify = state.live == 0 || (was_full && state.charged < self.limit.get());
+        let notify = close
+            || (was_full && state.charged < self.limit.get())
+            || (state.live == 0 && state.reconcile_on_idle);
         if close {
             state.accepting = false;
         }
