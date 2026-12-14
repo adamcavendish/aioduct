@@ -1,0 +1,235 @@
+# Rust coding standards
+
+Use these rules when writing or reviewing Rust across the `aioduct` workspace
+(Rust edition 2024, MSRV 1.97). Every rule here governs how code is structured
+and reviewed independent of a specific HTTP feature; subsystem contracts live
+under `docs/src/`.
+
+Stable Rust is the baseline for all shipped crates. Nightly is reserved for
+Miri (`just miri`) and isolated tooling.
+
+## Imports
+
+- **Name imported items explicitly outside unit tests**, including in
+  integration tests and `xtask`. Glob imports such as `use super::*;` are
+  allowed only inside `#[cfg(test)]` unit-test modules.
+- **Group imports as `std`, external crates, then `crate::` / `super::`**, with
+  a blank line between groups and items sorted within each block.
+- **Re-export named items (`pub use foo::Bar`), never `pub use foo::*`**, so
+  the public surface stays greppable.
+- **Keep imports at the top of the file.** Write a qualified path in place only
+  when an import would otherwise need its own `#[cfg(...)]` gate.
+
+## Ownership and borrowing
+
+- **Prefer one owner and borrowed references over `Rc` or `Arc`.** Reach for
+  `Arc` where shared ownership is the design (pool handles, `HttpEngineCore`,
+  observer channels, cache), not to avoid a lifetime. Justify new shared
+  ownership in review: reference counting adds atomic overhead and obscures
+  lifetimes.
+- **Borrow instead of deep-cloning.** Do not call `.clone()` merely to satisfy
+  the borrow checker. Cloning cheap handles (`Bytes`, `HeaderValue`, `Arc`,
+  pool handles) is normal; cloning `String`, `Vec`, or `HeaderMap` on request
+  construction, framing, or pool lookup paths must be justified.
+- **Move payload buffers rather than copying them.** Prefer `Bytes` and slices;
+  streaming bodies transfer ownership of frames instead of copying bytes.
+- **Keep synchronization private to the owning type.** Locks and guards stay
+  private inside the owner rather than travelling across modules. Never hold a
+  lock guard across `.await`; extract what you need, drop the guard, then await.
+
+See [Google's Rust ownership and borrowing guidance](https://google.github.io/styleguide/rustguide.html#ownership-and-borrowing).
+
+## Function inputs and outputs
+
+- **Borrow the data, not its container.** For read-only inputs, prefer `&T`,
+  `&[T]`, `&str`, and `Option<&T>` over `&Box<T>`, `&Vec<T>`, `&String`, and
+  `&Option<T>`. Require a concrete container only when the function depends on
+  its capacity, indexing, or ownership.
+- **Accept iterables for traversal-only library inputs.** Prefer an iterator or
+  `impl IntoIterator` when reusable library code only traverses the input; use
+  a slice when indexing or simplicity wins.
+- **Return an iterator when callers can consume results lazily.** Use a
+  concrete iterator or `impl Iterator`. Return `Vec<T>` when the implementation
+  already owns one, or when callers need ownership or random access.
+- **Use `impl Into<T>` intentionally.** Public builder setters take
+  `impl Into<String>` / `impl Into<Bytes>` by convention; internal functions
+  take concrete types.
+- **Validate builder counts and sizes at build time.** Public setters for
+  positive counts and sizes take plain integers and validate in `build()` or
+  `build_local()` (or before starting I/O when there is no separate build
+  step), preserving documented zero semantics where zero is meaningful.
+- **Use a named enum for an ambiguous `bool` parameter.** Retain `bool` only
+  when its meaning is unmistakable; if a literal call site still reads poorly,
+  name its purpose in an inline comment.
+- **Mark returned builders and lazy futures `#[must_use]`** with a message
+  spelling out the consequence (for example, that a `RequestBuilder` does
+  nothing until `.send()` or `.build()` is called).
+- **Use `async fn` / RPITIT for async traits and internal futures.** Box a
+  future only at a dispatch seam that requires type erasure, and keep the boxed
+  type alias in one place.
+
+See [Google's Rust function input and output guidance](https://google.github.io/styleguide/rustguide.html#function-inputs-and-outputs).
+
+## Public API, enums, and matching
+
+- **Document every public item**, including getters, enum variants, and struct
+  fields (`#![deny(missing_docs)]` in `aioduct`). Start with a one-sentence
+  summary and document the contract: timeout phases, required runtime features,
+  reuse and replay semantics, returned errors, and governing RFC sections.
+- **Mark extensible public enums `#[non_exhaustive]`.** Leave a public enum
+  exhaustive only when its variant set is intentionally closed. Adding
+  `#[non_exhaustive]` to an existing exhaustive public enum is a breaking
+  change; review it explicitly.
+- **Name known variants when matching a `#[non_exhaustive]` enum.** Outside the
+  defining crate, keep the required wildcard arm for future variants and name
+  intentionally ignored variants explicitly. Prefer `if let` or `let ... else`
+  when handling only selected variants.
+- **Keep public configuration extensible.** Prefer private fields with `new()`
+  plus consuming setters, or `#[non_exhaustive]`, so adding a field does not
+  force a breaking release.
+- **Start private, widen only for a documented use case.** Progress from
+  private to `pub(crate)` to `pub`. Test and benchmark escape hatches live
+  behind reserved `__internal-*` / `__bench` features, never public
+  constructors.
+- **Keep docs, comments, and test names in English.** Update `docs/src/*.md` on
+  user-visible behavior changes and add a row to `docs/src/feature_flags.md`
+  for every new feature.
+
+See Google's guidance on [public enums](https://google.github.io/styleguide/rustguide.html#apply-non_exhaustive-to-publicly-exposed-enums)
+and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguide.html#dont-omit-patterns-on-non_exhaustive-enums-when-matching).
+
+## Error handling
+
+- **Choose the return type by caller contract.** Return `Option<T>` for
+  expected absence when no reason is needed (cache miss, absent header, no
+  proxy) and `Result<T, AioductError>` when the caller must distinguish or
+  recover from failures. Keep protocol outcomes as ordinary values: a `4xx`/`5xx`
+  response is a `Response` unless the caller opts into `error_for_status`, and
+  the end of an SSE or body stream is `None`.
+- **Spell `Result<T, Error>` directly.** Never define or re-export a local
+  alias for `Result`.
+- **Use one public entry error type (`AioductError`) with `thiserror`.** Mark
+  it `#[non_exhaustive]` and give variants structured payloads rather than
+  string-only messages. Wrap request context in `AioductError::Context` so
+  callers read `url()` and inspect the underlying failure via `inner()` or a
+  classifier.
+- **Keep subsystem error taxonomies payload-only.** A failure class with a few
+  variants belongs directly on `AioductError`. A subsystem with a large
+  structured taxonomy keeps a detail enum (such as `MessageSignatureError`,
+  `TlsPemBundleError`, or `WasiHostError`) reachable through an `AioductError`
+  variant and accessor, never as a standalone public return type.
+- **Preserve dependency errors via `#[from]` / `#[source]`.** Box only opaque
+  dynamic errors (`Other`, `Tls`, `RemoteAddr`); do not stringify foreign
+  errors at crate boundaries.
+- **Never panic in library code.** `aioduct` denies `clippy::unwrap_used`,
+  `clippy::expect_used`, and `clippy::panic`. Reserve panics strictly for
+  violated programmer invariants the type system cannot express (such as
+  invalid static builder constants), and document them under `# Panics`.
+
+```rust
+use crate::error::{AioductError, PoolLimitKind};
+
+// Extend `AioductError` in `crates/aioduct/src/error.rs` instead of defining a
+// separate public error type, and return `Result<T, AioductError>` directly:
+pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductError> {
+    if active >= limit {
+        return Err(AioductError::PoolLimit {
+            kind: PoolLimitKind::MaxConnectionsPerKey,
+            limit: Some(limit),
+        });
+    }
+    Ok(())
+}
+```
+
+## Runtimes, `Send` vs `Local`, and feature gates
+
+- **Treat multi-runtime support as first-class.** Every change must consider
+  `tokio`, `smol`, `compio`, `blocking`, `wasm`, `wasi-p2`, `wasmtime`, and the
+  feature combinations defined in `Justfile`.
+- **Preserve the `Send` vs `!Send` engine boundary.** `HttpEngineSend` serves
+  poll-based runtimes (`tokio`, `smol`); `HttpEngineLocal` serves
+  completion-based runtimes (`compio`). Do not add `Send` bounds to shared
+  helpers to simplify an internal call, and do not wrap `Send` and `Local` into
+  a synthetic unified abstraction that hides their real APIs.
+- **Route runtime differences through runtime and connector traits**
+  (`runtime::{RuntimeCompletion, RuntimePoll, RuntimeLocal}`,
+  `connector::{ConnectorSend, ConnectorLocal}`). Shared request, pool, and
+  framing logic contains no `#[cfg(feature = "...")]` runtime branches.
+- **Gate symmetrically and fail explicitly.** Module declarations, re-exports,
+  trait impls, enum variants, match arms, and tests carry matching `#[cfg(...)]`
+  predicates. Keep features additive; guard invalid combinations with
+  `compile_error!` in `lib.rs`. When a policy cannot be enforced because a
+  feature is disabled, return `AioductError::Unsupported` rather than silently
+  skipping the policy.
+- **Keep portable modules compiling on WASM targets.** Portable code must check
+  cleanly on `wasm32-unknown-unknown` (`wasm`) and `wasm32-wasip2` (`wasi-p2`);
+  native-only modules sit behind `#[cfg(not(target_arch = "wasm32"))]`.
+- **Never block an async executor.** Do not call `std::fs`, `std::thread::sleep`,
+  or the blocking client from an async runtime.
+
+## Unsafe code
+
+- **Restrict `unsafe` to what safe Rust cannot express:** pin projection over
+  foreign I/O types, I/O adapters (`TokioIo`, `SmolIo`), and syscall / IOCP /
+  `io_uring` glue. Prefer `pin_project_lite` over manual pin projection.
+- **Document every `unsafe` block with a `// SAFETY:` comment** stating the
+  invariant relied upon and why surrounding code upholds it.
+- **Verify `unsafe` changes with targeted tests and `just miri`** for covered
+  modules.
+
+## Testing, multi-runtime matrix, and RFC traceability
+
+- **Place and name tests consistently.** Unit tests live in `#[cfg(test)] mod tests;`
+  beside the code under test; integration tests live in `crates/aioduct/tests/`;
+  shared test servers and fixtures live in `aioduct-test-server` and
+  `aioduct-test-support`. Name tests for the guarantee they pin.
+- **Organize cross-runtime contract tests under the canonical topology:**
+
+  ```text
+  [<scope>::]contract::<runtime>::<capability>::<scenario>
+  ```
+
+  where `<runtime>` is `tokio`, `smol`, or `compio`, and `<capability>` maps to
+  feature gates (`core`, `tls`, `blocking`, `http3`, `hickory_dns`, `json`,
+  `gzip`, `brotli`, `zstd`, `deflate`, `tower`, `wasmtime`).
+  - Share server fixtures, wire recorders, and protocol assertions across
+    runtimes while letting `HttpEngineSend` (`tokio`/`smol`) and
+    `HttpEngineLocal` (`compio`) exercise their real public APIs.
+  - Keep runtime-specific tests outside `contract::` with an explicit runtime
+    prefix (`tokio_`, `smol_`, `compio_`).
+  - Never silence a `contract::` test with `#[ignore]`.
+- **Keep timeouts and environment mutations isolated.** Give genuinely slow
+  tests a targeted override with a comment in `.config/nextest.toml` rather
+  than raising the global timeout. Reserve `#[ignore]` (with a reason) for
+  manual or environment-dependent tests, never flaky failures. Under edition
+  2024, `std::env::set_var` is `unsafe`; pass configuration values directly
+  instead of mutating process environment whenever possible.
+- **Keep doctests honest and verify them explicitly.** Use `no_run` for network
+  examples and `compile_fail` for intentionally rejected types. Run
+  `cargo test -p aioduct --doc --features <set>` (`cargo nextest` does not run
+  doctests).
+- **Attach Duvet RFC citations (`//#`) to the owning implementation and shared
+  test oracle** rather than repeating annotations per runtime. Verify with
+  `just duvet-check` and refresh `.duvet/snapshot.txt` via `just duvet-report`
+  only when coverage intentionally changes.
+
+## Enforcement and verification
+
+Every rule should have an automated gate when a tool can check it; reviewers
+check the rest.
+
+| Area                                        | Gate / Review                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------------- |
+| Formatting (`rustfmt`, 100 columns)         | `just fmt-check`                                                                |
+| Lints, `missing_docs`, no panics in library | `just clippy`, `just clippy-all` (`-D warnings`)                                |
+| Rustdoc warnings and links                  | `just doc-check` (`RUSTDOCFLAGS=-Dwarnings`)                                    |
+| Multi-runtime contract symmetry & leakage   | `just check-test-matrix`, `just check-test-matrix-all` (`cargo xtask`)          |
+| Functional and unit suites                  | `just test-all`, `just test-wasm`, `just test-wasi-p2`                          |
+| RFC clause traceability                     | `just duvet-check`                                                              |
+| Unsafe soundness (covered modules)          | `just miri`                                                                     |
+| Minimum supported Rust version (1.97)       | `just msrv`                                                                     |
+| Ownership, API shape, error & test design   | Code review against this document                                               |
+
+When a review settles a durable workspace convention not covered here, update
+this document in the same change.
