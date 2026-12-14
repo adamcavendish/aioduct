@@ -8,7 +8,7 @@ use std::time::Duration;
 use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::auto_tune::AutoTuneConfig;
-use crate::endpoint_discovery::EndpointDiscovery;
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::error::BuilderError;
 use crate::http2::Http2Config;
 use crate::proxy::{ProxyConfig, ProxySettings};
@@ -51,36 +51,41 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
         Ok(self)
     }
 
-    /// Register an endpoint discovery policy for one exact HTTP or HTTPS origin.
+    /// Opt in to client-side load balancing for all HTTP(S) origins addressed by name.
     ///
-    /// Call once per service. A string uses [`EndpointDiscovery`](crate::EndpointDiscovery)
-    /// defaults. The final builder rejects duplicate origins, credentials,
-    /// IP literals, non-root paths, queries, fragments and incompatible bind
-    /// settings. Registration does not start DNS queries.
+    /// Disabled by default. The last call replaces the entire policy. Both
+    /// `build()` and `build_local()` validate the final refresh intervals and
+    /// bind settings. Building the client starts no discovery work.
     ///
-    /// Background refresh and client-side load balancing are not yet available.
-    /// Requests to registered origins return [`Unsupported`](crate::AioductError::Unsupported)
-    /// before pool checkout. Direct requests with an explicit `force_addr` stay pinned.
+    /// **Endpoint selection is not yet available.** Requests that need it return
+    /// [`Unsupported`](crate::AioductError::Unsupported) before pool checkout.
+    /// IP literals use ordinary routing. A direct request with `force_addr`
+    /// stays pinned until a cross-origin redirect clears the override.
+    /// Proxy routes to named origins and Unix sockets are unsupported.
     ///
     /// ```no_run
     /// # #[cfg(feature = "tokio")]
     /// # fn main() -> Result<(), aioduct::AioductError> {
-    /// use aioduct::{EndpointDiscovery, TokioClient};
-    /// use std::time::Duration;
+    /// use aioduct::{ClientSideLoadBalancingConfig, TokioClient};
     ///
     /// let client = TokioClient::builder()
-    ///     .endpoint_discovery("https://infer.example.com")
-    ///     .endpoint_discovery(
-    ///         EndpointDiscovery::new("http://jobs:8080").max_stale(Duration::from_secs(60)),
-    ///     )
+    ///     .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
     ///     .build()?;
     /// # Ok(())
     /// # }
     /// # #[cfg(not(feature = "tokio"))]
     /// # fn main() {}
     /// ```
-    pub fn endpoint_discovery(mut self, origin: impl Into<EndpointDiscovery>) -> Self {
-        self.endpoint_discovery.push(origin.into());
+    ///
+    /// The option requires a configuration value.
+    ///
+    /// ```compile_fail,E0308
+    /// # fn configure<R, C>(builder: aioduct::HttpEngineBuilder<R, C>) {
+    /// let _ = builder.client_side_load_balancing(true);
+    /// # }
+    /// ```
+    pub fn client_side_load_balancing(mut self, config: ClientSideLoadBalancingConfig) -> Self {
+        self.client_side_load_balancing = Some(config);
         self
     }
 

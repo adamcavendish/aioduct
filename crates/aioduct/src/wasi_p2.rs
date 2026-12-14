@@ -15,8 +15,8 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::content_range::ContentRange;
-use crate::endpoint_discovery::EndpointDiscovery;
 use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
@@ -39,13 +39,16 @@ pub struct WasiClientBuilder<O = NoopObserver> {
 }
 
 impl<O> WasiClientBuilder<O> {
-    /// Register an origin for endpoint discovery. The WASI HTTP host owns DNS and connections,
+    /// Configure client-side load balancing.
+    ///
+    /// The WASI HTTP host owns DNS and connections,
     /// so `build()` returns [`AioductError::Unsupported`].
-    pub fn endpoint_discovery(mut self, _origin: impl Into<EndpointDiscovery>) -> Self {
+    #[must_use = "call .build() to check whether the host supports client-side load balancing"]
+    pub fn client_side_load_balancing(mut self, _config: ClientSideLoadBalancingConfig) -> Self {
         BuilderError::set_once(
             &mut self.builder_error,
             BuilderError::Unsupported(
-                "endpoint discovery is unavailable with host-managed WASI HTTP".into(),
+                "client-side load balancing is unavailable with host-managed WASI HTTP".into(),
             ),
         );
         self

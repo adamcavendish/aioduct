@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use http::header::{
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
     HOST, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION,
@@ -9,6 +11,7 @@ use super::HttpEngineCore;
 use crate::body::RequestBody;
 use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
+use crate::pool::PoolOrigin;
 use crate::redirect::RedirectAction;
 use crate::response::Response;
 
@@ -135,6 +138,23 @@ impl<B> HttpEngineCore<B> {
             )?));
         }
         Ok(None)
+    }
+
+    pub(super) fn redirected_force_addr(
+        &self,
+        current: &Uri,
+        next: &Uri,
+        force_addr: Option<SocketAddr>,
+    ) -> Option<SocketAddr> {
+        let addr = force_addr?;
+        if self.client_side_load_balancing.is_none() {
+            return Some(addr);
+        }
+        // Match the pool's origin identity even when a relative redirect
+        // rewrites an IPv6 literal to its compressed form.
+        let from = PoolOrigin::new(current.scheme()?.clone(), current.authority()?);
+        let to = PoolOrigin::new(next.scheme()?.clone(), next.authority()?);
+        (from == to).then_some(addr)
     }
 
     pub(super) fn maybe_upgrade_hsts(&self, uri: Uri) -> Uri {

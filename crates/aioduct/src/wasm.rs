@@ -11,8 +11,8 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
 
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::content_range::ContentRange;
-use crate::endpoint_discovery::EndpointDiscovery;
 use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
@@ -202,13 +202,16 @@ pub struct WasmClientBuilder<O = NoopObserver> {
 }
 
 impl<O> WasmClientBuilder<O> {
-    /// Register an origin for endpoint discovery. The Fetch host owns DNS and connections,
+    /// Configure client-side load balancing.
+    ///
+    /// The Fetch host owns DNS and connections,
     /// so `build()` returns [`AioductError::Unsupported`].
-    pub fn endpoint_discovery(mut self, _origin: impl Into<EndpointDiscovery>) -> Self {
+    #[must_use = "call .build() to check whether the host supports client-side load balancing"]
+    pub fn client_side_load_balancing(mut self, _config: ClientSideLoadBalancingConfig) -> Self {
         BuilderError::set_once(
             &mut self.builder_error,
             BuilderError::Unsupported(
-                "endpoint discovery is unavailable with host-managed Fetch".into(),
+                "client-side load balancing is unavailable with host-managed Fetch".into(),
             ),
         );
         self

@@ -1,20 +1,21 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, HeaderMap};
 use http::{Method, StatusCode, Uri};
 use http_body_util::BodyExt;
-use std::time::Duration;
 
 use super::replay::{FinalizedCacheState, FinalizedRequestSnapshot, RetryEligibilityPermit};
+use super::request_flow::{CacheLookupOutcome, PostExecuteAction};
 use super::{AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineLocal};
+use super::{PendingResponse, ResponseProcessing};
 use crate::body::RequestBody;
 use crate::body::RequestBodyLocal;
 use crate::digest_fields::ContentDigestBody;
 use crate::error::AioductError;
 use crate::response::Response;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
-
-use super::request_flow::{CacheLookupOutcome, PostExecuteAction};
-use super::{PendingResponse, ResponseProcessing};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
@@ -35,7 +36,7 @@ where
         read_timeout: Option<Duration>,
         no_decompression: bool,
         bypass_cache: bool,
-        force_addr: Option<std::net::SocketAddr>,
+        mut force_addr: Option<SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
         automatic_content_digest: bool,
         mut original_fragment: Option<String>,
@@ -55,6 +56,7 @@ where
             snapshot.refresh_digest_authorization(digest);
         }
         if let Some(snapshot) = replay_snapshot.as_ref() {
+            force_addr = snapshot.force_addr;
             original_fragment = snapshot.fragment().map(str::to_owned);
         }
         let first_uri = replay_snapshot
@@ -305,6 +307,7 @@ where
                     FinalizedRequestSnapshot::capture(
                         &request,
                         &current_uri,
+                        force_addr,
                         replay_bytes_for_stale.clone(),
                         body_replayability,
                         cache_state,
@@ -403,6 +406,7 @@ where
                         return Err(e);
                     }
                     if let Some(sie_duration) = stale_if_error
+                        && self.core.allows_stale_on_error(&current_uri, &e)
                         && let Some(cached) = cache_entry
                         && cached.age <= sie_duration
                     {
@@ -425,7 +429,6 @@ where
                     finalized_snapshot.as_ref(),
                     timeouts,
                     write_timeout,
-                    force_addr,
                     selected_protocol_hint,
                     finalized_request,
                     counter,
@@ -520,6 +523,9 @@ where
                     if let Some(cleanup) = cleanup {
                         cleanup.drained(&result);
                     }
+                    force_addr = self
+                        .core
+                        .redirected_force_addr(&current_uri, &uri, force_addr);
                     current_uri = uri;
                     current_method = method;
                     current_body = body;
@@ -541,7 +547,6 @@ where
         snapshot: Option<&FinalizedRequestSnapshot>,
         timeouts: AttemptTimeouts,
         write_timeout: Option<Duration>,
-        force_addr: Option<std::net::SocketAddr>,
         protocol_hint: crate::pool::ProtocolHint,
         finalized_request: Option<&std::sync::Mutex<FinalizedRequestState>>,
         counter: Option<&crate::observer::RequestAttemptCounter>,
@@ -654,7 +659,7 @@ where
             timeouts,
             write_timeout,
             None,
-            force_addr,
+            authenticated.force_addr,
             protocol_hint,
             true,
             body_replayability,

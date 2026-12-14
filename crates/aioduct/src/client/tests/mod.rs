@@ -1,7 +1,7 @@
+mod client_side_load_balancing;
 mod connect_handshake_tests;
 mod connect_protocol_local_tests;
 mod connect_protocol_send_tests;
-mod endpoint_discovery;
 mod engine_local_tests;
 mod engine_send_tests;
 mod resolve_tests;

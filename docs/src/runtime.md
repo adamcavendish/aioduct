@@ -84,43 +84,49 @@ Endpoint discovery tracks which addresses belong to an HTTP origin.
 Client-side load balancing chooses an eligible address for each request.
 Both use the original URL, so the application can keep using the service name.
 
-**Only registration and validation are available today.** A native client
-stores the discovery policy without starting lookups or background refresh.
-Requests that require endpoint selection return `AioductError::Unsupported`
-before pool checkout. Leave the origin unregistered for ordinary requests.
+**Client-side load balancing is off by default.** Leave the option unset for
+ordinary requests. Native clients currently validate and store the policy.
+They do not start background DNS refresh or balance requests yet. A request
+that needs endpoint selection returns `AioductError::Unsupported` before
+pool checkout.
 
-Call `endpoint_discovery` once per origin. Pass a string for the defaults or
-an `EndpointDiscovery` policy to customize one service. Here, only the jobs
-service has a 60-second limit on stale addresses.
+Set the policy once for the client. Use `ClientSideLoadBalancingConfig::default()`
+for the defaults or customize the same value before passing it to the builder.
 
 ```rust
-use aioduct::{EndpointDiscovery, TokioClient};
-use std::time::Duration;
+use aioduct::{ClientSideLoadBalancingConfig, TokioClient};
 
 # fn build() -> Result<(), aioduct::AioductError> {
 let client = TokioClient::builder()
-    .endpoint_discovery("https://infer.example.com")
-    .endpoint_discovery(
-        EndpointDiscovery::new("http://jobs:8080").max_stale(Duration::from_secs(60)),
-    )
+    .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
     .build()?;
 # Ok(())
 # }
 ```
 
-Each registration uses the scheme, case-insensitive DNS host and effective
-port ([RFC 9110 §4.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.3.1)).
-`https://EXAMPLE.com:443/` and `https://example.com` name the same origin.
-Use an ASCII DNS name, including Punycode for internationalized labels.
-An absolute DNS name with a final dot keeps that dot.
+For example, to limit stale use to one minute, pass
+`ClientSideLoadBalancingConfig::default().max_stale(Duration::from_secs(60))`
+with `std::time::Duration` in scope. Calling `client_side_load_balancing` again
+replaces the entire configuration. `build()` and `build_local()` validate the final
+intervals and reject incompatible `local_address` and `address_family`
+settings. Clones and blocking wrappers share the policy.
 
-`build()` and `build_local()` reject duplicate origins, credentials, IP
-literals, non-root paths, queries, fragments and incompatible
-`local_address` and `address_family` settings. Clones and blocking wrappers
-share the registrations. Unix sockets, Fetch and WASI HTTP reject this
-option at build time. A proxy route to a registered origin returns
-`Unsupported` at dispatch. A direct request with an explicit `force_addr`
-keeps that address.
+The policy covers every HTTP(S) origin addressed by name. Each request uses
+the scheme, case-insensitive host and effective port of its actual destination
+([RFC 9110 §4.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.3.1)).
+This includes relative URLs resolved against `base_url`, absolute URLs,
+each redirect target and the upstream of `forward`, even with `preserve_host()`.
+Use a separate client for destinations that need ordinary routing.
+
+IP literals follow ordinary routing. A direct request with `force_addr`
+stays pinned for same-origin redirects. A cross-origin redirect clears the
+override, including on retries of the new target. A proxy route to a named
+origin returns `Unsupported` even with `force_addr`. Unix sockets, Fetch and
+WASI HTTP reject the option at build time.
+
+A cache hit needs no endpoint selection. With this option enabled,
+`stale-if-error` never hides an `Unsupported` error when revalidating a
+named origin. Transient network failures retain normal cache behavior.
 
 | Policy | Default | Meaning |
 | --- | --- | --- |

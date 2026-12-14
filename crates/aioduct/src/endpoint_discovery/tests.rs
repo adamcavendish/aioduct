@@ -1,15 +1,6 @@
 use super::*;
 use crate::{NoEndpointsReason, retry::is_retryable_error};
 
-#[test]
-fn a_string_uses_unbounded_staleness_and_separate_refresh_intervals() {
-    let config = EndpointDiscovery::from("https://infer.example.com");
-    assert_eq!(config.origin, "https://infer.example.com");
-    assert_eq!(config.refresh_interval, Duration::from_secs(5));
-    assert_eq!(config.min_refresh_interval, Duration::from_secs(1));
-    assert_eq!(config.max_stale, None);
-}
-
 fn discovery(source: AioductError) -> AioductError {
     AioductError::EndpointDiscovery {
         source: Box::new(source),
@@ -83,24 +74,4 @@ fn no_eligible_endpoints_is_not_a_retryable_discovery_failure() {
         assert!(!error.is_dns());
         assert!(!is_retryable_error(&error));
     }
-}
-
-#[cfg(feature = "wasm")]
-#[test]
-fn fetch_rejects_registrations_even_after_observer_change() {
-    let result = crate::WasmClient::builder()
-        .endpoint_discovery("https://infer.test")
-        .observer(crate::NoopObserver)
-        .build();
-    assert!(matches!(result, Err(AioductError::Unsupported(_))));
-}
-
-#[cfg(feature = "wasi-p2")]
-#[test]
-fn wasi_http_rejects_registrations_even_after_observer_change() {
-    let result = crate::WasiClient::builder()
-        .endpoint_discovery(EndpointDiscovery::new("https://infer.test"))
-        .observer(crate::NoopObserver)
-        .build();
-    assert!(matches!(result, Err(AioductError::Unsupported(_))));
 }

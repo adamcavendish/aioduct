@@ -72,7 +72,7 @@ All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>
 | `tcp_keepalive(Duration)` | None     | Enable TCP keepalive with given interval |
 | `local_address(IpAddr)`   | None     | Bind outgoing connections to a local IP  |
 | `address_family(AddressFamily)` | Any | Restrict/prefer IP family (Ipv4Only, Ipv6Only, PreferIpv4, PreferIpv6) for resolved connections |
-| `endpoint_discovery(origin)` | No registrations | [Register an exact origin](runtime.md#endpoint-discovery-and-client-side-load-balancing). Endpoint routing is not yet available. |
+| `client_side_load_balancing(config)` | Disabled | [Set a `ClientSideLoadBalancingConfig` for all named origins](runtime.md#endpoint-discovery-and-client-side-load-balancing). Endpoint selection is not yet available. |
 | `max_redirects(usize)`  | 10          | Maximum redirect hops (0 = disabled) |
 | `referer(bool)`         | false       | Set `Referer` header on redirects    |
 | `https_only(bool)`      | false       | Reject non-HTTPS URLs                |
@@ -928,7 +928,7 @@ use aioduct::AioductError;
 // AioductError::Io(_)           — I/O errors
 // AioductError::Tls(_)          — TLS errors
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
-// AioductError::InvalidEndpointDiscovery(_) — invalid origin, duplicate registration or incompatible bind settings
+// AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
 // AioductError::EndpointDiscovery { source } — initial endpoint discovery failed
 // AioductError::NoAvailableEndpoints { reason } — no eligible endpoint in the service view
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached

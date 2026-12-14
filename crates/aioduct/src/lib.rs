@@ -50,6 +50,7 @@ pub mod body;
 pub use auto_tune::AutoTuneConfig;
 /// HTTP response caching with conditional validation.
 pub mod cache;
+mod client_side_load_balancing;
 mod clock;
 /// `Content-Range` header parsing (RFC 9110 §14.4).
 pub mod content_range;
@@ -180,13 +181,13 @@ pub use bandwidth::BandwidthLimiter;
 pub use body::BodyStreamLocal;
 pub use body::{BodyStreamSend, RequestBody};
 pub use cache::{CacheConfig, CacheEntry, CacheStore, HttpCache, InMemoryCacheStore};
+pub use client_side_load_balancing::ClientSideLoadBalancingConfig;
 pub use content_range::ContentRange;
 pub use cookie::{Cookie, CookieJar, SameSite};
 pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
-pub use endpoint_discovery::EndpointDiscovery;
 pub use error::{AioductError, NoEndpointsReason, PoolLimitKind};
 pub use forwarded::ForwardedElement;
 #[cfg(all(feature = "http3", feature = "rustls"))]

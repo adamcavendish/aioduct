@@ -1,27 +1,45 @@
+use std::net::SocketAddr;
+
+use http::Uri;
+use http::uri::Authority;
+
 use crate::error::AioductError;
-use crate::pool::{PoolKey, ProxyRoute};
+use crate::proxy::ProxyDispatchRoute;
 
 use super::HttpEngineCore;
 
 impl<B> HttpEngineCore<B> {
-    pub(super) fn check_endpoint_discovery_route(&self, key: &PoolKey) -> Result<(), AioductError> {
-        let Some(origins) = &self.endpoint_discovery else {
-            return Ok(());
-        };
-        if !origins.contains_key(&key.origin) {
+    fn load_balancing_applies(&self, authority: &Authority) -> bool {
+        self.client_side_load_balancing.is_some() && parse_ip_literal(authority.host()).is_none()
+    }
+
+    pub(super) fn allows_stale_on_error(&self, uri: &Uri, error: &AioductError) -> bool {
+        // A capability error on a managed origin is not a transient outage.
+        !matches!(error.inner().unwrap_or(error), AioductError::Unsupported(_))
+            || !uri
+                .authority()
+                .is_some_and(|authority| self.load_balancing_applies(authority))
+    }
+
+    pub(super) fn check_load_balancing_route(
+        &self,
+        route: &ProxyDispatchRoute,
+        force_addr: Option<SocketAddr>,
+    ) -> Result<(), AioductError> {
+        if !self.load_balancing_applies(route.destination().authority()) {
             return Ok(());
         }
-        if key.proxy_route != ProxyRoute::Direct {
+        if route.is_proxied() {
             return Err(AioductError::Unsupported(
-                "endpoint discovery is unavailable through a proxy".into(),
+                "client-side load balancing is unavailable through a proxy".into(),
             ));
         }
-        if key.forced_addr.is_some() {
+        if force_addr.is_some() {
             return Ok(());
         }
-        // Ordinary pool reuse would silently ignore the registered policy.
+        // Ordinary pool reuse would silently bypass endpoint selection.
         Err(AioductError::Unsupported(
-            "client-side load balancing for endpoint discovery is not yet available".into(),
+            "client-side load balancing is not yet available".into(),
         ))
     }
 

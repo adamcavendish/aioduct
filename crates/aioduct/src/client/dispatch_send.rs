@@ -250,6 +250,8 @@ where
             protocol.for_request_version(request.version())?,
             None,
         )?;
+        self.core
+            .check_load_balancing_route(&proxy_dispatch_route, force_addr)?;
         let destination = proxy_dispatch_route.destination();
         let scheme = destination.scheme();
         let authority = destination.authority();
@@ -335,7 +337,6 @@ where
             proxy_route.clone(),
         );
         pool_key.forced_addr = force_addr;
-        self.core.check_endpoint_discovery_route(&pool_key)?;
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()
