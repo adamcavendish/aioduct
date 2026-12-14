@@ -11,7 +11,7 @@ use compio_runtime::FutureExt;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::endpoint_resolution::system_list_answers;
+use super::system_resolver::discover;
 use super::{
     BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
     RuntimeLocal, TransportLifetime,
@@ -460,8 +460,8 @@ where
 
 // ── DefaultResolver ───────────────────────────────────────────────────────
 
-/// Default DNS resolver for compio using blocking `getaddrinfo` via
-/// `compio_runtime::spawn_blocking`.
+/// Uses `compio_runtime::spawn_blocking` for ordinary lookups and dedicated
+/// system workers for endpoint discovery.
 pub struct DefaultResolver;
 
 impl Resolve for DefaultResolver {
@@ -510,7 +510,7 @@ impl Resolve for DefaultResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        system_list_answers(self.resolve_all(&query.host, query.port), query)
+        discover(query)
     }
 }
 

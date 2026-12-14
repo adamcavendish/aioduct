@@ -679,7 +679,7 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
         builder(()),
         builder(()).resolve("other.test", "127.0.0.1:82".parse().unwrap()),
     ] {
-        let resolver = config.build_resolver().unwrap();
+        let resolver = config.build_resolver().unwrap().unwrap();
         let address = smol::block_on(resolver.resolve("runtime.test", 80)).unwrap();
         assert_eq!(address.port(), 81);
     }

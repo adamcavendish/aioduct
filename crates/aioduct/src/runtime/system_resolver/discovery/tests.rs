@@ -1,0 +1,369 @@
+use std::sync::mpsc;
+use std::task::{Context, Wake, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use futures_util::{FutureExt, StreamExt};
+use smol::{block_on, channel};
+
+use super::*;
+use crate::{
+    AddressFamily, AioductError, EndpointOutcome, EndpointSelection, FallbackResolver,
+    StaticResolver, SystemResolver,
+};
+
+// Only the OS call is gated. Admission, the worker, the client session and
+// every resolver in the chain are the production implementations.
+type Release = mpsc::Sender<()>;
+type Gate = channel::Sender<Release>;
+
+scoped_thread_local!(static GATE: Gate);
+
+pub(super) fn wake_signal() -> (Waker, mpsc::Receiver<()>) {
+    struct Signal(mpsc::Sender<()>);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let (send, recv) = mpsc::channel();
+    (Waker::from(Arc::new(Signal(send))), recv)
+}
+
+pub(super) fn gate() -> Option<Gate> {
+    GATE.is_set().then(|| GATE.with(Clone::clone))
+}
+
+pub(super) fn pause(gate: Gate) {
+    assert_eq!(thread::current().name(), Some("aioduct-dns"));
+    let (release, wait) = mpsc::channel();
+    gate.send_blocking(release).unwrap();
+    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+fn query() -> EndpointQuery {
+    EndpointQuery {
+        host: "localhost".into(),
+        port: 443,
+        address_family: AddressFamily::Any,
+        selection: EndpointSelection::Initial,
+        deadline: None,
+    }
+}
+
+async fn stall(resolver: &dyn Resolve, query: EndpointQuery) -> (EndpointAnswers, Release) {
+    let (gate, started) = channel::unbounded();
+    let answers = GATE.set(&gate, || {
+        let mut answers = resolver.resolve_endpoints(query);
+        assert!(answers.next().now_or_never().is_none());
+        answers
+    });
+    drop(gate);
+    (answers, started.recv().await.unwrap())
+}
+
+struct Pending {
+    answers: EndpointAnswers,
+    wakes: mpsc::Receiver<()>,
+}
+
+impl Pending {
+    fn poll(mut answers: EndpointAnswers) -> Self {
+        let (waker, wakes) = wake_signal();
+        let mut cx = Context::from_waker(&waker);
+        assert!(answers.as_mut().poll_next(&mut cx).is_pending());
+        Self { answers, wakes }
+    }
+
+    fn assert_closed(&mut self) {
+        self.wakes.try_recv().unwrap();
+        assert!(self.answers.next().now_or_never().unwrap().is_none());
+    }
+}
+
+struct Closing {
+    running: Pending,
+    queued: Pending,
+    started: channel::Receiver<Release>,
+    release: Release,
+}
+
+async fn stall_pair(resolver: &dyn Resolve) -> Closing {
+    let (running, release) = stall(resolver, query()).await;
+    let running = Pending::poll(running);
+    let (gate, started) = channel::unbounded();
+    let queued = GATE.set(&gate, || Pending::poll(resolver.resolve_endpoints(query())));
+    drop(gate);
+    assert!(!started.is_closed() && started.is_empty());
+    Closing {
+        running,
+        queued,
+        started,
+        release,
+    }
+}
+
+fn check_closed(mut closing: Closing) {
+    // Neither query has a deadline. Shutdown itself must have woken both.
+    closing.running.assert_closed();
+    closing.queued.assert_closed();
+    // Even a retained, exhausted stream must release its queued operation.
+    assert!(closing.started.is_closed() && closing.started.is_empty());
+    // If dropping the client or runtime joined the worker, its watchdog
+    // would have fired and the release channel would be disconnected.
+    closing.release.send(()).unwrap();
+}
+
+fn assert_address(mut answers: EndpointAnswers) {
+    let answer = block_on(answers.next()).unwrap().unwrap();
+    assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs)
+        if !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())));
+}
+
+fn assert_waits_for_original(mut retry: EndpointAnswers) {
+    assert!(matches!(
+        block_on(retry.next()),
+        Some(Err(AioductError::Timeout))
+    ));
+    assert!(block_on(retry.next()).is_none());
+}
+
+fn short_query() -> EndpointQuery {
+    EndpointQuery {
+        deadline: Some(Instant::now() + Duration::from_millis(30)),
+        ..query()
+    }
+}
+
+#[test]
+fn client_budget_preserves_ordinary_single_and_multi_address_lookups() {
+    let host = "service.test";
+    let addresses = vec![
+        "127.0.0.1:8443".parse().unwrap(),
+        "[::1]:9443".parse().unwrap(),
+    ];
+    let mut overrides = StaticResolver::new(None);
+    overrides.add(host.into(), addresses.clone());
+    let resolver = for_client(Arc::new(overrides));
+    assert_eq!(block_on(resolver.resolve(host, 443)).unwrap(), addresses[0]);
+    assert_eq!(
+        block_on(resolver.resolve_all(host, 443)).unwrap(),
+        addresses
+    );
+    assert_eq!(
+        block_on(resolver.resolve_all("absent.test", 443))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
+}
+
+#[test]
+fn exhausted_streams_release_client_state_on_completion_and_shutdown() {
+    // Static answers keep worker lifetimes out of the ownership check.
+    let mut inner = StaticResolver::new(None);
+    inner.add(query().host, vec!["127.0.0.1:443".parse().unwrap()]);
+    let resolver = ClientResolver {
+        inner: Arc::new(inner),
+        client: Arc::default(),
+    };
+    let client = Arc::downgrade(&resolver.client);
+    let mut completed = resolver.resolve_endpoints(query());
+    let mut closed = resolver.resolve_endpoints(query());
+
+    block_on(completed.next()).unwrap().unwrap();
+    assert!(block_on(completed.next()).is_none());
+    drop(resolver);
+    assert!(block_on(closed.next()).is_none());
+    assert!(client.upgrade().is_none());
+    drop((completed, closed));
+}
+
+#[test]
+fn the_deadline_does_not_release_the_physical_lookup() {
+    let resolver = for_client(Arc::new(SystemResolver));
+    let mut first = query();
+    first.deadline = Some(Instant::now() + Duration::from_millis(100));
+    let (mut answers, release) = block_on(stall(resolver.as_ref(), first));
+    assert!(matches!(
+        block_on(answers.next()),
+        Some(Err(AioductError::Timeout))
+    ));
+    assert!(block_on(answers.next()).is_none());
+    for _ in 0..3 {
+        let mut retry = short_query();
+        retry.address_family = AddressFamily::Ipv4Only;
+        let (gate, started) = channel::unbounded();
+        let answers = GATE.set(&gate, || resolver.resolve_endpoints(retry));
+        drop(gate);
+        assert_waits_for_original(answers);
+        assert!(started.is_closed() && started.is_empty());
+    }
+    let mut fresh = resolver.resolve_endpoints(query());
+    assert!(fresh.next().now_or_never().is_none());
+    release.send(()).unwrap();
+    assert_address(fresh);
+}
+
+#[test]
+fn nested_static_and_fallback_branches_use_the_same_client_budget() {
+    let mut overrides = StaticResolver::with_fallback(SystemResolver);
+    overrides.add("fixed.test".into(), vec!["127.0.0.1:443".parse().unwrap()]);
+    let chain = FallbackResolver::new(StaticResolver::new(None), overrides);
+    let resolver = for_client(Arc::new(chain));
+    let (answers, release) = block_on(stall(resolver.as_ref(), query()));
+    drop(answers);
+
+    // Only the lazy system branch can capture this thread's gate.
+    let retry = resolver.resolve_endpoints(query());
+    let (gate, started) = channel::unbounded();
+    let retry = thread::spawn(move || GATE.set(&gate, || Pending::poll(retry)))
+        .join()
+        .unwrap();
+    assert!(!started.is_closed() && started.is_empty());
+    let mut fixed = query();
+    fixed.host = "fixed.test".into();
+    assert_address(resolver.resolve_endpoints(fixed));
+    assert_address(SystemResolver.resolve_endpoints(query()));
+    assert!(retry.wakes.try_recv().is_err());
+    assert!(started.is_empty());
+    release.send(()).unwrap();
+    retry.wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut answers = retry.answers;
+    assert!(answers.next().now_or_never().is_none());
+    started.recv_blocking().unwrap().send(()).unwrap();
+    assert_address(answers);
+}
+
+#[test]
+fn closing_during_poll_discards_the_ready_answer() {
+    struct CloseOnAnswer(channel::Receiver<Arc<dyn Resolve>>);
+
+    impl Resolve for CloseOnAnswer {
+        fn resolve(
+            &self,
+            host: &str,
+            port: u16,
+        ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+            SystemResolver.resolve(host, port)
+        }
+
+        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+            let mut answers = SystemResolver.resolve_endpoints(query);
+            let owner = self.0.clone();
+            Box::pin(stream::once(async move {
+                let answer = answers.next().await.unwrap().unwrap();
+                // Close after the worker replied but before poll_next returns.
+                drop(owner.try_recv().unwrap());
+                Ok(answer)
+            }))
+        }
+    }
+
+    let (send, owner) = channel::bounded(1);
+    let resolver = for_client(Arc::new(CloseOnAnswer(owner)));
+    let mut answers = resolver.resolve_endpoints(query());
+    send.try_send(resolver).unwrap();
+    assert!(block_on(answers.next()).is_none());
+}
+
+#[test]
+fn an_expired_or_unpolled_query_never_reaches_a_worker() {
+    let (gate, started) = channel::unbounded();
+    GATE.set(&gate, || {
+        drop(SystemResolver.resolve_endpoints(query()));
+        let mut expired = query();
+        expired.deadline = Some(Instant::now());
+        let mut answers = SystemResolver.resolve_endpoints(expired);
+        assert!(matches!(
+            block_on(answers.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+    });
+    drop(gate);
+    assert!(started.is_closed() && started.is_empty());
+}
+
+mod contract {
+    macro_rules! runtime_tests {
+        ($name:ident, $runtime:ident, $client:ident, $blocking:ident, $build:ident) => {
+            mod $name {
+                mod core {
+                    use super::super::super::*;
+                    use crate::runtime::$runtime;
+                    use crate::{RuntimeCompletion, $client};
+
+                    #[test]
+                    fn runtime_and_client_can_close_during_system_discovery() {
+                        let stalled = $runtime::block_on(async {
+                            let client = $client::builder()
+                                .client_side_load_balancing(Default::default())
+                                .$build()
+                                .unwrap();
+                            stall_pair(client.core.resolver.as_deref().unwrap()).await
+                        })
+                        .unwrap();
+                        check_closed(stalled);
+                    }
+
+                    #[test]
+                    fn clones_share_capacity_while_other_clients_are_independent() {
+                        let build = || {
+                            $client::builder()
+                                .client_side_load_balancing(Default::default())
+                                .$build()
+                                .unwrap()
+                        };
+                        let first = build();
+                        let clone = first.clone();
+                        let second = build();
+                        let (answers, release) =
+                            block_on(stall(first.core.resolver.as_deref().unwrap(), query()));
+                        drop(answers);
+                        drop(first);
+                        let shared = clone.core.resolver.as_ref().unwrap();
+                        let independent = second.core.resolver.as_ref().unwrap();
+                        assert_waits_for_original(shared.resolve_endpoints(short_query()));
+                        assert_address(independent.resolve_endpoints(query()));
+                        release.send(()).unwrap();
+                        assert_address(shared.resolve_endpoints(query()));
+                    }
+                }
+
+                #[cfg(feature = "blocking")]
+                mod blocking {
+                    use super::super::super::*;
+                    use crate::{$blocking, $client};
+
+                    #[test]
+                    fn closing_the_last_session_does_not_join_the_dns_worker() {
+                        let inner = $client::builder()
+                            .client_side_load_balancing(Default::default())
+                            .$build()
+                            .unwrap();
+                        let client = $blocking::new(inner).unwrap();
+                        let resolver = client.inner().core.resolver.as_deref().unwrap();
+                        let stalled = client.drive_for_test(stall_pair(resolver));
+                        drop(client);
+                        check_closed(stalled);
+                    }
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    runtime_tests!(tokio, TokioRuntime, TokioClient, BlockingTokioClient, build);
+    #[cfg(feature = "smol")]
+    runtime_tests!(smol, SmolRuntime, SmolClient, BlockingSmolClient, build);
+    #[cfg(feature = "compio")]
+    runtime_tests!(
+        compio,
+        CompioRuntime,
+        CompioClient,
+        BlockingCompioClient,
+        build_local
+    );
+}
