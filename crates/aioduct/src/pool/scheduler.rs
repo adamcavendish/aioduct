@@ -11,13 +11,14 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::{IdleConnection, PoolKey, PoolOrigin, ProxyRoute};
+use crate::AddressFamily;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::transport::DialTicket;
 
@@ -33,6 +34,7 @@ mod tcp;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult};
+use membership::Candidates;
 pub(in crate::pool) use membership::TcpMember;
 pub(crate) use membership::TcpPublisher;
 pub(crate) use tcp::DialCandidates;
@@ -155,7 +157,37 @@ struct CapacityUsage {
     h1_bound: usize,
 }
 
+// One counter per member generation. H2 exchanges may finish on other
+// runtimes after the scheduler has removed the physical record.
+#[derive(Clone, Default)]
+pub(super) struct MemberLoad(Arc<AtomicUsize>);
+
+impl MemberLoad {
+    fn outstanding(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn add(&self, count: usize) {
+        self.0.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn release(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// One provisional dial or exclusive H1 exchange. A closing transport can
+// still own a physical slot after its business load has been returned.
+struct RequestLoad(MemberLoad);
+
+impl Drop for RequestLoad {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 struct PhysicalRecord<T> {
+    load: Option<RequestLoad>,
     reclaiming: bool,
     member: Option<TcpMember>,
     http: HttpUse,
@@ -170,6 +202,23 @@ struct PhysicalRecord<T> {
     io: IoDisposal,
     tasks_disposed: bool,
     assignee: Option<WaiterId>,
+}
+
+impl<T> PhysicalRecord<T> {
+    fn expired(&self, limits: &Limits, native: Option<&NativeAdmission<T>>, now: Instant) -> bool {
+        self.group.is_closing()
+            || native.is_some_and(|cache| self.value.as_ref().is_some_and(|v| !(cache.ready)(v)))
+            || limits.expired(self.created, self.idle_since, now)
+    }
+}
+
+impl Limits {
+    fn expired(&self, created: Instant, since: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(since) >= self.idle_timeout
+            || self
+                .lifetime
+                .is_some_and(|limit| now.saturating_duration_since(created) >= limit)
+    }
 }
 
 enum Assignment<T> {
@@ -187,6 +236,7 @@ impl<T> Assignment<T> {
 }
 
 struct Waiter<T> {
+    balance: Option<AddressFamily>,
     // Only a failed physical reservation warrants evicting a different member.
     needs_slot: bool,
     member: Option<TcpMember>,
@@ -241,7 +291,9 @@ pub(super) struct NativeAdmission<T> {
     pub(super) queue_h1: bool,
     pub(super) put: fn(T, PoolKey, Instant),
     pub(super) ready: fn(&T) -> bool,
+    pub(super) h1_id: fn(&T) -> Option<PhysicalId>,
     pub(super) stream: fn(&T, Option<WaiterId>) -> Result<T, ExchangeUnavailable>,
+    pub(super) refund_offer: fn(&mut T),
 }
 
 struct CacheReturn<T> {
@@ -333,6 +385,13 @@ impl<T> Effects<T> {
 
     fn push_dispose(&mut self, value: T) {
         self.inner_mut().dispose.push(value);
+    }
+
+    fn return_stream(&mut self, native: Option<&NativeAdmission<T>>, mut stream: T) {
+        if let Some(native) = native {
+            (native.refund_offer)(&mut stream);
+        }
+        self.push_dispose(stream);
     }
 
     fn push_wake(&mut self, waker: Waker) {
@@ -494,6 +553,7 @@ impl<T> Scheduler<T> {
     /// The reaper also expires finite tickets when the caller stops polling.
     pub(super) fn acquire(&self, key: PoolKey, deadline: Option<Instant>) -> Acquire<T> {
         Acquire {
+            balance: None,
             member: None,
             member_until: None,
             pool: Arc::downgrade(&self.0),
@@ -645,6 +705,7 @@ impl<T> State<T> {
         self.physical.insert(
             id,
             PhysicalRecord {
+                load: member.and_then(|id| self.members.charge(key, id)),
                 reclaiming: false,
                 member,
                 http: if h1_bound {
@@ -786,16 +847,20 @@ impl<T> State<T> {
         Err(eligible)
     }
 
-    fn assign(
+    /// Return the number of full H2 senders when no connection can be reused.
+    ///
+    /// # Panics
+    ///
+    /// Each ID in the idle queue must reference a registered physical connection.
+    fn try_reuse(
         &mut self,
         key: &PoolKey,
         member: Option<TcpMember>,
         now: Instant,
         effects: &mut Effects<T>,
-        reuse: bool,
         ticket: Option<WaiterId>,
-    ) -> Result<Assignment<T>, AcquireError> {
-        if reuse && let Some(h1_key) = key.h1_reuse_key().as_deref() {
+    ) -> Result<Assignment<T>, usize> {
+        if let Some(h1_key) = key.h1_reuse_key().as_deref() {
             while let Some(id) = self.idle.get_mut(h1_key).and_then(|queue| {
                 let index = queue
                     .iter()
@@ -810,51 +875,61 @@ impl<T> State<T> {
                     self.retire(id, effects);
                     continue;
                 }
-                self.physical
+                let record = self
+                    .physical
                     .get_mut(&id)
-                    .unwrap_or_else(|| unreachable!("idle index must reference a physical record"))
-                    .phase = Phase::Assigned;
+                    .unwrap_or_else(|| unreachable!("idle index must reference a physical record"));
+                record.load = member.and_then(|id| self.members.charge(key, id));
+                record.phase = Phase::Assigned;
+                return Ok(Assignment::Reuse(id));
+            }
+            if let Some(member) = member
+                && let Some(id) = self.assign_cached_h1(h1_key, member, now, effects)
+            {
                 return Ok(Assignment::Reuse(id));
             }
         }
-        if reuse && key.allows_multiplex() && self.native.is_some() {
-            let eligible = match self.try_stream(key, member, ticket, now, effects) {
-                Ok(stream) => return Ok(stream),
-                Err(eligible) => eligible,
-            };
-            // Each in-progress QUIC dial still owns its candidates independently.
-            if key.h3_endpoint.is_some() {
-                return self
-                    .reserve(key, member, DialProtocol::Negotiate, now, effects)
-                    .map(Assignment::Dial)
-                    .ok_or(AcquireError::Capacity);
-            }
-            let negotiation = (CapacityKey::from(key), member);
-            if eligible >= self.h2_limit.get() || self.negotiating.contains_key(&negotiation) {
-                return Err(AcquireError::Http2Busy);
-            }
-            let id = self
-                .reserve(key, member, DialProtocol::Negotiate, now, effects)
-                .ok_or(AcquireError::Capacity)?;
-            self.negotiating.insert(negotiation, id);
-            return Ok(Assignment::Dial(id));
+        if key.allows_multiplex() && self.native.is_some() {
+            return self.try_stream(key, member, ticket, now, effects);
         }
-        self.reserve(key, member, DialProtocol::Negotiate, now, effects)
-            .map(Assignment::Dial)
-            .ok_or(AcquireError::Capacity)
+        Err(0)
+    }
+
+    fn assign(
+        &mut self,
+        key: &PoolKey,
+        member: Option<TcpMember>,
+        now: Instant,
+        effects: &mut Effects<T>,
+        reuse: bool,
+        ticket: Option<WaiterId>,
+    ) -> Result<Assignment<T>, AcquireError> {
+        let mut negotiation = None;
+        if reuse {
+            let full = match self.try_reuse(key, member, now, effects, ticket) {
+                Ok(assignment) => return Ok(assignment),
+                Err(full) => full,
+            };
+            // Only TCP H2 shares a negotiation. Each QUIC dial owns its candidates.
+            if key.allows_tcp_h2() && self.native.is_some() {
+                let scope = (CapacityKey::from(key), member);
+                if full >= self.h2_limit.get() || self.negotiating.contains_key(&scope) {
+                    return Err(AcquireError::Http2Busy);
+                }
+                negotiation = Some(scope);
+            }
+        }
+        let id = self
+            .reserve(key, member, DialProtocol::Negotiate, now, effects)
+            .ok_or(AcquireError::Capacity)?;
+        if let Some(scope) = negotiation {
+            self.negotiating.insert(scope, id);
+        }
+        Ok(Assignment::Dial(id))
     }
 
     fn expired(&self, record: &PhysicalRecord<T>, now: Instant) -> bool {
-        record.group.is_closing()
-            || self
-                .native
-                .as_ref()
-                .is_some_and(|cache| record.value.as_ref().is_some_and(|v| !(cache.ready)(v)))
-            || now.saturating_duration_since(record.idle_since) >= self.limits.idle_timeout
-            || self
-                .limits
-                .lifetime
-                .is_some_and(|limit| now.saturating_duration_since(record.created) >= limit)
+        record.expired(&self.limits, self.native.as_ref(), now)
     }
 
     fn remove_idle(&mut self, id: PhysicalId, key: &PoolKey) {
@@ -887,7 +962,7 @@ impl<T> State<T> {
                 if matches!(&waiter.assignment, Some(Assignment::Stream(physical, _)) if *physical == id)
                     && let Some(Assignment::Stream(_, value)) = waiter.assignment.take()
                 {
-                    effects.push_dispose(value);
+                    effects.return_stream(self.native.as_ref(), value);
                     #[cfg(feature = "rustls")]
                     self.aliases.retry(*ticket);
                 }
@@ -952,6 +1027,7 @@ impl<T> State<T> {
         }
         let unused_reservation = record.phase == Phase::Reserved;
         let member = record.member;
+        record.load = None;
         record.phase = Phase::Closing;
         let key = record.lookup.clone();
         let assignee = record.assignee.take();
@@ -991,11 +1067,12 @@ impl<T> State<T> {
     fn return_assignment(&mut self, assignment: Assignment<T>, effects: &mut Effects<T>) {
         match assignment {
             Assignment::Dial(id) => self.retire(id, effects),
-            Assignment::Stream(_, stream) => effects.push_dispose(stream),
+            Assignment::Stream(_, stream) => effects.return_stream(self.native.as_ref(), stream),
             Assignment::Reuse(id) => {
                 if let Some(record) = self.physical.get_mut(&id)
                     && record.phase == Phase::Assigned
                 {
+                    record.load = None;
                     record.phase = Phase::Idle;
                     record.assignee = None;
                     effects.insert_changed(record.capacity.clone());
@@ -1110,6 +1187,118 @@ impl<T> State<T> {
         next
     }
 
+    /// Record the outcome of an assignment attempt and defer the caller's wake.
+    ///
+    /// # Panics
+    ///
+    /// The scheduler lock must protect both the registered ticket and the
+    /// physical record backing an exclusive offer throughout assignment.
+    fn update_waiter(
+        &mut self,
+        id: WaiterId,
+        member: Option<TcpMember>,
+        assignment: Option<Assignment<T>>,
+        needs_slot: bool,
+        effects: &mut Effects<T>,
+    ) {
+        let waiter = self
+            .waiters
+            .get_mut(&id)
+            .unwrap_or_else(|| unreachable!("waiter remains registered under the pool lock"));
+        // A new member can have an earlier cutoff. A new demand for a
+        // physical slot requires revisiting the idle cache after unlock.
+        let retargeted = waiter.member != member;
+        let revisit_cache = needs_slot && !waiter.needs_slot && waiter.key.h3_endpoint.is_none();
+        if retargeted {
+            waiter.member = member;
+            waiter.h1_peer = None;
+        }
+        waiter.needs_slot = needs_slot;
+        if let Some(offer) = &assignment
+            && !matches!(offer, Assignment::Stream(_, _))
+        {
+            self.physical
+                .get_mut(&offer.id())
+                .unwrap_or_else(|| unreachable!("assignment must reference a physical record"))
+                .assignee = Some(id);
+        }
+        if (retargeted || revisit_cache || assignment.is_some())
+            && let Some(waker) = waiter.waker.take()
+        {
+            effects.push_wake(waker);
+        }
+        if let Some(offer) = assignment {
+            waiter.assignment = Some(offer);
+        }
+    }
+
+    /// Recheck an unclaimed dial after a sender publication or credit return.
+    /// Restart the FIFO if the dial lost its expansion slot.
+    ///
+    /// # Panics
+    ///
+    /// The ticket and its reserved dial must remain registered under this lock.
+    fn reconsider_dial(
+        &mut self,
+        id: WaiterId,
+        dial: PhysicalId,
+        capacity: &CapacityKey,
+        now: Instant,
+        effects: &mut Effects<T>,
+    ) -> ControlFlow<()> {
+        let waiter = &self.waiters[&id];
+        let key = waiter.key.clone();
+        let member = waiter.member;
+        let balance = waiter.balance;
+        // Reconsider a family fallback before taking even same-member
+        // credit. Both families may have become ready since the last poll.
+        let fallback = balance.zip(member).is_some_and(|(family, selected)| {
+            self.members.is_fallback_dial(&key, selected, family, now)
+        });
+        let warm = |state: &mut Self, effects: &mut Effects<T>| {
+            let target = state
+                .select_member(&key, capacity, balance?, Candidates::Warm, Some(id), now)
+                .ok()?;
+            let offer = state
+                .try_reuse(&key, Some(target), now, effects, Some(id))
+                .ok()?;
+            Some((Some(target), offer))
+        };
+        let (target, offer) = if fallback && let Some(replacement) = warm(self, effects) {
+            replacement
+        } else {
+            match self.try_stream(&key, member, Some(id), now, effects) {
+                Ok(stream) => (member, stream),
+                Err(full) if full >= self.h2_limit.get() => {
+                    // A fresh connection can fill the last place while this dial
+                    // is reserved. Return its slot before reconsidering demand.
+                    self.retire(dial, effects);
+                    return ControlFlow::Break(());
+                }
+                // Expansions yield to reuse. Ordinary cold members still compete on load.
+                Err(full) if full != 0 && !fallback => {
+                    let Some(replacement) = warm(self, effects) else {
+                        return ControlFlow::Continue(());
+                    };
+                    replacement
+                }
+                Err(_) => return ControlFlow::Continue(()),
+            }
+        };
+        self.retire(dial, effects);
+        if target != member {
+            self.members.advance(&key, balance, target);
+        }
+        self.update_waiter(
+            id,
+            target,
+            Some(offer),
+            /* needs_slot */ false,
+            effects,
+        );
+        ControlFlow::Continue(())
+    }
+
     fn schedule(&mut self, now: Instant, effects: &mut Effects<T>) {
         if self.closed {
             return;
@@ -1118,22 +1307,20 @@ impl<T> State<T> {
         // A maintenance pass may scan all records, but the hot path does not.
         while let Some(changed) = effects.take_changed() {
             for capacity in changed {
-                let pending = self.waiting.get(&capacity).cloned().unwrap_or_default();
-                let mut blocked_reuse = HashSet::new();
-                for id in pending {
+                // A younger ticket can hold the only dial slot usable by an
+                // older ticket. Reclaim all invalid offers before assigning any.
+                let mut pending = self.waiting.get(&capacity).cloned().unwrap_or_default();
+                pending.retain(|&id| {
                     let waiter = &self.waiters[&id];
                     if waiter.deadline.is_some_and(|end| now >= end) {
                         self.cancel_waiter(id, true, effects);
-                        continue;
+                        return false;
                     }
-                    let waiter = if waiter.member.is_some() {
-                        if !self.recheck_waiter(id, now, effects) {
-                            continue;
-                        }
-                        &self.waiters[&id]
-                    } else {
-                        waiter
-                    };
+                    waiter.member.is_none() || self.recheck_waiter(id, now, effects)
+                });
+                let mut blocked_reuse = HashSet::new();
+                for id in pending {
+                    let waiter = &self.waiters[&id];
                     let member = waiter.member;
                     if let Some(assignment) = &waiter.assignment {
                         let record = &self.physical[&assignment.id()];
@@ -1167,17 +1354,11 @@ impl<T> State<T> {
                             && waiter.key.allows_tcp_h2()
                             && self.native.is_some()
                         {
-                            // Local credit can return after expansion was assigned
-                            // but before the follower claims its dial. Prefer reuse.
-                            let key = waiter.key.clone();
-                            if let Ok(stream) =
-                                self.try_stream(&key, member, Some(id), now, effects)
+                            if self
+                                .reconsider_dial(id, dial, &capacity, now, effects)
+                                .is_break()
                             {
-                                self.retire(dial, effects);
-                                self.waiters
-                                    .get_mut(&id)
-                                    .unwrap_or_else(|| unreachable!("registered waiter"))
-                                    .assignment = Some(stream);
+                                break;
                             }
                             continue;
                         } else if matches!(assignment, Assignment::Stream(_, _))
@@ -1205,15 +1386,28 @@ impl<T> State<T> {
                     let waiter = &self.waiters[&id];
                     let key = waiter.key.clone();
                     let reuse = waiter.reuse;
+                    let balance = waiter.balance;
+                    let member = if let Some(family) = balance {
+                        let Ok(selected) = self.select_member(
+                            &key,
+                            &capacity,
+                            family,
+                            Candidates::for_request(reuse),
+                            Some(id),
+                            now,
+                        ) else {
+                            continue;
+                        };
+                        Some(selected)
+                    } else {
+                        member
+                    };
                     let result = if reuse && blocked_reuse.contains(&(key.protocol, member)) {
                         // The older ticket already represents any demand for a slot.
                         Err(AcquireError::Http2Busy)
                     } else {
                         self.assign(&key, member, now, effects, reuse, Some(id))
                     };
-                    let waiter = self.waiters.get_mut(&id).unwrap_or_else(|| {
-                        unreachable!("waiter remains registered under the pool lock")
-                    });
                     // Compatible H2 hints share one future negotiation, even
                     // before a physical slot exists to register its leader.
                     let needs_slot = matches!(result, Err(AcquireError::Capacity))
@@ -1222,32 +1416,12 @@ impl<T> State<T> {
                             && key
                                 .stream_hints()
                                 .any(|hint| blocked_reuse.contains(&(hint, member))));
-                    if needs_slot
-                        && !waiter.needs_slot
-                        && key.h3_endpoint.is_none()
-                        && let Some(waker) = waiter.waker.take()
-                    {
-                        // Local credit or a pending negotiation gave way to
-                        // physical demand. Revisit the idle cache after unlock.
-                        effects.push_wake(waker);
-                    }
-                    waiter.needs_slot = needs_slot;
-                    if let Ok(assignment) = result {
-                        if !matches!(assignment, Assignment::Stream(_, _)) {
-                            self.physical
-                                .get_mut(&assignment.id())
-                                .unwrap_or_else(|| {
-                                    unreachable!("assignment must reference a physical record")
-                                })
-                                .assignee = Some(id);
-                        }
-                        waiter.assignment = Some(assignment);
-                        if let Some(waker) = waiter.waker.take() {
-                            effects.push_wake(waker);
-                        }
+                    if result.is_ok() {
+                        self.members.advance(&key, balance, member);
                     } else if reuse && key.allows_multiplex() {
                         blocked_reuse.insert((key.protocol, member));
                     }
+                    self.update_waiter(id, member, result.ok(), needs_slot, effects);
                 }
                 // A provisional assignment can mask the transition to a full H1
                 // cap. Re-evaluate after revocation and any replacement offers.
@@ -1318,6 +1492,7 @@ pub(super) enum Acquired<T> {
 }
 
 pub(super) struct Acquire<T> {
+    pub(super) balance: Option<AddressFamily>,
     pub(super) member: Option<TcpMember>,
     pub(super) member_until: Option<Instant>,
     pool: Weak<Mutex<State<T>>>,
@@ -1333,20 +1508,22 @@ impl<T> Future for Acquire<T> {
     type Output = Result<Acquired<T>, AcquireError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().poll_at(cx, Instant::now())
+        self.get_mut().poll_with_clock(cx, Instant::now)
     }
 }
 
 impl<T> Acquire<T> {
-    fn poll_at(
+    fn poll_with_clock(
         &mut self,
         cx: &mut Context<'_>,
-        now: Instant,
+        mut clock: impl FnMut() -> Instant,
     ) -> Poll<Result<Acquired<T>, AcquireError>> {
         let mut waker = Some(cx.waker().clone());
         let mut effects = Effects::default();
         loop {
-            if let ControlFlow::Break(result) = self.poll_deferred(now, &mut waker, &mut effects) {
+            if let ControlFlow::Break(result) =
+                self.poll_deferred(&mut clock, &mut waker, &mut effects)
+            {
                 effects.run();
                 return result;
             }
@@ -1359,7 +1536,7 @@ impl<T> Acquire<T> {
     /// capacity so the new member's cached H1 gets the same chance at reuse.
     pub(super) fn poll_deferred(
         &mut self,
-        now: Instant,
+        mut clock: impl FnMut() -> Instant,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
     ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
@@ -1370,37 +1547,26 @@ impl<T> Acquire<T> {
         };
         let result = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
-            // Time spent waiting for the scheduler lock cannot extend a DNS
-            // permission. Use the same instant to retarget and claim the offer.
-            let now = if self.member.is_some() {
-                now.max(Instant::now())
-            } else {
-                now
-            };
+            // Time spent waiting for the scheduler lock cannot extend a DNS permission.
+            let now = clock();
             let capacity = CapacityKey::from(&self.key);
             if state.waiting.contains_key(&capacity) {
                 effects.insert_changed(capacity.clone());
                 state.schedule(now, effects);
             }
             let mut needs_slot = false;
-            let window = self.member.map(|selected| {
-                let member = self
-                    .ticket
-                    .and_then(|id| state.waiters.get(&id))
-                    .and_then(|waiter| waiter.member)
-                    .unwrap_or(selected);
-                state.members.claim_window(&self.key, member, now)
-            });
-            self.member_until = window.and_then(Result::ok).flatten();
+            let window = self.member_window(&mut state, &capacity, now);
+            self.member_until = window.ok().flatten();
             if state.closed {
                 Poll::Ready(Err(AcquireError::Closed))
             } else if self.deadline.is_some_and(|deadline| now >= deadline) {
                 Poll::Ready(Err(AcquireError::Timeout))
-            } else if let Some(Err(error)) = window {
+            } else if let Err(error) = window {
                 if let Some(id) = self.ticket {
                     state.cancel_waiter(id, false, effects);
                     state.schedule(now, effects);
-                } else if error == AcquireError::Stale
+                } else if self.balance.is_none()
+                    && error == AcquireError::Stale
                     && let Some(next) = state.members.first_eligible(&self.key, now)
                 {
                     self.member = Some(next);
@@ -1413,6 +1579,11 @@ impl<T> Acquire<T> {
                 #[cfg(not(feature = "rustls"))]
                 let checking = false;
                 let at_h1_cap = self.key.can_negotiate_h1() && state.h1_cap_is_terminal(&capacity);
+                // Scheduling can span a DNS cutoff, even while holding this lock.
+                // Keep the offer on its original ticket for FIFO revocation.
+                if self.member_until.is_some_and(|end| clock() >= end) {
+                    return ControlFlow::Continue(());
+                }
                 if let Some(waiter) = state.waiters.get_mut(&id) {
                     if !checking && let Some(assignment) = waiter.assignment.take() {
                         let waiter = state.remove_waiter(id).unwrap_or_else(|| {
@@ -1421,7 +1592,15 @@ impl<T> Acquire<T> {
                         if let Some(waker) = waiter.waker {
                             effects.push_discard_waker(waker);
                         }
-                        Poll::Ready(Ok(self.claim(&mut state, assignment, waiter.h1_peer)))
+                        let peer = match waiter.member {
+                            Some(member)
+                                if waiter.reuse && matches!(assignment, Assignment::Dial(_)) =>
+                            {
+                                state.members.h1_peer(&self.key, member, id)
+                            }
+                            _ => waiter.h1_peer,
+                        };
+                        Poll::Ready(Ok(self.claim(&mut state, assignment, peer)))
                     } else if waiter.assignment.is_none() && waiter.reuse && at_h1_cap {
                         state.cancel_waiter(id, false, effects);
                         state.schedule(now, effects);
@@ -1442,6 +1621,14 @@ impl<T> Acquire<T> {
                     .assign(&self.key, self.member, now, effects, self.reuse, None)
                     .inspect_err(|reason| needs_slot = *reason == AcquireError::Capacity)
             {
+                // A stream can first become available after its member expires.
+                // Refund the reservation before retrying the full lookup.
+                if self.member_until.is_some_and(|end| clock() >= end) {
+                    state.return_assignment(assignment, effects);
+                    state.schedule(clock(), effects);
+                    return ControlFlow::Continue(());
+                }
+                state.members.advance(&self.key, self.balance, self.member);
                 Poll::Ready(Ok(self.claim(&mut state, assignment, None)))
             } else if self.queue
                 && self.reuse
@@ -1468,6 +1655,7 @@ impl<T> Acquire<T> {
                     state.waiters.insert(
                         id,
                         Waiter {
+                            balance: self.balance,
                             needs_slot,
                             member: self.member,
                             h1_peer: None,

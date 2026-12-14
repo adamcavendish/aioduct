@@ -17,16 +17,17 @@ use http::uri::Scheme;
 use super::h2_exchange::ExchangeUnavailable;
 use super::scheduler::{AcquireError, Acquired, Effects, NativeAdmission, TcpMember};
 use super::{
-    ActiveReservation, ConnectionPool, DialCandidates, PoolKey, PooledConnection, ProtocolHint,
+    ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
+    PooledConnection, ProtocolHint,
 };
 #[cfg(feature = "rustls")]
 use super::{AliasResolution, AliasRoute};
-use crate::NoEndpointsReason;
 use crate::client::ConnectionDeadline;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
+use crate::{AddressFamily, NoEndpointsReason};
 
 pub(crate) enum TcpAdmission<B> {
     Reuse(PooledConnection<B>),
@@ -43,6 +44,11 @@ pub(crate) enum TcpReuse<'a> {
     Fresh,
     Exact,
     Http1Fallback(&'a PoolKey),
+    #[allow(dead_code, reason = "selected by endpoint-aware TCP dispatch")]
+    Balanced {
+        family: AddressFamily,
+        reuse: bool,
+    },
     #[allow(dead_code, reason = "selected by endpoint-aware TCP dispatch")]
     Member {
         selected: &'a Member,
@@ -63,7 +69,8 @@ impl TcpReuse<'_> {
         mut lookup: impl FnMut(&PoolKey, bool) -> Option<T>,
     ) -> Option<T> {
         match self {
-            Self::Fresh | Self::Member { reuse: false, .. } => None,
+            // Balanced admission compares cached H1, H2 and dial capacity together.
+            Self::Balanced { .. } | Self::Fresh | Self::Member { reuse: false, .. } => None,
             // Stream offers must respect the selected member's negotiation and FIFO.
             Self::Member { reuse: true, .. } => lookup(key, true),
             Self::Exact => lookup(key, false),
@@ -128,6 +135,7 @@ impl<B: 'static> ConnectionPool<B> {
             NativeAdmission {
                 queue_h1: self.has_physical_limit && timeout.is_some_and(|wait| !wait.is_zero()),
                 ready: PooledConnection::is_ready,
+                h1_id: |conn| conn.physical_id.filter(|_| conn.is_h1()),
                 put: |conn, key, since| {
                     if let Some(pool) = conn.pool.upgrade() {
                         Self::checkin_at(&pool, key, conn, Some(since));
@@ -143,6 +151,13 @@ impl<B: 'static> ConnectionPool<B> {
                     source
                         .clone_multiplex_sender(Some(budget.reserve(ticket)?))
                         .ok_or(ExchangeUnavailable::Ineligible)
+                },
+                refund_offer: |conn| {
+                    if conn.member.is_some()
+                        && let Some(ActiveStreamPermit::H2(lease)) = &mut conn.active_stream_permit
+                    {
+                        lease.refund_offer();
+                    }
                 },
             },
         );
@@ -219,9 +234,10 @@ impl<B: 'static> ConnectionPool<B> {
         };
         let wait = self.wait_timeout.unwrap_or_default();
         let lookup = reuse.into();
-        let (member, reuse) = match lookup {
-            TcpReuse::Member { selected, reuse } => (Some(TcpMember::from(selected)), reuse),
-            _ => (None, !matches!(lookup, TcpReuse::Fresh)),
+        let (member, balance, reuse) = match lookup {
+            TcpReuse::Balanced { family, reuse } => (None, Some(family), reuse),
+            TcpReuse::Member { selected, reuse } => (Some(TcpMember::from(selected)), None, reuse),
+            _ => (None, None, !matches!(lookup, TcpReuse::Fresh)),
         };
         let queue = if reuse && key.allows_tcp_h2() {
             self.wait_timeout != Some(Duration::ZERO)
@@ -235,10 +251,13 @@ impl<B: 'static> ConnectionPool<B> {
         let deadline = admission.end;
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         acquisition.member = member;
+        acquisition.balance = balance;
         let mut wake_at = None;
         let mut timer = pin!(None::<R::Sleep>);
         #[cfg(feature = "rustls")]
         let mut alias_dns = Some(pin!(alias_dns));
+        #[cfg(feature = "rustls")]
+        let allow_alias = !matches!(lookup, TcpReuse::Balanced { .. } | TcpReuse::Member { .. });
 
         // A return between the dispatcher's initial lookup and this poll
         // must either be found here or see the registered waiter.
@@ -250,9 +269,8 @@ impl<B: 'static> ConnectionPool<B> {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let initial = mem::take(&mut first_poll);
             let result = loop {
-                let now = Instant::now();
                 if initial
-                    && deadline.is_none_or(|end| now < end)
+                    && deadline.is_none_or(|end| Instant::now() < end)
                     && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
                         self.checkout_locked(
                             &mut inner,
@@ -269,13 +287,14 @@ impl<B: 'static> ConnectionPool<B> {
                     break Poll::Ready(Ok(TcpAdmission::Reuse(conn)));
                 }
                 if !initial
+                    && balance.is_none()
                     && reuse
                     && let Some(h1_key) = key.h1_reuse_key().as_deref()
                 {
                     Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
                 let ControlFlow::Break(result) =
-                    acquisition.poll_deferred(now, &mut waker, &mut effects)
+                    acquisition.poll_deferred(Instant::now, &mut waker, &mut effects)
                 else {
                     continue;
                 };
@@ -320,7 +339,7 @@ impl<B: 'static> ConnectionPool<B> {
             // Check and subscribe under the same metadata lock used to publish a
             // sender. Until a candidate appears this ticket only waits by name.
             #[cfg(feature = "rustls")]
-            if member.is_none()
+            if allow_alias
                 && result.is_pending()
                 && let Some(route) = discovery
             {
@@ -341,7 +360,7 @@ impl<B: 'static> ConnectionPool<B> {
             // Register the ticket before polling DNS. An exact handoff can win
             // while resolution is pending and both paths share the same timer.
             #[cfg(feature = "rustls")]
-            if member.is_none()
+            if allow_alias
                 && reuse
                 && result.is_pending()
                 && discovery.is_none()
@@ -416,6 +435,9 @@ impl<B: 'static> ConnectionPool<B> {
             AcquireError::Timeout => admission.timeout_error(),
             AcquireError::Stale => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::MaxStaleExceeded,
+            },
+            AcquireError::Withdrawn if balance.is_some() => AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::ConfirmedEmpty,
             },
             AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
             AcquireError::Closed => io::Error::other("connection pool is closed").into(),

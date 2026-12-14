@@ -59,6 +59,7 @@ impl<B> Scheduler<PooledConnection<B>> {
             .physical
             .get_mut(&id)
         {
+            record.load = None;
             record.http = HttpUse::Upgraded;
         }
     }
@@ -78,6 +79,9 @@ impl<B> Scheduler<PooledConnection<B>> {
         }
         if let Some(record) = state.physical.get_mut(&id) {
             record.lookup = key.clone();
+            if let Some(load) = record.load.take() {
+                budget.track_member(load.0.clone());
+            }
             record.http = HttpUse::Multiplex(budget);
         }
     }

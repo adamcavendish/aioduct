@@ -339,7 +339,7 @@ fn expired_assignment_returns_capacity_and_waiter_budget_without_caller_polling(
     assert_eq!(charged(&pool), 0);
     assert!(pool.0.lock().unwrap().waiters.is_empty());
     assert!(matches!(
-        waiter.poll_at(&mut Context::from_waker(Waker::noop()), deadline),
+        waiter.poll_with_clock(&mut Context::from_waker(Waker::noop()), || deadline),
         Poll::Ready(Err(AcquireError::Timeout))
     ));
 }
@@ -356,10 +356,10 @@ fn full_waiter_budget_reclaims_an_expired_ticket_from_another_key() {
     let mut expired = pool.acquire(a, Some(end));
     let mut next = pool.acquire(b, Some(end + Duration::from_secs(5)));
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(expired.poll_at(&mut cx, start).is_pending());
-    assert!(next.poll_at(&mut cx, end).is_pending());
+    assert!(expired.poll_with_clock(&mut cx, || start).is_pending());
+    assert!(next.poll_with_clock(&mut cx, || end).is_pending());
     assert!(matches!(
-        expired.poll_at(&mut cx, end),
+        expired.poll_with_clock(&mut cx, || end),
         Poll::Ready(Err(AcquireError::Timeout))
     ));
     assert_eq!(pool.0.lock().unwrap().waiters.len(), 1);
