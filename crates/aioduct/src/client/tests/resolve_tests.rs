@@ -219,20 +219,27 @@ mod tests {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[test]
-    fn alt_svc_invalid_last_line_preserves_the_preceding_update() {
+    fn alt_svc_combines_field_lines_and_honors_clear_precedence() {
         use http::header::{ALT_SVC, HeaderValue};
         let engine = engine_with_resolver();
         let uri: http::Uri = "https://example.com/".parse().unwrap();
         let origin =
             crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
         let ad = r#"h3=":8443""#;
+        let second_ad = r#"h3=":9443""#;
         let invalid = r#"h3=":bad-port""#;
         let expired = r#"h3=":443"; Ma="0""#;
+
+        // RFC 7838 §3: any "clear" in the response invalidates all alternatives,
+        // including alternatives advertised on other Alt-Svc lines in the same
+        // response; otherwise valid lines combine in preference order.
         for (lines, expected) in [
-            (["clear", ad, invalid], Some((None, 8443))),
-            ([ad, "clear", invalid], None),
-            ([ad, expired, invalid], None),
-            ([expired, ad, invalid], Some((None, 8443))),
+            (&[ad, second_ad][..], Some((None, 8443))),
+            (&["clear", ad, invalid][..], None),
+            (&[ad, "clear", invalid][..], None),
+            (&[ad, expired, invalid][..], Some((None, 8443))),
+            (&[expired, ad, invalid][..], Some((None, 8443))),
+            (&[expired, invalid][..], None),
         ] {
             let mut headers = http::HeaderMap::new();
             for line in lines {
@@ -241,7 +248,11 @@ mod tests {
             engine
                 .core
                 .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
-            assert_eq!(engine.core.alt_svc_cache.lookup_h3(&origin), expected);
+            assert_eq!(
+                engine.core.alt_svc_cache.lookup_h3(&origin),
+                expected,
+                "lines={lines:?}"
+            );
         }
     }
 
