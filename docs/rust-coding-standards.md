@@ -54,10 +54,16 @@ See [Google's Rust ownership and borrowing guidance](https://google.github.io/st
 - **Use `impl Into<T>` intentionally.** Public builder setters take
   `impl Into<String>` / `impl Into<Bytes>` by convention; internal functions
   take concrete types.
-- **Validate builder counts and sizes at build time.** Public setters for
-  positive counts and sizes take plain integers and validate in `build()` or
-  `build_local()` (or before starting I/O when there is no separate build
-  step), preserving documented zero semantics where zero is meaningful.
+- **Use plain integers for public counts, sizes, and limits.** Use `usize`,
+  `u32`, or `u64` as appropriate for parameters, public fields, and return
+  values. Callers should be able to pass literals and configuration values
+  directly, as in `.chunk_bytes(1024).concurrency(4)`. Keep `NonZero*` types
+  internal to represent validated values.
+- **Validate the final builder settings.** Check positive counts and sizes in
+  `build()` or `build_local()`, or before I/O if there is no separate build
+  step. Report invalid zero limits with `AioductError::ZeroLimit { field }`.
+  Preserve documented uses of zero, such as `pool_max_connections_per_key(0)`
+  for unlimited connections.
 - **Use a named enum for an ambiguous `bool` parameter.** Retain `bool` only
   when its meaning is unmistakable; if a literal call site still reads poorly,
   name its purpose in an inline comment.
