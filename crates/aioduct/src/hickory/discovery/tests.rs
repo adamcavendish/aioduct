@@ -14,6 +14,7 @@ use hickory_resolver::{
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 use super::*;
+use crate::endpoint_discovery::membership::{Membership, Publication};
 use crate::{EndpointSelection, FallbackResolver, HickoryResolver, Resolve, StaticResolver};
 
 struct DnsFixture {
@@ -797,4 +798,58 @@ async fn a_single_stack_primary_is_complete_under_any_family() {
     assert_eq!(primary.families, EndpointFamilies::Ipv4);
     assert_ne!(primary.scope.view, scope.view);
     assert!(answers.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn tokio_membership_keeps_both_families_until_a_name_error_is_corroborated() {
+    let dns = DnsFixture::new(LookupIpStrategy::Ipv6AndIpv4, true).await;
+    let mut table = Membership::new(AddressFamily::Any, None).unwrap();
+    let mut query = endpoint_query("infer");
+    let mut answers = poll_answers(dns.resolver.resolve_endpoints(query.clone()));
+    let (a, aaaa) = dns.address_queries("infer.first.test.").await;
+    let id = table.begin(EndpointFamilies::Both, None);
+    dns.answer(a, ResponseCode::NoError, true).await;
+    let initial = next(&mut answers).await;
+    let scope = initial.scope.clone();
+    assert_eq!(
+        table.observe(id, Instant::now(), Ok(initial)),
+        Publication::Published
+    );
+    assert_eq!(table.members().len(), 1);
+    dns.record(aaaa, 30, RData::AAAA(AAAA("2001:db8::1".parse().unwrap())))
+        .await;
+    let ipv6 = next(&mut answers).await;
+    table.observe(id, Instant::now(), Ok(ipv6));
+    assert!(table.finish(id).unwrap().retry.is_none());
+    let initial = table.members().to_vec();
+    assert_eq!(initial.len(), 2);
+
+    for code in [ResponseCode::ServFail, ResponseCode::NoError] {
+        query.selection = table.selection();
+        let mut answers = poll_answers(dns.resolver.resolve_endpoints(query.clone()));
+        let (a, aaaa) = dns.address_queries("infer.first.test.").await;
+        let id = table.begin(EndpointFamilies::Both, None);
+        dns.answer(aaaa, ResponseCode::NXDomain, false).await;
+        let nx = next(&mut answers).await;
+        assert_eq!(
+            table.observe(id, Instant::now(), Ok(nx)),
+            Publication::Pending
+        );
+        assert_eq!(table.members(), initial);
+        dns.answer(a, code, false).await;
+        let other = next(&mut answers).await;
+        table.observe(id, Instant::now(), Ok(other));
+        let result = table.finish(id).unwrap();
+        if code == ResponseCode::ServFail {
+            assert_eq!(result.retry, Some(EndpointFamilies::Both));
+            assert!(
+                matches!(result.failure, Some(AioductError::Other(source)) if source.is::<NetError>())
+            );
+            assert_eq!(table.members(), initial);
+        } else {
+            assert!(result.retry.is_none());
+            assert!(table.members().is_empty());
+            assert_eq!(table.selection(), EndpointSelection::Pinned(scope.clone()));
+        }
+    }
 }

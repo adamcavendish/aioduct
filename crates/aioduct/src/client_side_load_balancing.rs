@@ -57,16 +57,7 @@ impl ClientSideLoadBalancingConfig {
         family: crate::AddressFamily,
         local: Option<std::net::IpAddr>,
     ) -> Result<(), AioductError> {
-        if let Some(local) = local {
-            let bound = if local.is_ipv4() {
-                crate::EndpointFamilies::Ipv4
-            } else {
-                crate::EndpointFamilies::Ipv6
-            };
-            if !crate::EndpointFamilies::from_policy(family).contains(bound) {
-                return Err(AioductError::IncompatibleAddressFamily);
-            }
-        }
+        crate::EndpointFamilies::for_client(family, local)?;
         if self.refresh_interval.is_zero() {
             return Err(AioductError::ZeroLimit {
                 field: "client_side_load_balancing.refresh_interval",

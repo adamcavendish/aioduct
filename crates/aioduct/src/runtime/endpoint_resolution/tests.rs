@@ -586,6 +586,50 @@ fn initial_lookup_never_treats_ineligible_addresses_as_negative_evidence() {
 }
 
 #[test]
+fn an_explicit_ipv4_answer_keeps_mapped_addresses_under_dual_stack_policies() {
+    let mapped = "[::ffff:192.0.2.1]:8443".parse().unwrap();
+    let expected = "192.0.2.1:8443".parse::<SocketAddr>().unwrap();
+    for address_family in [
+        AddressFamily::Any,
+        AddressFamily::PreferIpv4,
+        AddressFamily::PreferIpv6,
+        AddressFamily::Ipv4Only,
+    ] {
+        let resolver = FallbackResolver::new(
+            source(move |_| {
+                let mut answer = complete_endpoints(vec![mapped]);
+                answer.scope.families = EndpointFamilies::Ipv4;
+                answer.families = EndpointFamilies::Ipv4;
+                Box::pin(stream::iter([Ok(answer)]))
+            }),
+            source(|_| panic!("the primary supplied an eligible IPv4 address")),
+        );
+        let mut answers = resolver.resolve_endpoints(EndpointQuery {
+            address_family,
+            ..query()
+        });
+        let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+        assert!(matches!(answer.outcome, EndpointOutcome::Addresses(a) if a == [expected]));
+    }
+}
+
+#[test]
+fn initial_nodata_for_the_only_eligible_family_survives_a_failed_backup() {
+    let resolver = FallbackResolver::new(
+        source(|_| Box::pin(stream::iter([Ok(no_data(EndpointFamilies::Ipv4))]))),
+        source(|_| Box::pin(stream::iter([Err(AioductError::Timeout)]))),
+    );
+    let mut answers = resolver.resolve_endpoints(EndpointQuery {
+        address_family: AddressFamily::Ipv4Only,
+        ..query()
+    });
+    let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(answer.scope.families, EndpointFamilies::Both);
+    assert_eq!(answer.families, EndpointFamilies::Ipv4);
+    assert!(matches!(answer.outcome, EndpointOutcome::NoData));
+}
+
+#[test]
 fn initial_lookup_projects_joint_addresses_without_narrowing_the_scope() {
     let v4 = "192.0.2.9:80".parse().unwrap();
     let v6 = "[2001:db8::9]:80".parse().unwrap();
@@ -895,6 +939,13 @@ fn replacements_after_refresh(candidates: Vec<EndpointAnswer>) -> Vec<EndpointAn
         assert!(current.scope.view.starts_with_fallback());
         answers.map(Result::unwrap).collect().await
     })
+}
+
+#[test]
+fn a_replacement_cannot_shrink_its_scope_to_complete_an_incomplete_answer() {
+    let mut narrowed = v4_answer();
+    narrowed.scope.families = EndpointFamilies::Ipv4;
+    assert!(replacements_after_refresh(vec![v4_answer(), narrowed]).is_empty());
 }
 
 #[test]

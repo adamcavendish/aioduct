@@ -1,6 +1,8 @@
+pub(crate) mod evidence;
+
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -174,6 +176,14 @@ impl EndpointFamilies {
         self == Self::Both || self == other
     }
 
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Both, family) | (family, Self::Both) => Some(family),
+            _ if self == other => Some(self),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_policy(policy: AddressFamily) -> Self {
         match policy {
             AddressFamily::Ipv4Only => Self::Ipv4,
@@ -184,11 +194,41 @@ impl EndpointFamilies {
         }
     }
 
-    pub(super) fn accepts(self, addr: &SocketAddr) -> bool {
+    pub(crate) fn for_client(
+        family: AddressFamily,
+        local: Option<IpAddr>,
+    ) -> Result<Self, AioductError> {
+        let allowed = Self::from_policy(family);
+        let Some(local) = local else {
+            return Ok(allowed);
+        };
+        let bound = if local.is_ipv4() {
+            Self::Ipv4
+        } else {
+            Self::Ipv6
+        };
+        allowed
+            .intersection(bound)
+            .ok_or(AioductError::IncompatibleAddressFamily)
+    }
+
+    // A mapped AAAA record is evidence from IPv6 DNS but dials IPv4.
+    // Preserve its provenance on a partial refresh of a dual-stack service.
+    fn filter_addresses(self, addresses: &mut Vec<SocketAddr>, policy: Self, reported: Self) {
         match self {
-            Self::Ipv4 => addr.is_ipv4(),
-            Self::Ipv6 => addr.is_ipv6(),
-            Self::Both => true,
+            Self::Both => {}
+            Self::Ipv4 if policy == Self::Both && reported == Self::Both => {
+                addresses.retain(SocketAddr::is_ipv4);
+            }
+            Self::Ipv4 => addresses.retain_mut(|addr| {
+                if addr.is_ipv6() {
+                    addr.set_ip(addr.ip().to_canonical());
+                }
+                addr.is_ipv4()
+            }),
+            Self::Ipv6 => addresses.retain(|addr| {
+                addr.is_ipv6() && (policy != Self::Ipv6 || addr.ip().to_canonical().is_ipv6())
+            }),
         }
     }
 }
@@ -388,7 +428,7 @@ fn list_answers(
             .into());
         }
         let mut addresses = lookup.await?;
-        addresses.retain(|addr| families.accepts(addr));
+        families.filter_addresses(&mut addresses, scope.families, EndpointFamilies::Both);
         if addresses.is_empty() && empty_policy == EmptyListPolicy::OpaqueError {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
