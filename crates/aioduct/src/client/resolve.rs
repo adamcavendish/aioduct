@@ -1,8 +1,30 @@
 use crate::error::AioductError;
+use crate::pool::{PoolKey, ProxyRoute};
 
 use super::HttpEngineCore;
 
 impl<B> HttpEngineCore<B> {
+    pub(super) fn check_endpoint_discovery_route(&self, key: &PoolKey) -> Result<(), AioductError> {
+        let Some(origins) = &self.endpoint_discovery else {
+            return Ok(());
+        };
+        if !origins.contains_key(&key.origin) {
+            return Ok(());
+        }
+        if key.proxy_route != ProxyRoute::Direct {
+            return Err(AioductError::Unsupported(
+                "endpoint discovery is unavailable through a proxy".into(),
+            ));
+        }
+        if key.forced_addr.is_some() {
+            return Ok(());
+        }
+        // Ordinary pool reuse would silently ignore the registered policy.
+        Err(AioductError::Unsupported(
+            "client-side load balancing for endpoint discovery is not yet available".into(),
+        ))
+    }
+
     #[allow(dead_code, reason = "used by later request dispatch integration")]
     pub(crate) async fn resolve_authority(
         &self,

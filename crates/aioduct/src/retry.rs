@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use http::{HeaderMap, StatusCode};
 
+use crate::endpoint_discovery::DiscoveryFailure;
 use crate::error::AioductError;
 
 /// Configuration for automatic request retry with exponential backoff.
@@ -232,6 +233,10 @@ impl RetryConfig {
 
 pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
     match err {
+        AioductError::EndpointDiscovery { source } => {
+            DiscoveryFailure::classify(source) != DiscoveryFailure::Permanent
+        }
+        AioductError::NoAvailableEndpoints { .. } => false,
         AioductError::Io(_)
         | AioductError::Hyper(_)
         | AioductError::Timeout

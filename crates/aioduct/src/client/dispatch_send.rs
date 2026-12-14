@@ -335,6 +335,7 @@ where
             proxy_route.clone(),
         );
         pool_key.forced_addr = force_addr;
+        self.core.check_endpoint_discovery_route(&pool_key)?;
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()

@@ -353,6 +353,14 @@ async fn error_for_status_3xx_ok() {
 }
 
 #[wasm_bindgen_test]
+fn endpoint_discovery_is_unsupported_by_fetch() {
+    let result = WasmClient::builder()
+        .endpoint_discovery("https://infer.test")
+        .build();
+    assert!(matches!(result, Err(AioductError::Unsupported(_))));
+}
+
+#[wasm_bindgen_test]
 async fn invalid_url_returns_error() {
     let client = WasmClient::new();
     assert!(client.get("not a valid url").is_err());

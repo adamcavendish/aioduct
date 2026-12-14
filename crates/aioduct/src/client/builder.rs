@@ -12,6 +12,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use crate::auto_tune::AutoTuneConfig;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
+use crate::endpoint_discovery::{EndpointDiscovery, Origins};
 use crate::error::{AioductError, BuilderError};
 use crate::http2::Http2Config;
 use crate::proxy::{ProxyChain, ProxySettings};
@@ -60,6 +61,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) cookie_jar: Option<CookieJar>,
     pub(super) proxy: Option<ProxySettings>,
     pub(super) proxy_chain: Option<ProxyChain>,
+    pub(super) endpoint_discovery: Vec<EndpointDiscovery>,
     pub(super) resolver: Option<Arc<dyn Resolve>>,
     pub(super) static_resolves:
         Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
@@ -152,6 +154,7 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             cookie_jar: None,
             proxy: None,
             proxy_chain: None,
+            endpoint_discovery: Vec::new(),
             resolver: None,
             static_resolves: None,
             auto_tune: None,
@@ -205,6 +208,26 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
 }
 
 impl<R, C, O> HttpEngineBuilder<R, C, O> {
+    pub(super) fn build_endpoint_discovery(
+        &mut self,
+    ) -> Result<Option<Arc<Origins>>, AioductError> {
+        if self.endpoint_discovery.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        if self.unix_socket.is_some() {
+            return Err(AioductError::Unsupported(
+                "endpoint discovery is unavailable over a Unix socket".into(),
+            ));
+        }
+        let origins = EndpointDiscovery::registrations(
+            std::mem::take(&mut self.endpoint_discovery),
+            self.address_family,
+            self.local_address,
+        )?;
+        Ok(Some(Arc::new(origins)))
+    }
+
     pub(super) fn build_resolver(&mut self) -> Option<Arc<dyn Resolve>>
     where
         R: RuntimeCompletion,
@@ -271,6 +294,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             cookie_jar: self.cookie_jar,
             proxy: self.proxy,
             proxy_chain: self.proxy_chain,
+            endpoint_discovery: self.endpoint_discovery,
             resolver: self.resolver,
             static_resolves: self.static_resolves,
             auto_tune: self.auto_tune,

@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::content_range::ContentRange;
+use crate::endpoint_discovery::EndpointDiscovery;
 use crate::error::{AioductError, BuilderError};
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
 use crate::sse::{SseDecoder, SseEvent};
@@ -38,6 +39,18 @@ pub struct WasiClientBuilder<O = NoopObserver> {
 }
 
 impl<O> WasiClientBuilder<O> {
+    /// Register an origin for endpoint discovery. The WASI HTTP host owns DNS and connections,
+    /// so `build()` returns [`AioductError::Unsupported`].
+    pub fn endpoint_discovery(mut self, _origin: impl Into<EndpointDiscovery>) -> Self {
+        BuilderError::set_once(
+            &mut self.builder_error,
+            BuilderError::Unsupported(
+                "endpoint discovery is unavailable with host-managed WASI HTTP".into(),
+            ),
+        );
+        self
+    }
+
     /// Configure the backend-neutral request observer.
     pub fn observer<O2>(self, observer: O2) -> WasiClientBuilder<O2> {
         WasiClientBuilder {
