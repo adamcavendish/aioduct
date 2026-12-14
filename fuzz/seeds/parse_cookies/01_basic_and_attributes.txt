@@ -1,0 +1,2 @@
+session=abc123; Domain = EXAMPLE.COM; Path = /app; Max-Age = 3600; Secure = 1; HttpOnly = true; SameSite = Strict
+prefs=theme=dark; Path=/; SameSite=Lax

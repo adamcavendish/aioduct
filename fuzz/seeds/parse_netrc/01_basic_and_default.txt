@@ -1,0 +1,6 @@
+machine api.example.com
+  login alice
+  password secret
+default
+  login anon
+  password anon

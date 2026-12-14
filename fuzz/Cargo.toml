@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime"] }
 arbitrary = "1"
+bytes = "1"
 http = "1"
 libfuzzer-sys = "0.4"
 
@@ -39,6 +40,41 @@ bench = false
 [[bin]]
 name = "parse_message_signature"
 path = "fuzz_targets/parse_message_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_sse"
+path = "fuzz_targets/parse_sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_cookies"
+path = "fuzz_targets/parse_cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hsts"
+path = "fuzz_targets/parse_hsts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_netrc"
+path = "fuzz_targets/parse_netrc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_no_proxy"
+path = "fuzz_targets/parse_no_proxy.rs"
 test = false
 doc = false
 bench = false

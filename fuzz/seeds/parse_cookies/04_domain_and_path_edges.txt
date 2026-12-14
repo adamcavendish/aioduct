@@ -1,0 +1,8 @@
+lead_dot=1; Domain=.example.com; Path=/api
+double_dot=2; Domain=..example.com
+empty_dom=3; Domain=
+single_dot=4; Domain=example.com; Domain=.
+last_wins=5; Domain=evil.test; Domain=example.com
+trailing_dot=6; Domain=example.com.
+ip_suffix=7; Domain=0.0.1
+rel_path=8; Path=relative

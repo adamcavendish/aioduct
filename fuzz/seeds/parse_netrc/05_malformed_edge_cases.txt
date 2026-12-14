@@ -1,0 +1,4 @@
+machine "" login ignored password ignored
+machine broken.example.com login "unterminated\
+macdef
+  no blank line at eof

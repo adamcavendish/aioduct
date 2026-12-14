@@ -1,0 +1,8 @@
+no_equals
+=empty_name
+empty_val=
+multi_eq=a=b=c; ; ; Secure
+del=x; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Max-Age=0
+neg=y; Max-Age=-42
+plus=z; Max-Age=+10
+big=w; Max-Age=999999999999999999999999999999

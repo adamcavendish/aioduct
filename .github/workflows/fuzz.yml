@@ -10,6 +10,11 @@ on:
       - "crates/aioduct/src/forwarded.rs"
       - "crates/aioduct/src/message_signatures/**"
       - "crates/aioduct/src/structured_fields/**"
+      - "crates/aioduct/src/sse/**"
+      - "crates/aioduct/src/cookie/**"
+      - "crates/aioduct/src/hsts.rs"
+      - "crates/aioduct/src/netrc.rs"
+      - "crates/aioduct/src/proxy/no_proxy.rs"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -43,6 +48,11 @@ jobs:
           - parse_forwarded
           - parse_accept_signature
           - parse_message_signature
+          - parse_sse
+          - parse_cookies
+          - parse_hsts
+          - parse_netrc
+          - parse_no_proxy
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

@@ -1,0 +1,3 @@
+machine quoted.example.com login "alice smith" password "p@ss \"word\" \\ \t\n"
+machine kw.example.com login "machine" password "default"
+machine empty.example.com login "" password ""

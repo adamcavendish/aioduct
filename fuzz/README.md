@@ -28,6 +28,26 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   raw `Signature-Input`/`Signature` pairs and structure-aware multi-signature
   generators verifying single- vs multi-header parity and exact signature base
   equivalence.
+- `parse_sse`: fuzzes `aioduct::sse::SseDecoder` (WHATWG HTML §9.2.5 / §9.2.6)
+  with raw streams and structure-aware event generators verifying chunk-boundary
+  invariance, BOM/CRLF handling, payload-limit enforcement, and `last_event_id`
+  preservation.
+- `parse_cookies`: fuzzes `aioduct::cookie::CookieJar` (RFC 6265 / RFC 6265bis)
+  with raw `Set-Cookie` headers and structure-aware generators verifying
+  `Secure`/`__Host-`/`__Secure-`/`SameSite` invariants, RFC 6265 §5.1.1 dates,
+  longest-path ordering, IP-literal isolation, and `Max-Age=0` deletion.
+- `parse_hsts`: fuzzes `aioduct::HstsStore` (RFC 6797 §§6.1, 8.1, 8.3) with raw
+  single/multi-line `Strict-Transport-Security` headers and structure-aware
+  directive generators verifying IP-literal exclusion, host canonicalization,
+  `includeSubDomains`, `max-age=0` removal, and first-header-only semantics.
+- `parse_netrc`: fuzzes `aioduct::Netrc::parse` with raw UTF-8/lossy inputs and
+  structure-aware `.netrc` generators verifying `#` comments, quoted/escaped
+  credentials, multi-line `macdef` skipping, first-entry precedence, case
+  folding, and bracketed IPv6 normalization.
+- `parse_no_proxy`: fuzzes `aioduct::NoProxy` (`new` and `matches`) with raw
+  rule strings and structure-aware domain, wildcard, and IPv4/IPv6 CIDR
+  generators verifying strict port/CIDR validation, bracketed IPv6 CIDRs,
+  label-boundary and IP-suffix isolation, and ASCII case-insensitivity.
 
 ## Common commands
 
@@ -39,12 +59,22 @@ just fuzz-check parse_link_headers
 just fuzz-check parse_forwarded
 just fuzz-check parse_accept_signature
 just fuzz-check parse_message_signature
+just fuzz-check parse_sse
+just fuzz-check parse_cookies
+just fuzz-check parse_hsts
+just fuzz-check parse_netrc
+just fuzz-check parse_no_proxy
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
 just fuzz-explore parse_forwarded 30
 just fuzz-explore parse_accept_signature 30
 just fuzz-explore parse_message_signature 30
+just fuzz-explore parse_sse 30
+just fuzz-explore parse_cookies 30
+just fuzz-explore parse_hsts 30
+just fuzz-explore parse_netrc 30
+just fuzz-explore parse_no_proxy 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

@@ -1,0 +1,10 @@
+event: custom
+event:
+data:  two leading spaces
+data:	tab preserved
+data: key: value
+data:
+
+event
+data
+
