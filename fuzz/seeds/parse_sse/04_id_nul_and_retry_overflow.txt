@@ -1,0 +1,13 @@
+id: sticky
+
+retry: 3
+retry: 4
+retry: invalid
+retry: +100
+retry: 18446744073709551616
+
+id:
+data: reset id
+
+id: uncommitted
+data: incomplete tail

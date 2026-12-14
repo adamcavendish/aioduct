@@ -1,0 +1,6 @@
+﻿
+event: mixed
+data: crlf linedata: cr line
+data: lf line
+
+data: bare cr

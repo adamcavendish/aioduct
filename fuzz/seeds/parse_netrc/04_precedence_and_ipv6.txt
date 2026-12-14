@@ -1,0 +1,6 @@
+default login first_def password p1
+machine API.Example.COM login first_api password a1
+machine api.example.com login second_api password a2
+machine [::1] login v6_first password v1
+machine ::1 login v6_second password v2
+default login second_def password p2

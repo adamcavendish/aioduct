@@ -1,0 +1,2 @@
+max-age=600
+max-age=0; includeSubDomains

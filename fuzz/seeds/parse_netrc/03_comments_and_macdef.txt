@@ -1,0 +1,10 @@
+# machine commented.example.com login bad password bad
+machine real.example.com
+  login alice
+  account acct1
+  password p#ss # inline comment
+  macdef init
+    machine bogus.example.com login evil password evil
+    default login evil password evil
+
+machine next.example.com login bob passwd bobpass

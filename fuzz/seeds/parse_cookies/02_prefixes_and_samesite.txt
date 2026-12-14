@@ -1,0 +1,7 @@
+__Host-id=tok1; Secure; Path=/
+__host-bad=tok2; Path=/
+__Host-dom=tok3; Secure; Path=/; Domain=example.com
+__Secure-s=ok; Secure
+__secure-bad=no
+cross_ok=1; SameSite=None; Secure
+cross_bad=2; SameSite=None
