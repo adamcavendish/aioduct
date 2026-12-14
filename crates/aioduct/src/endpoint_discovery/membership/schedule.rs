@@ -24,18 +24,35 @@ impl Membership {
         now: Instant,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = &'a Member> + use<'a> {
-        let usable = |confirmation: Option<Confirmation>| {
-            confirmation.is_some_and(|answer| {
-                config
-                    .max_stale
-                    .and_then(|max| answer.due(config)?.checked_add(max))
-                    .is_none_or(|end| now < end)
-            })
+        self.admissions(config)
+            .filter_map(move |(member, end)| end.is_none_or(|end| now < end).then_some(member))
+    }
+
+    /// Include retained members even when they have aged out. Passing a stale
+    /// cutoff blocks new claims without changing the address's generation.
+    pub(crate) fn admissions<'a>(
+        &'a self,
+        config: &ClientSideLoadBalancingConfig,
+    ) -> impl Iterator<Item = (&'a Member, Option<Instant>)> + use<'a> {
+        let cutoff = |answer: Confirmation| {
+            config
+                .max_stale
+                .and_then(|max| answer.due(config)?.checked_add(max))
         };
-        let v4 = usable(self.view.ipv4);
-        let v6 = usable(self.view.ipv6);
-        self.members().iter().filter(move |member| {
-            (v4 && member.sources.overlaps(Ipv4)) || (v6 && member.sources.overlaps(Ipv6))
+        let v4 = self.view.ipv4.map(cutoff);
+        let v6 = self.view.ipv6.map(cutoff);
+        self.members().iter().filter_map(move |member| {
+            // A mapped AAAA and an A can independently confirm the same
+            // address. Either source suffices, including an unbounded one.
+            let end = match (
+                v4.filter(|_| member.sources.overlaps(Ipv4)),
+                v6.filter(|_| member.sources.overlaps(Ipv6)),
+            ) {
+                (Some(a), Some(b)) => a.zip(b).map(|(a, b)| a.max(b)),
+                (Some(end), None) | (None, Some(end)) => end,
+                (None, None) => return None,
+            };
+            Some((member, end))
         })
     }
 }

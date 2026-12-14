@@ -797,7 +797,7 @@ where
             observer::TransportKind::Tcp,
             observation,
             || async {
-                let (candidate, ticket, observe) = dials.start().await?;
+                let (candidate, ticket, observe) = dials.start::<R>().await?;
                 R::spawn_local(observe);
                 Ok((candidate, ticket))
             },

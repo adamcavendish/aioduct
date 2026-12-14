@@ -71,7 +71,7 @@ impl<B> Scheduler<PooledConnection<B>> {
     ) {
         let mut state = self.lock_state();
         if let Some(record) = state.physical.get(&id)
-            && !state.current_member(key, record.member)
+            && !state.members.current_member(key, record.member)
         {
             // Withdrawal between the first claim and sender publication.
             budget.withdraw();
@@ -96,7 +96,11 @@ impl<B> Scheduler<PooledConnection<B>> {
             let row = rows.entry(record.lookup.clone()).or_default();
             row.connections += 1;
             let closing = record.phase == Phase::Closing || record.group.is_closing();
-            let mut draining = closing || !state.current_member(&record.lookup, record.member);
+            let mut draining =
+                closing || !state.members.current_member(&record.lookup, record.member);
+            let eligible = record
+                .member
+                .is_none_or(|id| state.members.claim_window(&record.lookup, id, now).is_ok());
             let entry = cached.get(id);
             match &record.http {
                 HttpUse::Establishing | HttpUse::H1Establishing => {}
@@ -110,7 +114,7 @@ impl<B> Scheduler<PooledConnection<B>> {
                     draining |= expired;
                     if let Some(entry) = entry {
                         row.reusable_connections +=
-                            usize::from(!draining && entry.connection.is_ready());
+                            usize::from(eligible && !draining && entry.connection.is_ready());
                     } else if record.phase == Phase::Attached && !closing {
                         row.in_flight_requests += 1;
                     }
@@ -122,7 +126,7 @@ impl<B> Scheduler<PooledConnection<B>> {
                     if let Some(entry) = entry {
                         let ready = entry.connection.is_ready();
                         draining |= !ready;
-                        row.reusable_connections += usize::from(!draining && spare);
+                        row.reusable_connections += usize::from(eligible && !draining && spare);
                     }
                 }
             }

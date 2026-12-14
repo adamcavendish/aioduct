@@ -1,8 +1,10 @@
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use futures_util::future::{AbortHandle, BoxFuture, Shared, abortable};
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use super::{Batch, Origin, Outcome, PoolOrigin, State, check_direct, discovery_route};
@@ -19,24 +21,40 @@ use crate::{
 // bound individual waits, never the shared resolver or its other callers.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct Driver {
-    origin: Arc<Origin>,
-    key: PoolOrigin,
+pub(super) struct Driver<B> {
+    origin: Arc<Origin<B>>,
     session: Session,
     stopped: bool,
 }
 
-// Only the resolver stream moves between executors. Each session drives its
-// own timer to the same absolute deadline, even if the first session parks.
-#[derive(Clone)]
-pub(super) struct Lookup {
+// The shared work retains the engine's actual body type. A local pool
+// never crosses executors. Send clients can drive a lookup from any session.
+pub(super) struct Lookup<B> {
     end: Instant,
-    work: Shared<BoxFuture<'static, ()>>,
+    work: Shared<Resolution<B>>,
     cancel: AbortHandle,
 }
 
-impl Lookup {
-    fn start(origin: &Arc<Origin>, state: &mut State, families: EndpointFamilies) -> Self {
+impl<B> Clone for Lookup<B> {
+    fn clone(&self) -> Self {
+        Self {
+            end: self.end,
+            work: self.work.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+struct Resolution<B> {
+    origin: Weak<Origin<B>>,
+    id: RoundId,
+    end: Instant,
+    start: Option<(EndpointFamilies, EndpointSelection, AbortRegistration)>,
+    answers: Option<Abortable<EndpointAnswers>>,
+}
+
+impl<B> Lookup<B> {
+    fn start(origin: &Arc<Origin<B>>, state: &mut State<B>, families: EndpointFamilies) -> Self {
         let start = Instant::now();
         let end = start + LOOKUP_TIMEOUT;
         state.schedule.last_start = Some(start);
@@ -44,22 +62,14 @@ impl Lookup {
         if let Some(batch) = &mut state.waiting {
             batch.round = state.table.refreshing_members();
         }
-        let selection = state.table.selection();
-        let origin = Arc::downgrade(origin);
-        let (resolve, cancel) =
-            abortable(Self::resolve(origin.clone(), id, families, selection, end));
-        let work = async move {
-            let result = resolve.await.unwrap_or(Err(AioductError::Timeout));
-            if let Some(origin) = origin.upgrade() {
-                origin.finish(
-                    id,
-                    result
-                        .err()
-                        .or_else(|| (Instant::now() >= end).then_some(AioductError::Timeout)),
-                );
-            }
+        let (cancel, registration) = AbortHandle::new_pair();
+        let work = Resolution {
+            origin: Arc::downgrade(origin),
+            id,
+            end,
+            start: Some((families, state.table.selection(), registration)),
+            answers: None,
         }
-        .boxed()
         .shared();
         Self { end, work, cancel }
     }
@@ -75,56 +85,69 @@ impl Lookup {
         let timer = R::sleep(self.end.saturating_duration_since(Instant::now()));
         if race_deadline(&mut self.work, timer).await.is_none() {
             self.cancel.abort();
-            // Drop the stream and finish this round exactly once, even when
-            // other sessions still hold handles to the shared future.
             self.work.await;
         }
     }
+}
 
-    async fn resolve(
-        origin: Weak<Origin>,
-        id: RoundId,
-        families: EndpointFamilies,
-        selection: EndpointSelection,
-        end: Instant,
-    ) -> Result<(), AioductError> {
-        let Some(mut answers) = origin
-            .upgrade()
-            .map(|owner| owner.resolve(families, selection, end))
-            .transpose()?
-        else {
-            return Ok(());
+impl<B> Future for Resolution<B> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let Some(origin) = this.origin.upgrade() else {
+            return Poll::Ready(());
         };
-        while let Some(item) = answers.next().await {
-            let Some(origin) = origin.upgrade() else {
-                break;
-            };
+        if let Some((families, selection, registration)) = this.start.take() {
+            match origin.resolve(families, selection, this.end) {
+                Ok(stream) => this.answers = Some(Abortable::new(stream, registration)),
+                Err(error) => {
+                    origin.finish(this.id, Some(error));
+                    return Poll::Ready(());
+                }
+            }
+        }
+        let answers = this
+            .answers
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("initialized above"));
+        while let Some(item) = ready!(answers.poll_next_unpin(cx)) {
             let mut state = origin.state.lock();
             if state.closed {
-                break;
+                return Poll::Ready(());
             }
             let now = Instant::now();
-            let publication = state.table.observe(id, now, item);
-            if now >= end {
+            if now >= this.end {
                 break;
             }
-            if publication == Publication::Published
-                && let Some(outcome) = state.current(&origin.config, now)
-                && let Some(batch) = state.waiting.take()
-            {
-                drop(state);
+            if state.table.observe(this.id, now, item) != Publication::Published {
+                continue;
+            }
+            // Publish every confirmed view, including empty views and updates
+            // with no waiting batch. A warm caller cannot observe it earlier.
+            let publication = origin
+                .publisher
+                .publish(state.table.admissions(&origin.config));
+            let waiting = state
+                .current(&origin.config, now)
+                .and_then(|outcome| state.waiting.take().map(|batch| (batch, outcome)));
+            drop(state);
+            publication.run();
+            if let Some((batch, outcome)) = waiting {
                 batch.complete(outcome);
             }
         }
-        Ok(())
+        // The runtime timer can fire independently of the platform clock.
+        let timed_out = answers.is_aborted() || Instant::now() >= this.end;
+        origin.finish(this.id, timed_out.then_some(AioductError::Timeout));
+        Poll::Ready(())
     }
 }
 
-impl Driver {
-    pub(super) fn new(origin: Arc<Origin>, key: PoolOrigin, session: Session) -> Self {
+impl<B> Driver<B> {
+    pub(super) fn new(origin: Arc<Origin<B>>, session: Session) -> Self {
         Self {
             origin,
-            key,
             session,
             stopped: false,
         }
@@ -143,7 +166,7 @@ impl Driver {
         loop {
             let idle = self.origin.idle.listen();
             let inactive = self.origin.state.lock().active == 0;
-            let pause = inactive && !cached(&self.key, Instant::now());
+            let pause = inactive && !cached(self.origin.publisher.origin(), Instant::now());
             let (lookup, next) = {
                 let mut state = self.origin.state.lock();
                 if state.closed {
@@ -185,7 +208,7 @@ impl Driver {
     }
 }
 
-impl Origin {
+impl<B> Origin<B> {
     fn resolve(
         &self,
         families: EndpointFamilies,
@@ -291,10 +314,10 @@ impl Batch {
     }
 }
 
-impl State {
+impl<B> State<B> {
     // A runtime can discard a task at any poll. Release its stream and
     // notify waiters outside the lock if no other session can drive it.
-    fn unregister(&mut self, session: Session) -> (Option<Batch>, Option<Lookup>) {
+    fn unregister(&mut self, session: Session) -> (Option<Batch>, Option<Lookup<B>>) {
         self.drivers.retain(|driver| *driver != session);
         if self.drivers.is_empty() {
             self.uri = None;
@@ -305,7 +328,7 @@ impl State {
     }
 }
 
-impl Drop for Driver {
+impl<B> Drop for Driver<B> {
     fn drop(&mut self) {
         if !self.stopped {
             let pending = self.origin.state.lock().unregister(self.session);

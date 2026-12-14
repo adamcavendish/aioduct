@@ -14,7 +14,7 @@ pub(crate) use tcp_wait::{TcpAdmission, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
 mod scheduler;
-pub(crate) use scheduler::{Candidate, DialCandidates, PhysicalId};
+pub(crate) use scheduler::{Candidate, DialCandidates, PhysicalId, TcpPublisher};
 
 pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection};
 

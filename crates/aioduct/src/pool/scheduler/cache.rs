@@ -46,6 +46,16 @@ impl<T> State<T> {
             if !waiter.reuse || waiter.key.h1_reuse_protocol() != Some(hint) {
                 continue;
             }
+            // A stale DNS offer is returned by schedule() during handoff.
+            // Include its replacement before the idle cache is inspected.
+            if let Some(member) = waiter.member
+                && self.members.claim_window(&waiter.key, member, now).is_err()
+            {
+                if let Some(next) = self.members.first_eligible(&waiter.key, now) {
+                    eligible.members.insert(next);
+                }
+                continue;
+            }
             // A stale exclusive offer is revoked by schedule() during the
             // handoff. Its ticket has first refusal on a cached replacement.
             match waiter.assignment {
@@ -252,7 +262,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         retired: &mut Vec<RetiredIdle<B>>,
     ) -> bool {
         let mut state = self.lock_state();
-        if !state.current_member(key, member) {
+        if !state.members.current_member(key, member) {
             return false;
         }
         let mut remaining = state.h2_limit.get();
@@ -755,7 +765,13 @@ impl<B: 'static> State<PooledConnection<B>> {
                     retired.push(entry.retire(owner, ctx.meta.san_index, scheduler));
                     continue;
                 }
-                if !matched {
+                // The exclusive H1 fast path bypasses the ticket scheduler.
+                // Sample its DNS permission under this same checkout lock.
+                if !matched
+                    || entry.connection.member.is_some_and(|member| {
+                        self.members.claim_window(owner, member, now).is_err()
+                    })
+                {
                     retained_unavailable.push(entry);
                     continue;
                 }

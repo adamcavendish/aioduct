@@ -2,13 +2,14 @@
 use std::future::ready;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-#[cfg(feature = "rustls")]
 use std::task::Poll;
+use std::time::Instant;
 
 #[cfg(feature = "rustls")]
 use aioduct_test_server::tls::generate_self_signed;
 
 use super::*;
+use crate::NoEndpointsReason;
 use crate::body::RequestBodySend;
 use crate::pool::PooledConnection;
 use crate::pool::scheduler::Assignment;
@@ -45,7 +46,7 @@ async fn establish(
         panic!("expected a fresh member connection")
     };
     assert_eq!(dials.member_address(), Some(selected.address));
-    let (candidate, _ticket, _receipt) = dials.start().await.unwrap();
+    let (candidate, _ticket, _receipt) = dials.start::<TokioRuntime>().await.unwrap();
     conn.remote_addr = Some(selected.address);
     conn.task_group = Some(candidate.group());
     assert!(candidate.attach(&mut conn));
@@ -206,7 +207,7 @@ async fn tokio_withdrawal_before_first_claim_and_peer_mismatch_reject_the_handsh
         else {
             panic!()
         };
-        let (candidate, _ticket, receipt) = dials.start().await.unwrap();
+        let (candidate, _ticket, receipt) = dials.start::<TokioRuntime>().await.unwrap();
         let mut conn = make_h2_conn().await;
         conn.remote_addr = Some(if withdrawn { b.address } else { a.address });
         if withdrawn {
@@ -280,7 +281,7 @@ async fn cache_h1(
     else {
         panic!("expected an H1 dial");
     };
-    let (candidate, ticket, receipt) = dials.start().await.unwrap();
+    let (candidate, ticket, receipt) = dials.start::<TokioRuntime>().await.unwrap();
     let (lifetime, returned) = ticket.start().unwrap();
     let mut spare = make_h1_conn().await;
     spare.remote_addr = Some(selected.address);
@@ -398,7 +399,7 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
         cert.cert_der.to_vec(),
     )]));
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-    let (candidate, _ticket, _completion) = dials.start().await.unwrap();
+    let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
     let mut conn = make_h2_conn().await;
     conn.task_group = Some(candidate.group());
     conn.remote_addr = Some(addr);
@@ -442,4 +443,157 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
         poll(&mut other),
         Poll::Ready(Ok(Some(TcpAdmission::Reuse(_))))
     ));
+}
+
+#[tokio::test]
+async fn tokio_stale_h1_stops_checkout_and_reconfirmation_preserves_the_sender() {
+    let pool = pool(1, 1, 1);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let a = member(1, 1);
+    pool.publish_tcp_members(&key.origin, &[a]);
+    let conn = establish(&pool, &key, a, make_h1_conn().await).await;
+    let id = conn.physical_id;
+    tokio::task::yield_now().await;
+    pool.checkin(key.clone(), conn);
+    assert_eq!(pool.snapshot().reusable_connections, 1);
+    let publisher = pool.tcp_publisher(&key.origin);
+    publisher
+        .publish([(&a, Some(Instant::now()))].into_iter())
+        .run();
+    assert_eq!(pool.snapshot().reusable_connections, 0);
+    assert!(matches!(
+        acquire::<TokioRuntime, _>(&pool, &key, a).await,
+        Err(AioductError::NoAvailableEndpoints {
+            reason: NoEndpointsReason::MaxStaleExceeded
+        })
+    ));
+    assert_eq!(pool.snapshot().connections, 1);
+    pool.publish_tcp_members(&key.origin, &[a]);
+    assert_eq!(reuse(&pool, &key, a).await.physical_id, id);
+}
+
+#[tokio::test]
+async fn tokio_stale_initial_selection_reuses_the_replacements_cached_h1() {
+    let pool = pool(1, 1, 1);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let conn = establish(&pool, &key, b, make_h1_conn().await).await;
+    let id = conn.physical_id;
+    tokio::task::yield_now().await;
+    pool.checkin(key.clone(), conn);
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(Instant::now())), (&b, None)].into_iter())
+        .run();
+    let mut request = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut request) else {
+        panic!("expected immediate reuse of the eligible sender");
+    };
+    assert_eq!(conn.physical_id, id);
+    assert_eq!(conn.remote_addr, Some(b.address));
+}
+
+#[tokio::test]
+async fn tokio_h1_expiry_before_claim_finds_an_already_cached_replacement() {
+    let pool = pool(2, 1, 1);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let first = establish(&pool, &key, a, make_h1_conn().await).await;
+    let second = establish(&pool, &key, b, make_h1_conn().await).await;
+    let id = second.physical_id;
+    let mut waiting = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
+    assert!(poll(&mut waiting).is_pending());
+    tokio::task::yield_now().await;
+    pool.checkin(key.clone(), first);
+    pool.checkin(key.clone(), second);
+    let until = Instant::now() + Duration::from_millis(10);
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(until)), (&b, None)].into_iter())
+        .run();
+    // No new publication, capacity notification or sender return after expiry.
+    tokio::time::sleep_until(until.into()).await;
+    let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut waiting) else {
+        panic!("the original ticket must claim the cached replacement");
+    };
+    assert_eq!(conn.physical_id, id);
+    assert_eq!(pool.snapshot().waiters, 0);
+}
+
+#[tokio::test]
+async fn tokio_expired_h2_offer_keeps_ticket_and_skips_another_stale_address() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
+    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    let a_stream = establish(&pool, &key, a, make_h2_conn().await).await;
+    let b_stream = establish(&pool, &key, b, make_h2_conn().await).await;
+    let mut parked = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, b));
+    assert!(poll(&mut parked).is_pending());
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let tickets = physical.lock().waiter_deadlines.clone();
+    drop(b_stream);
+    let mut effects = Default::default();
+    physical.lock().schedule_key(&key, None, &mut effects);
+    effects.run();
+    assert!(matches!(
+        physical
+            .lock()
+            .waiters
+            .first_key_value()
+            .unwrap()
+            .1
+            .assignment,
+        Some(Assignment::Stream(..))
+    ));
+    let expired = Some(Instant::now());
+    pool.tcp_publisher(&key.origin)
+        .publish([(&c, expired), (&b, expired), (&a, None)].into_iter())
+        .run();
+    assert_eq!(physical.lock().waiter_deadlines, tickets);
+    assert!(poll(&mut parked).is_pending());
+    assert_eq!(pool.snapshot().in_flight_requests, 1);
+    drop(a_stream);
+    let TcpAdmission::Reuse(conn) = parked.await.unwrap() else {
+        panic!("expected A")
+    };
+    assert_eq!(conn.remote_addr, Some(a.address));
+    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    assert_eq!(reuse(&pool, &key, b).await.remote_addr, Some(b.address));
+}
+
+#[tokio::test]
+async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
+    let key = key();
+    let a = member(1, 1);
+    for started in [false, true] {
+        let pool = pool(1, 1, 1);
+        pool.publish_tcp_members(&key.origin, &[a]);
+        let TcpAdmission::Dial(dials, _active) =
+            acquire::<TokioRuntime, _>(&pool, &key, a).await.unwrap()
+        else {
+            panic!("expected a fresh dial")
+        };
+        let expire = || {
+            pool.tcp_publisher(&key.origin)
+                .publish([(&a, Some(Instant::now()))].into_iter())
+                .run()
+        };
+        if started {
+            let (candidate, _ticket, receipt) = dials.start::<TokioRuntime>().await.unwrap();
+            let mut conn = make_h2_conn().await;
+            conn.remote_addr = Some(a.address);
+            expire();
+            assert!(!candidate.attach(&mut conn));
+            assert!(conn.physical_id.is_none());
+            receipt.await;
+        } else {
+            expire();
+            assert!(dials.start::<TokioRuntime>().await.is_err());
+        }
+        assert_eq!(pool.snapshot().connections, 0);
+    }
 }

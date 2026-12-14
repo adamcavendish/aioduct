@@ -235,7 +235,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     }
     let server_name = target.server_name;
     let start = || async {
-        let (candidate, ticket, observe) = dials.start().await?;
+        let (candidate, ticket, observe) = dials.start::<R>().await?;
         R::spawn_send(observe);
         Ok::<_, std::io::Error>((candidate, ticket))
     };
