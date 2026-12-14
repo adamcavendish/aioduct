@@ -417,7 +417,7 @@ where
                     }
                     error
                 })?;
-        let tls_info = tls_stream.tls_info();
+        let tls_info = std::sync::Arc::new(tls_stream.tls_info());
 
         if matches!(protocol_hint, ProtocolHint::Http2 | ProtocolHint::H2c)
             && alpn != Some(crate::tls::AlpnProtocol::H2)

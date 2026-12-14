@@ -807,12 +807,7 @@ where
                 }
                 .await
             }
-            None => {
-                Timeout::<_, R::Sleep>::NoTimeout {
-                    future: execute_fut,
-                }
-                .await
-            }
+            None => execute_fut.await,
         };
         if let (Err(error), Some(observer)) = (&result, &attempt_observer) {
             observer.failed(

@@ -1,4 +1,4 @@
-use super::resolve_request_url;
+use super::{extract_fragment, resolve_request_url};
 
 fn join(base: &str, input: &str) -> String {
     let base = url::Url::parse(base).unwrap();
@@ -102,6 +102,32 @@ fn invalid_relative_against_base_is_an_error() {
     let base = url::Url::parse("https://api.example.com/").unwrap();
     // An input that url cannot join (bad scheme-relative form with control chars).
     assert!(resolve_request_url(Some(&base), "http://[::bad").is_err());
+}
+
+#[test]
+fn extract_fragment_matches_url_parser_across_edge_cases() {
+    let cases = [
+        ("http://example.com/path", None),
+        ("http://example.com/path?a=1&b=%23notfrag", None),
+        ("http://example.com/path#section", Some("section")),
+        ("http://example.com/#", Some("")),
+        ("https://example.com/path?q=1#frag#two", Some("frag#two")),
+        ("users", None),
+        ("users#section", None),
+        ("http://[::bad", None),
+        ("http://[::bad#frag", None),
+    ];
+    for (input, expected) in cases {
+        let parsed = url::Url::parse(input)
+            .ok()
+            .and_then(|u| u.fragment().map(str::to_owned));
+        assert_eq!(parsed.as_deref(), expected, "oracle mismatch for {input:?}");
+        assert_eq!(
+            extract_fragment(input).as_deref(),
+            expected,
+            "extract_fragment mismatch for {input:?}"
+        );
+    }
 }
 
 #[cfg(feature = "tokio")]
