@@ -349,6 +349,7 @@ where
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
             },
+            h1_returns: Default::default(),
             connector: self_.connector,
             observer: std::sync::Arc::new(self_.observer),
             #[cfg(feature = "tower")]

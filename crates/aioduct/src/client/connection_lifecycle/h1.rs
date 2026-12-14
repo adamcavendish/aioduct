@@ -1,19 +1,55 @@
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, ready};
+
+use bytes::Bytes;
+use futures_channel::mpsc;
+use futures_core::Stream;
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+
 use super::HttpEngineCore;
 use crate::body::RequestBodySend;
+use crate::client::HttpEngineSend;
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBodySend};
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::CloseOnDrop;
-use bytes::Bytes;
-use futures_channel::oneshot;
-use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
 
 mod local;
 pub(in crate::client) use local::LocalH1Returns;
+
+/// Shared deferred return path for HTTP/1.1 `Send` responses.
+///
+/// Polling or dropping a `Send` response can happen outside the runtime that
+/// established the connection. A single lazy worker task per engine handles
+/// exchanges whose upload or Hyper driver still needs polling after the
+/// response body ends, avoiding a per-response task spawn and `oneshot`
+/// allocation on the hot path.
+#[derive(Clone, Default)]
+pub(in crate::client) struct SendH1Returns(
+    Arc<OnceLock<mpsc::UnboundedSender<H1Return<RequestBodySend>>>>,
+);
+
+impl SendH1Returns {
+    fn sender<R: RuntimePoll>(&self) -> mpsc::UnboundedSender<H1Return<RequestBodySend>> {
+        self.0
+            .get_or_init(|| {
+                let (send, mut recv) = mpsc::unbounded::<H1Return<RequestBodySend>>();
+                R::spawn_send(async move {
+                    while let Some(exchange) = poll_fn(|cx| Pin::new(&mut recv).poll_next(cx)).await
+                    {
+                        if let Some(wait) = exchange.complete() {
+                            R::spawn_send(wait);
+                        }
+                    }
+                });
+                send
+            })
+            .clone()
+    }
+}
 
 /// Lives inside the raw body, below decoding, timeouts, SSE and Send-to-Local
 /// conversion. Only the first terminal frame can transfer this exchange.
@@ -182,8 +218,8 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-impl HttpEngineCore<RequestBodySend> {
-    pub(in crate::client) fn finish_response_send<R: RuntimePoll>(
+impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
+    pub(in crate::client) fn finish_response_send(
         &self,
         key: PoolKey,
         mut conn: PooledConnection<RequestBodySend>,
@@ -191,16 +227,16 @@ impl HttpEngineCore<RequestBodySend> {
         method: &http::Method,
     ) -> Response {
         let mut resp = HttpEngineCore::retain_stream_permit(resp, method, &mut conn);
-        if !self.no_connection_reuse {
-            self.pool.ensure_reaper::<R>();
+        if !self.core.no_connection_reuse {
+            self.core.pool.ensure_reaper::<R>();
         }
         if conn.is_h1()
-            && Self::is_handoff(&resp, method)
+            && HttpEngineCore::<RequestBodySend>::is_handoff(&resp, method)
             && let Some(group) = &conn.task_group
         {
             crate::upgrade::PendingUpgradeSend::attach::<R>(&mut resp, group);
         }
-        let Some(exchange) = self.response_return(key, conn, &resp, method) else {
+        let Some(exchange) = self.core.response_return(key, conn, &resp, method) else {
             return resp;
         };
         if resp.body_mut().is_end_stream() {
@@ -215,24 +251,19 @@ impl HttpEngineCore<RequestBodySend> {
         let deferred = if exchange.ready_to_finish() {
             None
         } else {
-            let (send, recv) = oneshot::channel::<H1Return<RequestBodySend>>();
-            R::spawn_send(async move {
-                if let Ok(exchange) = recv.await
-                    && let Some(wait) = exchange.complete()
-                {
-                    wait.await;
-                }
-            });
-            Some(send)
+            Some(self.h1_returns.sender::<R>())
         };
         exchange.body(resp, move |exchange, complete| {
             if complete {
                 if exchange.ready_to_finish() {
                     exchange.finish();
                 } else if let Some(deferred) = deferred {
-                    let _ = deferred.send(exchange);
+                    let _ = deferred.unbounded_send(exchange);
                 }
             }
         })
     }
 }
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests;

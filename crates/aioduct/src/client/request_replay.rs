@@ -6,13 +6,12 @@ use http_body_util::BodyExt;
 use crate::body::{RequestBodyLocal, RequestBodySend};
 use crate::pool::ProtocolHint;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ReplayableRequestMetadata {
     retry_dispatch: Option<super::RetryDispatch>,
     rejected_alias: Option<std::sync::Arc<crate::pool::RejectedAlias>>,
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
     send_attempt_observer: Option<crate::observer::SendAttemptObserver>,
-    automatic_host: Option<super::connection_lifecycle::AutomaticHost>,
     protocol_hint: Option<ProtocolHint>,
     extended_connect_protocol: Option<hyper::ext::Protocol>,
     deferred_te: Option<crate::forward::dispatch_plan::DeferredTe>,
@@ -24,6 +23,9 @@ struct ReplayableRequestMetadata {
 
 impl ReplayableRequestMetadata {
     fn capture(extensions: &http::Extensions) -> Self {
+        if extensions.is_empty() {
+            return Self::default();
+        }
         Self {
             retry_dispatch: extensions.get::<super::RetryDispatch>().cloned(),
             rejected_alias: extensions
@@ -34,9 +36,6 @@ impl ReplayableRequestMetadata {
                 .cloned(),
             send_attempt_observer: extensions
                 .get::<crate::observer::SendAttemptObserver>()
-                .cloned(),
-            automatic_host: extensions
-                .get::<super::connection_lifecycle::AutomaticHost>()
                 .cloned(),
             protocol_hint: extensions.get::<ProtocolHint>().copied(),
             extended_connect_protocol: extensions.get::<hyper::ext::Protocol>().cloned(),
@@ -70,9 +69,6 @@ impl ReplayableRequestMetadata {
         }
         if let Some(observer) = self.send_attempt_observer {
             extensions.insert(observer);
-        }
-        if let Some(host) = self.automatic_host {
-            extensions.insert(host);
         }
         if let Some(protocol_hint) = self.protocol_hint {
             extensions.insert(protocol_hint);
