@@ -13,7 +13,7 @@ use matching::{domain_matches, is_same_site, path_matches};
 pub(crate) use parse::parse_set_cookie;
 
 #[cfg(test)]
-use date::{compute_unix_time, parse_asctime, parse_rfc850};
+use date::{compute_unix_time, parse_cookie_date};
 #[cfg(test)]
 use matching::default_cookie_path;
 
@@ -41,6 +41,7 @@ pub struct Cookie {
     expired: bool,
     expires_at: Option<SystemTime>,
     host_only: bool,
+    creation_order: u64,
 }
 
 impl Cookie {
@@ -80,10 +81,26 @@ impl Cookie {
     }
 }
 
+#[derive(Default)]
+struct CookieJarInner {
+    by_domain: HashMap<String, Vec<Cookie>>,
+    next_creation_order: u64,
+}
+
+impl CookieJarInner {
+    /// Evict all expired cookies per RFC 6265 §5.3.
+    fn evict_expired(&mut self, now: SystemTime) {
+        self.by_domain.retain(|_, cookies| {
+            cookies.retain(|c| !c.expires_at.is_some_and(|exp| exp <= now));
+            !cookies.is_empty()
+        });
+    }
+}
+
 /// Thread-safe cookie storage for automatic cookie handling.
 #[derive(Clone, Default)]
 pub struct CookieJar {
-    inner: Arc<Mutex<HashMap<String, Vec<Cookie>>>>,
+    inner: Arc<Mutex<CookieJarInner>>,
 }
 
 impl std::fmt::Debug for CookieJar {
@@ -100,29 +117,46 @@ impl CookieJar {
 
     /// Extract and store cookies from response `Set-Cookie` headers.
     pub fn store_from_response(&self, domain: &str, request_path: &str, headers: &HeaderMap) {
-        let Ok(mut jar) = self.inner.lock() else {
+        let Ok(mut jar_guard) = self.inner.lock() else {
             return;
         };
+        let jar = &mut *jar_guard;
+
+        jar.evict_expired(SystemTime::now());
 
         for value in headers.get_all(SET_COOKIE) {
             if let Ok(s) = value.to_str()
-                && let Some(cookie) = parse_set_cookie(s, domain, request_path)
+                && let Some(mut cookie) = parse_set_cookie(s, domain, request_path)
             {
-                let effective_domain = cookie.domain.as_deref().unwrap_or(domain).to_owned();
-                let cookies = jar.entry(effective_domain).or_default();
+                let effective_domain = cookie
+                    .domain
+                    .clone()
+                    .unwrap_or_else(|| domain.to_ascii_lowercase());
 
                 if cookie.expired {
-                    cookies.retain(|c| {
-                        !(c.name == cookie.name
-                            && c.domain == cookie.domain
-                            && c.path == cookie.path)
-                    });
-                } else if let Some(existing) = cookies.iter_mut().find(|c| {
-                    c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
-                }) {
-                    *existing = cookie;
+                    if let Some(cookies) = jar.by_domain.get_mut(&effective_domain) {
+                        cookies.retain(|c| {
+                            !(c.name == cookie.name
+                                && c.domain == cookie.domain
+                                && c.path == cookie.path)
+                        });
+                        if cookies.is_empty() {
+                            jar.by_domain.remove(&effective_domain);
+                        }
+                    }
                 } else {
-                    cookies.push(cookie);
+                    let cookies = jar.by_domain.entry(effective_domain).or_default();
+                    if let Some(existing) = cookies.iter_mut().find(|c| {
+                        c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+                    }) {
+                        // RFC 6265 §5.3 Step 11.3: preserve original creation-time.
+                        cookie.creation_order = existing.creation_order;
+                        *existing = cookie;
+                    } else {
+                        jar.next_creation_order = jar.next_creation_order.wrapping_add(1);
+                        cookie.creation_order = jar.next_creation_order;
+                        cookies.push(cookie);
+                    }
                 }
             }
         }
@@ -166,22 +200,26 @@ impl CookieJar {
         site_for_cookies: Option<&str>,
         headers: &mut HeaderMap,
     ) -> Option<HeaderValue> {
-        let Ok(jar) = self.inner.lock() else {
+        let Ok(mut jar) = self.inner.lock() else {
             return None;
         };
 
-        let is_cross_site = site_for_cookies.is_some_and(|site| !is_same_site(domain, site));
+        jar.evict_expired(SystemTime::now());
+
+        let canonical_domain = domain.to_ascii_lowercase();
+        let is_cross_site =
+            site_for_cookies.is_some_and(|site| !is_same_site(&canonical_domain, site));
 
         let mut matching_cookies = Vec::new();
 
-        for (stored_domain, cookies) in jar.iter() {
+        for (stored_domain, cookies) in &jar.by_domain {
             for c in cookies {
                 let cookie_domain = c.domain.as_deref().unwrap_or(stored_domain);
                 if c.host_only {
-                    if domain != cookie_domain {
+                    if !canonical_domain.eq_ignore_ascii_case(cookie_domain) {
                         continue;
                     }
-                } else if !domain_matches(domain, cookie_domain) {
+                } else if !domain_matches(&canonical_domain, cookie_domain) {
                     continue;
                 }
                 if c.secure && !is_secure {
@@ -190,16 +228,8 @@ impl CookieJar {
                 if !path_matches(request_path, &c.path) {
                     continue;
                 }
-                if let Some(exp) = c.expires_at
-                    && exp <= SystemTime::now()
-                {
+                if is_cross_site && c.same_site != Some(SameSite::None) {
                     continue;
-                }
-                if is_cross_site {
-                    match c.same_site.as_ref() {
-                        Some(SameSite::None) => {}
-                        _ => continue,
-                    }
                 }
                 matching_cookies.push(c);
             }
@@ -209,6 +239,14 @@ impl CookieJar {
             return None;
         }
 
+        // RFC 6265 §5.4 Step 2: longer paths first, then earlier creation-time.
+        matching_cookies.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then_with(|| a.creation_order.cmp(&b.creation_order))
+        });
+
         let cookie_header: String = matching_cookies
             .iter()
             .map(|c| format!("{}={}", c.name, c.value))
@@ -216,13 +254,20 @@ impl CookieJar {
             .join("; ");
 
         let value = cookie_header.parse::<HeaderValue>().ok()?;
-        if let Some(existing) = headers.get(COOKIE) {
-            let merged = format!("{}; {}", existing.to_str().unwrap_or(""), cookie_header);
+        let existing_parts: Vec<&str> = headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if existing_parts.is_empty() {
+            headers.insert(COOKIE, value.clone());
+        } else {
+            let merged = format!("{}; {}", existing_parts.join("; "), cookie_header);
             if let Ok(merged_value) = merged.parse() {
                 headers.insert(COOKIE, merged_value);
             }
-        } else {
-            headers.insert(COOKIE, value.clone());
         }
         Some(value)
     }
@@ -232,15 +277,17 @@ impl CookieJar {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        inner.clear();
+        inner.by_domain.clear();
+        inner.next_creation_order = 0;
     }
 
-    /// Return all stored cookies.
+    /// Return all stored non-expired cookies.
     pub fn cookies(&self) -> Vec<Cookie> {
-        let Ok(jar) = self.inner.lock() else {
+        let Ok(mut jar) = self.inner.lock() else {
             return Vec::new();
         };
-        jar.values().flatten().cloned().collect()
+        jar.evict_expired(SystemTime::now());
+        jar.by_domain.values().flatten().cloned().collect()
     }
 }
 

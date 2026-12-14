@@ -2,90 +2,160 @@ use std::time::{Duration, SystemTime};
 
 use crate::http_date::assemble_http_date;
 
-pub(super) fn parse_http_date(s: &str) -> Option<SystemTime> {
-    parse_imf_fixdate(s)
-        .or_else(|| parse_rfc850(s))
-        .or_else(|| parse_asctime(s))
-}
+/// Parse a cookie date per RFC 6265 §5.1.1.
+pub(super) fn parse_cookie_date(s: &str) -> Option<SystemTime> {
+    let mut time: Option<(u8, u8, u8)> = None;
+    let mut day: Option<u8> = None;
+    let mut month: Option<u8> = None;
+    let mut year: Option<u64> = None;
 
-fn parse_imf_fixdate(s: &str) -> Option<SystemTime> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" {
-        return None;
+    for token in s
+        .as_bytes()
+        .split(|&b| is_date_delimiter(b))
+        .filter(|tok| !tok.is_empty())
+    {
+        if time.is_none()
+            && let Some(hms) = parse_time_token(token)
+        {
+            time = Some(hms);
+            continue;
+        }
+        if day.is_none()
+            && let Some(d) = parse_day_token(token)
+        {
+            day = Some(d);
+            continue;
+        }
+        if month.is_none()
+            && let Some(m) = parse_month_token(token)
+        {
+            month = Some(m);
+            continue;
+        }
+        if year.is_none()
+            && let Some(y) = parse_year_token(token)
+        {
+            year = Some(y);
+        }
     }
 
-    let day: u64 = parts[1].parse().ok()?;
-    let month = parse_month(parts[2])?;
-    let year: u64 = parts[3].parse().ok()?;
-    let (hour, min, sec) = parse_time(parts[4])?;
+    let (hour, min, sec) = time?;
+    let day = day?;
+    let month = month?;
+    let mut year = year?;
 
-    compute_unix_time(year, month, day, hour, min, sec)
-}
-
-pub(super) fn parse_rfc850(s: &str) -> Option<SystemTime> {
-    let (_, rest) = s.split_once(", ")?;
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() != 3 || parts[2] != "GMT" {
-        return None;
-    }
-    let date_parts: Vec<&str> = parts[0].split('-').collect();
-    if date_parts.len() != 3 {
-        return None;
-    }
-    let day: u64 = date_parts[0].parse().ok()?;
-    let month = parse_month(date_parts[1])?;
-    let mut year: u64 = date_parts[2].parse().ok()?;
-    if year < 70 {
-        year += 2000;
-    } else if year < 100 {
+    // RFC 6265 §5.1.1 Steps 3-4: expand two-digit year values.
+    if (70..=99).contains(&year) {
         year += 1900;
+    } else if year <= 69 {
+        year += 2000;
     }
-    let (hour, min, sec) = parse_time(parts[1])?;
 
-    compute_unix_time(year, month, day, hour, min, sec)
-}
-
-pub(super) fn parse_asctime(s: &str) -> Option<SystemTime> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 5 {
+    // RFC 6265 §5.1.1 Step 5: validate field bounds (leap seconds excluded).
+    if !(1..=31).contains(&day) || year < 1601 || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let month = parse_month(parts[1])?;
-    let day: u64 = parts[2].parse().ok()?;
-    let (hour, min, sec) = parse_time(parts[3])?;
-    let year: u64 = parts[4].parse().ok()?;
 
-    compute_unix_time(year, month, day, hour, min, sec)
+    compute_unix_time(
+        year,
+        u64::from(month),
+        u64::from(day),
+        u64::from(hour),
+        u64::from(min),
+        u64::from(sec),
+    )
 }
 
-fn parse_month(s: &str) -> Option<u64> {
-    match s {
-        "Jan" => Some(1),
-        "Feb" => Some(2),
-        "Mar" => Some(3),
-        "Apr" => Some(4),
-        "May" => Some(5),
-        "Jun" => Some(6),
-        "Jul" => Some(7),
-        "Aug" => Some(8),
-        "Sep" => Some(9),
-        "Oct" => Some(10),
-        "Nov" => Some(11),
-        "Dec" => Some(12),
-        _ => None,
-    }
+/// RFC 6265 §5.1.1 delimiter octets:
+/// `delimiter = %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E`.
+fn is_date_delimiter(b: u8) -> bool {
+    b == 0x09
+        || (0x20..=0x2F).contains(&b)
+        || (0x3B..=0x40).contains(&b)
+        || (0x5B..=0x60).contains(&b)
+        || (0x7B..=0x7E).contains(&b)
 }
 
-fn parse_time(s: &str) -> Option<(u64, u64, u64)> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
+fn take_1_or_2_digits(bytes: &[u8]) -> Option<(u8, &[u8])> {
+    let &first = bytes.first()?;
+    if !first.is_ascii_digit() {
         return None;
     }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
+    let d0 = first - b'0';
+    if let Some(&second) = bytes.get(1)
+        && second.is_ascii_digit()
+    {
+        Some((d0 * 10 + (second - b'0'), &bytes[2..]))
+    } else {
+        Some((d0, &bytes[1..]))
+    }
+}
+
+/// `time = 1*2DIGIT ":" 1*2DIGIT ":" 1*2DIGIT [ non-digit *OCTET ]`
+fn parse_time_token(token: &[u8]) -> Option<(u8, u8, u8)> {
+    let (hour, rest) = take_1_or_2_digits(token)?;
+    let rest = rest.strip_prefix(b":")?;
+    let (min, rest) = take_1_or_2_digits(rest)?;
+    let rest = rest.strip_prefix(b":")?;
+    let (sec, rest) = take_1_or_2_digits(rest)?;
+    if rest.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some((hour, min, sec))
+}
+
+/// `day-of-month = 1*2DIGIT [ non-digit *OCTET ]`
+fn parse_day_token(token: &[u8]) -> Option<u8> {
+    let (day, rest) = take_1_or_2_digits(token)?;
+    if rest.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(day)
+}
+
+/// `month = ( "jan" / ... / "dec" ) *OCTET` (ASCII case-insensitive).
+fn parse_month_token(token: &[u8]) -> Option<u8> {
+    let prefix = token.get(..3)?;
+    if prefix.eq_ignore_ascii_case(b"jan") {
+        Some(1)
+    } else if prefix.eq_ignore_ascii_case(b"feb") {
+        Some(2)
+    } else if prefix.eq_ignore_ascii_case(b"mar") {
+        Some(3)
+    } else if prefix.eq_ignore_ascii_case(b"apr") {
+        Some(4)
+    } else if prefix.eq_ignore_ascii_case(b"may") {
+        Some(5)
+    } else if prefix.eq_ignore_ascii_case(b"jun") {
+        Some(6)
+    } else if prefix.eq_ignore_ascii_case(b"jul") {
+        Some(7)
+    } else if prefix.eq_ignore_ascii_case(b"aug") {
+        Some(8)
+    } else if prefix.eq_ignore_ascii_case(b"sep") {
+        Some(9)
+    } else if prefix.eq_ignore_ascii_case(b"oct") {
+        Some(10)
+    } else if prefix.eq_ignore_ascii_case(b"nov") {
+        Some(11)
+    } else if prefix.eq_ignore_ascii_case(b"dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+/// `year = 2*4DIGIT [ non-digit *OCTET ]`
+fn parse_year_token(token: &[u8]) -> Option<u64> {
+    let digits_len = token.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(2..=4).contains(&digits_len) {
+        return None;
+    }
+    let mut year = 0u64;
+    for &b in &token[..digits_len] {
+        year = year * 10 + u64::from(b - b'0');
+    }
+    Some(year)
 }
 
 pub(super) fn compute_unix_time(
@@ -108,5 +178,6 @@ pub(super) fn compute_unix_time(
         min.try_into().ok()?,
         sec.try_into().ok()?,
     )?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(date.unix_secs.max(0) as u64))
+    let clamped_secs = u64::try_from(date.unix_secs.max(0)).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(clamped_secs))
 }
