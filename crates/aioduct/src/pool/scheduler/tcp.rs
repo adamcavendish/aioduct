@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use super::Assignment;
 use super::{
-    Acquire, Candidate, CapacityKey, DialProtocol, Effects, Lease, NativeAdmission, Phase,
-    PhysicalId, Reservation, Scheduler, State,
+    Acquire, AcquireError, Candidate, CapacityKey, DialProtocol, Effects, IoDisposal, Lease,
+    NativeAdmission, Phase, PhysicalId, Reservation, Scheduler, State, TcpMember,
 };
 use crate::AioductError;
 use crate::error::PoolLimitKind;
@@ -38,7 +38,7 @@ impl<T> Scheduler<T> {
             return Err(io::Error::other("connection pool is closed").into());
         }
         let id = state
-            .reserve(key, DialProtocol::Negotiate, Instant::now(), effects)
+            .reserve(key, None, DialProtocol::Negotiate, Instant::now(), effects)
             .ok_or_else(|| AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxConnectionsPerKey,
                 limit: Some(state.limits.connections),
@@ -46,6 +46,7 @@ impl<T> Scheduler<T> {
         Ok(self.dial_candidates(
             key,
             Some(Reservation {
+                member: None,
                 h1_peer: None,
                 pool: Arc::downgrade(&self.0),
                 id,
@@ -73,6 +74,7 @@ impl<T> Scheduler<T> {
         first: Option<Reservation<T>>,
     ) -> DialCandidates<T> {
         DialCandidates {
+            member: first.as_ref().and_then(|r| r.member),
             dial_protocol: DialProtocol::Negotiate,
             pool: self.clone(),
             key: key.clone(),
@@ -98,10 +100,6 @@ impl<T> Scheduler<T> {
 
     pub(in crate::pool) fn latest_ticket(&self) -> Arc<AtomicU64> {
         self.lock_state().latest_ticket.clone()
-    }
-
-    pub(in crate::pool) fn pending_at_cap(&self, key: &PoolKey) -> bool {
-        self.lock_state().pending_at_cap(key, None)
     }
 
     pub(in crate::pool) fn offer_h1(
@@ -138,14 +136,16 @@ impl<B> State<PooledConnection<B>> {
             let Some(source) = Self::cached_entry_by_stream_id(&self.cached, key, id) else {
                 return;
             };
-            self.aliases.match_published(
-                key,
-                &source.connection,
-                rejections,
-                &mut self.waiters,
-                effects,
-            );
-            self.offer_alias_streams(id, None, Instant::now(), effects);
+            if source.connection.member.is_none() {
+                self.aliases.match_published(
+                    key,
+                    &source.connection,
+                    rejections,
+                    &mut self.waiters,
+                    effects,
+                );
+                self.offer_alias_streams(id, None, Instant::now(), effects);
+            }
         }
         effects.changed.insert(CapacityKey::from(key));
         self.schedule(Instant::now(), effects);
@@ -157,11 +157,7 @@ impl<T> Scheduler<T> {
         let mut effects = Effects::default();
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(record) = state.physical.get(&id) else {
-                return;
-            };
-            let key = record.lookup.clone();
-            state.withdraw_streams(&key, id, &mut effects);
+            state.withdraw_streams(id, &mut effects);
             state.schedule(Instant::now(), &mut effects);
         }
         effects.run();
@@ -206,7 +202,7 @@ impl<T> State<T> {
                 }
             }
             self.schedule(Instant::now(), effects);
-            if self.awaits_reuse(owner) {
+            if self.awaits_reuse(owner, None) {
                 return false;
             }
             if let Some(target) = alias
@@ -230,33 +226,39 @@ impl<T> State<T> {
         true
     }
 
-    pub(super) fn has_h1_waiter(&self, key: &PoolKey) -> bool {
-        !self.waiting.is_empty()
-            && self
-                .waiting
-                .get(&CapacityKey::from(key))
-                .is_some_and(|tickets| {
-                    tickets.iter().any(|id| {
-                        let waiter = &self.waiters[id];
-                        waiter.reuse && waiter.key.h1_reuse_protocol() == Some(key.protocol)
-                    })
-                })
-    }
-
-    pub(super) fn pending_at_cap(&self, key: &PoolKey, keep_for_reuse: Option<&PoolKey>) -> bool {
-        let cap = CapacityKey::from(key);
-        self.limits.connections != 0
-            && self
-                .counts
-                .get(&cap)
-                .is_some_and(|usage| usage.total >= self.limits.connections)
-            && self.waiting.get(&cap).is_some_and(|tickets| {
-                tickets.iter().any(|id| {
+    pub(super) fn needs_spare(&self, cap: &CapacityKey, keep_for_reuse: Option<&PoolKey>) -> bool {
+        let Some(usage) = self.counts.get(cap) else {
+            return false;
+        };
+        if self.limits.connections == 0 || usage.total < self.limits.connections {
+            return false;
+        }
+        // Each pending disposal covers one request for capacity. A live
+        // exchange draining after withdrawal does not promise a free slot.
+        self.waiting.get(cap).is_some_and(|tickets| {
+            tickets
+                .iter()
+                .filter(|id| {
                     let waiter = &self.waiters[id];
                     waiter.assignment.is_none()
+                        && (cap.endpoint.is_some() || waiter.needs_slot)
                         && (!waiter.reuse || keep_for_reuse != Some(&waiter.key))
                 })
-            })
+                .nth(usage.reclaiming)
+                .is_some()
+        })
+    }
+
+    pub(super) fn reclaim_spare(&mut self, id: PhysicalId) {
+        if let Some(record) = self.physical.get_mut(&id)
+            && record.capacity.endpoint.is_none()
+            && record.io != IoDisposal::Unconfirmed
+            && !record.reclaiming
+            && let Some(usage) = self.counts.get_mut(&record.capacity)
+        {
+            record.reclaiming = true;
+            usage.reclaiming += 1;
+        }
     }
 
     pub(super) fn schedule_key(
@@ -286,14 +288,14 @@ impl<T> Scheduler<T> {
         &self,
         key: &PoolKey,
         id: PhysicalId,
+        member: Option<TcpMember>,
         h1_peer: Option<SocketAddr>,
     ) {
         let mut effects = Effects::default();
         {
             let mut state = self.lock_state();
             let capacity = CapacityKey::from(key);
-            if state.negotiating.get(&capacity) == Some(&id) {
-                state.negotiating.remove(&capacity);
+            if state.clear_negotiation(key, member, id) {
                 if let Some(peer) = h1_peer {
                     let State {
                         waiting, waiters, ..
@@ -301,6 +303,7 @@ impl<T> Scheduler<T> {
                     for ticket in waiting.get(&capacity).into_iter().flatten() {
                         if let Some(waiter) = waiters.get_mut(ticket)
                             && waiter.reuse
+                            && waiter.member == member
                             && waiter.key.protocol == key.protocol
                             && waiter.assignment.is_none()
                         {
@@ -355,7 +358,8 @@ impl<T> State<T> {
         let Some(record) = self.physical.get(&id) else {
             return H1Offer::Retire(value);
         };
-        if record.phase != Phase::Attached
+        if !self.current_member(key, record.member)
+            || record.phase != Phase::Attached
             || record.capacity != CapacityKey::from(key)
             || record.group.is_closing()
             || now.saturating_duration_since(since) >= self.limits.idle_timeout
@@ -399,11 +403,8 @@ impl<T> State<T> {
         self.remove_idle(id, key);
         // A queued request requiring a different connection can use the slot
         // only after we retire this spare sender and receive disposal receipts.
-        if self
-            .waiting
-            .get(&capacity)
-            .is_some_and(|ids| ids.iter().any(|id| self.waiters[id].assignment.is_none()))
-        {
+        if self.needs_spare(&capacity, None) {
+            self.reclaim_spare(id);
             H1Offer::Retire(value)
         } else {
             H1Offer::Idle(value)
@@ -429,6 +430,7 @@ impl<T> Lease<T> {
 /// candidate is charged separately, while a full cap only postpones the next
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
+    member: Option<TcpMember>,
     dial_protocol: DialProtocol,
     pool: Scheduler<T>,
     key: PoolKey,
@@ -436,10 +438,17 @@ pub(crate) struct DialCandidates<T> {
 }
 
 impl<T> DialCandidates<T> {
+    /// A displaced waiter can have a different destination at claim time.
+    #[allow(dead_code, reason = "consumed by endpoint-aware TCP dispatch")]
+    pub(crate) fn member_address(&self) -> Option<SocketAddr> {
+        self.member.map(|member| member.address)
+    }
+
     /// A rejected probe is retried on the same endpoint. Use a fresh physical
     /// charge without changing the protocol of later proxy target attempts.
     pub(crate) fn h1_redial(&self) -> Self {
         Self {
+            member: self.member,
             dial_protocol: DialProtocol::Http1Only,
             ..self.pool.dial_candidates(&self.key, None)
         }
@@ -457,10 +466,21 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                if let Some(id) =
-                    state.reserve(&self.key, self.dial_protocol, Instant::now(), &mut effects)
-                {
+                if !state.current_member(&self.key, self.member) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "TCP endpoint withdrawn",
+                    ));
+                }
+                if let Some(id) = state.reserve(
+                    &self.key,
+                    self.member,
+                    self.dial_protocol,
+                    Instant::now(),
+                    &mut effects,
+                ) {
                     Ok(Reservation {
+                        member: self.member,
                         h1_peer: None,
                         pool: Arc::downgrade(&self.pool.0),
                         id,
@@ -485,11 +505,14 @@ impl<T> DialCandidates<T> {
     pub(crate) async fn start(
         &self,
     ) -> io::Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>)> {
-        let (candidate, ticket, observe) = self
-            .reserve()
-            .await?
-            .start_with_ticket()
-            .map_err(|_| io::Error::other("connection pool is closed"))?;
+        let (candidate, ticket, observe) =
+            self.reserve()
+                .await?
+                .start_with_ticket()
+                .map_err(|error| match error {
+                    AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable),
+                    _ => io::Error::other("connection pool is closed"),
+                })?;
         let completion = candidate.completion();
         Ok((candidate, ticket, async move {
             observe.await;
@@ -547,25 +570,38 @@ impl<T> Candidate<T> {
 impl<B> Candidate<PooledConnection<B>> {
     /// Transfer setup ownership to the registered protocol driver. A response
     /// body or an upgrade may continue using the I/O after its sender is gone.
-    pub(crate) fn attach(mut self, connection: &mut PooledConnection<B>) {
+    /// Managed callers claim their first exchange here, after the handshake.
+    /// A withdrawn or mismatched endpoint cannot transfer ownership.
+    pub(crate) fn attach(mut self, connection: &mut PooledConnection<B>) -> bool {
         let id = self.completion.id;
-        connection.physical_id = Some(id);
-        if let Some(pool) = self.completion.pool.upgrade() {
-            let mut effects = Effects::default();
+        let Some(pool) = self.completion.pool.upgrade() else {
+            return false;
+        };
+        let mut effects = Effects::default();
+        {
+            let mut state = pool.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(record) = state.physical.get_mut(&id) else {
+                return false;
+            };
+            if let Some(member) = record.member
+                && (record.phase != Phase::Dialing
+                    || record.group.is_closing()
+                    || connection.remote_addr != Some(member.address))
             {
-                let mut state = pool.lock().unwrap_or_else(|error| error.into_inner());
-                if let Some(record) = state.physical.get_mut(&id) {
-                    connection.created_at = record.created;
-                    record.setup_owned = false;
-                    if record.phase == Phase::Dialing {
-                        record.phase = Phase::Attached;
-                    }
-                    state.release_if_disposed(id, &mut effects);
-                    state.schedule(Instant::now(), &mut effects);
-                }
+                return false;
             }
-            effects.run();
+            connection.physical_id = Some(id);
+            connection.created_at = record.created;
+            connection.member = record.member;
+            record.setup_owned = false;
+            if record.phase == Phase::Dialing {
+                record.phase = Phase::Attached;
+            }
+            state.release_if_disposed(id, &mut effects);
+            state.schedule(Instant::now(), &mut effects);
         }
+        effects.run();
         self.armed = false;
+        true
     }
 }

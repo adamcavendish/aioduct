@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use http::uri::{Authority, Scheme};
 
-use self::scheduler::{CacheCheckout, CacheMetadata, CachePolicy, Effects, Scheduler};
+use self::scheduler::{CacheCheckout, CacheMetadata, CachePolicy, Effects, Scheduler, TcpMember};
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
 
@@ -540,7 +540,7 @@ impl<B> IdleConnection<PooledConnection<B>> {
         index: &mut SanIndex,
         physical: &scheduler::Scheduler<PooledConnection<B>>,
     ) -> RetiredIdle<B> {
-        if self.connection.is_h2_or_h3() {
+        if self.connection.member.is_none() && self.connection.is_h2_or_h3() {
             for name in self.connection.sans.iter() {
                 if let Some(owners) = index.get_mut(name)
                     && let Some(count) = owners.get_mut(key)
@@ -673,7 +673,7 @@ impl<B> Drop for PoolInner<B> {
 pub(crate) struct ActiveReservation<B> {
     inner: Weak<Mutex<PoolInner<B>>>,
     key: Option<PoolKey>,
-    negotiation: Option<(PoolKey, PhysicalId)>,
+    negotiation: Option<(PoolKey, PhysicalId, Option<TcpMember>)>,
 }
 
 impl<B> ActiveReservation<B> {
@@ -690,7 +690,7 @@ impl<B> ActiveReservation<B> {
         // A proxy socket address alone does not identify its tunnel targets.
         let h1_peer = conn.remote_addr.filter(|_| {
             conn.is_h1()
-                && self.negotiation.as_ref().is_some_and(|(key, _)| {
+                && self.negotiation.as_ref().is_some_and(|(key, ..)| {
                     key.can_negotiate_h1() && key.proxy_route == ProxyRoute::Direct
                 })
         });
@@ -698,7 +698,7 @@ impl<B> ActiveReservation<B> {
     }
 
     fn finish_negotiation(&mut self, h1_peer: Option<SocketAddr>) {
-        if let Some((key, id)) = self.negotiation.take()
+        if let Some((key, id, member)) = self.negotiation.take()
             && let Some(pool) = self.inner.upgrade()
         {
             let physical = pool
@@ -706,7 +706,7 @@ impl<B> ActiveReservation<B> {
                 .unwrap_or_else(|e| e.into_inner())
                 .physical
                 .clone();
-            physical.finish_negotiation(&key, id, h1_peer);
+            physical.finish_negotiation(&key, id, member, h1_peer);
         }
     }
 
@@ -1016,7 +1016,13 @@ impl<B: 'static> ConnectionPool<B> {
         let mut effects = Effects::default();
         let result = {
             let mut inner = self.inner.lock().ok()?;
-            self.checkout_locked(&mut inner, key, matches, &mut retired, &mut effects)
+            self.checkout_locked(
+                &mut inner,
+                key,
+                |conn| conn.member.is_none() && matches(conn),
+                &mut retired,
+                &mut effects,
+            )
         };
         effects.run();
         for entry in retired {
@@ -1103,9 +1109,12 @@ impl<B: 'static> ConnectionPool<B> {
             || (multiplexed && !connection.is_ready())
             || (multiplexed
                 && key.allows_tcp_h2()
-                && !inner
-                    .physical
-                    .admit_h2_sender(&key, &mut inner.san_index, &mut displaced))
+                && !inner.physical.admit_h2_sender(
+                    &key,
+                    connection.member,
+                    &mut inner.san_index,
+                    &mut displaced,
+                ))
         {
             // Busy multiplexed senders and FIFO handoffs allow reuse at idle limit zero.
             if expired && (max != 0 || multiplexed || connection.physical_id.is_some()) {
@@ -1158,7 +1167,7 @@ impl<B: 'static> ConnectionPool<B> {
             return;
         }
 
-        if connection.is_h2_or_h3() {
+        if connection.member.is_none() && connection.is_h2_or_h3() {
             for san in connection.sans.iter() {
                 *inner
                     .san_index
@@ -1203,12 +1212,10 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     // A fresh-only or differently keyed waiter can use a fully idle
-    // transport's physical slot after disposal. Never close a Live exchange.
-    fn take_spare_multiplex(inner: &mut PoolInner<B>, key: &PoolKey) -> Option<RetiredIdle<B>> {
+    // transport's physical slot after disposal. Never close a live exchange.
+    fn take_spare(inner: &mut PoolInner<B>, key: &PoolKey) -> Option<RetiredIdle<B>> {
         inner.max_active_per_host?;
-        inner
-            .physical
-            .take_spare_multiplex(key, &mut inner.san_index)
+        inner.physical.take_spare(key, &mut inner.san_index)
     }
 
     /// Install a single notifier on the establishing runtime. Send-body and
@@ -1291,7 +1298,7 @@ impl<B: 'static> ConnectionPool<B> {
                     if !withdraw && let Some(since) = budget.idle_since() {
                         inner.schedule_expiry(since.checked_add(inner.idle_timeout), &mut effects);
                     }
-                    retired.or_else(|| Self::take_spare_multiplex(inner, &key))
+                    retired.or_else(|| Self::take_spare(inner, &key))
                 };
                 effects.run();
                 if let Some(entry) = retired {

@@ -5,6 +5,8 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use super::scheduler::TcpMember;
+
 /// Per-transport cumulative metrics shared across H2/H3 multiplex clones.
 ///
 /// For H2/H3 connections, every `clone_for_multiplex_with_limit` handle shares
@@ -156,6 +158,7 @@ pub(crate) struct PooledConnection<B> {
     pub(crate) conn: HttpConnection<B>,
     /// Identifies the charged native transport across checkin, rekeying and multiplexed clones.
     pub(crate) physical_id: Option<super::PhysicalId>,
+    pub(super) member: Option<TcpMember>,
     pub(crate) h1_request_close: bool,
     pub(crate) remote_addr: Option<SocketAddr>,
     pub(crate) tls_info: Option<crate::tls::TlsInfo>,
@@ -279,6 +282,7 @@ impl<B> PooledConnection<B> {
         Self {
             conn: HttpConnection::H1(sender),
             physical_id: None,
+            member: None,
             h1_request_close: false,
             remote_addr: None,
             tls_info: None,
@@ -316,6 +320,7 @@ impl<B> PooledConnection<B> {
         Self {
             conn: HttpConnection::H2(sender),
             physical_id: None,
+            member: None,
             h1_request_close: false,
             remote_addr: None,
             tls_info: None,
@@ -347,6 +352,7 @@ impl<B> PooledConnection<B> {
         Self {
             conn: HttpConnection::H3(sender),
             physical_id: None,
+            member: None,
             h1_request_close: false,
             remote_addr: None,
             tls_info: None,
@@ -580,6 +586,7 @@ impl<B: 'static> PooledConnection<B> {
         Some(Self {
             conn,
             physical_id: self.physical_id,
+            member: self.member,
             h1_request_close: false,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info.clone(),

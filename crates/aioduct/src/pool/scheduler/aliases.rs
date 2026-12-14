@@ -401,7 +401,10 @@ impl<T> State<T> {
                 .waiters
                 .get_mut(&ticket)
                 .unwrap_or_else(|| unreachable!("stream index references a registered waiter"));
-            if (!is_alias && !waiter.key.shares_streams_with(&record.lookup))
+            // Owner tickets share this queue with aliases, including tickets
+            // explicitly bound to a different endpoint on the same route.
+            if waiter.member != record.member
+                || (!is_alias && !waiter.key.shares_streams_with(&record.lookup))
                 || !waiter.reuse
                 || waiter.assignment.is_some()
                 || waiter.deadline.is_some_and(|end| now >= end)

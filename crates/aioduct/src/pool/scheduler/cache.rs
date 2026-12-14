@@ -2,7 +2,7 @@
 //! the scheduler module tree.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 use std::iter::once;
 use std::mem;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use http::Version;
 
-use super::{Effects, H1Offer, PhysicalId, Scheduler, State};
+use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, Scheduler, State, TcpMember};
 #[cfg(feature = "rustls")]
 use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -24,6 +24,44 @@ use crate::pool::{
     ExchangeBudget, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin, PooledConnection,
     ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
 };
+
+// Collect once per H1 bucket. Ordinary routes do not allocate a member set.
+#[derive(Default)]
+struct H1Waiters {
+    ordinary: bool,
+    members: HashSet<TcpMember>,
+}
+
+impl H1Waiters {
+    fn contains(&self, member: Option<TcpMember>) -> bool {
+        member.map_or(self.ordinary, |id| self.members.contains(&id))
+    }
+}
+
+impl<T> State<T> {
+    fn h1_waiters(&self, capacity: &CapacityKey, hint: ProtocolHint, now: Instant) -> H1Waiters {
+        let mut eligible = H1Waiters::default();
+        for id in self.waiting.get(capacity).into_iter().flatten() {
+            let waiter = &self.waiters[id];
+            if !waiter.reuse || waiter.key.h1_reuse_protocol() != Some(hint) {
+                continue;
+            }
+            // A stale exclusive offer is revoked by schedule() during the
+            // handoff. Its ticket has first refusal on a cached replacement.
+            match waiter.assignment {
+                Some(Assignment::Stream(..)) => continue,
+                Some(Assignment::Reuse(id)) if !self.expired(&self.physical[&id], now) => continue,
+                _ => {}
+            }
+            if let Some(member) = waiter.member {
+                eligible.members.insert(member);
+            } else {
+                eligible.ordinary = true;
+            }
+        }
+        eligible
+    }
+}
 
 /// Snapshot of pool cache limits passed into [`Scheduler`] cache methods.
 #[derive(Clone, Copy)]
@@ -209,10 +247,14 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn admit_h2_sender(
         &self,
         key: &PoolKey,
+        member: Option<TcpMember>,
         san_index: &mut SanIndex,
         retired: &mut Vec<RetiredIdle<B>>,
     ) -> bool {
         let mut state = self.lock_state();
+        if !state.current_member(key, member) {
+            return false;
+        }
         let mut remaining = state.h2_limit.get();
         let mut idle = None;
         // Look up the compatible buckets without scanning unrelated origins.
@@ -220,7 +262,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         'buckets: for protocol in key.stream_hints() {
             owner.protocol = protocol;
             for (index, entry) in state.cached.get(&owner).into_iter().flatten().enumerate() {
-                if entry.stream_id.is_none() || !entry.connection.is_ready() {
+                if entry.connection.member != member
+                    || entry.stream_id.is_none()
+                    || !entry.connection.is_ready()
+                {
                     continue;
                 }
                 if idle.is_none() && entry.idle_since().is_some() {
@@ -304,41 +349,62 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         evicted
     }
 
-    pub(in crate::pool) fn take_spare_multiplex(
+    pub(in crate::pool) fn take_spare(
         &self,
         key: &PoolKey,
         san_index: &mut SanIndex,
     ) -> Option<RetiredIdle<B>> {
         let mut state = self.lock_state();
-        if !state.pending_at_cap(key, None) {
+        let capacity = CapacityKey::from(key);
+        if !state.needs_spare(&capacity, None) {
             return None;
         }
-        let mut source_key = key.clone();
-        for hint in [
+        let mut source = key.clone();
+        let multiplexed = [
             ProtocolHint::Auto,
             ProtocolHint::Http2,
             ProtocolHint::H2c,
             ProtocolHint::AdaptiveH2c,
             ProtocolHint::Http3,
-        ] {
-            source_key.protocol = hint;
-            if source_key.h3_endpoint.is_some() && !state.pending_at_cap(key, Some(&source_key)) {
-                continue;
+        ]
+        .into_iter()
+        .find_map(|hint| {
+            source.protocol = hint;
+            if source.h3_endpoint.is_some() && !state.needs_spare(&capacity, Some(&source)) {
+                return None;
             }
-            let Some(queue) = state.cached.get_mut(&source_key) else {
-                continue;
-            };
-            if let Some(i) = queue.iter().position(|entry| {
+            state.cached.get(&source)?.iter().position(|entry| {
                 entry.connection.exchange_budget.is_some() && entry.idle_since().is_some()
-            }) {
-                let entry = queue.remove(i)?;
-                if queue.is_empty() {
-                    state.cached.remove(&source_key);
-                }
-                return Some(entry.retire(&source_key, san_index, self));
+            })
+        });
+        // A different member or protocol can strand an idle H1 under the
+        // same physical cap. Preserve senders still eligible for a handoff.
+        let index = multiplexed.or_else(|| {
+            if key.h3_endpoint.is_some() {
+                return None;
             }
+            [ProtocolHint::Http1, ProtocolHint::Auto]
+                .into_iter()
+                .find_map(|hint| {
+                    source.protocol = hint;
+                    let queue = state.cached.get(&source)?;
+                    let eligible = state.h1_waiters(&capacity, hint, Instant::now());
+                    queue.iter().position(|entry| {
+                        entry.connection.is_h1()
+                            && entry.connection.physical_id.is_some()
+                            && !eligible.contains(entry.connection.member)
+                    })
+                })
+        })?;
+        let queue = state.cached.get_mut(&source)?;
+        let entry = queue.remove(index)?;
+        if queue.is_empty() {
+            state.cached.remove(&source);
         }
-        None
+        if let Some(id) = entry.connection.physical_id {
+            state.reclaim_spare(id);
+        }
+        Some(entry.retire(&source, san_index, self))
     }
 
     pub(in crate::pool) fn reconcile_multiplex_cache(
@@ -573,17 +639,22 @@ impl<B: 'static> State<PooledConnection<B>> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) -> Option<Instant> {
-        if !self.has_h1_waiter(key) {
+        if self.waiting.is_empty() {
             return None;
         }
         let len = self.cached.get(key).map(VecDeque::len)?;
         let now = Instant::now();
+        let eligible = self.h1_waiters(&CapacityKey::from(key), key.protocol, now);
+        if !eligible.ordinary && eligible.members.is_empty() {
+            return None;
+        }
         let mut handoff_deadline = None;
         for index in (0..len).rev() {
             let Some(queue) = self.cached.get_mut(key) else {
                 break;
             };
             let entry = &queue[index];
+            let member = entry.connection.member;
             let Some(id) = entry
                 .connection
                 .physical_id
@@ -591,7 +662,14 @@ impl<B: 'static> State<PooledConnection<B>> {
             else {
                 continue;
             };
-            let Some(entry) = queue.remove(index) else {
+            if !eligible.contains(member) {
+                continue;
+            }
+            let Some(entry) = self
+                .cached
+                .get_mut(key)
+                .and_then(|queue| queue.remove(index))
+            else {
                 continue;
             };
             if let Some(reason) =
@@ -623,7 +701,6 @@ impl<B: 'static> State<PooledConnection<B>> {
                             idle_since: since,
                         },
                     );
-                    break;
                 }
             }
         }

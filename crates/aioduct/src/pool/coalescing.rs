@@ -144,7 +144,8 @@ impl<B> PooledConnection<B> {
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let _ = alternate;
-        self.is_h2_or_h3()
+        self.member.is_none()
+            && self.is_h2_or_h3()
             && (self.version() == http::Version::HTTP_3) == target.h3_endpoint.is_some()
             && self.remote_addr.is_some()
             && !excluded.is_some_and(|r| {
