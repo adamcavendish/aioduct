@@ -77,11 +77,11 @@ fn wait<T>(pool: &Scheduler<T>, key: &PoolKey) -> Acquire<T> {
     pool.acquire(key.clone(), Some(Instant::now() + Duration::from_secs(30)))
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 #[derive(Default)]
 struct WakeCount(AtomicU64);
 
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 impl Wake for WakeCount {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -107,7 +107,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     ]));
     // A has an H2 connection, but its only stream is busy when B queues.
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-    let (candidate, _ticket, _completion) = dials.start().await.unwrap();
+    let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
     let mut conn = crate::pool::tests_tokio::make_h2_conn().await;
     conn.task_group = Some(candidate.group());
     candidate.attach(&mut conn);

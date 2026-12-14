@@ -20,8 +20,10 @@ use super::{
 use crate::AioductError;
 use crate::error::PoolLimitKind;
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection, ProtocolHint};
+use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::transport::DialTicket;
+use crate::timeout::race_deadline;
 
 impl<T> Scheduler<T> {
     pub(crate) fn set_connection_limit(&self, limit: Option<NonZeroUsize>) {
@@ -358,7 +360,7 @@ impl<T> State<T> {
         let Some(record) = self.physical.get(&id) else {
             return H1Offer::Retire(value);
         };
-        if !self.current_member(key, record.member)
+        if !self.members.current_member(key, record.member)
             || record.phase != Phase::Attached
             || record.capacity != CapacityKey::from(key)
             || record.group.is_closing()
@@ -454,7 +456,7 @@ impl<T> DialCandidates<T> {
         }
     }
 
-    async fn reserve(&self) -> io::Result<Reservation<T>> {
+    async fn reserve<R: RuntimeCompletion>(&self) -> io::Result<Reservation<T>> {
         if let Some(first) = self.first.lock().take() {
             return Ok(first);
         }
@@ -466,17 +468,19 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                if !state.current_member(&self.key, self.member) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "TCP endpoint withdrawn",
-                    ));
-                }
+                let now = Instant::now();
+                let until = match self.member {
+                    Some(member) => state
+                        .members
+                        .claim_window(&self.key, member, now)
+                        .map_err(|_| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
+                    None => None,
+                };
                 if let Some(id) = state.reserve(
                     &self.key,
                     self.member,
                     self.dial_protocol,
-                    Instant::now(),
+                    now,
                     &mut effects,
                 ) {
                     Ok(Reservation {
@@ -487,30 +491,43 @@ impl<T> DialCandidates<T> {
                         armed: true,
                     })
                 } else {
-                    Err(state
+                    let listener = state
                         .dial_capacity
                         .entry(CapacityKey::from(&self.key))
                         .or_default()
-                        .listen())
+                        .listen();
+                    Err((listener, until))
                 }
             };
             effects.run();
             match outcome {
                 Ok(reservation) => return Ok(reservation),
-                Err(listener) => listener.await,
+                Err((listener, None)) => listener.await,
+                Err((listener, Some(until))) => {
+                    // Renewal may have moved the cutoff. Recheck under the
+                    // same lock as the reservation whichever wakes us first.
+                    let timer = R::sleep(until.saturating_duration_since(Instant::now()));
+                    let _ = race_deadline(listener, timer).await;
+                }
             }
         }
     }
 
-    pub(crate) async fn start(
+    pub(crate) async fn start<R: RuntimeCompletion>(
         &self,
-    ) -> io::Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>)> {
+    ) -> io::Result<(
+        Candidate<T>,
+        DialTicket,
+        impl Future<Output = ()> + use<T, R>,
+    )> {
         let (candidate, ticket, observe) =
-            self.reserve()
+            self.reserve::<R>()
                 .await?
                 .start_with_ticket()
                 .map_err(|error| match error {
-                    AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable),
+                    AcquireError::Withdrawn | AcquireError::Stale => {
+                        io::Error::from(io::ErrorKind::AddrNotAvailable)
+                    }
                     _ => io::Error::other("connection pool is closed"),
                 })?;
         let completion = candidate.completion();
@@ -580,16 +597,24 @@ impl<B> Candidate<PooledConnection<B>> {
         let mut effects = Effects::default();
         {
             let mut state = pool.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(record) = state.physical.get_mut(&id) else {
+            let Some(record) = state.physical.get(&id) else {
                 return false;
             };
             if let Some(member) = record.member
-                && (record.phase != Phase::Dialing
+                && (state
+                    .members
+                    .claim_window(&record.lookup, member, Instant::now())
+                    .is_err()
+                    || record.phase != Phase::Dialing
                     || record.group.is_closing()
                     || connection.remote_addr != Some(member.address))
             {
                 return false;
             }
+            let record = state
+                .physical
+                .get_mut(&id)
+                .unwrap_or_else(|| unreachable!("verified candidate"));
             connection.physical_id = Some(id);
             connection.created_at = record.created;
             connection.member = record.member;

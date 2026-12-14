@@ -9,6 +9,8 @@ use smol::channel;
 
 use super::*;
 use crate::client::AttemptTimeouts;
+use crate::observer::SendAttemptObserver;
+use crate::pool::{TcpAdmission, TcpReuse};
 #[cfg(feature = "tokio")]
 use crate::runtime::TokioRuntime;
 use crate::{
@@ -66,7 +68,7 @@ fn positive(n: u8) -> EndpointAnswer {
     }
 }
 
-fn addresses(activity: &Activity) -> Vec<SocketAddr> {
+fn addresses<B>(activity: &Activity<B>) -> Vec<SocketAddr> {
     activity.with_members(|members| members.map(|m| m.address).collect())
 }
 
@@ -74,7 +76,30 @@ fn until(duration: Duration) -> DispatchDeadline {
     AttemptTimeouts::new(None, Some(duration)).request_deadline()
 }
 
-fn registered<B>(core: &HttpEngineCore<B>, uri: &Uri) -> Arc<Origin> {
+async fn dial<R: RuntimeCompletion, B: 'static>(
+    core: &HttpEngineCore<B>,
+    member: Member,
+) -> Result<TcpAdmission<B>, AioductError> {
+    let uri = uri();
+    let key = PoolKey::new(
+        uri.scheme().unwrap().clone(),
+        uri.authority().unwrap().clone(),
+    );
+    let mut deadline = AttemptTimeouts::new(Some(Duration::from_secs(5)), None).start_connection();
+    core.pool
+        .acquire_tcp::<R, SendAttemptObserver>(
+            &key,
+            TcpReuse::Member {
+                selected: &member,
+                reuse: true,
+            },
+            &mut deadline,
+            None,
+        )
+        .await
+}
+
+fn registered<B>(core: &HttpEngineCore<B>, uri: &Uri) -> Arc<Origin<B>> {
     let key = PoolOrigin::new(uri.scheme().unwrap().clone(), uri.authority().unwrap());
     core.client_side_load_balancing
         .as_ref()
@@ -83,14 +108,14 @@ fn registered<B>(core: &HttpEngineCore<B>, uri: &Uri) -> Arc<Origin> {
         .unwrap()
 }
 
-fn origin<B>(core: &HttpEngineCore<B>) -> Arc<Origin> {
+fn origin<B>(core: &HttpEngineCore<B>) -> Arc<Origin<B>> {
     let discovery = core.client_side_load_balancing.as_ref().unwrap();
     let origins = discovery.origins.lock();
     assert_eq!(origins.len(), 1);
     origins.values().next().unwrap().clone()
 }
 
-async fn paused<R: RuntimeCompletion>(origin: &Origin) {
+async fn paused<R: RuntimeCompletion>(origin: &Origin<impl Sized>) {
     while !origin.state.lock().drivers.is_empty() {
         R::sleep(Duration::from_millis(1)).await;
     }
@@ -98,7 +123,7 @@ async fn paused<R: RuntimeCompletion>(origin: &Origin) {
 
 // Publish with explicit monotonic time between lookups. The executor may take
 // arbitrarily long between returning and releasing a guard.
-fn expire(origin: &Origin, families: EndpointFamilies) {
+fn expire<B>(origin: &Origin<B>, families: EndpointFamilies) {
     let mut state = origin.state.lock();
     assert!(state.lookup.is_none());
     let past = Instant::now() - Duration::from_secs(2);
@@ -119,6 +144,142 @@ mod contract {
                     use super::super::super::*;
                     use crate::runtime::$runtime;
                     use crate::$client;
+
+                    #[test]
+                    fn background_refresh_retargets_an_unclaimed_tcp_dial_before_another_request() {
+                        $runtime::block_on(async {
+                            let (resolver, calls) = script();
+                            let config = ClientSideLoadBalancingConfig::default()
+                                .min_refresh_interval(Duration::from_millis(1));
+                            let client = $client::builder().resolver(resolver)
+                                .client_side_load_balancing(config).pool_max_connections_per_key(1)
+                                .$build().unwrap();
+                            let uri = uri();
+                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
+                            assert!(cold.as_mut().now_or_never().is_none());
+                            let lookup = calls.recv().await.unwrap();
+                            let mut answer = positive(1);
+                            answer.valid_until = Some(Instant::now());
+                            lookup.answers.try_send(Ok(answer)).unwrap();
+                            let activity = cold.await.unwrap().unwrap();
+                            let a = activity.with_members(|members| *members.next().unwrap());
+                            let TcpAdmission::Dial(old, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                                panic!("expected a dial");
+                            };
+                            let mut pending = Box::pin(dial::<$runtime, _>(&client.core, a));
+                            assert!(pending.as_mut().now_or_never().is_none());
+                            drop(lookup);
+                            let refresh = calls.recv().await.unwrap();
+                            refresh.answers.try_send(Ok(positive(2))).unwrap();
+                            // Keep the answer stream open. Neither end of round nor
+                            // another call to discover may be needed to evict A.
+                            let TcpAdmission::Dial(next, _owner) = pending.await.unwrap() else {
+                                panic!("expected a replacement dial");
+                            };
+                            assert_eq!(next.member_address(), Some(address(2)));
+                            assert!(old.start::<$runtime>().await.is_err());
+                            assert_eq!(client.pool_stats().waiters, 0);
+                            assert_eq!(client.pool_stats().connections, 1);
+                        }).unwrap();
+                    }
+
+                    #[test]
+                    fn reconfirmation_renews_the_same_tcp_generation_and_empty_revokes_it() {
+                        $runtime::block_on(async {
+                            let (resolver, calls) = script();
+                            let max_stale = Duration::from_secs(60);
+                            let config = ClientSideLoadBalancingConfig::default()
+                                .max_stale(max_stale)
+                                .min_refresh_interval(Duration::from_millis(1));
+                            let client = $client::builder().resolver(resolver)
+                                .client_side_load_balancing(config).$build().unwrap();
+                            let uri = uri();
+                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
+                            assert!(cold.as_mut().now_or_never().is_none());
+                            let lookup = calls.recv().await.unwrap();
+                            let mut expired = positive(1);
+                            expired.valid_until = Some(Instant::now() - max_stale);
+                            lookup.answers.try_send(Ok(expired)).unwrap();
+                            drop(lookup);
+                            assert!(matches!(cold.await, Err(AioductError::NoAvailableEndpoints {
+                                reason: NoEndpointsReason::MaxStaleExceeded
+                            })));
+                            let origin = origin(&client.core);
+                            let a = origin.state.lock().table.members()[0];
+                            assert!(matches!(dial::<$runtime, _>(&client.core, a).await,
+                                Err(AioductError::NoAvailableEndpoints {
+                                    reason: NoEndpointsReason::MaxStaleExceeded
+                                })));
+                            let mut next = Box::pin(client.discover(&uri, Default::default()));
+                            assert!(next.as_mut().now_or_never().is_none());
+                            let refresh = calls.recv().await.unwrap();
+                            let mut renewed = positive(1);
+                            renewed.valid_until = Some(Instant::now());
+                            refresh.answers.try_send(Ok(renewed)).unwrap();
+                            let activity = next.await.unwrap().unwrap();
+                            assert_eq!(activity.with_members(|members| *members.next().unwrap()), a);
+                            let TcpAdmission::Dial(reserved, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                                panic!("expected a dial");
+                            };
+                            // TTL zero makes the next lookup due while the
+                            // renewed permission still covers the reservation.
+                            drop(refresh);
+                            let refresh = calls.recv().await.unwrap();
+                            let mut empty = positive(1);
+                            empty.outcome = EndpointOutcome::NoData;
+                            refresh.answers.try_send(Ok(empty)).unwrap();
+                            drop(refresh);
+                            while !origin.state.lock().table.confirmed_empty() {
+                                $runtime::sleep(Duration::from_millis(1)).await;
+                            }
+                            assert!(reserved.start::<$runtime>().await.is_err());
+                            assert_eq!(client.pool_stats().connections, 0);
+                        }).unwrap();
+                    }
+
+                    #[test]
+                    fn failed_refresh_neither_revokes_nor_renews_tcp_permissions() {
+                        $runtime::block_on(async {
+                            let (resolver, calls) = script();
+                            let max_stale = Duration::from_secs(60);
+                            let config = ClientSideLoadBalancingConfig::default()
+                                .max_stale(max_stale)
+                                .min_refresh_interval(Duration::from_millis(1));
+                            let client = $client::builder().resolver(resolver)
+                                .client_side_load_balancing(config).$build().unwrap();
+                            let uri = uri();
+                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
+                            assert!(cold.as_mut().now_or_never().is_none());
+                            let lookup = calls.recv().await.unwrap();
+                            let mut a = positive(1);
+                            a.families = EndpointFamilies::Ipv4;
+                            a.valid_until = Some(Instant::now() - max_stale);
+                            lookup.answers.try_send(Ok(a)).unwrap();
+                            let mut aaaa = positive(2);
+                            aaaa.families = EndpointFamilies::Ipv6;
+                            aaaa.outcome = EndpointOutcome::Addresses(vec!["[2001:db8::2]:443".parse().unwrap()]);
+                            aaaa.valid_until = Some(Instant::now());
+                            lookup.answers.try_send(Ok(aaaa)).unwrap();
+                            drop(lookup);
+                            let activity = cold.await.unwrap().unwrap();
+                            let refresh = calls.recv().await.unwrap();
+                            refresh.answers.try_send(Err(AioductError::Timeout)).unwrap();
+                            drop(refresh);
+                            let origin = origin(&client.core);
+                            while origin.state.lock().lookup.is_some() {
+                                $runtime::sleep(Duration::from_millis(1)).await;
+                            }
+                            let a = origin.state.lock().table.members()[0];
+                            assert_eq!(a.address, address(1));
+                            let b = activity.with_members(|members| *members.next().unwrap());
+                            assert!(b.address.is_ipv6());
+                            // A selection can age out before the pool first sees it.
+                            let TcpAdmission::Dial(dials, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                                panic!("expected a dial for AAAA");
+                            };
+                            assert_eq!(dials.member_address(), Some(b.address));
+                        }).unwrap();
+                    }
 
                     #[test]
                     fn cold_waiters_share_one_lookup_and_the_first_family_survives_leader_cancellation() {

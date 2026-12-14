@@ -1,16 +1,24 @@
 //! Exercise the native pool directly. No public request selects a member yet.
 
-use std::time::Duration;
+use std::io;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Waker};
+use std::time::{Duration, Instant};
 
 use http::uri::Scheme;
 
-use super::poll;
+use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
 use crate::AioductError;
+use crate::body::RequestBodySend;
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
 use crate::observer::SendAttemptObserver;
 use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::runtime::RuntimeCompletion;
+use crate::timeout::race_deadline;
 
 fn key() -> PoolKey {
     PoolKey::new(Scheme::HTTPS, "service.test".parse().unwrap())
@@ -22,6 +30,17 @@ fn member(ip: u8, generation: u64) -> Member {
         generation,
         sources: Default::default(),
     }
+}
+
+fn ticket<T>(physical: &Scheduler<T>, key: &PoolKey, selected: &Member) -> Acquire<T> {
+    let mut ticket = physical.acquire_tcp(
+        key.clone(),
+        /* reuse */ true,
+        None,
+        /* queue */ true,
+    );
+    ticket.member = Some(selected.into());
+    ticket
 }
 
 async fn acquire<R: RuntimeCompletion, B: 'static>(
@@ -70,8 +89,8 @@ async fn negotiation<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
     // Only B changes generation. A's negotiation and both tickets survive.
     pool.publish_tcp_members(&key.origin, &[next, a]);
     assert_eq!(physical.lock().waiter_deadlines, tickets);
-    assert!(old.start().await.is_err());
-    assert!(old.h1_redial().start().await.is_err());
+    assert!(old.start::<R>().await.is_err());
+    assert!(old.h1_redial().start::<R>().await.is_err());
     drop(old_owner);
     assert!(poll(&mut follower).is_pending());
     let TcpAdmission::Dial(replacement, _active) = displaced.await.unwrap() else {
@@ -94,7 +113,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     let TcpAdmission::Dial(dials, _owner) = acquire::<R, _>(pool, &key, b).await.unwrap() else {
         panic!()
     };
-    let (candidate, ticket, receipt) = dials.start().await.unwrap();
+    let (candidate, ticket, receipt) = dials.start::<R>().await.unwrap();
     let (mut lifetime, returned) = ticket.start().unwrap();
     let mut waiting = Box::pin(acquire::<R, _>(pool, &key, a));
     assert!(poll(&mut waiting).is_pending());
@@ -112,8 +131,131 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     assert_eq!(next.member_address(), Some(a.address));
     assert_eq!(pool.snapshot().connections, 1);
     pool.publish_tcp_members(&key.origin, &[]);
-    assert!(next.start().await.is_err());
+    assert!(next.start::<R>().await.is_err());
     assert_eq!(pool.snapshot().connections, 0);
+}
+
+async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let _held = acquire::<R, _>(pool, &key, a).await.unwrap();
+    let mut budget = AttemptTimeouts::default().start_connection();
+    let mut waiting = Box::pin(pool.acquire_tcp::<R, SendAttemptObserver>(
+        &key,
+        TcpReuse::Member {
+            selected: &a,
+            reuse: true,
+        },
+        &mut budget,
+        None,
+    ));
+    assert!(poll(&mut waiting).is_pending());
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    assert!(physical.lock().waiter_deadlines.is_empty());
+    let ticket = *physical.lock().waiters.first_key_value().unwrap().0;
+    // Shorten the cutoff of A without withdrawing it. There will be no
+    // more publications or capacity notifications to unblock this waiter.
+    let until = Instant::now() + Duration::from_millis(40);
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(until)), (&b, None)].into_iter())
+        .run();
+    assert!(physical.lock().waiters.contains_key(&ticket));
+    let TcpAdmission::Dial(next, _owner) = waiting.await.unwrap() else {
+        panic!("expected a dial on the other family");
+    };
+    assert!(Instant::now() >= until);
+    assert_eq!(next.member_address(), Some(b.address));
+    assert_eq!(pool.snapshot().waiters, 0);
+}
+
+async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
+    let key = key();
+    let a = member(1, 1);
+    pool.publish_tcp_members(&key.origin, &[a]);
+    let TcpAdmission::Dial(held, _owner) = acquire::<R, _>(pool, &key, a).await.unwrap() else {
+        panic!("expected a dial");
+    };
+    let redial = held.h1_redial();
+    let mut waiting = Box::pin(redial.start::<R>());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let until = Instant::now() + Duration::from_millis(40);
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(until))].into_iter())
+        .run();
+    assert_ne!(wakes.0.load(Ordering::SeqCst), 0, "cutoff shortened");
+
+    // The original dial still owns the only slot. No more events can wake us.
+    let result = race_deadline(waiting, R::sleep(Duration::from_secs(3))).await;
+    assert!(matches!(result, Some(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
+    assert!(Instant::now() >= until);
+    assert_eq!(pool.snapshot().connections, 1);
+}
+
+#[test]
+fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
+    let pool = ConnectionPool::<RequestBodySend>::new()
+        .with_max_active_per_host(NonZeroUsize::new(1))
+        .with_tcp_wait(None, 1, 2, |_| {})
+        .unwrap();
+    let key = key();
+    let a = member(1, 1);
+    let publisher = pool.tcp_publisher(&key.origin);
+    let publish = |until| publisher.publish([(&a, until)].into_iter()).run();
+    let until = Instant::now() + Duration::from_secs(60);
+    publish(Some(until));
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let _held = take(&mut ticket(&physical, &key, &a));
+    let mut parked = ticket(&physical, &key, &a);
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    assert!(
+        Pin::new(&mut parked)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    publish(Some(until + Duration::from_secs(60)));
+    publish(None);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    publish(Some(until));
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert!(poll(&mut parked).is_pending());
+    assert_eq!(parked.member_until, Some(until));
+}
+
+#[test]
+fn a_ticket_parked_across_an_empty_view_keeps_priority_on_readdition() {
+    let pool = ConnectionPool::<RequestBodySend>::new()
+        .with_max_active_per_host(NonZeroUsize::new(1))
+        .with_tcp_wait(None, 1, 2, |_| {})
+        .unwrap();
+    let key = key();
+    let (old, new) = (member(1, 1), member(1, 2));
+    pool.publish_tcp_members(&key.origin, &[old]);
+    let physical = pool.inner.lock().unwrap().physical.clone();
+    let _held = take(&mut ticket(&physical, &key, &old));
+    let mut parked = ticket(&physical, &key, &old);
+    assert!(poll(&mut parked).is_pending());
+    pool.publish_tcp_members(&key.origin, &[]);
+    pool.publish_tcp_members(&key.origin, &[new]);
+    assert!(
+        physical.lock().waiters[&parked.ticket.unwrap()]
+            .assignment
+            .is_some()
+    );
+    let mut later = ticket(&physical, &key, &new);
+    assert!(poll(&mut later).is_pending());
+    let Acquired::Dial(claimed) = take(&mut parked) else {
+        panic!("expected a dial for the new generation");
+    };
+    assert_eq!(claimed.member, Some((&new).into()));
 }
 
 mod contract {
@@ -124,6 +266,30 @@ mod contract {
                     use super::super::super::*;
                     use crate::runtime::$runtime;
                     use crate::$client;
+
+                    #[test]
+                    fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .pool_max_connections_per_key(2)
+                                .$build()
+                                .unwrap();
+                            expires_while_queued::<$runtime, _>(&client.core.pool).await;
+                        })
+                        .unwrap();
+                    }
+
+                    #[test]
+                    fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .pool_max_connections_per_key(1)
+                                .$build()
+                                .unwrap();
+                            redial_expiry::<$runtime, _>(&client.core.pool).await;
+                        })
+                        .unwrap();
+                    }
 
                     #[test]
                     fn negotiation_is_scoped_to_the_selected_generation() {

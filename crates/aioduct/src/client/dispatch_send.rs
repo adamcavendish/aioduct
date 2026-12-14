@@ -1206,7 +1206,7 @@ where
                     );
                 }
                 let connect_fut = async {
-                    let (candidate, ticket, observe) = dials.start().await?;
+                    let (candidate, ticket, observe) = dials.start::<R>().await?;
                     R::spawn_send(observe);
                     #[cfg(any(feature = "tokio", feature = "smol"))]
                     {
@@ -1676,7 +1676,7 @@ where
             observer::TransportKind::Tcp,
             observation,
             || async {
-                let (candidate, ticket, observe) = dials.start().await?;
+                let (candidate, ticket, observe) = dials.start::<R>().await?;
                 R::spawn_send(observe);
                 Ok((candidate, ticket))
             },

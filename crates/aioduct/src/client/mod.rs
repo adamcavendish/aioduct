@@ -161,7 +161,7 @@ pub struct HttpEngineCore<B> {
     pub(crate) cookie_jar: Option<CookieJar>,
     pub(crate) proxy: Option<ProxySettings>,
     pub(crate) proxy_chain: Option<ProxyChain>,
-    client_side_load_balancing: Option<Arc<discovery::Discovery>>,
+    client_side_load_balancing: Option<Arc<discovery::Discovery<B>>>,
     pub(crate) resolver: Option<Arc<dyn Resolve>>,
     pub(crate) auto_tune: Option<crate::auto_tune::AutoTuneConfig>,
     pub(crate) http2: Option<Http2Config>,

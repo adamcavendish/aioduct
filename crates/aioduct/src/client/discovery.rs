@@ -16,8 +16,9 @@ use parking_lot::Mutex;
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineLocal, HttpEngineSend};
+use crate::body::{RequestBodyLocal, RequestBodySend};
 use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, RoundId, Schedule};
-use crate::pool::{PoolKey, PoolOrigin, ProtocolHint};
+use crate::pool::{PoolKey, PoolOrigin, ProtocolHint, TcpPublisher};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
 use crate::runtime::{Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll};
@@ -27,12 +28,12 @@ use crate::{
     NoEndpointsReason,
 };
 
-pub(super) struct Discovery {
+pub(super) struct Discovery<B> {
     config: ClientSideLoadBalancingConfig,
-    origins: Mutex<HashMap<PoolOrigin, Arc<Origin>>>,
+    origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B>>>>,
 }
 
-impl Discovery {
+impl<B> Discovery<B> {
     pub(super) fn new(config: ClientSideLoadBalancingConfig) -> Self {
         Self {
             config,
@@ -40,16 +41,17 @@ impl Discovery {
         }
     }
 
-    fn origin<B>(
+    fn origin(
         &self,
         key: &PoolOrigin,
         core: &HttpEngineCore<B>,
-    ) -> Result<Arc<Origin>, AioductError> {
+    ) -> Result<Arc<Origin<B>>, AioductError> {
         let mut origins = self.origins.lock();
         if let Some(origin) = origins.get(key) {
             return Ok(origin.clone());
         }
         let origin = Arc::new(Origin {
+            publisher: core.pool.tcp_publisher(key),
             config: self.config.clone(),
             family: core.address_family,
             proxy: core.proxy.clone(),
@@ -74,7 +76,7 @@ impl Discovery {
     }
 }
 
-impl Drop for Discovery {
+impl<B> Drop for Discovery<B> {
     fn drop(&mut self) {
         for origin in self.origins.get_mut().values() {
             let lookup = {
@@ -90,22 +92,23 @@ impl Drop for Discovery {
     }
 }
 
-struct Origin {
+struct Origin<B> {
+    publisher: TcpPublisher<B>,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
     proxy: Option<ProxySettings>,
     resolver: Weak<dyn Resolve>,
-    state: Mutex<State>,
+    state: Mutex<State<B>>,
     idle: Event,
     shutdown: Event,
 }
 
-struct State {
+struct State<B> {
     table: Membership,
     schedule: Schedule,
     active: usize,
     drivers: Vec<Session>,
-    lookup: Option<Lookup>,
+    lookup: Option<Lookup<B>>,
     // The most recent direct destination for periodic refresh. Clear it on
     // idle so the membership table does not retain a request path or query.
     uri: Option<Uri>,
@@ -141,7 +144,7 @@ enum Outcome {
     },
 }
 
-impl State {
+impl<B> State<B> {
     fn admit(&mut self, uri: &Uri, config: &ClientSideLoadBalancingConfig) -> Admission {
         let now = Instant::now();
         self.uri = Some(uri.clone());
@@ -188,9 +191,9 @@ impl State {
     }
 }
 
-pub(crate) struct Activity(Arc<Origin>);
+pub(crate) struct Activity<B>(Arc<Origin<B>>);
 
-impl Activity {
+impl<B> Activity<B> {
     // Admission must recheck freshness and generation under the publication
     // lock. Do not carry a snapshot across a wait for physical capacity.
     #[allow(dead_code, reason = "used by transport admission")]
@@ -203,7 +206,7 @@ impl Activity {
     }
 }
 
-impl Drop for Activity {
+impl<B> Drop for Activity<B> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
         state.active -= 1;
@@ -231,8 +234,8 @@ impl<B: 'static> HttpEngineCore<B> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-        spawn: impl FnOnce(Driver),
-    ) -> Result<Option<Activity>, AioductError> {
+        spawn: impl FnOnce(Driver<B>),
+    ) -> Result<Option<Activity<B>>, AioductError> {
         deadline.check()?;
         let Some(discovery) = &self.client_side_load_balancing else {
             return Ok(None);
@@ -261,14 +264,14 @@ impl<B: 'static> HttpEngineCore<B> {
         };
         let activity = Activity(origin);
         if start {
-            spawn(Driver::new(activity.0.clone(), key.origin.clone(), session));
+            spawn(Driver::new(activity.0.clone(), session));
         }
         let outcome = loop {
             match admission {
                 Admission::Ready(outcome) => break outcome,
                 Admission::Wait { receive, follower } => {
-                    // Expiring FIFO tickets can run user wakers. Never take the pool
-                    // lock, spawn or notify while holding the membership lock.
+                    // Charging the FIFO can run user wakers. Only deferred publication
+                    // may enter the pool while holding the membership lock.
                     let charge = follower
                         .then(|| self.pool.wait_for_discovery(key.clone(), deadline.end))
                         .transpose()?;
@@ -312,7 +315,7 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity>, AioductError> {
+    ) -> Result<Option<Activity<RequestBodySend>>, AioductError> {
         self.core
             .discover::<R>(uri, deadline, |driver| {
                 R::spawn_send(driver.run::<R>(self.core.pool.discovery_activity()));
@@ -327,7 +330,7 @@ impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity>, AioductError> {
+    ) -> Result<Option<Activity<RequestBodyLocal>>, AioductError> {
         self.core
             .discover::<R>(uri, deadline, |driver| {
                 R::spawn_local(driver.run::<R>(self.core.pool.discovery_activity()));

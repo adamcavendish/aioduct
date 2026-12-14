@@ -6,6 +6,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::mem;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -20,12 +21,12 @@ use super::{
 };
 #[cfg(feature = "rustls")]
 use super::{AliasResolution, AliasRoute};
+use crate::NoEndpointsReason;
 use crate::client::ConnectionDeadline;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
-use crate::timeout::race_deadline;
 
 pub(crate) enum TcpAdmission<B> {
     Reuse(PooledConnection<B>),
@@ -231,6 +232,8 @@ impl<B: 'static> ConnectionPool<B> {
         let deadline = admission.end;
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         acquisition.member = member;
+        let mut wake_at = None;
+        let mut timer = pin!(None::<R::Sleep>);
         #[cfg(feature = "rustls")]
         let mut alias_dns = Some(pin!(alias_dns));
 
@@ -242,28 +245,37 @@ impl<B: 'static> ConnectionPool<B> {
             let mut effects = Effects::default();
             let mut retired = Vec::new();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
             let initial = mem::take(&mut first_poll);
-            let result = if initial
-                && deadline.is_none_or(|end| now < end)
-                && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
-                    self.checkout_locked(
-                        &mut inner,
-                        owner,
-                        |conn| conn.member == member && (!(queue || h1_only) || conn.is_h1()),
-                        &mut retired,
-                        &mut effects,
-                    )
-                }) {
-                Poll::Ready(Ok(TcpAdmission::Reuse(conn)))
-            } else {
+            let result = loop {
+                let now = Instant::now();
+                if initial
+                    && deadline.is_none_or(|end| now < end)
+                    && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
+                        self.checkout_locked(
+                            &mut inner,
+                            owner,
+                            |conn| {
+                                conn.member == acquisition.member
+                                    && (!(queue || h1_only) || conn.is_h1())
+                            },
+                            &mut retired,
+                            &mut effects,
+                        )
+                    })
+                {
+                    break Poll::Ready(Ok(TcpAdmission::Reuse(conn)));
+                }
                 if !initial
                     && reuse
                     && let Some(h1_key) = key.h1_reuse_key().as_deref()
                 {
                     Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
-                let result = acquisition.poll_deferred(now, &mut waker, &mut effects);
+                let ControlFlow::Break(result) =
+                    acquisition.poll_deferred(now, &mut waker, &mut effects)
+                else {
+                    continue;
+                };
                 #[cfg(all(feature = "rustls", feature = "http3"))]
                 if initial && result.is_pending() && key.h3_endpoint.is_some() {
                     // Keep the original wait deadline even if concurrent alias
@@ -278,7 +290,7 @@ impl<B: 'static> ConnectionPool<B> {
                 {
                     retired.push(entry);
                 }
-                result.map_ok(|resource| {
+                break result.map_ok(|resource| {
                     let (mut conn, owner) = match resource {
                         Acquired::Dial(reservation) => {
                             *inner.active.entry(key.clone()).or_default() += 1;
@@ -300,7 +312,7 @@ impl<B: 'static> ConnectionPool<B> {
                     conn.pool = Arc::downgrade(&self.inner);
                     conn.key = Some(owner);
                     TcpAdmission::Reuse(conn)
-                })
+                });
             };
             // Check and subscribe under the same metadata lock used to publish a
             // sender. Until a candidate appears this ticket only waits by name.
@@ -345,6 +357,27 @@ impl<B: 'static> ConnectionPool<B> {
                     effects.run();
                 }
             }
+            // One timer covers the caller's deadline and any earlier DNS
+            // cutoff. Expiry of a member only triggers a new claim check.
+            if !initial && result.is_pending() {
+                let end = deadline.into_iter().chain(acquisition.member_until).min();
+                if end != wake_at {
+                    wake_at = end;
+                    timer
+                        .as_mut()
+                        .set(end.map(|at| R::sleep(at.saturating_duration_since(Instant::now()))));
+                }
+                if let Some(sleep) = timer.as_mut().as_pin_mut()
+                    && sleep.poll(cx).is_ready()
+                {
+                    if end == deadline {
+                        return Poll::Ready(Err(AcquireError::Timeout));
+                    }
+                    wake_at = None;
+                    timer.as_mut().set(None);
+                    cx.waker().wake_by_ref();
+                }
+            }
             result.map_ok(Some)
         }));
         let first = poll_fn(|cx| Poll::Ready(acquire.as_mut().poll(cx))).await;
@@ -354,22 +387,14 @@ impl<B: 'static> ConnectionPool<B> {
             Poll::Pending => {
                 phase = observer
                     .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::PoolWait));
-                if let Some(end) = deadline {
-                    // A dial can be contended before the first response starts idle
-                    // maintenance, including when connection reuse is disabled.
-                    if let Some(start) = self.start_wait_reaper {
-                        start(self);
-                    }
-                    race_deadline(
-                        acquire,
-                        R::sleep(end.saturating_duration_since(Instant::now())),
-                    )
-                    .await
-                    .unwrap_or(Err(AcquireError::Timeout))
-                } else {
-                    // No separate pool or acquisition deadline.
-                    acquire.await
+                // A dial can be contended before the first response starts idle
+                // maintenance, including when connection reuse is disabled.
+                if deadline.is_some()
+                    && let Some(start) = self.start_wait_reaper
+                {
+                    start(self);
                 }
+                acquire.await
             }
         }
         .map_err(|error| match error {
@@ -386,6 +411,9 @@ impl<B: 'static> ConnectionPool<B> {
                 limit: Some(self.max_waiters),
             },
             AcquireError::Timeout => admission.timeout_error(),
+            AcquireError::Stale => AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::MaxStaleExceeded,
+            },
             AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
             AcquireError::Closed => io::Error::other("connection pool is closed").into(),
         });

@@ -153,6 +153,16 @@ to the same DNS scope. Before the next check is due, callers receive
 `NoEndpointsReason::ConfirmedEmpty` immediately. Once it is due, they wait
 for the shared recheck.
 
+The driver publishes each confirmed view to the native TCP pool, even
+when no caller is waiting. Removing an address stops new claims while
+in-flight exchanges finish. The pool rechecks the address generation
+and the family's stale cutoff when a caller claims a connection or stream.
+If the selected address has aged out, the pool tries the first eligible
+address in discovery order. A queued caller keeps its place and deadline.
+A redial bound to one address stops waiting for capacity when that address
+expires. Reconfirming a retained address restores eligibility for the same
+generation.
+
 The driver checks the request URI against proxy rules before each lookup.
 Different paths on the same origin can have different routes. Periodic
 refresh pauses when no requests or unexpired direct connections remain.

@@ -9,6 +9,7 @@ use std::future::Future;
 use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -33,6 +34,7 @@ mod tcp;
 pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy};
 pub(in crate::pool) use membership::TcpMember;
+pub(crate) use membership::TcpPublisher;
 pub(crate) use tcp::DialCandidates;
 pub(super) use tcp::H1Offer;
 
@@ -101,6 +103,7 @@ pub(super) enum AcquireError {
     Capacity,
     Http2Busy,
     Withdrawn,
+    Stale,
     QueueFull,
     Timeout,
     Closed,
@@ -205,7 +208,7 @@ pub(super) struct State<T> {
     pub(super) cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
     #[cfg(not(test))]
     cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
-    members: HashMap<PoolOrigin, HashSet<TcpMember>>,
+    members: membership::TcpMembership,
     negotiating: HashMap<(CapacityKey, Option<TcpMember>), PhysicalId>,
     h2_limit: NonZeroUsize,
     closed: bool,
@@ -325,7 +328,7 @@ impl<T> Scheduler<T> {
                 native: None,
                 cached: HashMap::new(),
                 h2_limit: NonZeroUsize::MIN,
-                members: HashMap::new(),
+                members: membership::TcpMembership::default(),
                 negotiating: HashMap::new(),
                 closed: false,
                 next_id: 0,
@@ -371,6 +374,7 @@ impl<T> Scheduler<T> {
     pub(super) fn acquire(&self, key: PoolKey, deadline: Option<Instant>) -> Acquire<T> {
         Acquire {
             member: None,
+            member_until: None,
             pool: Arc::downgrade(&self.0),
             key,
             reuse: true,
@@ -1006,10 +1010,15 @@ impl<T> State<T> {
                         self.cancel_waiter(id, true, effects);
                         continue;
                     }
+                    let waiter = if waiter.member.is_some() {
+                        if !self.recheck_waiter(id, now, effects) {
+                            continue;
+                        }
+                        &self.waiters[&id]
+                    } else {
+                        waiter
+                    };
                     let member = waiter.member;
-                    if !self.current_member(&waiter.key, member) {
-                        continue;
-                    }
                     if let Some(assignment) = &waiter.assignment {
                         let record = &self.physical[&assignment.id()];
                         // This pass runs under the claim lock. Check the actual
@@ -1193,6 +1202,7 @@ pub(super) enum Acquired<T> {
 
 pub(super) struct Acquire<T> {
     pub(super) member: Option<TcpMember>,
+    pub(super) member_until: Option<Instant>,
     pool: Weak<Mutex<State<T>>>,
     key: PoolKey,
     deadline: Option<Instant>,
@@ -1218,49 +1228,68 @@ impl<T> Acquire<T> {
     ) -> Poll<Result<Acquired<T>, AcquireError>> {
         let mut waker = Some(cx.waker().clone());
         let mut effects = Effects::default();
-        let result = self.poll_deferred(now, &mut waker, &mut effects);
-        effects.run();
-        result
+        loop {
+            if let ControlFlow::Break(result) = self.poll_deferred(now, &mut waker, &mut effects) {
+                effects.run();
+                return result;
+            }
+        }
     }
 
     /// The initial cache lookup and registration can also hold the native idle
     /// mutex. Defer user wakers, disposal and cache returns until both unlock.
+    /// On a change of initial destination, repeat the lookup before reserving
+    /// capacity so the new member's cached H1 gets the same chance at reuse.
     pub(super) fn poll_deferred(
         &mut self,
         now: Instant,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
-    ) -> Poll<Result<Acquired<T>, AcquireError>> {
+    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
         assert!(!self.completed, "acquisition polled after completion");
         let Some(pool) = self.pool.upgrade() else {
             self.completed = true;
-            return Poll::Ready(Err(AcquireError::Closed));
+            return ControlFlow::Break(Poll::Ready(Err(AcquireError::Closed)));
         };
         let result = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            // Time spent waiting for the scheduler lock cannot extend a DNS
+            // permission. Use the same instant to retarget and claim the offer.
+            let now = if self.member.is_some() {
+                now.max(Instant::now())
+            } else {
+                now
+            };
             let capacity = CapacityKey::from(&self.key);
             if state.waiting.contains_key(&capacity) {
                 effects.changed.insert(capacity.clone());
                 state.schedule(now, effects);
             }
             let mut needs_slot = false;
+            let window = self.member.map(|selected| {
+                let member = self
+                    .ticket
+                    .and_then(|id| state.waiters.get(&id))
+                    .and_then(|waiter| waiter.member)
+                    .unwrap_or(selected);
+                state.members.claim_window(&self.key, member, now)
+            });
+            self.member_until = window.and_then(Result::ok).flatten();
             if state.closed {
                 Poll::Ready(Err(AcquireError::Closed))
             } else if self.deadline.is_some_and(|deadline| now >= deadline) {
                 Poll::Ready(Err(AcquireError::Timeout))
-            } else if self.member.is_some()
-                && !state.current_member(
-                    &self.key,
-                    self.ticket
-                        .and_then(|id| state.waiters.get(&id))
-                        .map_or(self.member, |w| w.member),
-                )
-            {
+            } else if let Some(Err(error)) = window {
                 if let Some(id) = self.ticket {
                     state.cancel_waiter(id, false, effects);
                     state.schedule(now, effects);
+                } else if error == AcquireError::Stale
+                    && let Some(next) = state.members.first_eligible(&self.key, now)
+                {
+                    self.member = Some(next);
+                    return ControlFlow::Continue(());
                 }
-                Poll::Ready(Err(AcquireError::Withdrawn))
+                Poll::Ready(Err(error))
             } else if let Some(id) = self.ticket {
                 #[cfg(feature = "rustls")]
                 let checking = state.aliases.checking(id);
@@ -1354,7 +1383,7 @@ impl<T> Acquire<T> {
             self.completed = true;
             self.ticket = None;
         }
-        result
+        ControlFlow::Break(result)
     }
 
     fn claim(
@@ -1458,6 +1487,13 @@ impl<T> Reservation<T> {
         let pool = self.pool.upgrade().ok_or(AcquireError::Closed)?;
         let group = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = state.physical.get(&self.id)
+                && let Some(member) = record.member
+            {
+                state
+                    .members
+                    .claim_window(&record.lookup, member, Instant::now())?;
+            }
             let Some(record) = state.physical.get_mut(&self.id) else {
                 return Err(if self.member.is_some() && !state.closed {
                     AcquireError::Withdrawn

@@ -536,7 +536,7 @@ mod tests {
         assert!(futures_util::poll!(&mut younger).is_pending());
 
         let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-        let (candidate, _ticket, _completion) = dials.start().await.unwrap();
+        let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
         let mut conn = super::super::tests_tokio::make_h2_conn().await;
         conn.task_group = Some(candidate.group());
         candidate.attach(&mut conn);
