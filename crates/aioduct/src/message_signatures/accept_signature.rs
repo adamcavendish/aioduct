@@ -354,6 +354,10 @@ impl AcceptSignatureEntry {
         self.signature_config(fulfillment)
     }
 
+    //= references/rfc/rfc9421.txt#section-5.2
+    //# By this process, a signature applied to a target message MUST have
+    //# the same label, MUST include the same set of covered components, MUST
+    //# process all requested parameters, and MAY have additional parameters.
     fn signature_config(
         &self,
         fulfillment: &AcceptSignatureFulfillment,
@@ -420,6 +424,11 @@ impl AcceptSignatureEntry {
         Ok(value)
     }
 
+    //= references/rfc/rfc9421.txt#section-5.2
+    //= reason=Verifies requested covered components are applicable to the target message per Section 5.2 step 2.3.
+    //# By this process, a signature applied to a target message MUST have
+    //# the same label, MUST include the same set of covered components, MUST
+    //# process all requested parameters, and MAY have additional parameters.
     fn validate_target(&self, target: AcceptSignatureTarget) -> Result<(), AioductError> {
         validate_component_set(&self.components, true)?;
         for component in &self.components {
@@ -429,6 +438,11 @@ impl AcceptSignatureEntry {
     }
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= reason=Rejects unfulfillable requested integer parameters (created/expires) per Section 5.2 step 2.4.
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 fn fulfill_requested_integer(
     parameter: &'static str,
     requested: bool,
@@ -442,6 +456,11 @@ fn fulfill_requested_integer(
     Ok(fulfilled)
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= reason=Rejects conflicting requested string parameters (nonce/alg/keyid/tag) per Section 5.2 step 2.4.
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 fn fulfill_requested_string(
     parameter: &'static str,
     requested: Option<&str>,

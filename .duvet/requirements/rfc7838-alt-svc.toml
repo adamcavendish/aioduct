@@ -1,0 +1,44 @@
+# Curated RFC 7838 HTTP Alternative Services (Alt-Svc) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3"
+quote = '''
+A field value containing the special value "clear" indicates that the
+origin requests all alternatives for that origin to be invalidated
+(including those specified in the same response, in case of an
+invalid reply containing both "clear" and alternative services).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3"
+level = "MUST"
+quote = '''
+Unknown parameters MUST be ignored.  That
+is, the values (alt-value) they appear in MUST be processed as if the
+unknown parameter was not present.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3"
+level = "MUST"
+quote = '''
+Note that all field elements that allow "quoted-string" syntax MUST
+be processed as per Section 3.2.6 of [RFC7230].
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3.1"
+quote = '''
+When an alternative service is advertised using Alt-Svc, it is
+considered fresh for 24 hours from generation of the message.  This
+can be modified with the "ma" (max-age) parameter.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3.1"
+quote = '''
+When an Alt-Svc response header field is received from an origin, its
+value invalidates and replaces all cached alternative services for
+that origin.
+'''

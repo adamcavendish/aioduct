@@ -35,7 +35,15 @@ impl MessageSignature {
 
         let signature_input = existing_dictionary(headers, SIGNATURE_INPUT)?;
         let signature = existing_dictionary(headers, SIGNATURE)?;
+        //= references/rfc/rfc9421.txt#section-4.1
+        //# Multiple Signature-Input fields MAY be included in a single HTTP
+        //# message.  The signature labels MUST be unique across all field
+        //# values.
         reject_duplicate_labels(SIGNATURE_INPUT, &signature_input)?;
+
+        //= references/rfc/rfc9421.txt#section-4.2
+        //# Multiple Signature fields MAY be included in a single HTTP message.
+        //# The signature labels MUST be unique across all field values.
         reject_duplicate_labels(SIGNATURE, &signature)?;
         ensure_matching_labels(&signature_input, &signature)?;
 
@@ -385,6 +393,11 @@ impl<'a> SignatureInputParser<'a> {
         Ok(params)
     }
 
+    //= references/rfc/rfc9421.txt#section-5.2
+    //= reason=Parses requested Accept-Signature metadata parameters and rejects unfulfillable or unknown parameters.
+    //# By this process, a signature applied to a target message MUST have
+    //# the same label, MUST include the same set of covered components, MUST
+    //# process all requested parameters, and MAY have additional parameters.
     fn parse_accept_signature_params(&mut self) -> Result<AcceptSignatureParams, AioductError> {
         let mut params = AcceptSignatureParams::default();
         while self.consume_if(b';') {

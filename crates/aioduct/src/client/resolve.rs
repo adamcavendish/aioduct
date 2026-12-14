@@ -150,7 +150,16 @@ impl<B> HttpEngineCore<B> {
             && let Some(authority) = uri.authority()
             && headers.contains_key(ALT_SVC)
         {
+            //= references/rfc/rfc7838.txt#section-3.1
+            //# When an alternative service is advertised using Alt-Svc, it is
+            //# considered fresh for 24 hours from generation of the message.  This
+            //# can be modified with the "ma" (max-age) parameter.
             let age = crate::alt_svc::response_age(headers, delay);
+            //= references/rfc/rfc7838.txt#section-3
+            //# A field value containing the special value "clear" indicates that the
+            //# origin requests all alternatives for that origin to be invalidated
+            //# (including those specified in the same response, in case of an
+            //# invalid reply containing both "clear" and alternative services).
             if let Some(entries) = crate::alt_svc::parse_alt_svc_headers(
                 headers
                     .get_all(ALT_SVC)
@@ -159,6 +168,10 @@ impl<B> HttpEngineCore<B> {
                 age,
             ) {
                 let origin = crate::pool::PoolOrigin::new(Scheme::HTTPS, authority);
+                //= references/rfc/rfc7838.txt#section-3.1
+                //# When an Alt-Svc response header field is received from an origin, its
+                //# value invalidates and replaces all cached alternative services for
+                //# that origin.
                 self.alt_svc_cache.insert(origin, entries);
             }
         }

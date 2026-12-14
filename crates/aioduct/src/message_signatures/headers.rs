@@ -44,7 +44,15 @@ impl MessageSignatureHeaders {
 
         remove_member(&mut signature_input, &self.label);
         remove_member(&mut signature, &self.label);
+        //= references/rfc/rfc9421.txt#section-4.1
+        //# Multiple Signature-Input fields MAY be included in a single HTTP
+        //# message.  The signature labels MUST be unique across all field
+        //# values.
         reject_duplicate_labels(SIGNATURE_INPUT, &signature_input)?;
+
+        //= references/rfc/rfc9421.txt#section-4.2
+        //# Multiple Signature fields MAY be included in a single HTTP message.
+        //# The signature labels MUST be unique across all field values.
         reject_duplicate_labels(SIGNATURE, &signature)?;
         ensure_matching_labels(&signature_input, &signature)?;
 

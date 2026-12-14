@@ -146,6 +146,10 @@ impl Default for Advertisements {
 }
 
 impl Advertisements {
+    //= references/rfc/rfc7838.txt#section-3.1
+    //# When an Alt-Svc response header field is received from an origin, its
+    //# value invalidates and replaces all cached alternative services for
+    //# that origin.
     fn replace(&mut self, origin: PoolOrigin, entries: VecDeque<AltSvcEntry>) {
         let added = entries.len();
         let previous = if entries.is_empty() {
@@ -217,11 +221,20 @@ pub(crate) fn parse_alt_svc_headers<'a>(
     for header_value in header_values {
         for raw_item in split_unquoted(header_value, ',') {
             let trimmed = raw_item.trim();
+            //= references/rfc/rfc7838.txt#section-3
+            //# A field value containing the special value "clear" indicates that the
+            //# origin requests all alternatives for that origin to be invalidated
+            //# (including those specified in the same response, in case of an
+            //# invalid reply containing both "clear" and alternative services).
             if trimmed.eq_ignore_ascii_case("clear") {
                 return Some(VecDeque::new());
             }
             if let Some(mut entry) = parse_single_entry(trimmed) {
                 recognized = true;
+                //= references/rfc/rfc7838.txt#section-3.1
+                //# When an alternative service is advertised using Alt-Svc, it is
+                //# considered fresh for 24 hours from generation of the message.  This
+                //# can be modified with the "ma" (max-age) parameter.
                 entry.max_age = entry.max_age.saturating_sub(age);
                 if !entry.max_age.is_zero() {
                     if entries.len() == MAX_ALTERNATIVES {
@@ -249,6 +262,9 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
         b"h1" | b"http/1.1" => Version::HTTP_11,
         _ => return None,
     };
+    //= references/rfc/rfc7838.txt#section-3
+    //# Note that all field elements that allow "quoted-string" syntax MUST
+    //# be processed as per Section 3.2.6 of [RFC7230].
     let (authority_str, remainder) = parse_quoted_string_strict(authority_raw)?;
     if !remainder.is_empty() {
         return None;
@@ -256,6 +272,10 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
 
     let (host, port) = parse_authority(&authority_str)?;
 
+    //= references/rfc/rfc7838.txt#section-3.1
+    //# When an alternative service is advertised using Alt-Svc, it is
+    //# considered fresh for 24 hours from generation of the message.  This
+    //# can be modified with the "ma" (max-age) parameter.
     let mut max_age = Duration::from_secs(86400);
     for lifetime in parts.filter_map(parse_max_age) {
         max_age = lifetime;
@@ -271,7 +291,14 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
 }
 
 fn parse_max_age(param: &str) -> Option<Duration> {
+    //= references/rfc/rfc7838.txt#section-3
+    //# Note that all field elements that allow "quoted-string" syntax MUST
+    //# be processed as per Section 3.2.6 of [RFC7230].
     let (name, value) = directive(param.trim())?;
+    //= references/rfc/rfc7838.txt#section-3
+    //# Unknown parameters MUST be ignored.  That
+    //# is, the values (alt-value) they appear in MUST be processed as if the
+    //# unknown parameter was not present.
     if !name.eq_ignore_ascii_case("ma") {
         return None;
     }
@@ -360,6 +387,11 @@ mod tests {
         assert!(entries.is_empty());
     }
 
+    //= references/rfc/rfc7838.txt#section-3.1
+    //= type=test
+    //# When an alternative service is advertised using Alt-Svc, it is
+    //# considered fresh for 24 hours from generation of the message.  This
+    //# can be modified with the "ma" (max-age) parameter.
     #[test]
     fn response_age_reduces_each_advertised_lifetime() {
         let mut headers = http::HeaderMap::new();
@@ -391,12 +423,27 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc7838.txt#section-3.1
+    //= type=test
+    //# When an alternative service is advertised using Alt-Svc, it is
+    //# considered fresh for 24 hours from generation of the message.  This
+    //# can be modified with the "ma" (max-age) parameter.
     #[test]
     fn test_parse_default_max_age() {
         let entries = parse_fresh("h3=\":443\"").unwrap();
         assert_eq!(entries[0].max_age, Duration::from_secs(86400));
     }
 
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# Unknown parameters MUST be ignored.  That
+    //# is, the values (alt-value) they appear in MUST be processed as if the
+    //# unknown parameter was not present.
+
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# Note that all field elements that allow "quoted-string" syntax MUST
+    //# be processed as per Section 3.2.6 of [RFC7230].
     #[test]
     fn max_age_uses_the_parameter_name_and_quoted_value() {
         for (params, seconds) in [
@@ -418,6 +465,11 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc7838.txt#section-3.1
+    //= type=test
+    //# When an Alt-Svc response header field is received from an origin, its
+    //# value invalidates and replaces all cached alternative services for
+    //# that origin.
     #[test]
     fn zero_lifetime_replaces_the_list_and_keeps_only_fresh_alternatives() {
         let cache = AltSvcCache::new();
@@ -668,6 +720,10 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# Note that all field elements that allow "quoted-string" syntax MUST
+    //# be processed as per Section 3.2.6 of [RFC7230].
     #[test]
     fn test_parse_alt_svc_requires_quoted_authority_and_unescapes_quoted_pairs() {
         // RFC 7838 §3: alt-authority is a quoted-string and quoted-pair MUST be processed.
@@ -700,6 +756,12 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# A field value containing the special value "clear" indicates that the
+    //# origin requests all alternatives for that origin to be invalidated
+    //# (including those specified in the same response, in case of an
+    //# invalid reply containing both "clear" and alternative services).
     #[test]
     fn test_parse_alt_svc_clear_invalidates_coexisting_alternatives() {
         // RFC 7838 §3: "clear" invalidates all alternatives including those

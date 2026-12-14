@@ -926,6 +926,11 @@ fn insert_into_rejects_invalid_existing_signature_dictionaries() {
         ))
     ));
 
+    //= references/rfc/rfc9421.txt#section-4.1
+    //= type=test
+    //# Multiple Signature-Input fields MAY be included in a single HTTP
+    //# message.  The signature labels MUST be unique across all field
+    //# values.
     let mut duplicate = HeaderMap::new();
     duplicate.insert(
         "signature-input",
@@ -1112,6 +1117,11 @@ fn parsed_signature_reports_selection_and_header_errors() {
         Some(MessageSignatureError::MismatchedSignatureLabels)
     ));
 
+    //= references/rfc/rfc9421.txt#section-4.1
+    //= type=test
+    //# Multiple Signature-Input fields MAY be included in a single HTTP
+    //# message.  The signature labels MUST be unique across all field
+    //# values.
     let mut duplicate = HeaderMap::new();
     duplicate.insert(
         "signature-input",
@@ -1638,6 +1648,11 @@ fn accept_signature_reports_header_errors() {
     );
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= type=test
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 #[test]
 fn accept_signature_validates_target_message_components() {
     let request = AcceptSignatureEntry::new("sig1")
@@ -1689,6 +1704,11 @@ fn accept_signature_validates_target_message_components() {
     ));
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= type=test
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 #[test]
 fn accept_signature_fulfills_response_with_related_request() {
     let accept = AcceptSignature::parse(
@@ -1740,6 +1760,11 @@ fn accept_signature_fulfills_response_with_related_request() {
     assert_eq!(response_headers["signature"], "sig1=:CQgH:");
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= type=test
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 #[test]
 fn accept_signature_fulfills_next_request() {
     let accept =
@@ -1782,6 +1807,12 @@ fn accept_signature_fulfills_next_request() {
     assert_eq!(headers["signature"], "sig1=:AQID:");
 }
 
+//= references/rfc/rfc9421.txt#section-5.2
+//= type=test
+//= reason=Verifies rejection of unfulfillable or conflicting requested parameters and inapplicable target components per Section 5.2 steps 2.3 and 2.4.
+//# By this process, a signature applied to a target message MUST have
+//# the same label, MUST include the same set of covered components, MUST
+//# process all requested parameters, and MAY have additional parameters.
 #[test]
 fn accept_signature_fulfillment_reports_unfulfillable_requests() {
     let missing_created = AcceptSignature::parse(r#"sig1=("@method");created"#).unwrap();
@@ -2614,6 +2645,11 @@ fn verification_policy_reports_selection_and_header_errors() {
         ))
     ));
 
+    //= references/rfc/rfc9421.txt#section-4.1
+    //= type=test
+    //# Multiple Signature-Input fields MAY be included in a single HTTP
+    //# message.  The signature labels MUST be unique across all field
+    //# values.
     let mut duplicate = HeaderMap::new();
     duplicate.insert(
         "signature-input",

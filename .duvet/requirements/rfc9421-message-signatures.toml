@@ -1,0 +1,28 @@
+# Curated RFC 9421 HTTP Message Signatures requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9421.txt#section-4.1"
+level = "MUST"
+quote = '''
+Multiple Signature-Input fields MAY be included in a single HTTP
+message.  The signature labels MUST be unique across all field
+values.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9421.txt#section-4.2"
+level = "MUST"
+quote = '''
+Multiple Signature fields MAY be included in a single HTTP message.
+The signature labels MUST be unique across all field values.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9421.txt#section-5.2"
+level = "MUST"
+quote = '''
+By this process, a signature applied to a target message MUST have
+the same label, MUST include the same set of covered components, MUST
+process all requested parameters, and MAY have additional parameters.
+'''
