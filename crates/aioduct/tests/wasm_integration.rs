@@ -353,9 +353,9 @@ async fn error_for_status_3xx_ok() {
 }
 
 #[wasm_bindgen_test]
-fn endpoint_discovery_is_unsupported_by_fetch() {
+fn wasm_fetch_rejects_client_side_load_balancing() {
     let result = WasmClient::builder()
-        .endpoint_discovery("https://infer.test")
+        .client_side_load_balancing(Default::default())
         .build();
     assert!(matches!(result, Err(AioductError::Unsupported(_))));
 }

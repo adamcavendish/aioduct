@@ -517,6 +517,8 @@ where
     /// The `Host` header and TLS server name are still taken from the request
     /// URL. When a proxy route is selected, the proxy hops are resolved
     /// normally and this address overrides only the final tunnel destination.
+    /// With client-side load balancing configured, a cross-origin redirect
+    /// clears the override and a proxy route to a named origin is unsupported.
     /// Use this with [`HttpEngineSend::resolve_all`] to implement custom
     /// load-balancing:
     ///

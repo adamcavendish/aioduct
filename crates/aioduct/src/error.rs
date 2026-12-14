@@ -96,9 +96,11 @@ pub enum AioductError {
     #[error("write timeout")]
     WriteTimeout,
 
-    /// An origin registered for endpoint discovery or its bind settings are invalid.
-    #[error("invalid endpoint discovery configuration: {0}")]
-    InvalidEndpointDiscovery(&'static str),
+    /// The local bind address conflicts with the address family for load balancing.
+    #[error(
+        "local_address and address_family have no address family in common for client-side load balancing"
+    )]
+    IncompatibleAddressFamily,
 
     /// Initial endpoint discovery failed without a usable answer.
     #[error("endpoint discovery failed: {source}")]

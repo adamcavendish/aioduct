@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,6 +39,7 @@ pub(crate) struct AppliedCookieHeader(pub(crate) HeaderValue);
 #[derive(Clone)]
 pub(crate) struct FinalizedRequestSnapshot {
     effective_uri: Uri,
+    pub(super) force_addr: Option<SocketAddr>,
     head: ReplayableRequestHead,
     body: Bytes,
     body_replayability: BodyReplayability,
@@ -89,6 +91,7 @@ impl FinalizedRequestSnapshot {
     pub(crate) fn capture<B>(
         request: &http::Request<B>,
         effective_uri: &Uri,
+        force_addr: Option<SocketAddr>,
         replay_body: Option<Bytes>,
         body_replayability: BodyReplayability,
         cache_state: FinalizedCacheState,
@@ -115,6 +118,7 @@ impl FinalizedRequestSnapshot {
 
         Some(Self {
             effective_uri: effective_uri.clone(),
+            force_addr,
             head: ReplayableRequestHead::capture(request),
             body,
             body_replayability,
@@ -752,6 +756,7 @@ mod tests {
             &request,
             &effective_uri,
             None,
+            None,
             BodyReplayability::Empty,
             FinalizedCacheState::new(None, None, HeaderMap::new()),
             None,
@@ -786,6 +791,7 @@ mod tests {
         let snapshot = FinalizedRequestSnapshot::capture(
             &request,
             &Uri::from_static("http://example.test/"),
+            None,
             None,
             BodyReplayability::OneShot,
             FinalizedCacheState::new(None, None, HeaderMap::new()),

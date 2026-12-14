@@ -40,8 +40,8 @@ The timer and `SystemResolver` work on any native executor. Hickory and
 Tokio's default resolver require a Tokio context. Browser and WASI targets
 use host-managed resolution.
 
-[Registering an origin for endpoint discovery](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-requires no additional native feature. Fetch and WASI HTTP reject registration
+[Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+requires no additional native feature. Fetch and WASI HTTP reject this option
 at build time.
 
 ## TLS Provider Features

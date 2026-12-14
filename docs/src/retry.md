@@ -70,8 +70,9 @@ The error retains the resolver source and matches `is_dns()`.
 distinguishes a confirmed empty answer, expired stale addresses, failed
 readiness checks, isolation and an address-family mismatch.
 
-[Registering an origin](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-alone does not start discovery or enable client-side load balancing.
+[Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+does not start discovery. Requests requiring endpoint selection currently
+return `Unsupported`, which the default classifier does not retry.
 
 ## Custom Classifier
 

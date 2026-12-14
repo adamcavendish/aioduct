@@ -11,8 +11,8 @@ use http::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::auto_tune::AutoTuneConfig;
 use crate::cache::HttpCache;
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
-use crate::endpoint_discovery::{EndpointDiscovery, Origins};
 use crate::error::{AioductError, BuilderError};
 use crate::http2::Http2Config;
 use crate::proxy::{ProxyChain, ProxySettings};
@@ -61,7 +61,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) cookie_jar: Option<CookieJar>,
     pub(super) proxy: Option<ProxySettings>,
     pub(super) proxy_chain: Option<ProxyChain>,
-    pub(super) endpoint_discovery: Vec<EndpointDiscovery>,
+    pub(super) client_side_load_balancing: Option<ClientSideLoadBalancingConfig>,
     pub(super) resolver: Option<Arc<dyn Resolve>>,
     pub(super) static_resolves:
         Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
@@ -154,7 +154,7 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             cookie_jar: None,
             proxy: None,
             proxy_chain: None,
-            endpoint_discovery: Vec::new(),
+            client_side_load_balancing: None,
             resolver: None,
             static_resolves: None,
             auto_tune: None,
@@ -208,24 +208,20 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
 }
 
 impl<R, C, O> HttpEngineBuilder<R, C, O> {
-    pub(super) fn build_endpoint_discovery(
+    pub(super) fn build_client_side_load_balancing(
         &mut self,
-    ) -> Result<Option<Arc<Origins>>, AioductError> {
-        if self.endpoint_discovery.is_empty() {
+    ) -> Result<Option<Arc<ClientSideLoadBalancingConfig>>, AioductError> {
+        let Some(config) = self.client_side_load_balancing.take() else {
             return Ok(None);
-        }
+        };
         #[cfg(unix)]
         if self.unix_socket.is_some() {
             return Err(AioductError::Unsupported(
-                "endpoint discovery is unavailable over a Unix socket".into(),
+                "client-side load balancing is unavailable over a Unix socket".into(),
             ));
         }
-        let origins = EndpointDiscovery::registrations(
-            std::mem::take(&mut self.endpoint_discovery),
-            self.address_family,
-            self.local_address,
-        )?;
-        Ok(Some(Arc::new(origins)))
+        config.validate(self.address_family, self.local_address)?;
+        Ok(Some(Arc::new(config)))
     }
 
     pub(super) fn build_resolver(&mut self) -> Option<Arc<dyn Resolve>>
@@ -294,7 +290,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             cookie_jar: self.cookie_jar,
             proxy: self.proxy,
             proxy_chain: self.proxy_chain,
-            endpoint_discovery: self.endpoint_discovery,
+            client_side_load_balancing: self.client_side_load_balancing,
             resolver: self.resolver,
             static_resolves: self.static_resolves,
             auto_tune: self.auto_tune,
