@@ -139,13 +139,24 @@ fn canonical_host(host: &str) -> Option<String> {
     if host.matches(':').count() == 1
         && let Some((name, port)) = host.rsplit_once(':')
         && !name.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok()
     {
         host = name;
     }
 
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty() && !host.contains(':') && host.parse::<IpAddr>().is_err()).then_some(host)
+    if host.contains(':') {
+        return None;
+    }
+
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.split('.').any(str::is_empty) {
+        return None;
+    }
+
+    let host = host.to_ascii_lowercase();
+    host.parse::<IpAddr>().is_err().then_some(host)
 }
 
 fn parse_hsts(value: &HeaderValue) -> Option<(Duration, bool)> {
@@ -439,5 +450,105 @@ mod tests {
         assert!(store.should_upgrade("example.com"));
         store.store_from_response("example.com", &hsts_headers("max-age=0"));
         assert!(!store.should_upgrade("example.com"));
+    }
+
+    #[test]
+    fn host_canonicalization_rejects_signed_ports_and_empty_labels() {
+        let store = HstsStore::new();
+        let headers = hsts_headers("max-age=3600; includeSubDomains");
+        store.store_from_response("example.com", &headers);
+
+        for invalid in [
+            "example.com:+443",
+            "example.com..",
+            ".example.com",
+            "sub..example.com",
+            "example.com..:443",
+            "127.0.0.1.",
+        ] {
+            assert!(
+                !store.should_upgrade(invalid),
+                "invalid host should not match: {invalid}"
+            );
+        }
+
+        let fresh = HstsStore::new();
+        for invalid in [
+            "example.com:+443",
+            "example.com..",
+            ".example.com",
+            "sub..example.com",
+            "127.0.0.1.",
+        ] {
+            fresh.store_from_response(invalid, &headers);
+        }
+        assert!(fresh.inner.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn multiple_sts_headers_process_only_first() {
+        let store = HstsStore::new();
+        let mut headers = HeaderMap::new();
+        headers.append("strict-transport-security", "max-age=3600".parse().unwrap());
+        headers.append(
+            "strict-transport-security",
+            "max-age=0; includeSubDomains".parse().unwrap(),
+        );
+        store.store_from_response("example.com", &headers);
+        assert!(store.should_upgrade("example.com"));
+        assert!(!store.should_upgrade("sub.example.com"));
+
+        // RFC 6797 §8.1: only the first STS header field is processed; an invalid
+        // first header must not fall through to a later valid header.
+        let store2 = HstsStore::new();
+        let mut invalid_first = HeaderMap::new();
+        invalid_first.append("strict-transport-security", "invalid".parse().unwrap());
+        invalid_first.append("strict-transport-security", "max-age=3600".parse().unwrap());
+        store2.store_from_response("example.com", &invalid_first);
+        assert!(!store2.should_upgrade("example.com"));
+    }
+
+    #[test]
+    fn hsts_rfc6797_directive_edge_cases() {
+        let store = HstsStore::new();
+
+        // Escaped digits inside quoted max-age and escaped quotes/backslashes in extensions.
+        store.store_from_response(
+            "quoted.example",
+            &hsts_headers(r#"ext="a\"; includeSubDomains; b\\"; max-age="\36\30""#),
+        );
+        assert!(store.should_upgrade("quoted.example"));
+        assert!(!store.should_upgrade("sub.quoted.example"));
+
+        // Overflowing delta-seconds clamps cleanly without panicking.
+        store.store_from_response(
+            "overflow.example",
+            &hsts_headers("max-age=99999999999999999999999999999999"),
+        );
+        assert!(store.should_upgrade("overflow.example"));
+
+        // Quoted zero removes entry even with includeSubDomains.
+        store.store_from_response(
+            "overflow.example",
+            &hsts_headers(r#"max-age="0"; includeSubDomains"#),
+        );
+        assert!(!store.should_upgrade("overflow.example"));
+
+        // Reject invalid syntax variants.
+        for bad in [
+            "max-age=",
+            "max-age=\"\"",
+            "max-age=+60",
+            "max-age=\" 60 \"",
+            "max-age=60; includeSubDomains=",
+            "max-age=60; includeSubDomains=\"\"",
+            "max-age=60; includeSubDomains; INCLUDESUBDOMAINS",
+            "max-age=60; ext=\"unclosed",
+            "max-age=60, includeSubDomains",
+        ] {
+            let s = HstsStore::new();
+            s.store_from_response("bad.example", &hsts_headers(bad));
+            assert!(!s.should_upgrade("bad.example"), "should reject: {bad}");
+        }
     }
 }
