@@ -32,7 +32,7 @@ mod tcp;
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 pub(super) use cache::AliasCheckout;
-pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy};
+pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult};
 pub(in crate::pool) use membership::TcpMember;
 pub(crate) use membership::TcpPublisher;
 pub(crate) use tcp::DialCandidates;
@@ -55,6 +55,15 @@ struct CapacityKey {
     route: ProxyRoute,
     forced_addr: Option<SocketAddr>,
     endpoint: Option<(String, u16)>,
+}
+
+impl CapacityKey {
+    fn matches(&self, key: &PoolKey) -> bool {
+        self.origin == key.origin
+            && self.route == key.proxy_route
+            && self.forced_addr == key.forced_addr
+            && self.endpoint == key.h3_endpoint
+    }
 }
 
 impl From<&PoolKey> for CapacityKey {
@@ -208,6 +217,7 @@ pub(super) struct State<T> {
     pub(super) cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
     #[cfg(not(test))]
     cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
+    recycled_queue: Option<VecDeque<IdleConnection<T>>>,
     members: membership::TcpMembership,
     negotiating: HashMap<(CapacityKey, Option<TcpMember>), PhysicalId>,
     h2_limit: NonZeroUsize,
@@ -241,8 +251,7 @@ struct CacheReturn<T> {
     since: Instant,
 }
 
-/// Arbitrary destructors and wakers must run after the state mutex is released.
-pub(super) struct Effects<T> {
+struct EffectsInner<T> {
     #[cfg(feature = "rustls")]
     alias_checks: Vec<aliases::Check<T>>,
     cache: Vec<CacheReturn<T>>,
@@ -255,7 +264,7 @@ pub(super) struct Effects<T> {
     notify: Vec<Arc<event_listener::Event>>,
 }
 
-impl<T> Default for Effects<T> {
+impl<T> Default for EffectsInner<T> {
     fn default() -> Self {
         Self {
             #[cfg(feature = "rustls")]
@@ -272,28 +281,139 @@ impl<T> Default for Effects<T> {
     }
 }
 
+/// Arbitrary destructors and wakers must run after the state mutex is released.
+/// Lazily boxed so steady-state checkouts and checkins avoid allocating or
+/// initializing collections when no deferred work is produced.
+pub(super) struct Effects<T>(Option<Box<EffectsInner<T>>>);
+
+impl<T> Default for Effects<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
 impl<T> Effects<T> {
+    #[cold]
+    fn alloc_inner(&mut self) -> &mut EffectsInner<T> {
+        self.0
+            .get_or_insert_with(|| Box::new(EffectsInner::default()))
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut EffectsInner<T> {
+        if self.0.is_some() {
+            match self.0.as_deref_mut() {
+                Some(inner) => return inner,
+                None => unreachable!("checked above"),
+            }
+        }
+        self.alloc_inner()
+    }
+
+    #[cfg(feature = "rustls")]
+    fn push_alias_check(&mut self, check: aliases::Check<T>) {
+        self.inner_mut().alias_checks.push(check);
+    }
+
+    #[cfg(all(test, feature = "tokio", feature = "rustls"))]
+    fn alias_check_len(&self) -> usize {
+        self.0
+            .as_deref()
+            .map_or(0, |inner| inner.alias_checks.len())
+    }
+
+    fn push_cache(&mut self, entry: CacheReturn<T>) {
+        self.inner_mut().cache.push(entry);
+    }
+
+    fn push_close(&mut self, group: TaskGroup) {
+        self.inner_mut().close.push(group);
+    }
+
+    fn push_dispose(&mut self, value: T) {
+        self.inner_mut().dispose.push(value);
+    }
+
+    fn push_wake(&mut self, waker: Waker) {
+        self.inner_mut().wake.push(waker);
+    }
+
+    fn push_discard_waker(&mut self, waker: Waker) {
+        self.inner_mut().discard_wakers.push(waker);
+    }
+
+    fn insert_changed(&mut self, key: CapacityKey) {
+        self.inner_mut().changed.insert(key);
+    }
+
+    fn insert_trim(&mut self, key: PoolKey) {
+        self.inner_mut().trim.insert(key);
+    }
+
+    fn push_notify(&mut self, event: Arc<event_listener::Event>) {
+        self.inner_mut().notify.push(event);
+    }
+
+    fn extend_notify(&mut self, iter: impl IntoIterator<Item = Arc<event_listener::Event>>) {
+        for event in iter {
+            self.inner_mut().notify.push(event);
+        }
+    }
+
+    fn take_changed(&mut self) -> Option<HashSet<CapacityKey>> {
+        let inner = self.0.as_deref_mut()?;
+        if inner.changed.is_empty() {
+            None
+        } else {
+            Some(mem::take(&mut inner.changed))
+        }
+    }
+
+    fn take_trim(&mut self) -> Option<HashSet<PoolKey>> {
+        let inner = self.0.as_deref_mut()?;
+        if inner.trim.is_empty() {
+            None
+        } else {
+            Some(mem::take(&mut inner.trim))
+        }
+    }
+
+    #[inline]
     pub(super) fn run(self) {
+        if let Some(inner) = self.0 {
+            Self::run_inner(inner);
+        }
+    }
+
+    #[cold]
+    fn run_inner(inner: Box<EffectsInner<T>>) {
         #[cfg(feature = "rustls")]
-        let mut this = self;
+        let mut this = Self(Some(inner));
         #[cfg(feature = "rustls")]
-        while let Some(check) = this.alias_checks.pop() {
+        loop {
+            let check = this
+                .0
+                .as_deref_mut()
+                .and_then(|inner| inner.alias_checks.pop());
+            let Some(check) = check else { break };
             check.run(&mut this);
         }
-        #[cfg(not(feature = "rustls"))]
-        let this = self;
-        for entry in this.cache {
+        #[cfg(feature = "rustls")]
+        let Some(inner) = this.0 else { return };
+        let inner = *inner;
+        for entry in inner.cache {
             (entry.put)(entry.value, entry.key, entry.since);
         }
-        for group in this.close {
+        for group in inner.close {
             group.close();
         }
-        drop(this.dispose);
-        drop(this.discard_wakers);
-        for event in this.notify {
+        drop(inner.dispose);
+        drop(inner.discard_wakers);
+        for event in inner.notify {
             event.notify(usize::MAX);
         }
-        for waker in this.wake {
+        for waker in inner.wake {
             waker.wake();
         }
     }
@@ -327,6 +447,7 @@ impl<T> Scheduler<T> {
                 limits,
                 native: None,
                 cached: HashMap::new(),
+                recycled_queue: None,
                 h2_limit: NonZeroUsize::MIN,
                 members: membership::TcpMembership::default(),
                 negotiating: HashMap::new(),
@@ -403,11 +524,10 @@ impl<T> Scheduler<T> {
         next
     }
 
+    #[cfg(all(test, feature = "rustls"))]
     pub(super) fn wake_reaper(&self, effects: &mut Effects<T>) {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        effects
-            .notify
-            .extend(state.deadline_changed.iter().cloned());
+        effects.extend_notify(state.deadline_changed.iter().cloned());
     }
 
     /// Take a consistent snapshot for the pool's single reaper. The listener owns
@@ -464,19 +584,15 @@ impl<T> Scheduler<T> {
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
-            effects
-                .notify
-                .extend(state.dial_capacity.drain().map(|(_, event)| event));
+            effects.extend_notify(state.dial_capacity.drain().map(|(_, event)| event));
             state.waiter_deadlines.clear();
-            effects
-                .notify
-                .extend(state.deadline_changed.iter().cloned());
+            effects.extend_notify(state.deadline_changed.iter().cloned());
             for waiter in mem::take(&mut state.waiters).into_values() {
                 if let Some(Assignment::Stream(_, value)) = waiter.assignment {
-                    effects.dispose.push(value);
+                    effects.push_dispose(value);
                 }
                 if let Some(waker) = waiter.waker {
-                    effects.wake.push(waker);
+                    effects.push_wake(waker);
                 }
             }
             state.waiting.clear();
@@ -560,12 +676,12 @@ impl<T> State<T> {
                     && waiter.assignment.is_none()
                     && let Some(waker) = waiter.waker.take()
                 {
-                    effects.wake.push(waker);
+                    effects.push_wake(waker);
                     break;
                 }
             }
         }
-        effects.changed.insert(capacity);
+        effects.insert_changed(capacity);
     }
 
     fn h1_cap_is_terminal(&self, capacity: &CapacityKey) -> bool {
@@ -591,7 +707,7 @@ impl<T> State<T> {
                 && waiter.assignment.is_none()
                 && let Some(waker) = waiter.waker.take()
             {
-                effects.wake.push(waker);
+                effects.push_wake(waker);
             }
         }
     }
@@ -771,13 +887,13 @@ impl<T> State<T> {
                 if matches!(&waiter.assignment, Some(Assignment::Stream(physical, _)) if *physical == id)
                     && let Some(Assignment::Stream(_, value)) = waiter.assignment.take()
                 {
-                    effects.dispose.push(value);
+                    effects.push_dispose(value);
                     #[cfg(feature = "rustls")]
                     self.aliases.retry(*ticket);
                 }
             }
         }
-        effects.changed.insert(capacity);
+        effects.insert_changed(capacity);
     }
 
     fn remove_record(&mut self, id: PhysicalId, effects: &mut Effects<T>) {
@@ -785,7 +901,7 @@ impl<T> State<T> {
         let Some(mut record) = self.physical.remove(&id) else {
             return;
         };
-        effects.changed.insert(record.capacity.clone());
+        effects.insert_changed(record.capacity.clone());
         self.remove_idle(id, &record.lookup);
         let count = self
             .counts
@@ -805,12 +921,12 @@ impl<T> State<T> {
             self.counts.remove(&record.capacity);
         }
         if let Some(event) = self.dial_capacity.remove(&record.capacity) {
-            effects.notify.push(event);
+            effects.push_notify(event);
         }
         if let Some(value) = record.value.take() {
-            effects.dispose.push(value);
+            effects.push_dispose(value);
         }
-        effects.close.push(record.group);
+        effects.push_close(record.group);
     }
 
     fn clear_negotiation(
@@ -839,10 +955,10 @@ impl<T> State<T> {
         record.phase = Phase::Closing;
         let key = record.lookup.clone();
         let assignee = record.assignee.take();
-        effects.changed.insert(record.capacity.clone());
-        effects.close.push(record.group.clone());
+        effects.insert_changed(record.capacity.clone());
+        effects.push_close(record.group.clone());
         if let Some(value) = record.value.take() {
-            effects.dispose.push(value);
+            effects.push_dispose(value);
         }
         self.withdraw_streams(id, effects);
         if unused_reservation {
@@ -875,15 +991,15 @@ impl<T> State<T> {
     fn return_assignment(&mut self, assignment: Assignment<T>, effects: &mut Effects<T>) {
         match assignment {
             Assignment::Dial(id) => self.retire(id, effects),
-            Assignment::Stream(_, stream) => effects.dispose.push(stream),
+            Assignment::Stream(_, stream) => effects.push_dispose(stream),
             Assignment::Reuse(id) => {
                 if let Some(record) = self.physical.get_mut(&id)
                     && record.phase == Phase::Assigned
                 {
                     record.phase = Phase::Idle;
                     record.assignee = None;
-                    effects.changed.insert(record.capacity.clone());
-                    effects.trim.insert(record.lookup.clone());
+                    effects.insert_changed(record.capacity.clone());
+                    effects.insert_trim(record.lookup.clone());
                     // A cancelled handoff is not activity: keep idle_since.
                     let key = record.lookup.clone();
                     let idle_since = record.idle_since;
@@ -900,12 +1016,12 @@ impl<T> State<T> {
 
     fn cancel_waiter(&mut self, id: WaiterId, wake: bool, effects: &mut Effects<T>) {
         if let Some(waiter) = self.remove_waiter(id) {
-            effects.changed.insert(CapacityKey::from(&waiter.key));
+            effects.insert_changed(CapacityKey::from(&waiter.key));
             if let Some(waker) = waiter.waker {
                 if wake {
-                    effects.wake.push(waker);
+                    effects.push_wake(waker);
                 } else {
-                    effects.discard_wakers.push(waker);
+                    effects.push_discard_waker(waker);
                 }
             }
             if let Some(assignment) = waiter.assignment {
@@ -1000,8 +1116,8 @@ impl<T> State<T> {
         }
         // Only touched capacity domains participate in ordinary acquisition.
         // A maintenance pass may scan all records, but the hot path does not.
-        while !effects.changed.is_empty() {
-            for capacity in mem::take(&mut effects.changed) {
+        while let Some(changed) = effects.take_changed() {
+            for capacity in changed {
                 let pending = self.waiting.get(&capacity).cloned().unwrap_or_default();
                 let mut blocked_reuse = HashSet::new();
                 for id in pending {
@@ -1030,7 +1146,7 @@ impl<T> State<T> {
                             if let Some(stale) = waiter.assignment.take() {
                                 self.return_assignment(stale, effects);
                             }
-                            effects.changed.insert(capacity.clone());
+                            effects.insert_changed(capacity.clone());
                             continue;
                         }
                         // A reserved dial has not started I/O. A returned H1 can
@@ -1113,7 +1229,7 @@ impl<T> State<T> {
                     {
                         // Local credit or a pending negotiation gave way to
                         // physical demand. Revisit the idle cache after unlock.
-                        effects.wake.push(waker);
+                        effects.push_wake(waker);
                     }
                     waiter.needs_slot = needs_slot;
                     if let Ok(assignment) = result {
@@ -1127,7 +1243,7 @@ impl<T> State<T> {
                         }
                         waiter.assignment = Some(assignment);
                         if let Some(waker) = waiter.waker.take() {
-                            effects.wake.push(waker);
+                            effects.push_wake(waker);
                         }
                     } else if reuse && key.allows_multiplex() {
                         blocked_reuse.insert((key.protocol, member));
@@ -1139,38 +1255,39 @@ impl<T> State<T> {
             }
         }
         // Direct handoff precedes the per-key idle cap, including idle=0.
-        for key in mem::take(&mut effects.trim) {
-            if let Some(cache) = &self.native {
-                for id in self.idle.remove(&key).into_iter().flatten() {
-                    let record = self.physical.get_mut(&id).unwrap_or_else(|| {
-                        unreachable!("the idle index references a physical record")
-                    });
-                    record.phase = Phase::Attached;
-                    effects.cache.push(CacheReturn {
-                        put: cache.put,
-                        value: record
-                            .value
-                            .take()
-                            .unwrap_or_else(|| unreachable!("an idle H1 record owns its sender")),
-                        key: key.clone(),
-                        since: record.idle_since,
-                    });
+        if let Some(trim) = effects.take_trim() {
+            for key in trim {
+                if let Some(cache) = &self.native {
+                    for id in self.idle.remove(&key).into_iter().flatten() {
+                        let record = self.physical.get_mut(&id).unwrap_or_else(|| {
+                            unreachable!("the idle index references a physical record")
+                        });
+                        record.phase = Phase::Attached;
+                        effects.push_cache(CacheReturn {
+                            put: cache.put,
+                            value: record.value.take().unwrap_or_else(|| {
+                                unreachable!("an idle H1 record owns its sender")
+                            }),
+                            key: key.clone(),
+                            since: record.idle_since,
+                        });
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let evicted: Vec<_> = self
-                .idle
-                .get_mut(&key)
-                .map(|queue| {
-                    let overflow = queue.len().saturating_sub(self.limits.idle);
-                    queue.drain(..overflow).collect()
-                })
-                .unwrap_or_default();
-            if self.idle.get(&key).is_some_and(VecDeque::is_empty) {
-                self.idle.remove(&key);
-            }
-            for id in evicted {
-                self.retire(id, effects);
+                let evicted: Vec<_> = self
+                    .idle
+                    .get_mut(&key)
+                    .map(|queue| {
+                        let overflow = queue.len().saturating_sub(self.limits.idle);
+                        queue.drain(..overflow).collect()
+                    })
+                    .unwrap_or_default();
+                if self.idle.get(&key).is_some_and(VecDeque::is_empty) {
+                    self.idle.remove(&key);
+                }
+                for id in evicted {
+                    self.retire(id, effects);
+                }
             }
         }
     }
@@ -1262,7 +1379,7 @@ impl<T> Acquire<T> {
             };
             let capacity = CapacityKey::from(&self.key);
             if state.waiting.contains_key(&capacity) {
-                effects.changed.insert(capacity.clone());
+                effects.insert_changed(capacity.clone());
                 state.schedule(now, effects);
             }
             let mut needs_slot = false;
@@ -1302,7 +1419,7 @@ impl<T> Acquire<T> {
                             unreachable!("waiter remains registered under the pool lock")
                         });
                         if let Some(waker) = waiter.waker {
-                            effects.discard_wakers.push(waker);
+                            effects.push_discard_waker(waker);
                         }
                         Poll::Ready(Ok(self.claim(&mut state, assignment, waiter.h1_peer)))
                     } else if waiter.assignment.is_none() && waiter.reuse && at_h1_cap {
@@ -1311,7 +1428,7 @@ impl<T> Acquire<T> {
                         Poll::Ready(Err(AcquireError::Capacity))
                     } else {
                         if let Some(previous) = mem::replace(&mut waiter.waker, waker.take()) {
-                            effects.discard_wakers.push(previous);
+                            effects.push_discard_waker(previous);
                         }
                         Poll::Pending
                     }
@@ -1344,7 +1461,7 @@ impl<T> Acquire<T> {
                             .is_none_or(|&(first, _)| end < first)
                             && let Some(changed) = &state.deadline_changed
                         {
-                            effects.notify.push(changed.clone());
+                            effects.push_notify(changed.clone());
                         }
                         state.waiter_deadlines.insert((end, id));
                     }
@@ -1702,7 +1819,7 @@ impl<T> Lease<T> {
             if let Some(record) = state.physical.get_mut(&self.id)
                 && record.phase == Phase::Leased
             {
-                if record.capacity != CapacityKey::from(&key)
+                if !record.capacity.matches(&key)
                     || record.group.is_closing()
                     || lifetime
                         .is_some_and(|limit| now.saturating_duration_since(record.created) >= limit)
@@ -1714,8 +1831,8 @@ impl<T> Lease<T> {
                     record.idle_since = now;
                     record.phase = Phase::Idle;
                     record.value = self.owned.take().map(|(value, _)| value);
-                    effects.changed.insert(record.capacity.clone());
-                    effects.trim.insert(key.clone());
+                    effects.insert_changed(record.capacity.clone());
+                    effects.insert_trim(key.clone());
                     state.idle.entry(key).or_default().push_back(self.id);
                 }
                 state.schedule(now, &mut effects);

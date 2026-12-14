@@ -103,19 +103,6 @@ impl<T> Scheduler<T> {
     pub(in crate::pool) fn latest_ticket(&self) -> Arc<AtomicU64> {
         self.lock_state().latest_ticket.clone()
     }
-
-    pub(in crate::pool) fn offer_h1(
-        &self,
-        id: PhysicalId,
-        key: &PoolKey,
-        value: T,
-        since: Instant,
-        now: Instant,
-        effects: &mut Effects<T>,
-    ) -> H1Offer<T> {
-        self.lock_state()
-            .offer_h1(id, key, value, since, now, effects)
-    }
 }
 
 impl<B> State<PooledConnection<B>> {
@@ -149,7 +136,7 @@ impl<B> State<PooledConnection<B>> {
                 self.offer_alias_streams(id, None, Instant::now(), effects);
             }
         }
-        effects.changed.insert(CapacityKey::from(key));
+        effects.insert_changed(CapacityKey::from(key));
         self.schedule(Instant::now(), effects);
     }
 }
@@ -200,7 +187,7 @@ impl<T> State<T> {
             for key in once(owner).chain(alias) {
                 let capacity = CapacityKey::from(key);
                 if self.waiting.contains_key(&capacity) {
-                    effects.changed.insert(capacity);
+                    effects.insert_changed(capacity);
                 }
             }
             self.schedule(Instant::now(), effects);
@@ -279,7 +266,7 @@ impl<T> State<T> {
         }
         let capacity = CapacityKey::from(key);
         if self.waiting.contains_key(&capacity) {
-            effects.changed.insert(capacity);
+            effects.insert_changed(capacity);
             self.schedule(now, effects);
         }
     }
@@ -313,7 +300,7 @@ impl<T> Scheduler<T> {
                         }
                     }
                 }
-                effects.changed.insert(capacity);
+                effects.insert_changed(capacity);
                 state.schedule(Instant::now(), &mut effects);
             }
         }
@@ -348,13 +335,15 @@ impl<T> State<T> {
     /// Called under the scheduler lock before insertion or idle trimming.
     /// The caller has checked the physical lifetime at `now`. A sender either
     /// moves to one waiter, stays with the caller, or retires.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn offer_h1(
         &mut self,
         id: PhysicalId,
         key: &PoolKey,
-        value: T,
+        mut value: T,
         since: Instant,
         now: Instant,
+        prepare_handoff: impl FnOnce(&mut T),
         effects: &mut Effects<T>,
     ) -> H1Offer<T> {
         let Some(record) = self.physical.get(&id) else {
@@ -362,16 +351,17 @@ impl<T> State<T> {
         };
         if !self.members.current_member(key, record.member)
             || record.phase != Phase::Attached
-            || record.capacity != CapacityKey::from(key)
+            || !record.capacity.matches(key)
             || record.group.is_closing()
             || now.saturating_duration_since(since) >= self.limits.idle_timeout
         {
             return H1Offer::Retire(value);
         }
-        let capacity = record.capacity.clone();
-        if !self.waiting.contains_key(&capacity) {
+        if self.waiting.is_empty() || !self.waiting.contains_key(&record.capacity) {
             return H1Offer::Idle(value);
         }
+        prepare_handoff(&mut value);
+        let capacity = record.capacity.clone();
 
         let record = self
             .physical
@@ -382,7 +372,7 @@ impl<T> State<T> {
         record.value = Some(value);
         record.phase = Phase::Idle;
         self.idle.entry(key.clone()).or_default().push_back(id);
-        effects.changed.insert(capacity.clone());
+        effects.insert_changed(capacity.clone());
         self.schedule(now, effects);
 
         let Some(record) = self

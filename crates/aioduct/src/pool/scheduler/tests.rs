@@ -153,7 +153,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     scheduler
         .lock()
         .offer_alias_streams(owner_id, None, Instant::now(), &mut check);
-    assert_eq!(check.alias_checks.len(), 1);
+    assert_eq!(check.alias_check_len(), 1);
     let mut attach = Effects::default();
     scheduler.attach_h1(target_id, &target, &mut attach);
     attach.run();

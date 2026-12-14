@@ -3,8 +3,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
-use std::iter::once;
 use std::mem;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 use std::net::SocketAddr;
@@ -21,9 +19,41 @@ use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 use crate::pool::coalescing::{AliasCandidate, RejectedAlias, Rejections};
 use crate::pool::{
-    ExchangeBudget, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin, PooledConnection,
-    ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
+    ExchangeBudget, Expiry, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin,
+    PooledConnection, ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
 };
+
+const MAX_RECYCLED_QUEUE_CAP: usize = 64;
+
+fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<VecDeque<T>>) {
+    queue.clear();
+    let cap = queue.capacity();
+    if cap > 0
+        && cap <= MAX_RECYCLED_QUEUE_CAP
+        && recycled
+            .as_ref()
+            .is_none_or(|existing| cap > existing.capacity())
+    {
+        *recycled = Some(queue);
+    }
+}
+
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+fn with_wildcard_name<R>(host: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+    let (_, suffix) = host.split_once('.')?;
+    let total = 2 + suffix.len();
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[0] = b'*';
+        buf[1] = b'.';
+        buf[2..total].copy_from_slice(suffix.as_bytes());
+        let name = std::str::from_utf8(&buf[..total]).unwrap_or_default();
+        Some(f(name))
+    } else {
+        let owned = format!("*.{suffix}");
+        Some(f(&owned))
+    }
+}
 
 // Collect once per H1 bucket. Ordinary routes do not allocate a member set.
 #[derive(Default)]
@@ -39,6 +69,20 @@ impl H1Waiters {
 }
 
 impl<T> State<T> {
+    fn schedule_expiry_locked(
+        &self,
+        end: Option<Instant>,
+        next_expiry: &mut Option<Instant>,
+        effects: &mut Effects<T>,
+    ) {
+        if let Some(end) = end
+            && next_expiry.is_none_or(|at| end < at)
+        {
+            *next_expiry = Some(end);
+            effects.extend_notify(self.deadline_changed.iter().cloned());
+        }
+    }
+
     fn h1_waiters(&self, capacity: &CapacityKey, hint: ProtocolHint, now: Instant) -> H1Waiters {
         let mut eligible = H1Waiters::default();
         for id in self.waiting.get(capacity).into_iter().flatten() {
@@ -110,8 +154,19 @@ pub(in crate::pool) struct CacheCheckout<'a, B, M, L> {
     pub(in crate::pool) pool_weak: &'a Weak<Mutex<PoolInner<B>>>,
     pub(in crate::pool) meta: CacheMetadata<'a>,
     pub(in crate::pool) active: &'a mut HashMap<PoolKey, usize>,
+    pub(in crate::pool) next_expiry: &'a mut Option<Instant>,
     pub(in crate::pool) matches: M,
     pub(in crate::pool) exchange_limit: L,
+}
+
+pub(in crate::pool) enum CheckinResult<B> {
+    Transferred,
+    Retire(RetiredIdle<B>),
+    Cached {
+        admitted: Option<crate::observer::EligibilityChange>,
+        displaced: Vec<RetiredIdle<B>>,
+        evicted: Option<RetiredIdle<B>>,
+    },
 }
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -172,8 +227,10 @@ impl<B> Scheduler<PooledConnection<B>> {
                 None => Arc::ptr_eq(&entry.connection.metrics, &connection.metrics),
             })?;
         let entry = queue.remove(index)?;
-        if queue.is_empty() {
-            state.cached.remove(key);
+        if queue.is_empty()
+            && let Some(queue) = state.cached.remove(key)
+        {
+            recycle_queue(queue, &mut state.recycled_queue);
         }
         Some(entry.retire(key, san_index, self))
     }
@@ -181,22 +238,28 @@ impl<B> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn take_all_cached(
         &self,
     ) -> HashMap<PoolKey, VecDeque<IdleConnection<PooledConnection<B>>>> {
-        mem::take(&mut self.lock_state().cached)
+        let mut state = self.lock_state();
+        state.recycled_queue = None;
+        mem::take(&mut state.cached)
     }
 }
 
 impl<B: 'static> Scheduler<PooledConnection<B>> {
     /// Offer any idle H1 senders cached under `key` to waiting tickets in FIFO
-    /// order, returning the earliest handoff expiry deadline if any transferred.
+    /// order, updating `next_expiry` under the same lock if any transferred.
     pub(in crate::pool) fn offer_cached_h1(
         &self,
         key: &PoolKey,
+        pool_weak: &Weak<Mutex<PoolInner<B>>>,
         meta: &mut CacheMetadata<'_>,
+        next_expiry: &mut Option<Instant>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
-    ) -> Option<Instant> {
+    ) {
         let mut state = self.lock_state();
-        state.offer_cached_h1_locked(self, key, meta, retired, effects)
+        let handoff_deadline =
+            state.offer_cached_h1_locked(self, key, pool_weak, meta, retired, effects);
+        state.schedule_expiry_locked(handoff_deadline, next_expiry, effects);
     }
 
     /// Checkout a ready connection for `key`, offering cached H1 connections to
@@ -207,18 +270,28 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         ctx: &mut CacheCheckout<'_, B, M, L>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
-    ) -> (Option<PooledConnection<B>>, Option<Instant>)
+    ) -> Option<PooledConnection<B>>
     where
         M: Fn(&PooledConnection<B>) -> bool,
         L: Fn(Version) -> NonZeroUsize,
     {
         let mut state = self.lock_state();
-        let h1_key = key.h1_reuse_key();
-        let handoff_deadline = h1_key.as_deref().and_then(|owner| {
-            state.offer_cached_h1_locked(self, owner, &mut ctx.meta, retired, effects)
-        });
-        let allow_stream =
-            !key.allows_multiplex() || state.allows_fast_stream_checkout(key, None, None, effects);
+        let has_waiters = !state.waiting.is_empty();
+        let h1_key = has_waiters.then(|| key.h1_reuse_key()).flatten();
+        if let Some(owner) = h1_key.as_deref() {
+            let handoff_deadline = state.offer_cached_h1_locked(
+                self,
+                owner,
+                ctx.pool_weak,
+                &mut ctx.meta,
+                retired,
+                effects,
+            );
+            state.schedule_expiry_locked(handoff_deadline, ctx.next_expiry, effects);
+        }
+        let allow_stream = !has_waiters
+            || !key.allows_multiplex()
+            || state.allows_fast_stream_checkout(key, None, None, effects);
         let exact = if allow_stream {
             KeyMatch::Exact
         } else {
@@ -237,116 +310,160 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             }
         }
 
-        if found.is_none()
-            && let Some(owner) = h1_key.as_deref()
-            && owner.protocol != key.protocol
-        {
-            found = state.checkout_from_key(self, owner, KeyMatch::Http1Only, ctx, retired);
-        }
-
-        if let Some((connection, owner)) = found {
-            *ctx.active.entry(owner).or_insert(0) += 1;
-            return (Some(connection), handoff_deadline);
-        }
-        (None, handoff_deadline)
-    }
-
-    /// Fresh dials bypass stream checkout. Prefer the fresh sender over an
-    /// idle one, but never displace a connection with live exchanges. The
-    /// caller holds the check-in metadata lock through publication.
-    pub(in crate::pool) fn admit_h2_sender(
-        &self,
-        key: &PoolKey,
-        member: Option<TcpMember>,
-        san_index: &mut SanIndex,
-        retired: &mut Vec<RetiredIdle<B>>,
-    ) -> bool {
-        let mut state = self.lock_state();
-        if !state.members.current_member(key, member) {
-            return false;
-        }
-        let mut remaining = state.h2_limit.get();
-        let mut idle = None;
-        // Look up the compatible buckets without scanning unrelated origins.
-        let mut owner = key.clone();
-        'buckets: for protocol in key.stream_hints() {
-            owner.protocol = protocol;
-            for (index, entry) in state.cached.get(&owner).into_iter().flatten().enumerate() {
-                if entry.connection.member != member
-                    || entry.stream_id.is_none()
-                    || !entry.connection.is_ready()
-                {
-                    continue;
-                }
-                if idle.is_none() && entry.idle_since().is_some() {
-                    idle = Some((protocol, index));
-                }
-                remaining -= 1;
-                if remaining == 0 {
-                    break 'buckets;
-                }
+        if found.is_none() {
+            let fallback = h1_key.or_else(|| key.h1_reuse_key());
+            if let Some(owner) = fallback.as_deref()
+                && owner.protocol != key.protocol
+            {
+                found = state.checkout_from_key(self, owner, KeyMatch::Http1Only, ctx, retired);
             }
         }
-        if remaining > 0 {
-            return true;
-        }
-        let Some((protocol, index)) = idle else {
-            return false;
-        };
-        owner.protocol = protocol;
-        let Some(queue) = state.cached.get_mut(&owner) else {
-            return false;
-        };
-        let Some(entry) = queue.remove(index) else {
-            return false;
-        };
-        if queue.is_empty() {
-            state.cached.remove(&owner);
-        }
-        retired.push(entry.retire(&owner, san_index, self));
-        true
+
+        found
     }
 
-    pub(in crate::pool) fn insert_cached_and_publish(
+    /// Admit, hand off, or cache a returning connection under a single
+    /// scheduler lock acquisition.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::pool) fn checkin_cached(
         &self,
+        pool: &Arc<Mutex<PoolInner<B>>>,
         key: PoolKey,
-        entry: IdleConnection<PooledConnection<B>>,
-        can_multiplex: bool,
+        mut connection: PooledConnection<B>,
+        since: Instant,
+        now: Instant,
         meta: &mut CacheMetadata<'_>,
+        next_expiry: &mut Option<Instant>,
         #[cfg(feature = "rustls")] rejections: &mut Rejections,
         effects: &mut Effects<PooledConnection<B>>,
-    ) -> Option<RetiredIdle<B>> {
+    ) -> CheckinResult<B> {
         let mut state = self.lock_state();
-        let since = entry.idle_since;
+        let multiplexed = connection.exchange_budget.is_some();
         let max_idle = meta.policy.max_idle_per_host;
+        let mut displaced = Vec::new();
+
+        if multiplexed
+            && key.allows_tcp_h2()
+            && !state.admit_h2_sender_locked(
+                self,
+                &key,
+                connection.member,
+                meta.san_index,
+                &mut displaced,
+            )
+        {
+            return CheckinResult::Retire(RetiredIdle::new(connection, self));
+        }
+
+        if connection.is_h1()
+            && let Some(id) = connection.physical_id
+        {
+            match state.offer_h1(
+                id,
+                &key,
+                connection,
+                since,
+                now,
+                |conn| conn.pool = Arc::downgrade(pool),
+                effects,
+            ) {
+                H1Offer::Transferred(end) => {
+                    state.schedule_expiry_locked(end, next_expiry, effects);
+                    return CheckinResult::Transferred;
+                }
+                H1Offer::Retire(conn) => {
+                    return CheckinResult::Retire(RetiredIdle::new(conn, self));
+                }
+                H1Offer::Idle(idle) => connection = idle,
+            }
+        }
+
+        if max_idle == 0 && !multiplexed {
+            return CheckinResult::Retire(RetiredIdle::new(connection, self));
+        }
+
+        if connection.member.is_none() && connection.is_h2_or_h3() {
+            for san in connection.sans.iter() {
+                *meta
+                    .san_index
+                    .entry(san.clone())
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default() += 1;
+            }
+        }
+
+        let admitted = connection.metrics.reserve_eligibility(true);
+        let can_multiplex = key.allows_multiplex();
+        let stream_id = connection.physical_id.filter(|_| multiplexed);
+        let entry = IdleConnection {
+            stream_id,
+            connection,
+            idle_since: since,
+        };
+        state.schedule_expiry_locked(
+            entry.deadline(meta.policy.idle_timeout, meta.policy.max_lifetime),
+            next_expiry,
+            effects,
+        );
+
         let publish = entry.stream_id.map(|id| (key.clone(), id));
-        let mut slot = match state.cached.entry(key) {
-            Entry::Occupied(slot) => slot,
-            Entry::Vacant(slot) => slot.insert_entry(VecDeque::new()),
+        let State {
+            cached,
+            recycled_queue,
+            ..
+        } = &mut *state;
+        let evicted = match cached.entry(key) {
+            Entry::Vacant(slot) => {
+                if max_idle == 0 && can_multiplex && entry.idle_since().is_some() {
+                    meta.counters
+                        .capacity_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    Some(entry.retire(slot.key(), meta.san_index, self))
+                } else {
+                    let mut queue = recycled_queue
+                        .take()
+                        .unwrap_or_else(|| VecDeque::with_capacity(1));
+                    queue.push_back(entry);
+                    slot.insert(queue);
+                    None
+                }
+            }
+            Entry::Occupied(mut slot) => {
+                let queue = slot.get_mut();
+                if queue.back().is_none_or(|last| last.idle_since <= since) {
+                    queue.push_back(entry);
+                } else {
+                    let index = queue.partition_point(|existing| existing.idle_since <= since);
+                    queue.insert(index, entry);
+                }
+                if can_multiplex && queue.len() > max_idle {
+                    for existing in queue.iter() {
+                        if let Some(budget) = &existing.connection.exchange_budget {
+                            budget.mark_reconcile_on_idle();
+                        }
+                    }
+                }
+                let evicted = if can_multiplex {
+                    trim_idle(queue, max_idle)
+                } else if queue.len() > max_idle {
+                    queue.pop_front()
+                } else {
+                    None
+                };
+                let evicted = evicted.map(|evicted| {
+                    meta.counters
+                        .capacity_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    evicted.retire(slot.key(), meta.san_index, self)
+                });
+                if slot.get().is_empty() {
+                    recycle_queue(slot.remove(), recycled_queue);
+                }
+                evicted
+            }
         };
-        let queue = slot.get_mut();
-        if queue.back().is_none_or(|last| last.idle_since <= since) {
-            queue.push_back(entry);
-        } else {
-            let index = queue.partition_point(|existing| existing.idle_since <= since);
-            queue.insert(index, entry);
-        }
-        let evicted = if can_multiplex {
-            trim_idle(queue, max_idle)
-        } else if queue.len() > max_idle {
-            queue.pop_front()
-        } else {
-            None
-        };
-        let evicted = evicted.map(|evicted| {
-            meta.counters
-                .capacity_evictions
-                .fetch_add(1, Ordering::Relaxed);
-            evicted.retire(slot.key(), meta.san_index, self)
-        });
-        if slot.get().is_empty() {
-            slot.remove();
-        }
+
         if let Some((publish_key, id)) = publish {
             state.publish_streams(
                 &publish_key,
@@ -356,7 +473,12 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                 effects,
             );
         }
-        evicted
+
+        CheckinResult::Cached {
+            admitted,
+            displaced,
+            evicted,
+        }
     }
 
     pub(in crate::pool) fn take_spare(
@@ -408,8 +530,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         })?;
         let queue = state.cached.get_mut(&source)?;
         let entry = queue.remove(index)?;
-        if queue.is_empty() {
-            state.cached.remove(&source);
+        if queue.is_empty()
+            && let Some(queue) = state.cached.remove(&source)
+        {
+            recycle_queue(queue, &mut state.recycled_queue);
         }
         if let Some(id) = entry.connection.physical_id {
             state.reclaim_spare(id);
@@ -417,6 +541,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         Some(entry.retire(&source, san_index, self))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::pool) fn reconcile_multiplex_cache(
         &self,
         key: &PoolKey,
@@ -424,20 +549,21 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         budget: &Arc<ExchangeBudget>,
         withdraw: bool,
         meta: &mut CacheMetadata<'_>,
+        next_expiry: &mut Option<Instant>,
         effects: &mut Effects<PooledConnection<B>>,
     ) -> Option<RetiredIdle<B>> {
         let mut state = self.lock_state();
         state.schedule_key(key, id, effects);
+        let mut queue_len = 0;
         let entry = state.cached.get_mut(key).and_then(|queue| {
-            if withdraw
+            let removed = if withdraw
                 && let Some(i) = queue.iter().position(|entry| {
                     entry
                         .connection
                         .exchange_budget
                         .as_ref()
                         .is_some_and(|existing| Arc::ptr_eq(existing, budget))
-                })
-            {
+                }) {
                 let entry = queue.remove(i)?;
                 if let Some(expiry) = entry.expiry(
                     Instant::now(),
@@ -446,16 +572,43 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                 ) {
                     expiry.record(meta.counters);
                 }
-                return Some(entry);
-            }
-            let evicted = trim_idle(queue, meta.policy.max_idle_per_host)?;
-            meta.counters
-                .capacity_evictions
-                .fetch_add(1, Ordering::Relaxed);
-            Some(evicted)
+                Some(entry)
+            } else {
+                let evicted = trim_idle(queue, meta.policy.max_idle_per_host);
+                if evicted.is_some() {
+                    meta.counters
+                        .capacity_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                evicted
+            };
+            queue_len = queue.len();
+            removed
         });
-        if state.cached.get(key).is_some_and(VecDeque::is_empty) {
-            state.cached.remove(key);
+        if queue_len == 0
+            && state.cached.get(key).is_some_and(VecDeque::is_empty)
+            && let Some(queue) = state.cached.remove(key)
+        {
+            recycle_queue(queue, &mut state.recycled_queue);
+        }
+        if !withdraw {
+            if let Some(since) = budget.idle_since() {
+                state.schedule_expiry_locked(
+                    since.checked_add(meta.policy.idle_timeout),
+                    next_expiry,
+                    effects,
+                );
+            }
+            if meta.policy.max_active_per_host.is_none()
+                && meta.policy.max_idle_per_host > 0
+                && !meta.policy.idle_timeout.is_zero()
+                && meta.policy.max_lifetime.is_none()
+                && next_expiry.is_some()
+                && state.waiting.is_empty()
+                && queue_len <= meta.policy.max_idle_per_host
+            {
+                budget.clear_reconcile_on_idle();
+            }
         }
         entry.map(|entry| entry.retire(key, meta.san_index, self))
     }
@@ -468,27 +621,49 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         retired: &mut Vec<RetiredIdle<B>>,
     ) {
         let mut state = self.lock_state();
-        for (key, queue) in &mut state.cached {
+        let State {
+            cached,
+            recycled_queue,
+            ..
+        } = &mut *state;
+        for (key, queue) in cached.iter_mut() {
             let count = queue.len();
             for _ in 0..count {
                 let Some(entry) = queue.pop_front() else {
                     break;
                 };
-                if let Some(expiry) =
-                    entry.expiry(now, meta.policy.idle_timeout, meta.policy.max_lifetime)
-                {
+                let idle_since = match &entry.connection.exchange_budget {
+                    Some(budget) => budget.idle_since_and_mark_reconcile(),
+                    None => Some(entry.idle_since),
+                };
+                let lifetime_end = entry.connection.lifetime_deadline(meta.policy.max_lifetime);
+                let expiry = if idle_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) >= meta.policy.idle_timeout
+                }) {
+                    Some(Expiry::Idle)
+                } else if lifetime_end.is_some_and(|end| now >= end) {
+                    Some(Expiry::Lifetime)
+                } else {
+                    None
+                };
+                if let Some(expiry) = expiry {
                     expiry.record(meta.counters);
                     retired.push(entry.retire(key, meta.san_index, self));
                 } else {
-                    *next_expiry = (*next_expiry)
+                    let deadline = idle_since
+                        .and_then(|since| since.checked_add(meta.policy.idle_timeout))
                         .into_iter()
-                        .chain(entry.deadline(meta.policy.idle_timeout, meta.policy.max_lifetime))
+                        .chain(lifetime_end)
                         .min();
+                    *next_expiry = (*next_expiry).into_iter().chain(deadline).min();
                     queue.push_back(entry);
                 }
             }
         }
-        state.cached.retain(|_, queue| !queue.is_empty());
+        cached.retain(|_, queue| !queue.is_empty());
+        if cached.is_empty() {
+            *recycled_queue = None;
+        }
     }
 
     #[cfg(test)]
@@ -519,6 +694,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             return false;
         }
         let target = route.target;
+        let host = target.origin.host_str();
         let state = self.lock_state();
         let idle = &state.cached;
         let mut eligible = |san: &str| {
@@ -542,7 +718,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                 })
             })
         };
-        eligible(&target.origin.host) || target.wildcard_name().is_some_and(|name| eligible(&name))
+        eligible(&host) || with_wildcard_name(&host, eligible).unwrap_or(false)
     }
 
     #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -555,13 +731,12 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         san_index: &SanIndex,
         rejected_aliases: &mut Rejections,
     ) -> Vec<AliasCandidate> {
-        let host = &target.origin.host;
-        let wildcard = target.wildcard_name();
+        let host = target.origin.host_str();
         let state = self.lock_state();
         let mut candidates = Vec::new();
-        for san in once(host.as_str()).chain(wildcard.as_deref()) {
+        let mut collect_for = |san: &str| {
             let Some(keys) = san_index.get(san) else {
-                continue;
+                return;
             };
             for key in keys.keys() {
                 if !key.matches_alias_route(target, alternate) {
@@ -585,9 +760,13 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                     });
                 }
             }
-        }
+        };
+        collect_for(&host);
+        with_wildcard_name(&host, collect_for);
         drop(state);
-        candidates.retain(|c| !rejected_aliases.contains(c.connection, &target.origin));
+        if !rejected_aliases.is_empty() {
+            candidates.retain(|c| !rejected_aliases.contains(c.connection, &target.origin));
+        }
         candidates
     }
 
@@ -603,6 +782,28 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     {
         let key = &candidate.key;
         let mut state = self.lock_state();
+        if state.waiting.is_empty() {
+            let entry = state.cached.get_mut(key).and_then(|queue| {
+                queue
+                    .iter_mut()
+                    .find(|entry| entry.connection.metrics.association() == candidate.connection)
+            })?;
+            let conn = &entry.connection;
+            if entry
+                .expiry(ctx.now, ctx.policy.idle_timeout, ctx.policy.max_lifetime)
+                .is_some()
+                || (ctx.at_capacity && conn.physical_id.is_none())
+                || !conn.is_ready()
+            {
+                return None;
+            }
+            let mut stream =
+                conn.clone_for_multiplex_with_limit((ctx.exchange_limit)(conn.version()))?;
+            stream.pool = ctx.pool_weak.clone();
+            stream.key = Some(key.clone());
+            entry.idle_since = ctx.now;
+            return Some(stream);
+        }
         let entry = state.cached.get(key).and_then(|queue| {
             queue
                 .iter()
@@ -641,10 +842,68 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
 }
 
 impl<B: 'static> State<PooledConnection<B>> {
+    /// Fresh dials bypass stream checkout. Prefer the fresh sender over an
+    /// idle one, but never displace a connection with live exchanges.
+    fn admit_h2_sender_locked(
+        &mut self,
+        scheduler: &Scheduler<PooledConnection<B>>,
+        key: &PoolKey,
+        member: Option<TcpMember>,
+        san_index: &mut SanIndex,
+        retired: &mut Vec<RetiredIdle<B>>,
+    ) -> bool {
+        if !self.members.current_member(key, member) {
+            return false;
+        }
+        let mut remaining = self.h2_limit.get();
+        let mut idle = None;
+        // Look up the compatible buckets without scanning unrelated origins.
+        let mut owner = key.clone();
+        'buckets: for protocol in key.stream_hints() {
+            owner.protocol = protocol;
+            for (index, entry) in self.cached.get(&owner).into_iter().flatten().enumerate() {
+                if entry.connection.member != member
+                    || entry.stream_id.is_none()
+                    || !entry.connection.is_ready()
+                {
+                    continue;
+                }
+                if idle.is_none() && entry.idle_since().is_some() {
+                    idle = Some((protocol, index));
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break 'buckets;
+                }
+            }
+        }
+        if remaining > 0 {
+            return true;
+        }
+        let Some((protocol, index)) = idle else {
+            return false;
+        };
+        owner.protocol = protocol;
+        let Some(queue) = self.cached.get_mut(&owner) else {
+            return false;
+        };
+        let Some(entry) = queue.remove(index) else {
+            return false;
+        };
+        if queue.is_empty()
+            && let Some(queue) = self.cached.remove(&owner)
+        {
+            recycle_queue(queue, &mut self.recycled_queue);
+        }
+        retired.push(entry.retire(&owner, san_index, scheduler));
+        true
+    }
+
     fn offer_cached_h1_locked(
         &mut self,
         scheduler: &Scheduler<PooledConnection<B>>,
         key: &PoolKey,
+        pool_weak: &Weak<Mutex<PoolInner<B>>>,
         meta: &mut CacheMetadata<'_>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
@@ -697,25 +956,36 @@ impl<B: 'static> State<PooledConnection<B>> {
                 continue;
             }
             let since = entry.idle_since;
-            match self.offer_h1(id, key, entry.connection, since, now, effects) {
+            match self.offer_h1(
+                id,
+                key,
+                entry.connection,
+                since,
+                now,
+                |conn| conn.pool = pool_weak.clone(),
+                effects,
+            ) {
                 H1Offer::Transferred(end) => {
                     handoff_deadline = handoff_deadline.into_iter().chain(end).min();
                 }
                 H1Offer::Retire(conn) => retired.push(RetiredIdle::new(conn, scheduler)),
                 H1Offer::Idle(connection) => {
-                    self.cached.entry(key.clone()).or_default().insert(
-                        index,
-                        IdleConnection {
-                            stream_id: None,
-                            connection,
-                            idle_since: since,
-                        },
-                    );
+                    let idle_entry = IdleConnection {
+                        stream_id: None,
+                        connection,
+                        idle_since: since,
+                    };
+                    self.cached
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(index, idle_entry);
                 }
             }
         }
-        if self.cached.get(key).is_some_and(VecDeque::is_empty) {
-            self.cached.remove(key);
+        if self.cached.get(key).is_some_and(VecDeque::is_empty)
+            && let Some(queue) = self.cached.remove(key)
+        {
+            recycle_queue(queue, &mut self.recycled_queue);
         }
         handoff_deadline
     }
@@ -727,7 +997,7 @@ impl<B: 'static> State<PooledConnection<B>> {
         mode: KeyMatch,
         ctx: &mut CacheCheckout<'_, B, M, L>,
         retired: &mut Vec<RetiredIdle<B>>,
-    ) -> Option<(PooledConnection<B>, PoolKey)>
+    ) -> Option<PooledConnection<B>>
     where
         M: Fn(&PooledConnection<B>) -> bool,
         L: Fn(Version) -> NonZeroUsize,
@@ -737,8 +1007,68 @@ impl<B: 'static> State<PooledConnection<B>> {
             .policy
             .max_active_per_host
             .is_some_and(|max| ctx.active.get(owner).copied().unwrap_or(0) >= max.get());
+
         let (result, remove_idle_key) = {
-            let queue = self.cached.get_mut(owner)?;
+            let Self {
+                cached,
+                recycled_queue,
+                members,
+                ..
+            } = self;
+            let queue = cached.get_mut(owner)?;
+
+            // Fast path: check out a ready multiplexed sender in place without
+            // moving the cached IdleConnection out of and back into its queue.
+            if let Some(entry) = queue.back_mut()
+                && entry.connection.is_h2_or_h3()
+                && entry.connection.member.is_none()
+            {
+                let protocol_ok = match mode {
+                    KeyMatch::Exact => true,
+                    KeyMatch::Http2Only => entry.connection.version() == Version::HTTP_2,
+                    KeyMatch::Http1Only => false,
+                };
+                let matched = protocol_ok
+                    && (ctx.matches)(&entry.connection)
+                    && !(legacy_at_capacity && entry.connection.physical_id.is_none());
+                if matched && entry.connection.is_ready() {
+                    let now = Instant::now();
+                    let stream = if let Some(budget) = &entry.connection.exchange_budget {
+                        let lifetime_end = entry
+                            .connection
+                            .lifetime_deadline(ctx.meta.policy.max_lifetime);
+                        budget
+                            .reserve_checked(now, ctx.meta.policy.idle_timeout, lifetime_end)
+                            .and_then(|permit| {
+                                entry.connection.clone_multiplex_sender(Some(permit))
+                            })
+                    } else if entry
+                        .expiry(
+                            now,
+                            ctx.meta.policy.idle_timeout,
+                            ctx.meta.policy.max_lifetime,
+                        )
+                        .is_none()
+                    {
+                        let limit = (ctx.exchange_limit)(entry.connection.version());
+                        entry.connection.clone_for_multiplex_with_limit(limit)
+                    } else {
+                        None
+                    };
+                    if let Some(mut cloned) = stream {
+                        cloned.pool = ctx.pool_weak.clone();
+                        cloned.key = Some(owner.clone());
+                        if entry.connection.key.is_some() {
+                            entry.connection.pool = Weak::new();
+                            entry.connection.key = None;
+                        }
+                        entry.idle_since = now;
+                        increment_active(ctx.active, owner);
+                        return Some(cloned);
+                    }
+                }
+            }
+
             let mut retained_unavailable = Vec::new();
             let mut result = None;
             let mut remove_idle_key = false;
@@ -768,9 +1098,10 @@ impl<B: 'static> State<PooledConnection<B>> {
                 // The exclusive H1 fast path bypasses the ticket scheduler.
                 // Sample its DNS permission under this same checkout lock.
                 if !matched
-                    || entry.connection.member.is_some_and(|member| {
-                        self.members.claim_window(owner, member, now).is_err()
-                    })
+                    || entry
+                        .connection
+                        .member
+                        .is_some_and(|member| members.claim_window(owner, member, now).is_err())
                 {
                     retained_unavailable.push(entry);
                     continue;
@@ -786,8 +1117,9 @@ impl<B: 'static> State<PooledConnection<B>> {
                             entry.connection.pool = Weak::new();
                             entry.connection.key = None;
                             entry.idle_since = now;
-                            // drain avoids double-move; after drain the vec is empty
-                            queue.extend(retained_unavailable.drain(..).rev());
+                            if !retained_unavailable.is_empty() {
+                                queue.extend(retained_unavailable.drain(..).rev());
+                            }
                             queue.push_back(entry);
                             result = Some(cloned);
                             break;
@@ -796,7 +1128,9 @@ impl<B: 'static> State<PooledConnection<B>> {
                         retained_unavailable.push(entry);
                         continue;
                     }
-                    queue.extend(retained_unavailable.drain(..).rev());
+                    if !retained_unavailable.is_empty() {
+                        queue.extend(retained_unavailable.drain(..).rev());
+                    }
                     remove_idle_key = queue.is_empty();
                     let mut conn = entry.connection;
                     conn.pool = ctx.pool_weak.clone();
@@ -812,18 +1146,41 @@ impl<B: 'static> State<PooledConnection<B>> {
             }
 
             if result.is_none() {
-                queue.extend(retained_unavailable.drain(..).rev());
+                if !retained_unavailable.is_empty() {
+                    queue.extend(retained_unavailable.drain(..).rev());
+                }
                 remove_idle_key = queue.is_empty();
+            }
+
+            if remove_idle_key {
+                recycle_queue(mem::take(queue), recycled_queue);
             }
 
             (result, remove_idle_key)
         };
 
         if remove_idle_key {
-            self.cached.remove(owner);
+            if self.cached.len() == 1 {
+                self.cached.clear();
+            } else {
+                self.cached.remove(owner);
+            }
         }
-        result.map(|conn| (conn, owner.clone()))
+        if result.is_some() {
+            increment_active(ctx.active, owner);
+        }
+        result
     }
+}
+
+fn increment_active(active: &mut HashMap<PoolKey, usize>, owner: &PoolKey) {
+    if !active.is_empty()
+        && let Some(count) = active.get_mut(owner)
+    {
+        *count += 1;
+        return;
+    }
+    active.insert(owner.clone(), 1);
 }
 
 // Busy multiplexed senders stay available even at idle limit zero.
