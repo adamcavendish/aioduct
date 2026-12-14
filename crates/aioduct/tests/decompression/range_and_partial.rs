@@ -1,9 +1,17 @@
-use super::{
-    Arc, Bytes, Full, HttpEngineSend, Infallible, Request, Response, TcpConnector, TokioRuntime,
-    h1_server_with,
-};
+use std::convert::Infallible;
+use std::sync::Arc;
 #[cfg(feature = "gzip")]
-use super::{AtomicU32, Mutex, Ordering};
+use std::sync::Mutex;
+#[cfg(feature = "gzip")]
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use aioduct::HttpEngineSend;
+use aioduct::runtime::TokioRuntime;
+use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::h1_server_with;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{Request, Response};
 
 fn sample_payload() -> Vec<u8> {
     b"AIODUCT-RANGE-PAYLOAD-".repeat(40)
