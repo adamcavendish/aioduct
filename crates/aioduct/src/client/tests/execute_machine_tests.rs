@@ -1,0 +1,2457 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aioduct_test_support::random_password;
+use bytes::Bytes;
+use futures_util::FutureExt;
+use http::header::{
+    AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, ETAG, HeaderMap,
+    HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, RANGE, SET_COOKIE, TRANSFER_ENCODING,
+};
+use http::{Method, StatusCode, Uri, Version};
+use http_body::Body;
+use http_body_util::{BodyExt, Full};
+
+use super::super::discovery::Discovery;
+use super::super::execute_machine::{
+    ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, PreparedBody,
+};
+use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
+use super::super::{AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing};
+use crate::address_family::AddressFamily;
+use crate::body::{RequestBody, RequestBodySend};
+use crate::cache::{CacheLookup, HttpCache};
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
+use crate::cookie::CookieJar;
+use crate::decompress::AcceptEncoding;
+use crate::digest_auth::DigestAuth;
+use crate::digest_fields::CONTENT_DIGEST;
+use crate::error::AioductError;
+use crate::h2c_probe::H2cProbeCache;
+use crate::message_signatures::{
+    AutomaticMessageSignature, MessageSignatureComponent, MessageSignatureConfig,
+    MessageSignatureSigner,
+};
+use crate::observer::{
+    AttemptExecutionObserver, RequestAttemptCounter, ResponseDisposition, ResponseInfo,
+    ResponseSource,
+};
+use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
+use crate::redirect::RedirectPolicy;
+use crate::response::Response;
+use crate::retry::RetryBudget;
+
+#[derive(Debug, Default)]
+struct RecordingObserver {
+    events: RefCell<Vec<String>>,
+}
+
+impl RecordingObserver {
+    fn events(&self) -> Vec<String> {
+        self.events.borrow().clone()
+    }
+}
+
+impl AttemptExecutionObserver for RecordingObserver {
+    fn response_disposition(
+        &self,
+        attempt: u64,
+        response: ResponseInfo,
+        disposition: ResponseDisposition,
+    ) {
+        self.events.borrow_mut().push(format!(
+            "disposition:{attempt}:{}:{disposition:?}",
+            response.status.as_u16()
+        ));
+    }
+
+    fn failed(&self, attempt: u64, error: &AioductError) {
+        self.events
+            .borrow_mut()
+            .push(format!("failed:{attempt}:{error}"));
+    }
+
+    fn stop_cleanup(&self, attempt: u64) {
+        self.events
+            .borrow_mut()
+            .push(format!("stop_cleanup:{attempt}"));
+    }
+}
+
+fn empty_core() -> HttpEngineCore<()> {
+    HttpEngineCore {
+        pool: ConnectionPool::new(),
+        base_url: None,
+        address_family: AddressFamily::default(),
+        redirect_policy: RedirectPolicy::default(),
+        timeout: None,
+        connect_timeout: None,
+        read_timeout: None,
+        write_timeout: None,
+        tcp_keepalive: None,
+        tcp_keepalive_interval: None,
+        tcp_keepalive_retries: None,
+        local_address: None,
+        #[cfg(target_os = "linux")]
+        interface: None,
+        #[cfg(unix)]
+        unix_socket: None,
+        https_only: false,
+        referer: false,
+        no_connection_reuse: false,
+        tcp_fast_open: false,
+        accept_encoding: AcceptEncoding::default(),
+        accept_encoding_header: None,
+        default_headers: Arc::new(HeaderMap::new()),
+        retry: None,
+        cookie_jar: None,
+        proxy: None,
+        proxy_chain: None,
+        client_side_load_balancing: None,
+        resolver: None,
+        auto_tune: None,
+        http2: None,
+        netrc: None,
+        rate_limiter: None,
+        bandwidth_limiter: None,
+        digest_auth: None,
+        message_signature: None,
+        automatic_content_digest: false,
+        cache: None,
+        hsts: None,
+        h2c_probe_cache: H2cProbeCache::new(),
+        connection_coalescing: false,
+        sensitive_headers: HashSet::new(),
+        #[cfg(feature = "rustls")]
+        tls: None,
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        h3_endpoint: None,
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        prefer_h3: false,
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+    }
+}
+
+fn base_input<'a>(method: Method, uri: &str) -> ExecuteInput<'a> {
+    ExecuteInput {
+        method,
+        original_uri: uri.parse().unwrap(),
+        headers: HeaderMap::new(),
+        body: None,
+        version: None,
+        timeouts: AttemptTimeouts::default(),
+        read_timeout: None,
+        no_decompression: false,
+        bypass_cache: false,
+        force_addr: None,
+        protocol_hint: ProtocolHint::Auto,
+        automatic_content_digest: false,
+        original_fragment: None,
+        finalized_request: None,
+        counter: None,
+    }
+}
+
+fn make_response(status: StatusCode, headers: &[(&str, &str)], body: &'static [u8]) -> Response {
+    let mut builder = http::Response::builder().status(status);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let resp = builder
+        .body(
+            Full::new(Bytes::from_static(body))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap();
+    Response::from_boxed(resp, "http://origin.example/".parse().unwrap())
+}
+
+#[test]
+fn execute_machine_is_send_for_send_engine_core() {
+    fn assert_send<T: Send>() {}
+    assert_send::<ExecuteMachine<'_, RequestBodySend>>();
+}
+
+#[test]
+fn execute_machine_rejects_cleartext_when_https_only() {
+    let mut core = empty_core();
+    core.https_only = true;
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/secret"),
+        ExecuteMode::Local,
+    );
+
+    match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Finish(Err(AioductError::HttpsOnly(scheme))) => {
+            assert_eq!(scheme, "http");
+        }
+        other => panic!(
+            "expected HttpsOnly error, got different action: {}",
+            action_name(&other)
+        ),
+    }
+}
+
+#[test]
+fn execute_machine_fresh_cache_hit_short_circuits_without_dispatch() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/item".parse().unwrap();
+    let mut stored_headers = HeaderMap::new();
+    stored_headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &stored_headers,
+        &Bytes::from_static(b"cached-body"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let mut input = base_input(Method::GET, "http://example.com/item");
+    input.original_fragment = Some("frag".to_owned());
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheHit);
+            assert_eq!(pending.response.fragment(), Some("frag"));
+            assert!(pending.processing.is_none());
+        }
+        other => panic!("expected CacheHit finish, got {}", action_name(&other)),
+    }
+}
+
+#[test]
+fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
+    let mut core = empty_core();
+    core.redirect_policy = RedirectPolicy::limited(2);
+    core.client_side_load_balancing = Some(Arc::new(Discovery::new(
+        ClientSideLoadBalancingConfig::default(),
+    )));
+    let observer = RecordingObserver::default();
+
+    let pinned: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let mut input = base_input(Method::GET, "http://origin.example/start");
+    input.force_addr = Some(pinned);
+    input.original_fragment = Some("keep".to_owned());
+    input
+        .headers
+        .insert(AUTHORIZATION, "Bearer secret".parse().unwrap());
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    // Hop 1: initial dispatch keeps force_addr and Authorization.
+    let dispatch1 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(dispatch1.force_addr, Some(pinned));
+    assert!(dispatch1.request.headers().contains_key(AUTHORIZATION));
+
+    // Same-origin redirect -> DiscardBody, preserves force_addr & fragment.
+    let resp1 = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "/hop2")],
+        b"redirect-1",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(resp1)), &observer) {
+        ExecuteAction::DiscardBody { deadline, .. } => assert!(deadline.is_none()),
+        other => panic!("expected DiscardBody, got {}", action_name(&other)),
+    }
+
+    let dispatch2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected second Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        machine.current_uri().to_string(),
+        "http://origin.example/hop2"
+    );
+    assert_eq!(dispatch2.force_addr, Some(pinned));
+    assert!(dispatch2.request.headers().contains_key(AUTHORIZATION));
+
+    // Cross-origin redirect -> clears force_addr and strips Authorization.
+    let resp2 = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "http://other.example/hop3#override")],
+        b"redirect-2",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(resp2)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+
+    let dispatch3 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected third Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        machine.current_uri().to_string(),
+        "http://other.example/hop3"
+    );
+    assert_eq!(dispatch3.force_addr, None);
+    assert!(!dispatch3.request.headers().contains_key(AUTHORIZATION));
+
+    // Third redirect exceeds max_redirects(2) after draining body.
+    let resp3 = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "http://other.example/hop4")],
+        b"redirect-3",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(resp3)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
+        ExecuteAction::Finish(Err(AioductError::TooManyRedirects(limit))) => {
+            assert_eq!(limit, 2);
+        }
+        other => panic!("expected TooManyRedirects(2), got {}", action_name(&other)),
+    }
+
+    assert_eq!(
+        observer.events(),
+        vec![
+            "disposition:0:302:Redirect",
+            "disposition:0:302:Redirect",
+            "disposition:0:302:Redirect",
+        ]
+    );
+}
+
+#[test]
+fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/resource".parse().unwrap();
+    let mut stored_headers = HeaderMap::new();
+    stored_headers.insert(CACHE_CONTROL, "max-age=0, must-revalidate".parse().unwrap());
+    stored_headers.insert(ETAG, "\"v1\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &stored_headers,
+        &Bytes::from_static(b"fresh-enough"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/resource"),
+        ExecuteMode::Local,
+    );
+
+    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        dispatch
+            .request
+            .headers()
+            .get(IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok()),
+        Some("\"v1\"")
+    );
+
+    let not_modified = make_response(StatusCode::NOT_MODIFIED, &[], b"");
+    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.response.status(), StatusCode::OK);
+        }
+        other => panic!(
+            "expected CacheRevalidated finish, got {}",
+            action_name(&other)
+        ),
+    }
+
+    assert_eq!(
+        observer.events(),
+        vec!["disposition:0:304:CacheRevalidation", "stop_cleanup:0"]
+    );
+}
+
+#[test]
+fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/sie".parse().unwrap();
+    let mut stored_headers = HeaderMap::new();
+    stored_headers.insert(
+        CACHE_CONTROL,
+        "max-age=0, stale-if-error=60".parse().unwrap(),
+    );
+    stored_headers.insert(ETAG, "\"sie-v1\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &stored_headers,
+        &Bytes::from_static(b"stale-body"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    let server_err = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"oops");
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(server_err)), &observer),
+        ExecuteAction::DiscardBody { deadline: None, .. }
+    ));
+
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+            assert_eq!(pending.response.status(), StatusCode::OK);
+        }
+        other => panic!(
+            "expected CacheStaleIfError finish, got {}",
+            action_name(&other)
+        ),
+    }
+    assert_eq!(observer.events(), vec!["disposition:0:503:StaleIfError"]);
+}
+
+#[test]
+fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
+    let make_cached_core = || {
+        let mut core = empty_core();
+        let cache = HttpCache::new();
+        let uri: Uri = "http://example.com/sie-err".parse().unwrap();
+        let mut stored_headers = HeaderMap::new();
+        stored_headers.insert(
+            CACHE_CONTROL,
+            "max-age=0, stale-if-error=60".parse().unwrap(),
+        );
+        stored_headers.insert(ETAG, "\"sie-v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored_headers,
+            &Bytes::from_static(b"stale-body"),
+            &HeaderMap::new(),
+        );
+        core.cache = Some(cache);
+        core
+    };
+
+    // 1. Transport I/O error -> falls back to CacheStaleIfError.
+    let core = make_cached_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-err"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let io_err = AioductError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ));
+    match machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+        }
+        other => panic!("expected CacheStaleIfError, got {}", action_name(&other)),
+    }
+    assert_eq!(observer.events().len(), 1);
+    assert!(observer.events()[0].starts_with("failed:0:"));
+
+    // 2. Policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
+    let core = make_cached_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-err"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    match machine.step(
+        ExecuteEvent::Dispatched(Err(AioductError::Unsupported("policy".into()))),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Err(AioductError::Unsupported(msg))) => assert_eq!(msg, "policy"),
+        other => panic!("expected Unsupported error, got {}", action_name(&other)),
+    }
+
+    // 2b. Context-wrapped policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
+    let core = make_cached_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-err"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let wrapped_unsupported = AioductError::Unsupported("policy".into())
+        .with_url("http://example.com/sie-err".parse().unwrap());
+    match machine.step(
+        ExecuteEvent::Dispatched(Err(wrapped_unsupported)),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Err(err)) => {
+            assert!(matches!(err.inner(), Some(AioductError::Unsupported(msg)) if msg == "policy"));
+        }
+        other => panic!(
+            "expected context-wrapped Unsupported error, got {}",
+            action_name(&other)
+        ),
+    }
+
+    // 3. Overall request timeout -> must NOT be masked by stale-if-error.
+    let core = make_cached_core();
+    let observer = RecordingObserver::default();
+    let mut input = base_input(Method::GET, "http://example.com/sie-err");
+    input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    match machine.step(
+        ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
+        &observer,
+    ) {
+        ExecuteAction::Finish(Err(AioductError::Timeout)) => {}
+        other => panic!("expected Timeout error, got {}", action_name(&other)),
+    }
+}
+
+#[test]
+fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_addr() {
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let pinned: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let mut input = base_input(Method::GET, "http://example.com/protected");
+    input.force_addr = Some(pinned);
+    input.finalized_request = Some(&finalized);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"test\", nonce=\"abc123\", qop=\"auth\"",
+        )],
+        b"auth required",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
+        ExecuteAction::DiscardBody { deadline, .. } => assert!(deadline.is_some()),
+        other => panic!("expected DiscardBody, got {}", action_name(&other)),
+    }
+
+    // While draining, the retry attempt is not committed yet.
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+
+    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!(
+            "expected Digest retry Dispatch, got {}",
+            action_name(&other)
+        ),
+    };
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 1);
+    assert_eq!(retry_dispatch.force_addr, Some(pinned));
+    let auth = retry_dispatch
+        .request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(auth.starts_with("Digest "));
+
+    let ok = make_response(StatusCode::OK, &[], b"welcome");
+    match machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::Transport);
+            assert_eq!(pending.response.status(), StatusCode::OK);
+        }
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    }
+    assert_eq!(
+        observer.events(),
+        vec!["disposition:0:401:AuthenticationReplay"]
+    );
+}
+
+#[test]
+fn execute_machine_dropping_during_digest_drain_refunds_retry_permit() {
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/protected");
+    input.finalized_request = Some(&finalized);
+
+    let observer = RecordingObserver::default();
+    {
+        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let challenge = make_response(
+            StatusCode::UNAUTHORIZED,
+            &[(
+                "www-authenticate",
+                "Digest realm=\"test\", nonce=\"abc123\", qop=\"auth\"",
+            )],
+            b"auth required",
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+            ExecuteAction::DiscardBody { .. }
+        ));
+        // Budget token is currently withdrawn by the permit.
+        assert!(!budget.try_withdraw());
+        // Drop `machine` here to simulate future cancellation mid-drain.
+    }
+
+    // Permit drop must refund the token and leave retry_attempt uncommitted.
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+    assert!(budget.try_withdraw());
+}
+
+struct DummySigner;
+
+impl MessageSignatureSigner for DummySigner {
+    fn sign(&self, _signature_base: &[u8]) -> Result<Vec<u8>, AioductError> {
+        Ok(b"sig-bytes".to_vec())
+    }
+}
+
+#[test]
+fn execute_machine_signing_inserts_headers_before_dispatch() {
+    let mut core = empty_core();
+    let config = MessageSignatureConfig::new("sig1")
+        .unwrap()
+        .component(MessageSignatureComponent::method());
+    core.message_signature = Some(AutomaticMessageSignature::new(
+        config,
+        Arc::new(DummySigner),
+    ));
+
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        None,
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/signed");
+    input.finalized_request = Some(&finalized);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    let signature = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::SignRequest {
+            signature,
+            deadline,
+        } => {
+            assert!(deadline.is_none());
+            signature
+        }
+        other => panic!("expected SignRequest, got {}", action_name(&other)),
+    };
+
+    // Execute sync signer deterministically via the prepared signature's headers.
+    let signed_headers = signature
+        .sign_local()
+        .now_or_never()
+        .expect("sync signer completes immediately")
+        .unwrap();
+    let dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed_headers)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!(
+            "expected Dispatch after signing, got {}",
+            action_name(&other)
+        ),
+    };
+    assert!(dispatch.request.headers().contains_key("signature"));
+    assert!(dispatch.request.headers().contains_key("signature-input"));
+    assert!(finalized.lock().unwrap().has_replay_snapshot());
+}
+
+#[test]
+fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_retry_token() {
+    let core = empty_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let counter = RequestAttemptCounter::default();
+    let observer = RecordingObserver::default();
+
+    // First pass captures a finalized snapshot.
+    {
+        let mut input = base_input(Method::GET, "https://example.com/alias");
+        input.finalized_request = Some(&finalized);
+        input.counter = Some(&counter);
+        let mut machine = ExecuteMachine::new(
+            &core,
+            input,
+            ExecuteMode::Send {
+                observer_extension: None,
+            },
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+    }
+
+    // Reserve a coalesced 421 retry and set rejected_alias.
+    let attempt = finalized
+        .lock()
+        .unwrap()
+        .try_start_configured_retry()
+        .expect("retry reservation");
+    finalized.lock().unwrap().rejected_alias =
+        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    assert!(!budget.try_withdraw());
+
+    // Second pass consumes the replay + coalesced retry token; dropping without
+    // submitting RetryDispatch must refund the budget token.
+    {
+        let mut input = base_input(Method::GET, "https://example.com/alias");
+        input.finalized_request = Some(&finalized);
+        input.counter = Some(&counter);
+        let mut machine = ExecuteMachine::new(
+            &core,
+            input,
+            ExecuteMode::Send {
+                observer_extension: None,
+            },
+        );
+        let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+            ExecuteAction::Dispatch(dispatch) => dispatch,
+            other => panic!("expected Dispatch, got {}", action_name(&other)),
+        };
+        assert!(
+            dispatch
+                .request
+                .extensions()
+                .get::<Arc<RejectedAlias>>()
+                .is_some()
+        );
+        assert!(
+            dispatch
+                .request
+                .extensions()
+                .get::<RetryDispatch>()
+                .is_some()
+        );
+    }
+
+    // Unsubmitted RetryDispatch causes CoalescedRetryToken::drop to refund budget.
+    assert!(budget.try_withdraw());
+}
+
+#[test]
+fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_and_error() {
+    let make_signed_digest_core = || {
+        let mut core = empty_core();
+        core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+        let config = MessageSignatureConfig::new("sig1")
+            .unwrap()
+            .component(MessageSignatureComponent::method());
+        core.message_signature = Some(AutomaticMessageSignature::new(
+            config,
+            Arc::new(DummySigner),
+        ));
+        core
+    };
+
+    // 1. Full path: SigningInitial -> Dispatch -> 401 -> DiscardBody -> SigningDigestRetry ->
+    // Dispatch -> 200.
+    let core = make_signed_digest_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/signed-digest");
+    input.finalized_request = Some(&finalized);
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::SignRequest { signature, .. } => signature,
+        other => panic!("expected SignRequest, got {}", action_name(&other)),
+    };
+    let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
+    assert!(matches!(
+        machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"test\", nonce=\"n1\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody {
+            deadline: Some(_),
+            ..
+        }
+    ));
+
+    let sig2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
+        ExecuteAction::SignRequest {
+            signature,
+            deadline,
+        } => {
+            assert!(deadline.is_some());
+            signature
+        }
+        other => panic!("expected digest SignRequest, got {}", action_name(&other)),
+    };
+    // Still uncommitted while awaiting Digest retry signing.
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+
+    let signed2 = sig2.sign_local().now_or_never().unwrap().unwrap();
+    let retry_dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed2)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Digest Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 1);
+    assert!(retry_dispatch.request.headers().contains_key(AUTHORIZATION));
+    assert!(retry_dispatch.request.headers().contains_key("signature"));
+
+    let ok = make_response(StatusCode::OK, &[], b"ok");
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer),
+        ExecuteAction::Finish(Ok(_))
+    ));
+
+    // 2. Dropping the machine during SigningDigestRetry refunds RetryEligibilityPermit.
+    let core = make_signed_digest_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/signed-digest");
+    input.finalized_request = Some(&finalized);
+    {
+        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+            ExecuteAction::SignRequest { signature, .. } => signature,
+            other => panic!("expected SignRequest, got {}", action_name(&other)),
+        };
+        let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
+        assert!(matches!(
+            machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let challenge = make_response(
+            StatusCode::UNAUTHORIZED,
+            &[(
+                "www-authenticate",
+                "Digest realm=\"test\", nonce=\"n2\", qop=\"auth\"",
+            )],
+            b"auth",
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+            ExecuteAction::DiscardBody { .. }
+        ));
+        assert!(matches!(
+            machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+            ExecuteAction::SignRequest { .. }
+        ));
+        assert!(!budget.try_withdraw());
+    }
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+    assert!(budget.try_withdraw());
+
+    // 3. SigningDigestRetry error also finishes with Err and refunds RetryEligibilityPermit.
+    let core = make_signed_digest_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/signed-digest");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::SignRequest { signature, .. } => signature,
+        other => panic!("expected SignRequest, got {}", action_name(&other)),
+    };
+    let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
+    assert!(matches!(
+        machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"test\", nonce=\"n3\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+        ExecuteAction::SignRequest { .. }
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+    assert!(budget.try_withdraw());
+}
+
+#[test]
+fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recovery_deadline() {
+    let observer = RecordingObserver::default();
+
+    // 1. SigningInitial -> Finished(Err).
+    let mut core = empty_core();
+    let config = MessageSignatureConfig::new("sig1")
+        .unwrap()
+        .component(MessageSignatureComponent::method());
+    core.message_signature = Some(AutomaticMessageSignature::new(
+        config,
+        Arc::new(DummySigner),
+    ));
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sign-fail"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::SignRequest { .. }
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+
+    // 2. DrainingDigestChallenge -> Finished(Err) on BodyDiscarded(Err) + permit refund.
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/drain-fail");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"test\", nonce=\"n4\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    assert!(matches!(
+        machine.step(
+            ExecuteEvent::BodyDiscarded(Err(AioductError::ReadTimeout)),
+            &observer,
+        ),
+        ExecuteAction::Finish(Err(AioductError::ReadTimeout))
+    ));
+    assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
+    assert!(budget.try_withdraw());
+
+    // 3. WaitingDigestDispatch -> Finished(Err).
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        None,
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/digest-dispatch-fail");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"test\", nonce=\"n5\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    assert!(matches!(
+        machine.step(
+            ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
+            &observer,
+        ),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+
+    // 4. Send-mode Init fails immediately when recovery_deadline is already expired.
+    let core = empty_core();
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        None,
+    ));
+    {
+        let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
+        input.finalized_request = Some(&finalized);
+        let mut machine = ExecuteMachine::new(
+            &core,
+            input,
+            ExecuteMode::Send {
+                observer_extension: None,
+            },
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+    }
+    let attempt = finalized
+        .lock()
+        .unwrap()
+        .try_start_configured_retry()
+        .unwrap();
+    finalized.lock().unwrap().rejected_alias =
+        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
+    input.finalized_request = Some(&finalized);
+    input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
+    let mut machine = ExecuteMachine::new(
+        &core,
+        input,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+}
+
+#[test]
+fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_finalized_state() {
+    let mut core = empty_core();
+    core.redirect_policy = RedirectPolicy::limited(2);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        2,
+        None,
+    ));
+    let observer = RecordingObserver::default();
+
+    // First attempt records a replay snapshot for /v1.
+    {
+        let mut input = base_input(Method::GET, "http://example.com/v1");
+        input.finalized_request = Some(&finalized);
+        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+    }
+    assert!(
+        finalized
+            .lock()
+            .unwrap()
+            .try_start_configured_retry()
+            .is_some()
+    );
+
+    // Second attempt replays /v1, gets redirected to /v2, and must dispatch /v2 fresh
+    // instead of replaying the old /v1 snapshot.
+    let mut input = base_input(Method::GET, "http://example.com/v1");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    assert_eq!(machine.current_uri().to_string(), "http://example.com/v1");
+
+    let redirect = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "http://example.com/v2")],
+        b"moved",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+
+    let hop2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop2 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(machine.current_uri().to_string(), "http://example.com/v2");
+    assert_eq!(hop2.request.uri(), "/v2");
+
+    // FinalizedRequestState now holds the /v2 snapshot (not /v1).
+    let mut state = finalized.lock().unwrap();
+    let _ = state.try_start_configured_retry();
+    let next_snapshot = state.take_pending_replay().expect("snapshot for /v2");
+    assert_eq!(
+        next_snapshot.effective_uri().to_string(),
+        "http://example.com/v2"
+    );
+}
+
+#[test]
+fn execute_machine_step_after_finish_returns_invalid_transition_error() {
+    let core = empty_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/once"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let ok = make_response(StatusCode::OK, &[], b"done");
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer),
+        ExecuteAction::Finish(Ok(_))
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Finish(Err(AioductError::Other(_)))
+    ));
+}
+
+#[test]
+fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
+    let core = empty_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let observer = RecordingObserver::default();
+
+    {
+        let mut input = base_input(Method::GET, "https://example.com/expired-token");
+        input.finalized_request = Some(&finalized);
+        let mut machine = ExecuteMachine::new(
+            &core,
+            input,
+            ExecuteMode::Send {
+                observer_extension: None,
+            },
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+    }
+
+    let attempt = finalized
+        .lock()
+        .unwrap()
+        .try_start_configured_retry()
+        .unwrap();
+    finalized.lock().unwrap().rejected_alias =
+        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    assert!(!budget.try_withdraw());
+
+    let mut input = base_input(Method::GET, "https://example.com/expired-token");
+    input.finalized_request = Some(&finalized);
+    input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
+    let mut machine = ExecuteMachine::new(
+        &core,
+        input,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+
+    // Even before `machine` is dropped, `Finish(Err)` releases `CoalescedRetryToken`
+    // and refunds `RetryBudget`.
+    assert!(budget.try_withdraw());
+    drop(machine);
+}
+
+#[test]
+fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
+    let uri: Uri = "http://example.com/sie-window".parse().unwrap();
+
+    // Case 1: age (80s) > stale-if-error (30s), but staleness (80 - 60 = 20s) <= 30s.
+    // Must serve CacheStaleIfError on both 5xx and transport I/O error.
+    let make_within_window_core = || {
+        let mut core = empty_core();
+        let cache = HttpCache::new();
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            CACHE_CONTROL,
+            "max-age=60, stale-if-error=30".parse().unwrap(),
+        );
+        resp_headers.insert(AGE, "80".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &resp_headers,
+            &Bytes::from_static(b"stale-within-window"),
+            &HeaderMap::new(),
+        );
+        core.cache = Some(cache);
+        core
+    };
+
+    // 1a. 503 response drains body and falls back to CacheStaleIfError.
+    let core = make_within_window_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-window"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let err_503 = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"unavailable");
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(err_503)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(11)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+        }
+        other => panic!(
+            "expected CacheStaleIfError on 503, got {}",
+            action_name(&other)
+        ),
+    }
+    assert_eq!(observer.events(), vec!["disposition:0:503:StaleIfError"]);
+
+    // 1b. Transport I/O error falls back to CacheStaleIfError.
+    let core = make_within_window_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-window"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let io_err = AioductError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ));
+    match machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+        }
+        other => panic!(
+            "expected CacheStaleIfError on I/O error, got {}",
+            action_name(&other)
+        ),
+    }
+
+    // Case 2: staleness (50 - 10 = 40s) > stale-if-error (30s).
+    // Must NOT fall back on 503 or transport I/O error.
+    let make_expired_window_core = || {
+        let mut core = empty_core();
+        let cache = HttpCache::new();
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            CACHE_CONTROL,
+            "max-age=10, stale-if-error=30".parse().unwrap(),
+        );
+        resp_headers.insert(AGE, "50".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &resp_headers,
+            &Bytes::from_static(b"stale-expired-window"),
+            &HeaderMap::new(),
+        );
+        core.cache = Some(cache);
+        core
+    };
+
+    // 2a. 503 returns Transport response directly with no DiscardBody and no StaleIfError event.
+    let core = make_expired_window_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-window"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let err_503 = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"unavailable");
+    match machine.step(ExecuteEvent::Dispatched(Ok(err_503)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::Transport);
+            assert_eq!(pending.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        other => panic!(
+            "expected Transport 503 outside stale window, got {}",
+            action_name(&other)
+        ),
+    }
+    assert!(observer.events().is_empty());
+
+    // 2b. Transport I/O error propagates as Finish(Err).
+    let core = make_expired_window_core();
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/sie-window"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let io_err = AioductError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ));
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer),
+        ExecuteAction::Finish(Err(AioductError::Io(_)))
+    ));
+}
+
+#[test]
+fn should_cache_response_enforces_request_and_response_store_rules() {
+    let mut core = empty_core();
+    let mut cacheable_resp = HeaderMap::new();
+    cacheable_resp.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+
+    // Cache disabled -> never stores.
+    assert!(!core.should_cache_response(
+        false,
+        &Method::GET,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+
+    core.cache = Some(HttpCache::new());
+
+    // bypass_cache -> never stores.
+    assert!(!core.should_cache_response(
+        true,
+        &Method::GET,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+
+    // Unsafe method (POST) -> never stores.
+    assert!(!core.should_cache_response(
+        false,
+        &Method::POST,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+
+    // Request Range -> never stores.
+    let mut range_req = HeaderMap::new();
+    range_req.insert(RANGE, "bytes=0-10".parse().unwrap());
+    assert!(!core.should_cache_response(
+        false,
+        &Method::GET,
+        &range_req,
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+
+    // Request Cache-Control: no-store -> never stores.
+    let mut no_store_req = HeaderMap::new();
+    no_store_req.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    assert!(!core.should_cache_response(
+        false,
+        &Method::GET,
+        &no_store_req,
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+
+    // Response no-store / private -> never stores.
+    let mut no_store_resp = HeaderMap::new();
+    no_store_resp.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    assert!(!core.should_cache_response(
+        false,
+        &Method::GET,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &no_store_resp,
+    ));
+    let mut private_resp = HeaderMap::new();
+    private_resp.insert(CACHE_CONTROL, "private, max-age=60".parse().unwrap());
+    assert!(!core.should_cache_response(
+        false,
+        &Method::GET,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &private_resp,
+    ));
+
+    // Cacheable GET and HEAD 200 + max-age=60 -> stores.
+    assert!(core.should_cache_response(
+        false,
+        &Method::GET,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+    assert!(core.should_cache_response(
+        false,
+        &Method::HEAD,
+        &HeaderMap::new(),
+        StatusCode::OK,
+        &cacheable_resp,
+    ));
+}
+
+#[test]
+fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/old".parse().unwrap();
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+    resp_headers.insert(ETAG, "\"v1\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &resp_headers,
+        &Bytes::from_static(b"stale"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/old"),
+        ExecuteMode::Local,
+    );
+
+    // Hop 0 sends conditional If-None-Match generated by the cache.
+    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop0.request.headers().get(IF_NONE_MATCH).unwrap(), "\"v1\"");
+
+    // Hop 0 receives 302 redirect -> drains redirect body -> hop 1 must NOT carry If-None-Match.
+    let redirect = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "http://example.com/new")],
+        b"moved",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop1.request.uri(), "/new");
+    assert!(
+        !hop1.request.headers().contains_key(IF_NONE_MATCH),
+        "cache-generated If-None-Match must not leak across redirects"
+    );
+}
+
+#[test]
+fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect() {
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+
+    let mut input = base_input(Method::POST, "http://example.com/submit");
+    input.body = Some(RequestBody::Buffered(Bytes::from_static(b"payload")));
+    input.automatic_content_digest = true;
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+
+    // Hop 0 POST carries automatic Content-Digest.
+    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
+    };
+    assert!(hop0.request.headers().contains_key(CONTENT_DIGEST));
+
+    // 401 Digest challenge -> drain -> authenticated retry carries both Authorization and Content-Digest.
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"abc123\", qop=\"auth\"",
+        )],
+        b"auth required",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!(
+            "expected Digest retry Dispatch, got {}",
+            action_name(&other)
+        ),
+    };
+    assert!(retry_dispatch.request.headers().contains_key(AUTHORIZATION));
+    assert!(
+        retry_dispatch
+            .request
+            .headers()
+            .contains_key(CONTENT_DIGEST)
+    );
+
+    // Authenticated POST gets 303 See Other -> rewrites to bodyless GET without leaked Content-Digest.
+    let see_other = make_response(
+        StatusCode::SEE_OTHER,
+        &[(LOCATION.as_str(), "http://example.com/result")],
+        b"see other",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(see_other)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop1.request.method(), Method::GET);
+    assert_eq!(hop1.request.uri(), "/result");
+    assert!(
+        !hop1.request.headers().contains_key(CONTENT_DIGEST),
+        "hop-0 Content-Digest must not leak onto bodyless 303 GET hop"
+    );
+}
+
+#[test]
+fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_headers() {
+    let core = empty_core();
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        None,
+    ));
+    let observer = RecordingObserver::default();
+
+    // Attempt 0 records a FinalizedRequestSnapshot with multiple Cookie header values.
+    let mut headers = HeaderMap::new();
+    headers.append(COOKIE, HeaderValue::from_static("a=1"));
+    headers.append(COOKIE, HeaderValue::from_static("b=2"));
+    let mut input = base_input(Method::GET, "http://example.com/multi-cookie");
+    input.headers = headers;
+    input.finalized_request = Some(&finalized);
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    // Attempt 1 replays from the recorded snapshot and returns a Transport response.
+    let _ = finalized.lock().unwrap().try_start_configured_retry();
+    let mut replay_input = base_input(Method::GET, "http://example.com/multi-cookie");
+    replay_input.finalized_request = Some(&finalized);
+    let mut replay_machine = ExecuteMachine::new(&core, replay_input, ExecuteMode::Local);
+    let dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected replay Dispatch, got {}", action_name(&other)),
+    };
+    let wire_cookies: Vec<&str> = dispatch
+        .request
+        .headers()
+        .get_all(COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(wire_cookies, vec!["a=1", "b=2"]);
+
+    let ok = make_response(StatusCode::OK, &[], b"ok");
+    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    let processing = pending.processing.expect("transport response processing");
+    let cache_cookies: Vec<&str> = processing
+        .request_headers
+        .get_all(COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(cache_cookies, vec!["a=1", "b=2"]);
+}
+
+#[test]
+fn prepared_body_implements_body_with_exact_end_stream_size_hint_and_poll_frame() {
+    let poll_all = |mut body: PreparedBody| -> Vec<Bytes> {
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut chunks = Vec::new();
+        loop {
+            match std::pin::Pin::new(&mut body).poll_frame(&mut cx) {
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        chunks.push(data);
+                    }
+                }
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Ready(Some(Err(err))) => panic!("unexpected body error: {err}"),
+                std::task::Poll::Pending => panic!("unexpected Pending on synchronous body"),
+            }
+        }
+        chunks
+    };
+
+    // 1. Empty
+    let empty = PreparedBody::Empty;
+    assert!(empty.is_end_stream());
+    assert_eq!(empty.size_hint().exact(), Some(0));
+    assert!(poll_all(empty).is_empty());
+
+    // 2. Buffered(empty)
+    let buffered_empty = PreparedBody::Buffered(Bytes::new());
+    assert!(buffered_empty.is_end_stream());
+    assert_eq!(buffered_empty.size_hint().exact(), Some(0));
+    assert!(poll_all(buffered_empty).is_empty());
+
+    // 3. Buffered(non-empty)
+    let buffered = PreparedBody::Buffered(Bytes::from_static(b"hello"));
+    assert!(!buffered.is_end_stream());
+    assert_eq!(buffered.size_hint().exact(), Some(5));
+    assert_eq!(poll_all(buffered), vec![Bytes::from_static(b"hello")]);
+
+    // 4. Streaming
+    let stream: RequestBodySend = Full::new(Bytes::from_static(b"streamed"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let streaming = PreparedBody::Streaming(stream);
+    assert!(!streaming.is_end_stream());
+    assert_eq!(streaming.size_hint().exact(), Some(8));
+    assert_eq!(poll_all(streaming), vec![Bytes::from_static(b"streamed")]);
+}
+
+#[test]
+fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_digest() {
+    let core = empty_core();
+    let observer = RecordingObserver::default();
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::POST,
+        BodyReplayability::OneShot,
+        1,
+        None,
+    ));
+
+    // 1. Streaming body without automatic Content-Digest -> OneShot, no stale replay bytes, no snapshot.
+    let stream: RequestBodySend = Full::new(Bytes::from_static(b"chunk"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut input = base_input(Method::POST, "http://example.com/upload");
+    input.body = Some(RequestBody::Streaming(stream));
+    input.finalized_request = Some(&finalized);
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(dispatch.body_replayability, BodyReplayability::OneShot);
+    assert!(dispatch.replay_bytes_for_stale.is_none());
+    let mut state = finalized.lock().unwrap();
+    assert!(state.try_start_configured_retry().is_none());
+    assert!(state.take_pending_replay().is_none());
+    drop(state);
+
+    // 2. Streaming body with automatic Content-Digest -> Finish(Err(Unsupported)).
+    let stream: RequestBodySend = Full::new(Bytes::from_static(b"chunk"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut input = base_input(Method::POST, "http://example.com/upload");
+    input.body = Some(RequestBody::Streaming(stream));
+    input.automatic_content_digest = true;
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Finish(Err(AioductError::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
+    let mut core = empty_core();
+    let jar = CookieJar::new();
+    let mut set_old = HeaderMap::new();
+    set_old.insert(SET_COOKIE, HeaderValue::from_static("sid=old; Path=/"));
+    jar.store_from_response("example.com", "/", &set_old);
+    core.cookie_jar = Some(jar.clone());
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        2,
+        None,
+    ));
+    let observer = RecordingObserver::default();
+
+    // Attempt 0: sends sid=old, receives 401 Digest challenge, retries with nc=00000001.
+    let mut input = base_input(Method::GET, "http://example.com/account");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop0.request.headers().get(COOKIE).unwrap(), "sid=old");
+
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"nonce-1\", qop=\"auth\"",
+        )],
+        b"challenge",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    let auth_retry = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!(
+            "expected Digest retry Dispatch, got {}",
+            action_name(&other)
+        ),
+    };
+    let first_auth = auth_retry
+        .request
+        .headers()
+        .get(AUTHORIZATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        first_auth.contains("nc=00000001"),
+        "expected nc=00000001, got {first_auth}"
+    );
+
+    // Mutate cookie jar before configured replay.
+    let mut set_new = HeaderMap::new();
+    set_new.insert(SET_COOKIE, HeaderValue::from_static("sid=new; Path=/"));
+    jar.store_from_response("example.com", "/", &set_new);
+
+    // Attempt 1 configured replay refreshes CookieJar and Digest nc=00000002.
+    assert!(
+        finalized
+            .lock()
+            .unwrap()
+            .try_start_configured_retry()
+            .is_some()
+    );
+    let mut replay_input = base_input(Method::GET, "http://example.com/account");
+    replay_input.finalized_request = Some(&finalized);
+    let mut replay_machine = ExecuteMachine::new(&core, replay_input, ExecuteMode::Local);
+    let replay_dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected replay Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(
+        replay_dispatch.request.headers().get(COOKIE).unwrap(),
+        "sid=new"
+    );
+    assert_eq!(
+        replay_dispatch
+            .request
+            .extensions()
+            .get::<AppliedCookieHeader>()
+            .map(|c| c.0.to_str().unwrap()),
+        Some("sid=new")
+    );
+    let second_auth = replay_dispatch
+        .request
+        .headers()
+        .get(AUTHORIZATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        second_auth.contains("nc=00000002"),
+        "expected nc=00000002 on configured replay, got {second_auth}"
+    );
+
+    let ok = make_response(StatusCode::OK, &[], b"ok");
+    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => pending,
+        other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+    };
+    let processing = pending.processing.expect("transport processing");
+    assert_eq!(processing.request_headers.get(COOKIE).unwrap(), "sid=new");
+}
+
+#[test]
+fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
+    let observer = RecordingObserver::default();
+
+    // 1. Expired deadline before Digest drain -> Finish(Err(Timeout)) immediately, refunding permit.
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget.clone()),
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/expired-digest");
+    input.finalized_request = Some(&finalized);
+    input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"abc\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+    assert!(budget.try_withdraw());
+
+    // 2. Non-Digest WWW-Authenticate -> returns 401 Finish(Ok) directly without DiscardBody.
+    let mut core = empty_core();
+    core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/basic-401"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let basic_401 = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[("www-authenticate", "Basic realm=\"api\"")],
+        b"basic",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(basic_401)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
+    }
+
+    // 3. Exhausted retry permit (max_retries = 0) -> returns 401 Finish(Ok) directly.
+    let finalized_zero = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        0,
+        None,
+    ));
+    let mut input = base_input(Method::GET, "http://example.com/no-permit");
+    input.finalized_request = Some(&finalized_zero);
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"abc\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
+    }
+
+    // 4. Streaming body (no replay snapshot) -> returns 401 Finish(Ok) directly.
+    let stream: RequestBodySend = Full::new(Bytes::from_static(b"payload"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut input = base_input(Method::POST, "http://example.com/stream-401");
+    input.body = Some(RequestBody::Streaming(stream));
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"abc\", qop=\"auth\"",
+        )],
+        b"auth",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
+    }
+}
+
+#[test]
+fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_and_handoff() {
+    let observer = RecordingObserver::default();
+
+    // 1. Signing prepare error (missing required header component) -> Finish(Err).
+    let mut core = empty_core();
+    let config =
+        MessageSignatureConfig::new("sig1")
+            .unwrap()
+            .component(MessageSignatureComponent::header(HeaderName::from_static(
+                "x-required-missing",
+            )));
+    core.message_signature = Some(AutomaticMessageSignature::new(
+        config,
+        Arc::new(DummySigner),
+    ));
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/missing-sig-header"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Finish(Err(AioductError::MessageSignature(_)))
+    ));
+
+    // 2. Send-mode normal initial signing emits deadline: None (symmetric with Local),
+    //    whereas alias-recovery replay signing emits deadline: Some(_).
+    let mut core = empty_core();
+    let config = MessageSignatureConfig::new("sig1")
+        .unwrap()
+        .component(MessageSignatureComponent::method());
+    core.message_signature = Some(AutomaticMessageSignature::new(
+        config,
+        Arc::new(DummySigner),
+    ));
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        None,
+    ));
+    let mut input = base_input(Method::GET, "https://example.com/send-sign");
+    input.finalized_request = Some(&finalized);
+    let mut machine = ExecuteMachine::new(
+        &core,
+        input,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    let sig = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::SignRequest {
+            signature,
+            deadline,
+        } => {
+            assert!(
+                deadline.is_none(),
+                "normal Send initial signing must use deadline: None"
+            );
+            signature
+        }
+        other => panic!("expected SignRequest, got {}", action_name(&other)),
+    };
+    let signed = sig.sign_local().now_or_never().unwrap();
+    assert!(matches!(
+        machine.step(ExecuteEvent::Signed(signed), &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    // Configure alias-recovery replay -> Send signing emits deadline: Some(_).
+    let attempt = finalized
+        .lock()
+        .unwrap()
+        .try_start_configured_retry()
+        .unwrap();
+    finalized.lock().unwrap().rejected_alias =
+        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    let mut recovery_input = base_input(Method::GET, "https://example.com/send-sign");
+    recovery_input.finalized_request = Some(&finalized);
+    let mut recovery_machine = ExecuteMachine::new(
+        &core,
+        recovery_input,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    assert!(matches!(
+        recovery_machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::SignRequest {
+            deadline: Some(_),
+            ..
+        }
+    ));
+
+    // 3. post_execute redirect error (https_only downgrade) -> Finish(Err(HttpsOnly)).
+    let mut core = empty_core();
+    core.https_only = true;
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "https://example.com/secure"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let downgrade = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "http://example.com/insecure")],
+        b"downgrade",
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(downgrade)), &observer),
+        ExecuteAction::Finish(Err(AioductError::HttpsOnly(_)))
+    ));
+
+    // 4. awaiting_handoff is true for 101 Switching Protocols and CONNECT 200 OK, false for GET 200 OK.
+    let core = empty_core();
+    for (method, status, expected_handoff) in [
+        (Method::GET, StatusCode::SWITCHING_PROTOCOLS, true),
+        (Method::CONNECT, StatusCode::OK, true),
+        (Method::GET, StatusCode::OK, false),
+    ] {
+        let mut machine = ExecuteMachine::new(
+            &core,
+            base_input(method, "http://example.com/handoff"),
+            ExecuteMode::Local,
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start, &observer),
+            ExecuteAction::Dispatch(_)
+        ));
+        let resp = make_response(status, &[], b"");
+        match machine.step(ExecuteEvent::Dispatched(Ok(resp)), &observer) {
+            ExecuteAction::Finish(Ok(pending)) => {
+                assert_eq!(pending.awaiting_handoff, expected_handoff);
+            }
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        }
+    }
+}
+
+#[test]
+fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
+    let mut core = empty_core();
+
+    // 1. decompress_response_if_needed skips HEAD and no_decompression=true, preserving headers.
+    let head_resp = make_response(
+        StatusCode::OK,
+        &[
+            (CONTENT_ENCODING.as_str(), "gzip"),
+            (CONTENT_LENGTH.as_str(), "123"),
+        ],
+        b"",
+    );
+    let kept_head = core
+        .decompress_response_if_needed(head_resp, &Method::HEAD, false, None)
+        .unwrap();
+    assert_eq!(kept_head.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(kept_head.headers().get(CONTENT_LENGTH).unwrap(), "123");
+
+    let no_decomp_resp = make_response(
+        StatusCode::OK,
+        &[
+            (CONTENT_ENCODING.as_str(), "gzip"),
+            (CONTENT_LENGTH.as_str(), "5"),
+        ],
+        b"raw!!",
+    );
+    let kept_no_decomp = core
+        .decompress_response_if_needed(no_decomp_resp, &Method::GET, true, None)
+        .unwrap();
+    assert_eq!(
+        kept_no_decomp.headers().get(CONTENT_ENCODING).unwrap(),
+        "gzip"
+    );
+    assert_eq!(kept_no_decomp.headers().get(CONTENT_LENGTH).unwrap(), "5");
+
+    #[cfg(feature = "gzip")]
+    {
+        // Active GET decompression strips Content-Encoding and Content-Length,
+        // proving the HEAD and no_decompression guards above short-circuited it.
+        let get_resp = make_response(
+            StatusCode::OK,
+            &[
+                (CONTENT_ENCODING.as_str(), "gzip"),
+                (CONTENT_LENGTH.as_str(), "123"),
+            ],
+            b"",
+        );
+        let decompressed = core
+            .decompress_response_if_needed(get_resp, &Method::GET, false, None)
+            .unwrap();
+        assert!(!decompressed.headers().contains_key(CONTENT_ENCODING));
+        assert!(!decompressed.headers().contains_key(CONTENT_LENGTH));
+    }
+
+    // 2. store_cached_response stores in HttpCache and preserves status, headers, and fragment.
+    let cache = HttpCache::new();
+    core.cache = Some(cache.clone());
+    let uri: Uri = "http://example.com/cached".parse().unwrap();
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+    resp_headers.insert(ETAG, HeaderValue::from_static("\"abc\""));
+    let processing = ResponseProcessing {
+        method: Method::GET,
+        uri: uri.clone(),
+        request_headers: HeaderMap::new(),
+        read_timeout: None,
+        no_decompression: false,
+        bypass_cache: false,
+    };
+    let stored_resp = core.store_cached_response(
+        processing,
+        StatusCode::OK,
+        &resp_headers,
+        Bytes::from_static(b"cached-body"),
+        Some("frag".to_owned()),
+    );
+    assert_eq!(stored_resp.status(), StatusCode::OK);
+    assert_eq!(stored_resp.headers().get(ETAG).unwrap(), "\"abc\"");
+    assert_eq!(stored_resp.fragment(), Some("frag"));
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+        CacheLookup::Fresh(_)
+    ));
+
+    // 3. Option<&RecordingObserver>::None covers AttemptExecutionObserver None arms
+    //    (response_disposition, stop_cleanup, failed).
+    let none_observer: Option<&RecordingObserver> = None;
+    let stale_uri: Uri = "http://example.com/none-obs".parse().unwrap();
+    let mut stale_headers = HeaderMap::new();
+    stale_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+    stale_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
+    cache.store(
+        &Method::GET,
+        &stale_uri,
+        StatusCode::OK,
+        &stale_headers,
+        &Bytes::from_static(b"stale"),
+        &HeaderMap::new(),
+    );
+
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/none-obs"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &none_observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let not_modified = make_response(StatusCode::NOT_MODIFIED, &[], b"");
+    assert!(matches!(
+        machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &none_observer),
+        ExecuteAction::Finish(Ok(pending)) if pending.source == ResponseSource::CacheRevalidated
+    ));
+
+    let mut fail_machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/none-obs-err"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        fail_machine.step(ExecuteEvent::Start, &none_observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    assert!(matches!(
+        fail_machine.step(
+            ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
+            &none_observer
+        ),
+        ExecuteAction::Finish(Err(AioductError::Timeout))
+    ));
+}
+
+#[test]
+fn execute_machine_bypass_cache_strips_hop_by_hop_headers_and_preserves_explicit_version() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/bypass".parse().unwrap();
+    let mut cached_headers = HeaderMap::new();
+    cached_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=300"));
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &cached_headers,
+        &Bytes::from_static(b"cached"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let observer = RecordingObserver::default();
+    let mut headers = HeaderMap::new();
+    headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
+    let mut input = base_input(Method::GET, "http://example.com/bypass");
+    input.headers = headers;
+    input.bypass_cache = true;
+    input.version = Some(Version::HTTP_2);
+
+    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!(
+            "expected Dispatch when bypass_cache=true, got {}",
+            action_name(&other)
+        ),
+    };
+    assert_eq!(dispatch.request.version(), Version::HTTP_2);
+    assert!(!dispatch.request.headers().contains_key(TRANSFER_ENCODING));
+    assert!(!dispatch.request.headers().contains_key(CONTENT_LENGTH));
+}
+
+#[test]
+fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
+    let core = empty_core();
+    let budget = RetryBudget::new(1, 0);
+    let finalized = Mutex::new(FinalizedRequestState::new(
+        Method::GET,
+        BodyReplayability::Empty,
+        1,
+        Some(budget),
+    ));
+    let observer = RecordingObserver::default();
+
+    // Attempt 0 records a finalized snapshot.
+    let mut input0 = base_input(Method::GET, "https://example.com/hop0");
+    input0.finalized_request = Some(&finalized);
+    let mut machine0 = ExecuteMachine::new(
+        &core,
+        input0,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    assert!(matches!(
+        machine0.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    // Configure coalesced 421 replay on attempt 1.
+    let attempt = finalized
+        .lock()
+        .unwrap()
+        .try_start_configured_retry()
+        .unwrap();
+    finalized.lock().unwrap().rejected_alias =
+        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+
+    let mut input1 = base_input(Method::GET, "https://example.com/hop0");
+    input1.finalized_request = Some(&finalized);
+    let mut machine1 = ExecuteMachine::new(
+        &core,
+        input1,
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    let hop0 = match machine1.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected coalesced Dispatch, got {}", action_name(&other)),
+    };
+    assert!(hop0.request.extensions().get::<RetryDispatch>().is_some());
+
+    // Hop 0 receives 302 redirect -> hop 1 must NOT carry Hop 0's RetryDispatch token.
+    let redirect = make_response(
+        StatusCode::FOUND,
+        &[(LOCATION.as_str(), "https://example.com/hop1")],
+        b"moved",
+    );
+    assert!(matches!(
+        machine1.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        ExecuteAction::DiscardBody { .. }
+    ));
+    let hop1 = match machine1.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+        ExecuteAction::Dispatch(dispatch) => dispatch,
+        other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
+    };
+    assert_eq!(hop1.request.uri(), "/hop1");
+    assert!(
+        hop1.request.extensions().get::<RetryDispatch>().is_none(),
+        "hop 1 redirect must not inherit hop 0 coalesced RetryDispatch token"
+    );
+}
+
+#[test]
+fn execute_machine_unauthorizable_digest_challenge_returns_401_directly() {
+    let mut core = empty_core();
+    // Control characters in username make `HeaderValue::from_str` fail inside
+    // `can_authorize_prepared` even after `prepare_challenge` parses the challenge.
+    core.digest_auth = Some(DigestAuth::new("alice\r\n".into(), random_password()));
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/unauthorizable-digest"),
+        ExecuteMode::Local,
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+    let challenge = make_response(
+        StatusCode::UNAUTHORIZED,
+        &[(
+            "www-authenticate",
+            "Digest realm=\"api\", nonce=\"abc\", qop=\"auth\"",
+        )],
+        b"unauthorizable",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
+    }
+}
+
+fn action_name(action: &ExecuteAction) -> &'static str {
+    match action {
+        ExecuteAction::SignRequest { .. } => "SignRequest",
+        ExecuteAction::Dispatch(_) => "Dispatch",
+        ExecuteAction::DiscardBody { .. } => "DiscardBody",
+        ExecuteAction::Finish(Ok(_)) => "Finish(Ok)",
+        ExecuteAction::Finish(Err(_)) => "Finish(Err)",
+    }
+}
