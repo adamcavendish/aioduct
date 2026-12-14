@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use http::Version;
 use lru::LruCache;
 
-use crate::http_field::split_unquoted;
+use crate::http_field::{directive, is_token, parse_quoted_string_strict, split_unquoted};
 use crate::pool::PoolOrigin;
 
 const MAX_ALTERNATIVES: usize = 5000;
@@ -198,22 +198,38 @@ fn shrink_sparse(entries: &mut VecDeque<AltSvcEntry>) {
 
 /// A recognized list replaces the origin's advertisement even when every
 /// lifetime is zero. A field with no recognized alternatives has no effect.
+#[cfg(test)]
 pub(crate) fn parse_alt_svc(header_value: &str, age: Duration) -> Option<VecDeque<AltSvcEntry>> {
-    let trimmed = header_value.trim();
-    if trimmed.eq_ignore_ascii_case("clear") {
-        return Some(VecDeque::new());
-    }
+    parse_alt_svc_headers([header_value], age)
+}
 
+/// Combine one or more `Alt-Svc` header field lines from the same response
+/// according to RFC 7838 §3 and RFC 9110 §5.3.
+///
+/// Any `clear` element invalidates all alternatives for the origin, including
+/// alternatives advertised elsewhere in the same response.
+pub(crate) fn parse_alt_svc_headers<'a>(
+    header_values: impl IntoIterator<Item = &'a str>,
+    age: Duration,
+) -> Option<VecDeque<AltSvcEntry>> {
     let mut entries = VecDeque::new();
     let mut recognized = false;
-    for mut entry in split_unquoted(trimmed, ',').filter_map(parse_single_entry) {
-        recognized = true;
-        entry.max_age = entry.max_age.saturating_sub(age);
-        if !entry.max_age.is_zero() {
-            if entries.len() == MAX_ALTERNATIVES {
-                entries.pop_front();
+    for header_value in header_values {
+        for raw_item in split_unquoted(header_value, ',') {
+            let trimmed = raw_item.trim();
+            if trimmed.eq_ignore_ascii_case("clear") {
+                return Some(VecDeque::new());
             }
-            entries.push_back(entry);
+            if let Some(mut entry) = parse_single_entry(trimmed) {
+                recognized = true;
+                entry.max_age = entry.max_age.saturating_sub(age);
+                if !entry.max_age.is_zero() {
+                    if entries.len() == MAX_ALTERNATIVES {
+                        entries.pop_front();
+                    }
+                    entries.push_back(entry);
+                }
+            }
         }
     }
     recognized.then_some(entries)
@@ -222,18 +238,23 @@ pub(crate) fn parse_alt_svc(header_value: &str, age: Duration) -> Option<VecDequ
 fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
     let mut parts = split_unquoted(s, ';');
     let proto_authority = parts.next()?.trim();
-    let eq_pos = proto_authority.find('=')?;
-    let alpn: Cow<'_, [u8]> =
-        percent_encoding::percent_decode_str(proto_authority[..eq_pos].trim()).into();
+    let (proto_raw, authority_raw) = proto_authority.split_once('=')?;
+    if !is_token(proto_raw) {
+        return None;
+    }
+    let alpn: Cow<'_, [u8]> = percent_encoding::percent_decode_str(proto_raw).into();
     let protocol = match alpn.as_ref() {
         b"h3" => Version::HTTP_3,
         b"h2" => Version::HTTP_2,
         b"h1" | b"http/1.1" => Version::HTTP_11,
         _ => return None,
     };
-    let authority_str = proto_authority[eq_pos + 1..].trim().trim_matches('"');
+    let (authority_str, remainder) = parse_quoted_string_strict(authority_raw)?;
+    if !remainder.is_empty() {
+        return None;
+    }
 
-    let (host, port) = parse_authority(authority_str)?;
+    let (host, port) = parse_authority(&authority_str)?;
 
     let mut max_age = Duration::from_secs(86400);
     for lifetime in parts.filter_map(parse_max_age) {
@@ -242,7 +263,7 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
 
     Some(AltSvcEntry {
         protocol,
-        host: if host.is_empty() { None } else { Some(host) },
+        host: (!host.is_empty()).then_some(host),
         port,
         max_age,
         recorded_at: Instant::now(),
@@ -250,36 +271,37 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
 }
 
 fn parse_max_age(param: &str) -> Option<Duration> {
-    let (name, value) = param.split_once('=')?;
-    if !name.trim().eq_ignore_ascii_case("ma") {
+    let (name, value) = directive(param.trim())?;
+    if !name.eq_ignore_ascii_case("ma") {
         return None;
     }
-    let value = value.trim();
-    let Some(quoted) = value.strip_prefix('"') else {
-        return delta_seconds(value);
-    };
-    let quoted = quoted.strip_suffix('"')?;
-    if !quoted.contains('\\') {
-        return delta_seconds(quoted);
-    }
-    // RFC 7230 §3.2.6: each quoted-pair represents the following octet.
-    let mut digits = String::with_capacity(quoted.len());
-    let mut chars = quoted.chars();
-    while let Some(ch) = chars.next() {
-        digits.push(if ch == '\\' { chars.next()? } else { ch });
-    }
-    delta_seconds(&digits)
+    delta_seconds(value.as_deref()?)
 }
 
 fn parse_authority(s: &str) -> Option<(String, u16)> {
-    if let Some(colon) = s.rfind(':') {
-        let host = s[..colon].to_owned();
-        let port = s[colon + 1..].parse().ok()?;
-        Some((host, port))
-    } else {
-        let port = s.parse().ok()?;
-        Some((String::new(), port))
+    // RFC 7838 §3: alt-authority contains `[ uri-host ] ":" port`.
+    let (host, port_str) = s.rsplit_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if !host.is_empty() {
+        if let Some(inner) = host.strip_prefix('[') {
+            let inner = inner.strip_suffix(']')?;
+            inner.parse::<std::net::Ipv6Addr>().ok()?;
+        } else {
+            if host.contains([':', '[', ']', '@']) {
+                return None;
+            }
+            host.parse::<http::uri::Authority>()
+                .ok()
+                .filter(|authority| authority.port().is_none() && authority.as_str() == host)?;
+        }
+    }
+    Some((host.to_owned(), port))
 }
 
 #[cfg(test)]
@@ -610,12 +632,89 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_authority_without_colon() {
-        let result = parse_authority("443");
-        assert!(result.is_some());
-        let (host, port) = result.unwrap();
-        assert!(host.is_empty());
-        assert_eq!(port, 443);
+    fn test_parse_authority_requires_colon_and_valid_host_and_port() {
+        assert_eq!(parse_authority(":443"), Some((String::new(), 443)));
+        assert_eq!(
+            parse_authority("alt.example.com:8443"),
+            Some(("alt.example.com".to_owned(), 8443))
+        );
+        assert_eq!(
+            parse_authority("[::1]:8443"),
+            Some(("[::1]".to_owned(), 8443))
+        );
+        assert_eq!(
+            parse_authority("[2001:db8::1]:443"),
+            Some(("[2001:db8::1]".to_owned(), 443))
+        );
+
+        for invalid in [
+            "443",
+            ":",
+            ":0",
+            ":+443",
+            ": 443",
+            ":443 ",
+            "::1",
+            "[::1]",
+            "[not-ipv6]:443",
+            "user@example.com:443",
+            "bad host:443",
+            "example.com:443/path",
+        ] {
+            assert!(
+                parse_authority(invalid).is_none(),
+                "expected invalid alt-authority `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_alt_svc_requires_quoted_authority_and_unescapes_quoted_pairs() {
+        // RFC 7838 §3: alt-authority is a quoted-string and quoted-pair MUST be processed.
+        let escaped = parse_fresh(r#"h3="alt.example.com\:8443"; ma=120"#).unwrap();
+        assert_eq!(escaped.len(), 1);
+        assert_eq!(escaped[0].host.as_deref(), Some("alt.example.com"));
+        assert_eq!(escaped[0].port, 8443);
+        assert_eq!(escaped[0].max_age, Duration::from_secs(120));
+
+        let ipv6 = parse_fresh(r#"h3="[::1]:8443"; ma=60"#).unwrap();
+        assert_eq!(ipv6.len(), 1);
+        assert_eq!(ipv6[0].host.as_deref(), Some("[::1]"));
+        assert_eq!(ipv6[0].port, 8443);
+
+        for invalid in [
+            "h3=:443",
+            r#"h3=""":443""#,
+            r#"h3=":443"#,
+            r#"h3=":443"trailing"#,
+            r#"h3 = ":443""#,
+            r#"h3="443""#,
+            r#"h3=":+443""#,
+            r#"h3="::1""#,
+            r#"h3=":0""#,
+        ] {
+            assert!(
+                parse_fresh(invalid).is_none(),
+                "expected malformed Alt-Svc `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_alt_svc_clear_invalidates_coexisting_alternatives() {
+        // RFC 7838 §3: "clear" invalidates all alternatives including those
+        // specified in the same response.
+        for field in [
+            r#"clear, h3=":443""#,
+            r#"h3=":443", clear"#,
+            r#"h3=":443", Clear, h2=":8443""#,
+        ] {
+            let entries = parse_fresh(field).expect("clear should be recognized");
+            assert!(
+                entries.is_empty(),
+                "expected `{field}` to clear all entries"
+            );
+        }
     }
 
     #[test]

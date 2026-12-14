@@ -144,19 +144,20 @@ impl<B> HttpEngineCore<B> {
         if self.unix_socket.is_some() {
             return;
         }
-        // libcurl applies each field line as a replacement for this origin.
-        // Only the last line that changes the cache needs to be published.
+        // RFC 7838 §3 & RFC 9110 §5.3: combine all Alt-Svc field lines in the
+        // response; any `clear` invalidates all alternatives for this origin.
         if uri.scheme() == Some(&Scheme::HTTPS)
             && let Some(authority) = uri.authority()
             && headers.contains_key(ALT_SVC)
         {
             let age = crate::alt_svc::response_age(headers, delay);
-            if let Some(entries) = headers
-                .get_all(ALT_SVC)
-                .iter()
-                .rev()
-                .find_map(|value| crate::alt_svc::parse_alt_svc(value.to_str().ok()?, age))
-            {
+            if let Some(entries) = crate::alt_svc::parse_alt_svc_headers(
+                headers
+                    .get_all(ALT_SVC)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+                age,
+            ) {
                 let origin = crate::pool::PoolOrigin::new(Scheme::HTTPS, authority);
                 self.alt_svc_cache.insert(origin, entries);
             }

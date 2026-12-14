@@ -12,6 +12,7 @@ use http_body_util::Full;
 enum Advertisement {
     FromOrigin421,
     SeparateLinesOnOrigin421(&'static str),
+    SeparateClearAndAdOnOrigin421,
     OneService,
     TwoServices,
     InvalidPort(StatusCode),
@@ -49,19 +50,26 @@ async fn peers(scenario: Advertisement) -> Peers {
         aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |req| async move {
             let mut head = http::Response::builder();
             if req.uri().path() == "/seed" {
-                let mut ad = format!("h3=\":{}\"", a_addr.port());
-                if scenario == Advertisement::TwoServices {
-                    ad.push_str(&format!(", h3=\":{}\"", b_addr.port()));
-                }
-                head = head.header(ALT_SVC, ad);
-                if let Advertisement::SeparateLinesOnOrigin421(protocol) = scenario {
-                    head = head.header(ALT_SVC, format!(r#"{protocol}=":{}""#, b_addr.port()));
-                }
-                if matches!(
-                    scenario,
-                    Advertisement::FromOrigin421 | Advertisement::SeparateLinesOnOrigin421(_)
-                ) {
-                    head = head.status(StatusCode::MISDIRECTED_REQUEST);
+                if scenario == Advertisement::SeparateClearAndAdOnOrigin421 {
+                    head = head
+                        .header(ALT_SVC, "clear")
+                        .header(ALT_SVC, format!(r#"h3=":{}""#, b_addr.port()))
+                        .status(StatusCode::MISDIRECTED_REQUEST);
+                } else {
+                    let mut ad = format!("h3=\":{}\"", a_addr.port());
+                    if scenario == Advertisement::TwoServices {
+                        ad.push_str(&format!(", h3=\":{}\"", b_addr.port()));
+                    }
+                    head = head.header(ALT_SVC, ad);
+                    if let Advertisement::SeparateLinesOnOrigin421(protocol) = scenario {
+                        head = head.header(ALT_SVC, format!(r#"{protocol}=":{}""#, b_addr.port()));
+                    }
+                    if matches!(
+                        scenario,
+                        Advertisement::FromOrigin421 | Advertisement::SeparateLinesOnOrigin421(_)
+                    ) {
+                        head = head.status(StatusCode::MISDIRECTED_REQUEST);
+                    }
                 }
             }
             Ok::<_, Infallible>(head.body(Full::new(Bytes::from_static(b"TCP"))).unwrap())
@@ -93,7 +101,9 @@ async fn check_routes<R: RuntimePoll, C: ConnectorSend + Default>(
     let seed = get("/seed").send().await.unwrap();
     let seed_status = if matches!(
         scenario,
-        Advertisement::FromOrigin421 | Advertisement::SeparateLinesOnOrigin421(_)
+        Advertisement::FromOrigin421
+            | Advertisement::SeparateLinesOnOrigin421(_)
+            | Advertisement::SeparateClearAndAdOnOrigin421
     ) {
         StatusCode::MISDIRECTED_REQUEST
     } else {
@@ -119,12 +129,23 @@ async fn check_routes<R: RuntimePoll, C: ConnectorSend + Default>(
         assert_eq!(reject.text().await.unwrap(), "A");
     }
     let next = get("/next").send().await.unwrap();
+    if scenario == Advertisement::SeparateClearAndAdOnOrigin421 {
+        assert_eq!(
+            (next.status(), next.version()),
+            (StatusCode::OK, Version::HTTP_11)
+        );
+        assert_eq!(next.text().await.unwrap(), "TCP");
+        assert_eq!(
+            (peers.tcp.requests(), peers.a.requests(), peers.b.requests()),
+            (2, 0, 0)
+        );
+        return;
+    }
     assert_eq!(
         (next.status(), next.version()),
         (StatusCode::OK, Version::HTTP_3)
     );
     let (peer, a_count, b_count) = match scenario {
-        Advertisement::SeparateLinesOnOrigin421("h3") => ("B", 0, 1),
         Advertisement::FromOrigin421 | Advertisement::SeparateLinesOnOrigin421(_) => ("A", 1, 0),
         _ => ("A", 2, 0),
     };
@@ -163,9 +184,10 @@ fn origin_421_can_advertise_h3() {
 }
 
 #[test]
-fn origin_421_applies_separate_alt_svc_lines_in_wire_order() {
+fn origin_421_combines_separate_alt_svc_lines_with_clear_precedence() {
     check(Advertisement::SeparateLinesOnOrigin421("h3"));
     check(Advertisement::SeparateLinesOnOrigin421("h3-29"));
+    check(Advertisement::SeparateClearAndAdOnOrigin421);
 }
 
 #[test]
