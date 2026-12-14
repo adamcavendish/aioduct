@@ -68,8 +68,41 @@ fn format_ip(ip: IpAddr) -> String {
     }
 }
 
+fn is_ows(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches(is_ows)
+}
+
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+
 fn needs_quoting(s: &str) -> bool {
-    s.contains(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_' | ':'))
+    !is_token(s)
 }
 
 fn write_param(
@@ -128,37 +161,135 @@ pub fn format_forwarded(elements: &[ForwardedElement]) -> String {
         .join(", ")
 }
 
-/// Parse a `Forwarded` header value into elements.
+/// Parse a `Forwarded` header value into elements (RFC 7239 §4).
 ///
-/// Handles both single and multi-element header values. Malformed elements
-/// are silently skipped.
+/// Handles both single and multi-element header values, quoted strings with
+/// escaped `quoted-pair` characters, and empty semicolon-separated pairs.
+/// Malformed elements (including elements with duplicate parameter names) are
+/// silently skipped.
 pub fn parse_forwarded(value: &str) -> Vec<ForwardedElement> {
-    value
-        .split(',')
-        .filter_map(|segment| {
-            let segment = segment.trim();
-            if segment.is_empty() {
+    split_unquoted(value, ',')
+        .into_iter()
+        .filter_map(parse_forwarded_element)
+        .collect()
+}
+
+fn parse_forwarded_element(segment: &str) -> Option<ForwardedElement> {
+    let mut rest = trim_ows(segment);
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut elem = ForwardedElement::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    let mut has_any = false;
+
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(is_ows);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after_semi) = rest.strip_prefix(';') {
+            rest = after_semi;
+            continue;
+        }
+
+        let eq_idx = rest.find('=')?;
+        let raw_key = &rest[..eq_idx];
+        if !is_token(raw_key) {
+            return None;
+        }
+        let key_lower = raw_key.to_ascii_lowercase();
+        if seen_keys.contains(&key_lower) {
+            return None;
+        }
+        seen_keys.push(key_lower.clone());
+
+        let after_eq = &rest[eq_idx + 1..];
+        let (val, remainder) = if after_eq.starts_with('"') {
+            let (unescaped, after_quote) = parse_quoted_string_strict(after_eq)?;
+            let after_quote = after_quote.trim_start_matches(is_ows);
+            let next = if after_quote.is_empty() {
+                ""
+            } else {
+                after_quote.strip_prefix(';')?
+            };
+            (unescaped, next)
+        } else {
+            let (raw_val, next) = match after_eq.find(';') {
+                Some(semi_idx) => (&after_eq[..semi_idx], &after_eq[semi_idx + 1..]),
+                None => (after_eq, ""),
+            };
+            let raw_val = raw_val.trim_end_matches(is_ows);
+            if !is_token(raw_val) {
                 return None;
             }
-            let mut elem = ForwardedElement::new();
-            let mut has_any = false;
-            for pair in segment.split(';') {
-                let pair = pair.trim();
-                let (key, val) = pair.split_once('=')?;
-                let key = key.trim().to_lowercase();
-                let val = val.trim().trim_matches('"');
-                has_any = true;
-                match key.as_str() {
-                    "by" => elem.by = Some(val.to_owned()),
-                    "for" => elem.forwarded_for = Some(val.to_owned()),
-                    "host" => elem.host = Some(val.to_owned()),
-                    "proto" => elem.proto = Some(val.to_owned()),
-                    _ => {}
-                }
+            (raw_val.to_owned(), next)
+        };
+
+        has_any = true;
+        match key_lower.as_str() {
+            "by" => elem.by = Some(val),
+            "for" => elem.forwarded_for = Some(val),
+            "host" => elem.host = Some(val),
+            "proto" => elem.proto = Some(val),
+            _ => {}
+        }
+
+        rest = remainder;
+    }
+
+    has_any.then_some(elem)
+}
+
+/// Splits `input` on `delimiter` only outside quoted strings (honoring `\` escapes).
+fn split_unquoted(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
             }
-            has_any.then_some(elem)
-        })
-        .collect()
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == delimiter {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+/// Parses a strictly terminated RFC 9110 §5.6.4 quoted-string and returns
+/// `(unescaped, remainder)`.
+fn parse_quoted_string_strict(input: &str) -> Option<(String, &str)> {
+    let after_open = input.strip_prefix('"')?;
+    let mut output = String::new();
+    let mut chars = after_open.char_indices();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                output.push(escaped);
+            }
+            '"' => return Some((output, &after_open[idx + ch.len_utf8()..])),
+            other => output.push(other),
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -266,5 +397,112 @@ mod tests {
     fn backslash_escaped_in_value() {
         let elem = ForwardedElement::new().host(r"ex\ample.com");
         assert_eq!(elem.to_header_value(), r#"host="ex\\ample.com""#);
+    }
+
+    #[test]
+    fn colon_in_node_port_or_host_is_quoted() {
+        let ipv4_port = ForwardedElement::new().forwarded_for("192.0.2.60:4711");
+        assert_eq!(ipv4_port.to_header_value(), r#"for="192.0.2.60:4711""#);
+
+        let host_port = ForwardedElement::new().host("example.com:8080");
+        assert_eq!(host_port.to_header_value(), r#"host="example.com:8080""#);
+    }
+
+    #[test]
+    fn parse_quoted_comma_and_semicolon() {
+        let elems = parse_forwarded(r#"host="a,b";for=192.0.2.60, host="c;d";for=198.51.100.17"#);
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0].host.as_deref(), Some("a,b"));
+        assert_eq!(elems[0].forwarded_for.as_deref(), Some("192.0.2.60"));
+        assert_eq!(elems[1].host.as_deref(), Some("c;d"));
+        assert_eq!(elems[1].forwarded_for.as_deref(), Some("198.51.100.17"));
+    }
+
+    #[test]
+    fn parse_unescapes_quoted_pairs_and_roundtrips_without_double_escaping() {
+        let original = ForwardedElement::new()
+            .host(r#"exam"p\le.com"#)
+            .forwarded_for("192.0.2.60");
+        let formatted = original.to_header_value();
+        assert_eq!(formatted, r#"for=192.0.2.60;host="exam\"p\\le.com""#);
+
+        let parsed = parse_forwarded(&formatted);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].host.as_deref(), Some(r#"exam"p\le.com"#));
+        assert_eq!(parsed[0].forwarded_for.as_deref(), Some("192.0.2.60"));
+        assert_eq!(parsed[0].to_header_value(), formatted);
+    }
+
+    #[test]
+    fn parse_allows_empty_semicolon_separated_pairs() {
+        let elems = parse_forwarded("for=192.0.2.60;;proto=https;");
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].forwarded_for.as_deref(), Some("192.0.2.60"));
+        assert_eq!(elems[0].proto.as_deref(), Some("https"));
+    }
+
+    #[test]
+    fn parse_rfc7239_section4_examples() {
+        let ex1 = parse_forwarded(r#"for="_gazonk""#);
+        assert_eq!(ex1.len(), 1);
+        assert_eq!(ex1[0].forwarded_for.as_deref(), Some("_gazonk"));
+
+        let ex2 = parse_forwarded(r#"For="[2001:db8:cafe::17]:4711""#);
+        assert_eq!(ex2.len(), 1);
+        assert_eq!(
+            ex2[0].forwarded_for.as_deref(),
+            Some("[2001:db8:cafe::17]:4711")
+        );
+        assert_eq!(
+            ex2[0].to_header_value(),
+            r#"for="[2001:db8:cafe::17]:4711""#
+        );
+
+        let ex3 = parse_forwarded("for=192.0.2.60;proto=http;by=203.0.113.43");
+        assert_eq!(ex3.len(), 1);
+        assert_eq!(ex3[0].forwarded_for.as_deref(), Some("192.0.2.60"));
+        assert_eq!(ex3[0].proto.as_deref(), Some("http"));
+        assert_eq!(ex3[0].by.as_deref(), Some("203.0.113.43"));
+
+        let ex4 = parse_forwarded("for=192.0.2.43, for=198.51.100.17");
+        assert_eq!(ex4.len(), 2);
+        assert_eq!(ex4[0].forwarded_for.as_deref(), Some("192.0.2.43"));
+        assert_eq!(ex4[1].forwarded_for.as_deref(), Some("198.51.100.17"));
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_parameter_in_same_element() {
+        let elems = parse_forwarded("for=192.0.2.43;FOR=198.51.100.17, for=203.0.113.43");
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].forwarded_for.as_deref(), Some("203.0.113.43"));
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_extension_parameter() {
+        let elems = parse_forwarded("ext=1;EXT=2;for=192.0.2.43, for=203.0.113.43");
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].forwarded_for.as_deref(), Some("203.0.113.43"));
+    }
+
+    #[test]
+    fn empty_value_is_quoted_and_roundtrips() {
+        let elem = ForwardedElement::new().host("");
+        assert_eq!(elem.to_header_value(), r#"host="""#);
+        let parsed = parse_forwarded(&elem.to_header_value());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].host.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn parse_skips_malformed_unterminated_and_non_token_elements() {
+        assert!(parse_forwarded(r#"for="unterminated"#).is_empty());
+        assert!(parse_forwarded(r#"for="trailing\"#).is_empty());
+        assert!(parse_forwarded(";;;").is_empty());
+
+        let elems = parse_forwarded(
+            r#"for=bad value, for="ok"junk, for=192.0.2.60:4711, for=198.51.100.17"#,
+        );
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].forwarded_for.as_deref(), Some("198.51.100.17"));
     }
 }
