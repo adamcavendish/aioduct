@@ -14,7 +14,10 @@ use pin_project_lite::pin_project;
 use super::{
     EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
     EndpointScope, EndpointSelection, Resolve,
-    endpoint_resolution::{Clock, MonotonicClock, ResolutionBranch},
+    endpoint_resolution::{
+        Clock, MonotonicClock, ResolutionBranch,
+        evidence::{FamilyCoverage, ScopeEvidence, has_address, project_answer},
+    },
 };
 use crate::{AddressFamily, AioductError};
 
@@ -213,38 +216,6 @@ enum BranchRole {
     Refresh,
     Pinned,
     ReplacementOnly,
-}
-
-#[derive(Clone, Copy, Default)]
-struct FamilyCoverage {
-    ipv4: bool,
-    ipv6: bool,
-}
-
-impl FamilyCoverage {
-    fn overlaps(self, families: EndpointFamilies) -> bool {
-        (self.ipv4 && families.contains(EndpointFamilies::Ipv4))
-            || (self.ipv6 && families.contains(EndpointFamilies::Ipv6))
-    }
-
-    fn record(&mut self, families: EndpointFamilies) {
-        match families {
-            EndpointFamilies::Ipv4 => self.ipv4 = true,
-            EndpointFamilies::Ipv6 => self.ipv6 = true,
-            EndpointFamilies::Both => {
-                self.ipv4 = true;
-                self.ipv6 = true;
-            }
-        }
-    }
-
-    fn covers(self, target: EndpointFamilies) -> bool {
-        match target {
-            EndpointFamilies::Ipv4 => self.ipv4,
-            EndpointFamilies::Ipv6 => self.ipv6,
-            EndpointFamilies::Both => self.ipv4 && self.ipv6,
-        }
-    }
 }
 
 enum BranchOutcome {
@@ -490,7 +461,7 @@ async fn branch_answers(
         && let Some(negative) = answers
             .scopes
             .iter_mut()
-            .find(|scope| scope.complete_negative())
+            .find(|scope| scope.confirms_empty(policy))
     {
         for answer in &mut negative.pending {
             answer.scope.view.prepend_branch(branch, policy);
@@ -507,61 +478,6 @@ async fn branch_answers(
             _ => None,
         });
     BranchOutcome::Failed(scoped_error.or(error))
-}
-
-// One entry per name, view and coverage in this round. The retained coverage
-// also rejects overlaps after the buffered answers have been delivered.
-struct ScopeEvidence {
-    scope: EndpointScope,
-    seen: FamilyCoverage,
-    pending: Vec<EndpointAnswer>,
-    closed: bool,
-}
-
-impl ScopeEvidence {
-    fn new(scope: EndpointScope) -> Self {
-        Self {
-            scope,
-            seen: FamilyCoverage::default(),
-            pending: Vec::new(),
-            closed: false,
-        }
-    }
-
-    fn complete_negative(&self) -> bool {
-        !self.closed
-            && self.seen.covers(self.scope.families)
-            && self.pending.iter().all(|answer| match &answer.outcome {
-                EndpointOutcome::NoData | EndpointOutcome::NxDomain => true,
-                EndpointOutcome::Addresses(addresses) => addresses.is_empty(),
-                EndpointOutcome::Failed(_) => false,
-            })
-    }
-
-    fn record(&mut self, families: EndpointFamilies) -> bool {
-        if self.closed || self.seen.overlaps(families) {
-            self.closed = true;
-            return false;
-        }
-        self.seen.record(families);
-        true
-    }
-
-    fn has_usable_address(&self) -> bool {
-        self.pending.iter().any(has_address)
-            && !self
-                .pending
-                .iter()
-                .any(|answer| matches!(answer.outcome, EndpointOutcome::NxDomain))
-    }
-
-    fn complete_for_switch(&self) -> bool {
-        self.seen.covers(self.scope.families)
-            && !self
-                .pending
-                .iter()
-                .any(|answer| matches!(answer.outcome, EndpointOutcome::Failed(_)))
-    }
 }
 
 // Keep one selection state across the first delivery and all subsequent
@@ -585,17 +501,17 @@ impl BranchAnswers {
             return None;
         }
         let allowed = if current { self.requested } else { self.policy };
-        let answer = project_answer(answer, allowed)?;
+        let answer = project_answer(answer, allowed, self.policy)?;
         let index = self
             .scopes
             .iter()
-            .position(|s| s.scope == answer.scope)
+            .position(|s| s.same_source(&answer.scope))
             .unwrap_or_else(|| {
                 self.scopes.push(ScopeEvidence::new(answer.scope.clone()));
                 self.scopes.len() - 1
             });
         let scope = &mut self.scopes[index];
-        if !scope.record(answer.families) {
+        if !scope.record(&answer) {
             return None;
         }
         if current {
@@ -607,12 +523,12 @@ impl BranchAnswers {
         // Keep its other family's scoped failures for the caller, but do
         // not let a positive contradict an earlier name-wide negative.
         let first_view = self.role == BranchRole::Initial && self.current.is_none() && index == 0;
-        if !scope.has_usable_address() || (!first_view && !scope.complete_for_switch()) {
+        if !(first_view && scope.has_usable_address() || scope.can_replace()) {
             return None;
         }
         self.ready = mem::take(&mut scope.pending).into_iter();
         if let Some(previous) = self.current.replace(index) {
-            self.scopes[previous].closed = true;
+            self.scopes[previous].retire();
         }
         if self.role == BranchRole::ReplacementOnly {
             self.source = None;
@@ -641,32 +557,6 @@ impl Stream for BranchAnswers {
             }
         }
     }
-}
-
-fn project_answer(mut answer: EndpointAnswer, allowed: EndpointFamilies) -> Option<EndpointAnswer> {
-    if !answer.scope.families.contains(answer.families) {
-        return None;
-    }
-    // Narrow the observation, never the scope a replacement must cover.
-    if answer.families == EndpointFamilies::Both {
-        answer.families = allowed;
-    } else if !allowed.contains(answer.families) {
-        return None;
-    }
-    if let EndpointOutcome::Addresses(addresses) = &mut answer.outcome
-        && !addresses.is_empty()
-    {
-        addresses.retain(|addr| answer.families.accepts(addr));
-        if addresses.is_empty() {
-            // An unusable address list is not an explicit empty override.
-            return None;
-        }
-    }
-    Some(answer)
-}
-
-fn has_address(answer: &EndpointAnswer) -> bool {
-    matches!(&answer.outcome, EndpointOutcome::Addresses(addrs) if !addrs.is_empty())
 }
 
 fn with_branch(

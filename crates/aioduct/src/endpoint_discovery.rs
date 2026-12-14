@@ -1,3 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod membership;
+
 use std::io::ErrorKind;
 
 #[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]

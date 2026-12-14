@@ -1,0 +1,698 @@
+use std::io::ErrorKind;
+use std::net::SocketAddrV6;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use smol::block_on;
+
+use super::*;
+use crate::EndpointFamilies::{Both, Ipv4, Ipv6};
+use crate::EndpointOutcome::{Addresses, Failed, NoData, NxDomain};
+use crate::{EndpointQuery, EndpointView, FallbackResolver, Resolve, StaticResolver};
+
+fn table() -> Membership {
+    Membership::new(AddressFamily::Any, None).unwrap()
+}
+
+fn scope(families: EndpointFamilies) -> EndpointScope {
+    EndpointScope {
+        fqdn: Some("infer.svc.test.".to_owned()),
+        view: EndpointView::default(),
+        families,
+    }
+}
+
+fn answer(
+    scope: &EndpointScope,
+    families: EndpointFamilies,
+    outcome: EndpointOutcome,
+) -> EndpointAnswer {
+    EndpointAnswer {
+        scope: scope.clone(),
+        families,
+        outcome,
+        valid_until: None,
+    }
+}
+
+fn v4(n: u8) -> SocketAddr {
+    ([192, 0, 2, n], 443).into()
+}
+
+fn v6(n: u16) -> SocketAddr {
+    ([0x2001, 0xdb8, 0, 0, 0, 0, 0, n], 443).into()
+}
+
+fn addresses(table: &Membership) -> Vec<SocketAddr> {
+    table
+        .members()
+        .iter()
+        .map(|member| member.address)
+        .collect()
+}
+
+fn publish(table: &mut Membership, now: Instant, answer: EndpointAnswer) {
+    let id = table.begin(Both, None);
+    assert_eq!(table.observe(id, now, Ok(answer)), Publication::Published);
+    table.finish(id).unwrap();
+}
+
+fn dual(now: Instant) -> Membership {
+    let mut table = table();
+    publish(
+        &mut table,
+        now,
+        answer(&scope(Both), Both, Addresses(vec![v4(1), v6(1)])),
+    );
+    table
+}
+
+#[test]
+fn reorder_and_duplicates_preserve_position_but_readding_an_address_changes_generation() {
+    let mut table = table();
+    let now = Instant::now();
+    let update = |addrs| answer(&scope(Ipv4), Ipv4, Addresses(addrs));
+    publish(&mut table, now, update(vec![v4(1), v4(2), v4(1)]));
+    let first = table.members().to_vec();
+    assert_eq!(addresses(&table), [v4(1), v4(2)]);
+    publish(&mut table, now, update(vec![v4(2), v4(1)]));
+    assert_eq!(table.members(), first);
+    publish(&mut table, now, update(vec![v4(3), v4(1)]));
+    assert_eq!(addresses(&table), [v4(1), v4(3)]);
+    assert_eq!(table.members()[0], first[0]);
+    publish(&mut table, now, update(vec![v4(2), v4(1)]));
+    assert_eq!(table.members()[0], first[0]);
+    assert_ne!(table.members()[1].generation, first[1].generation);
+}
+
+#[test]
+fn normalization_preserves_scope_and_port_and_coalesces_mapped_addresses() {
+    let now = Instant::now();
+    let mut table = table();
+    let link = |flow, zone| {
+        SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            80,
+            flow,
+            zone,
+        ))
+    };
+    let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
+    let other_port = "192.0.2.1:8443".parse().unwrap();
+    let addrs = vec![
+        link(9, 2),
+        link(10, 3),
+        link(0, 2),
+        mapped,
+        v4(1),
+        other_port,
+    ];
+    publish(
+        &mut table,
+        now,
+        answer(&scope(Both), Both, Addresses(addrs)),
+    );
+    assert_eq!(
+        addresses(&table),
+        [link(0, 2), link(0, 3), v4(1), other_port]
+    );
+    let original = table.members()[2].generation;
+    publish(&mut table, now, answer(&scope(Both), Ipv4, NoData));
+    assert_eq!(addresses(&table), [link(0, 2), link(0, 3), v4(1)]);
+    assert_eq!(table.members()[2].generation, original);
+    publish(&mut table, now, answer(&scope(Both), Ipv6, NoData));
+    assert!(table.members().is_empty());
+}
+
+#[test]
+fn a_partial_a_refresh_does_not_turn_a_mapped_aaaa_into_an_a_record() {
+    let now = Instant::now();
+    let mut table = table();
+    let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
+    let joint = || answer(&scope(Both), Both, Addresses(vec![mapped, v4(2)]));
+    publish(&mut table, now, joint());
+    let initial = table.members().to_vec();
+    let id = table.begin(Ipv4, None);
+    assert_eq!(table.observe(id, now, Ok(joint())), Publication::Published);
+    assert_eq!(table.finish(id).unwrap().retry, None);
+    assert_eq!(table.members(), initial);
+    publish(&mut table, now, answer(&scope(Both), Ipv6, NoData));
+    assert_eq!(addresses(&table), [v4(2)]);
+}
+
+#[test]
+fn bound_family_filters_before_publication_without_fabricating_empty_evidence() {
+    let now = Instant::now();
+    let local = Some(v4(3).ip());
+    assert!(matches!(
+        Membership::new(AddressFamily::Ipv6Only, local),
+        Err(AioductError::IncompatibleAddressFamily)
+    ));
+    let mut table = Membership::new(AddressFamily::PreferIpv6, local).unwrap();
+    let initial = answer(&scope(Both), Both, Addresses(vec![v4(1), v6(1)]));
+    publish(&mut table, now, initial);
+    let first = table.members().to_vec();
+    assert_eq!(addresses(&table), [v4(1)]);
+    let id = table.begin(Both, None);
+    let filtered = answer(&scope(Both), Both, Addresses(vec![v6(2)]));
+    assert_eq!(table.observe(id, now, Ok(filtered)), Publication::Ignored);
+    let result = table.finish(id).unwrap();
+    assert!(matches!(
+        result.failure,
+        Some(AioductError::NoAvailableEndpoints {
+            reason: NoEndpointsReason::AddressFamilyMismatch
+        })
+    ));
+    assert_eq!(table.members(), first);
+    assert_eq!(result.retry, Some(Ipv4));
+}
+
+#[test]
+fn unscoped_errors_and_omitted_families_never_renew_or_remove_addresses() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let first = table.members().to_vec();
+    for error in [
+        Some(AioductError::Timeout),
+        Some(AioductError::Io(ErrorKind::ConnectionReset.into())),
+        None,
+    ] {
+        let id = table.begin(Both, None);
+        let failed = error.is_some();
+        if let Some(error) = error {
+            table.observe(id, now + Duration::from_secs(300), Err(error));
+        }
+        let result = table.finish(id).unwrap();
+        assert_eq!(result.failure.is_some(), failed);
+        assert_eq!(result.retry, Some(Both));
+        assert_eq!(table.members(), first);
+        assert_eq!(table.view.ipv4.unwrap().received_at, now);
+        assert_eq!(table.view.ipv6.unwrap().received_at, now);
+    }
+}
+
+#[test]
+fn name_errors_with_missing_failed_or_positive_siblings_never_revoke_the_name() {
+    for reverse in [false, true] {
+        for positive in [true, false] {
+            let now = Instant::now();
+            let mut table = dual(now);
+            let original = table.members().to_vec();
+            let id = table.begin(Both, None);
+            let ipv4 = if positive {
+                Addresses(vec![v4(2)])
+            } else {
+                Failed(AioductError::Timeout)
+            };
+            let mut replies = [
+                answer(&scope(Both), Ipv4, ipv4),
+                answer(&scope(Both), Ipv6, NxDomain),
+            ];
+            if reverse {
+                replies.reverse();
+            }
+            for reply in replies {
+                table.observe(id, now + Duration::from_secs(60), Ok(reply));
+                assert!(table.members().contains(&original[1]));
+                assert_eq!(table.members().len(), 2);
+            }
+            let result = table.finish(id).unwrap();
+            assert_eq!(result.retry, Some(Both));
+            assert_eq!(table.view.ipv6.unwrap().received_at, now);
+            if positive {
+                assert!(addresses(&table).contains(&v4(2)));
+                assert!(result.failure.is_none());
+            } else {
+                assert_eq!(table.members(), original);
+                assert_eq!(table.view.ipv4.unwrap().received_at, now);
+                assert!(matches!(result.failure, Some(AioductError::Timeout)));
+            }
+        }
+    }
+    let now = Instant::now();
+    let mut table = dual(now);
+    let id = table.begin(Ipv4, None);
+    table.observe(id, now, Ok(answer(&scope(Both), Ipv4, NxDomain)));
+    assert_eq!(table.finish(id).unwrap().retry, Some(Both));
+    assert_eq!(addresses(&table), [v4(1), v6(1)]);
+}
+
+#[test]
+fn name_wide_withdrawal_requires_negative_coverage_in_one_round() {
+    let now = Instant::now();
+    for reverse in [false, true] {
+        let mut table = dual(now);
+        for family in [Ipv4, Ipv6] {
+            let id = table.begin(Both, None);
+            table.observe(id, now, Ok(answer(&scope(Both), family, NxDomain)));
+            assert_eq!(table.finish(id).unwrap().retry, Some(Both));
+            assert_eq!(addresses(&table), [v4(1), v6(1)]);
+        }
+        let id = table.begin(Both, None);
+        let mut replies = [
+            answer(&scope(Both), Ipv4, NxDomain),
+            answer(&scope(Both), Ipv6, NoData),
+        ];
+        if reverse {
+            replies.reverse();
+        }
+        for reply in replies {
+            table.observe(id, now, Ok(reply));
+        }
+        assert_eq!(table.finish(id).unwrap().retry, None);
+        assert_eq!(table.selection(), EndpointSelection::Pinned(scope(Both)));
+        assert!(table.members().is_empty());
+    }
+}
+
+#[test]
+fn nodata_and_zero_ttl_are_family_local_and_do_not_reset_unanswered_expiry() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let id = table.begin(Both, None);
+    let mut reply = answer(&scope(Both), Ipv4, Addresses(vec![v4(2)]));
+    reply.valid_until = Some(now);
+    assert_eq!(table.observe(id, now, Ok(reply)), Publication::Published);
+    assert_eq!(table.finish(id).unwrap().retry, Some(Ipv6));
+    let later = now + Duration::from_secs(10);
+    publish(&mut table, later, answer(&scope(Both), Ipv6, NoData));
+    assert_eq!(addresses(&table), [v4(2)]);
+    assert_eq!(
+        table.view.ipv4.unwrap(),
+        Confirmation {
+            received_at: now,
+            valid_until: Some(now)
+        }
+    );
+    assert_eq!(table.view.ipv6.unwrap().received_at, later);
+}
+
+#[test]
+fn a_confirmed_empty_view_is_pinned_until_that_scope_recovers() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let original = table.members()[0];
+    let current = scope(Both);
+    let mut other = scope(Ipv4);
+    other.view = EndpointView::new();
+    let replacement = || answer(&other, Ipv4, Addresses(vec![v4(2)]));
+    let id = table.begin(Both, None);
+    table.observe(id, now, Ok(answer(&current, Both, Addresses(vec![]))));
+    assert_eq!(
+        table.selection(),
+        EndpointSelection::Pinned(current.clone())
+    );
+    assert_eq!(
+        table.observe(id, now, Ok(replacement())),
+        Publication::Ignored
+    );
+    table.finish(id).unwrap();
+    let id = table.begin(Both, None);
+    table.observe(
+        id,
+        now,
+        Ok(answer(&current, Both, Failed(AioductError::Timeout))),
+    );
+    assert_eq!(
+        table.observe(id, now, Ok(replacement())),
+        Publication::Ignored
+    );
+    table.finish(id).unwrap();
+    assert!(table.members().is_empty());
+    assert_eq!(
+        table.selection(),
+        EndpointSelection::Pinned(current.clone())
+    );
+    publish(
+        &mut table,
+        now,
+        answer(&current, Ipv4, Addresses(vec![v4(1)])),
+    );
+    assert_eq!(table.selection(), EndpointSelection::Refresh(current));
+    assert_ne!(table.members()[0].generation, original.generation);
+    publish(&mut table, now, replacement());
+    assert_eq!(addresses(&table), [v4(2)]);
+}
+
+#[test]
+fn a_complete_replacement_is_atomic_and_old_scope_cannot_return_in_that_round() {
+    let now = Instant::now();
+    let current = scope(Both);
+    let mut other = current.clone();
+    other.view = EndpointView::new();
+    let mut table = dual(now);
+    let id = table.begin(Both, None);
+    let first = answer(&other, Ipv4, Addresses(vec![v4(2)]));
+    assert_eq!(table.observe(id, now, Ok(first)), Publication::Pending);
+    assert_eq!(addresses(&table), [v4(1), v6(1)]);
+    let later = now + Duration::from_secs(2);
+    assert_eq!(
+        table.observe(id, later, Ok(answer(&other, Ipv6, NoData))),
+        Publication::Published
+    );
+    assert_eq!(table.view.ipv4.unwrap().received_at, now);
+    assert_eq!(table.view.ipv6.unwrap().received_at, later);
+    assert_eq!(addresses(&table), [v4(2)]);
+    for outcome in [Addresses(vec![v4(1)]), NxDomain] {
+        assert_eq!(
+            table.observe(id, later, Ok(answer(&current, Both, outcome))),
+            Publication::Ignored
+        );
+    }
+    assert_eq!(table.finish(id).unwrap().retry, None);
+    assert_eq!(table.selection(), EndpointSelection::Refresh(other));
+}
+
+#[test]
+fn a_partial_refresh_allows_a_complete_single_stack_replacement_on_the_other_family() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let id = table.begin(Ipv4, None);
+    let mut other = scope(Ipv6);
+    other.view = EndpointView::new();
+    let replacement = answer(&other, Ipv6, Addresses(vec![v6(9)]));
+    assert_eq!(
+        table.observe(id, now, Ok(replacement)),
+        Publication::Published
+    );
+    assert_eq!(table.finish(id).unwrap().retry, None);
+    assert_eq!(table.selection(), EndpointSelection::Refresh(other));
+    assert_eq!(addresses(&table), [v6(9)]);
+    assert!(table.view.ipv4.is_none());
+}
+
+#[test]
+fn foreign_negatives_incomplete_candidates_and_conflicts_never_mix_scopes() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let original = table.members().to_vec();
+    let mut one = scope(Both);
+    one.view = EndpointView::new();
+    let mut two = one.clone();
+    two.fqdn = Some("infer.other.test.".into());
+    let mut three = one.clone();
+    three.view = EndpointView::new();
+    let id = table.begin(Both, None);
+    for reply in [
+        answer(&scope(Ipv4), Ipv4, NxDomain),
+        answer(&one, Ipv4, Addresses(vec![v4(8)])),
+        answer(&two, Ipv6, NoData),
+        answer(&three, Ipv6, NoData),
+        answer(&one, Ipv6, NxDomain),
+        answer(&two, Ipv4, Failed(AioductError::Timeout)),
+        answer(&three, Both, Addresses(vec![v4(7)])),
+    ] {
+        table.observe(id, now, Ok(reply));
+        assert_eq!(table.members(), original);
+    }
+    let id = table.begin(Both, None);
+    table.observe(id, now, Ok(answer(&one, Ipv6, NoData)));
+    table.observe(id, now, Ok(answer(&two, Both, NxDomain)));
+    assert_eq!(table.members(), original);
+    assert_eq!(table.selection(), EndpointSelection::Refresh(scope(Both)));
+}
+
+#[test]
+fn expired_finished_and_superseded_rounds_cannot_publish_or_finish_the_current_round() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let late = || Ok(answer(&scope(Both), Both, Addresses(vec![v4(2)])));
+    let first = table.begin(Both, None);
+    let second = table.begin(Both, Some(now));
+    assert_eq!(table.observe(first, now, late()), Publication::Ignored);
+    assert!(table.finish(first).is_none());
+    assert_eq!(table.observe(second, now, late()), Publication::Ignored);
+    table.finish(second).unwrap();
+    assert_eq!(table.observe(second, now, late()), Publication::Ignored);
+    assert_eq!(addresses(&table), [v4(1), v6(1)]);
+}
+
+#[test]
+fn empty_current_view_pins_only_the_families_the_client_can_use() {
+    let now = Instant::now();
+    let current = scope(Both);
+    for (family, local, allowed, addr) in [
+        (AddressFamily::Ipv4Only, None, Ipv4, v4(1)),
+        (AddressFamily::Ipv6Only, None, Ipv6, v6(1)),
+        (AddressFamily::Any, Some(v4(2).ip()), Ipv4, v4(1)),
+    ] {
+        for empty in [Addresses(vec![]), NoData] {
+            let mut table = Membership::new(family, local).unwrap();
+            publish(
+                &mut table,
+                now,
+                answer(&current, Both, Addresses(vec![addr])),
+            );
+            let mut other = scope(allowed);
+            other.view = EndpointView::new();
+            let late = || answer(&other, allowed, Addresses(vec![addr]));
+            let id = table.begin(allowed, None);
+            let cleared = answer(&current, allowed, empty);
+            assert_eq!(table.observe(id, now, Ok(cleared)), Publication::Published);
+            assert_eq!(table.observe(id, now, Ok(late())), Publication::Ignored);
+            assert_eq!(table.finish(id).unwrap().retry, None);
+            assert!(table.members().is_empty());
+            assert_eq!(
+                table.selection(),
+                EndpointSelection::Pinned(current.clone())
+            );
+            let id = table.begin(allowed, None);
+            assert_eq!(table.observe(id, now, Ok(late())), Publication::Ignored);
+            let recovered = answer(&current, allowed, Addresses(vec![addr]));
+            assert_eq!(
+                table.observe(id, now, Ok(recovered)),
+                Publication::Published
+            );
+            table.finish(id).unwrap();
+            assert_eq!(
+                table.selection(),
+                EndpointSelection::Refresh(current.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_stack_client_accepts_empty_data_but_needs_full_scope_for_nxdomain() {
+    let now = Instant::now();
+    let current = scope(Both);
+    let mut table = Membership::new(AddressFamily::Ipv4Only, None).unwrap();
+    let nx = || answer(&current, Ipv4, NxDomain);
+    let id = table.begin(Ipv4, None);
+    assert_eq!(table.observe(id, now, Ok(nx())), Publication::Pending);
+    assert_eq!(table.finish(id).unwrap().retry, Some(Ipv4));
+    assert_eq!(table.selection(), EndpointSelection::Initial);
+    publish(&mut table, now, answer(&current, Both, Addresses(vec![])));
+    assert_eq!(
+        table.selection(),
+        EndpointSelection::Pinned(current.clone())
+    );
+    publish(
+        &mut table,
+        now,
+        answer(&current, Ipv4, Addresses(vec![v4(1)])),
+    );
+    let id = table.begin(Ipv4, None);
+    assert_eq!(table.observe(id, now, Ok(nx())), Publication::Pending);
+    assert_eq!(table.finish(id).unwrap().retry, Some(Ipv4));
+    assert_eq!(addresses(&table), [v4(1)]);
+}
+
+#[test]
+fn an_a_only_refresh_cannot_pin_an_unconfirmed_aaaa_family() {
+    let now = Instant::now();
+    let current = scope(Both);
+    let mut table = table();
+    publish(
+        &mut table,
+        now,
+        answer(&current, Ipv4, Addresses(vec![v4(1)])),
+    );
+    let id = table.begin(Ipv4, None);
+    table.observe(id, now, Ok(answer(&current, Ipv4, NoData)));
+    table.finish(id).unwrap();
+    assert!(table.members().is_empty());
+    assert_eq!(table.selection(), EndpointSelection::Refresh(current));
+}
+
+#[test]
+fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_empty() {
+    block_on(async {
+        let mut table = table();
+        let now = Instant::now();
+        let source = |addresses| {
+            let mut resolver = StaticResolver::new(None);
+            resolver.add("infer.test".into(), addresses);
+            resolver
+        };
+        let initial = FallbackResolver::new(StaticResolver::new(None), source(vec![v4(1)]));
+        let query = |selection| EndpointQuery {
+            host: "infer.test".into(),
+            port: 80,
+            address_family: AddressFamily::Any,
+            selection,
+            deadline: None,
+        };
+        let answer = initial
+            .resolve_endpoints(query(table.selection()))
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        let current = answer.scope.clone();
+        publish(&mut table, now, answer);
+        let resolver = FallbackResolver::new(source(vec![v4(2)]), source(vec![]));
+        let mut stream = resolver.resolve_endpoints(query(table.selection()));
+        let id = table.begin(Both, None);
+        let first = stream.next().await.unwrap();
+        assert_eq!(table.observe(id, now, first), Publication::Published);
+        assert_eq!(
+            table.selection(),
+            EndpointSelection::Pinned(current.clone())
+        );
+        let second = stream.next().await.unwrap();
+        assert_eq!(table.observe(id, now, second), Publication::Ignored);
+        assert!(stream.next().await.is_none());
+        assert!(table.members().is_empty());
+        assert_eq!(table.selection(), EndpointSelection::Pinned(current));
+    });
+}
+
+#[test]
+fn a_pinned_round_cannot_switch_until_the_next_lookup() {
+    let mut table = table();
+    let now = Instant::now();
+    let current = scope(Ipv4);
+    publish(&mut table, now, answer(&current, Ipv4, NxDomain));
+    assert_eq!(
+        table.selection(),
+        EndpointSelection::Pinned(current.clone())
+    );
+    let id = table.begin(Both, None);
+    table.observe(id, now, Ok(answer(&current, Ipv4, Addresses(vec![v4(1)]))));
+    let mut other = current.clone();
+    other.view = EndpointView::new();
+    let replacement = || answer(&other, Ipv4, Addresses(vec![v4(2)]));
+    assert_eq!(
+        table.observe(id, now, Ok(replacement())),
+        Publication::Ignored
+    );
+    assert_eq!(addresses(&table), [v4(1)]);
+    publish(&mut table, now, replacement());
+    assert_eq!(addresses(&table), [v4(2)]);
+}
+
+#[test]
+fn a_mapped_address_in_a_joint_answer_obeys_the_effective_ipv4_policy() {
+    let mut table = Membership::new(AddressFamily::Ipv4Only, None).unwrap();
+    let addr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+    publish(
+        &mut table,
+        Instant::now(),
+        answer(&scope(Both), Both, Addresses(vec![addr])),
+    );
+    assert_eq!(addresses(&table), [v4(1)]);
+}
+
+#[test]
+fn failure_before_first_positive_preserves_the_error_without_confirming_that_family() {
+    let now = Instant::now();
+    for first in [Failed(AioductError::Timeout), NxDomain] {
+        let failed = matches!(first, Failed(_));
+        let mut table = table();
+        let id = table.begin(Both, None);
+        table.observe(id, now, Ok(answer(&scope(Both), Ipv6, first)));
+        assert_eq!(table.selection(), EndpointSelection::Initial);
+        let later = now + Duration::from_secs(1);
+        table.observe(
+            id,
+            later,
+            Ok(answer(&scope(Both), Ipv4, Addresses(vec![v4(1)]))),
+        );
+        assert_eq!(addresses(&table), [v4(1)]);
+        assert!(table.view.ipv6.is_none());
+        assert_eq!(table.view.ipv4.unwrap().received_at, later);
+        let result = table.finish(id).unwrap();
+        assert_eq!(result.retry, Some(if failed { Ipv6 } else { Both }));
+        assert_eq!(result.failure.is_some(), failed);
+    }
+}
+
+#[test]
+fn an_unscoped_failure_cannot_outlive_a_complete_address_set() {
+    let mut table = table();
+    let now = Instant::now();
+    let id = table.begin(Both, None);
+    table.observe(id, now, Err(AioductError::Timeout));
+    table.observe(
+        id,
+        now,
+        Ok(answer(&scope(Both), Both, Addresses(vec![v4(1)]))),
+    );
+    let result = table.finish(id).unwrap();
+    assert!(result.retry.is_none());
+    assert!(result.failure.is_none());
+    assert_eq!(addresses(&table), [v4(1)]);
+}
+
+#[test]
+fn a_late_oversized_scope_cannot_reopen_a_retired_source() {
+    let now = Instant::now();
+    let mut table = table();
+    let a = scope(Ipv4);
+    publish(&mut table, now, answer(&a, Ipv4, Addresses(vec![v4(1)])));
+    let mut b = scope(Both);
+    b.view = EndpointView::new();
+    let id = table.begin(Both, None);
+    table.observe(id, now, Ok(answer(&b, Both, Addresses(vec![v4(2)]))));
+    let stale = answer(&scope(Both), Both, Addresses(vec![v4(1)]));
+    assert_eq!(table.observe(id, now, Ok(stale)), Publication::Ignored);
+    assert_eq!(addresses(&table), [v4(2)]);
+}
+
+#[test]
+fn static_and_fallback_sources_apply_the_transport_family_to_mapped_addresses() {
+    block_on(async {
+        let mut primary = StaticResolver::new(None);
+        primary.add(
+            "infer.test".into(),
+            vec!["[::ffff:192.0.2.1]:8443".parse().unwrap()],
+        );
+        let mut backup = StaticResolver::new(None);
+        backup.add("infer.test".into(), vec![v4(9), v6(9)]);
+        let resolver = FallbackResolver::new(primary, backup);
+        for (family, expected) in [
+            (AddressFamily::Ipv4Only, "192.0.2.1:8443".parse().unwrap()),
+            (AddressFamily::Ipv6Only, v6(9)),
+        ] {
+            let mut table = Membership::new(family, None).unwrap();
+            let mut answers = resolver.resolve_endpoints(EndpointQuery {
+                host: "infer.test".into(),
+                port: 80,
+                address_family: family,
+                selection: table.selection(),
+                deadline: None,
+            });
+            let id = table.begin(Both, None);
+            while let Some(item) = answers.next().await {
+                table.observe(id, Instant::now(), item);
+            }
+            assert_eq!(addresses(&table), [expected]);
+        }
+    });
+}
+
+#[test]
+fn expiry_before_any_usable_answer_retains_the_cold_lookup_timeout() {
+    let now = Instant::now();
+    let mut table = table();
+    let id = table.begin(Both, Some(now));
+    assert_eq!(
+        table.observe(id, now, Err(AioductError::Timeout)),
+        Publication::Ignored
+    );
+    let result = table.finish(id).unwrap();
+    assert!(matches!(result.failure, Some(AioductError::Timeout)));
+    assert_eq!(result.retry, Some(Both));
+    assert_eq!(table.selection(), EndpointSelection::Initial);
+}

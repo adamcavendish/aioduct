@@ -165,6 +165,8 @@ Its A result can update IPv4 in the current view. When evaluating a replacement,
 use the service's full address-family policy. For example, while refreshing A
 on a dual-stack service, a replacement with trusted A `NoData` and a usable
 AAAA address is complete. An A result alone from a dual-stack source is not.
+Changing the advertised coverage for the same name and view during a lookup
+cannot turn an incomplete result into a replacement.
 
 Keep answers from distinct names, views and rounds separate. Report at most
 one outcome per family in a scope. For example, after A `NoData`, a joint
@@ -183,6 +185,22 @@ part of a joint answer. It narrows `answer.families`, not `scope.families`:
 the unrequested family cannot count toward a complete replacement. If a
 custom resolver returns a nonempty address list with no usable addresses
 in the applicable families, that list does not prove an empty set either.
+
+An explicit empty list or `NoData` for every family the client can use
+confirms an empty set. For an IPv4-only client, A `NoData` is sufficient
+even when the source covers both families. For a dual-stack client,
+refreshing only A leaves the previous AAAA result in place. Withdrawing a
+whole name on `NxDomain` requires negative evidence for every family in
+the source's scope in the same lookup.
+
+When filtering endpoint lists, the system, static and fallback resolvers
+treat IPv4-mapped IPv6 addresses as IPv4 for dialing. For example, an
+explicit IPv4 answer containing `[::ffff:192.0.2.1]:8443` supplies
+`192.0.2.1:8443` under both `Any` and `Ipv4Only`. It cannot satisfy an
+IPv6-only client. When a dual-stack service refreshes only its A records,
+a mapped AAAA record still belongs to the AAAA result and keeps its
+original expiry.
+
 Reuse the returned scope when refreshing. Its opaque view preserves the
 initial service policy separately from the source's coverage. For example,
 an IPv4-only service does not become dual-stack just because the source
