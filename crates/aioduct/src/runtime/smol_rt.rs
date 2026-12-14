@@ -139,6 +139,8 @@ impl super::SocketConfig for SmolIo<smol::net::TcpStream> {
         const IPPROTO_TCP: std::ffi::c_int = 6;
         const TCP_FASTOPEN_CONNECT: std::ffi::c_int = 30;
         let optval: std::ffi::c_int = 1;
+        // SAFETY: the borrowed socket stays open for this synchronous call.
+        // The pointer and length describe the live c_int option value.
         unsafe {
             let ret = setsockopt(
                 fd,
@@ -351,22 +353,11 @@ where
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: rt::ReadBufCursor<'_>,
+        buf: rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        let slice = unsafe {
-            let uninit = buf.as_mut();
-            // Zero-initialize for safety with futures-io which expects &mut [u8]
-            std::ptr::write_bytes(uninit.as_mut_ptr(), 0, uninit.len());
-            std::slice::from_raw_parts_mut(uninit.as_mut_ptr() as *mut u8, uninit.len())
-        };
-        match futures_io::AsyncRead::poll_read(self.project().inner, cx, slice) {
-            Poll::Ready(Ok(n)) => {
-                unsafe { buf.advance(n) };
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+        super::read_buf::poll_initialized(buf, |dst| {
+            futures_io::AsyncRead::poll_read(self.project().inner, cx, dst)
+        })
     }
 }
 

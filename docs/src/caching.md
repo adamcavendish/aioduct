@@ -11,67 +11,67 @@ let cache = HttpCache::new();
 let client = TokioClient::builder()
     .cache(cache)
     .build()?;
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 ## Cache-Control Directives
 
-The cache respects standard directives from RFC 9111:
+The cache reads all `Cache-Control` lines and respects quoted values, including
+commas inside quoted strings. It applies the following response directives.
 
 | Directive | Behavior |
 |-----------|----------|
-| `max-age=N` | Response is fresh for N seconds |
-| `s-maxage=N` | Shared cache max-age (takes precedence over `max-age`) |
-| `no-cache` | Always revalidate before serving |
-| `no-store` | Never store the response |
-| `must-revalidate` | Must revalidate once stale |
-| `private` | Response is not cacheable by shared caches |
+| `max-age=N` | Sets the freshness lifetime to N seconds |
+| `s-maxage=N` | Overrides `max-age` and requires validation once stale |
+| `no-cache` | Requires validation on every reuse. The cache skips storage without a validator |
+| `no-store`, `private` | Prevent storage |
+| `must-revalidate`, `proxy-revalidate` | Allow fresh hits and prohibit stale fallback |
+
+The cache applies field-qualified `private` and `no-cache` to the entire response.
+On requests, `no-cache` bypasses lookup and `no-store` bypasses both lookup and storage.
+
+Without an explicit age limit, the cache derives the lifetime from `Expires`
+relative to `Date` or receipt time. It takes the larger of the upstream `Age`
+and the apparent age from `Date`, adds time spent in the cache, and replaces
+`Age` on reuse.
 
 ## Immutable Responses (RFC 8246)
 
-Responses with `Cache-Control: immutable` are never revalidated while fresh. This is useful for content-addressed resources (e.g., `/assets/app-abc123.js`) that never change at the same URL.
-
-```text
-Cache-Control: max-age=31536000, immutable
-```
-
-The cache skips conditional requests entirely for these entries.
+A fresh response with `Cache-Control: max-age=31536000, immutable` follows
+the usual fresh-hit path. The cache still honors validation requirements.
 
 ## Stale Content Extensions (RFC 5861)
 
+Both windows count seconds **past expiry**. A directive requiring validation
+takes precedence over either extension.
+
 ### stale-while-revalidate
 
-Allows the cache to serve a stale response while asynchronously revalidating in the background:
-
-```text
-Cache-Control: max-age=60, stale-while-revalidate=30
-```
-
-The response is served fresh for 60 seconds, then served stale for up to 30 more seconds while a background revalidation occurs.
+With `Cache-Control: max-age=60, stale-while-revalidate=30`, an entry becomes
+stale at age 60 seconds and can be served through age 90 seconds. The client
+does not start a background refresh. Once the window closes, the next request
+contacts the origin.
 
 ### stale-if-error
 
-Allows the cache to serve a stale response when the origin server returns a 5xx error or is unreachable:
-
-```text
-Cache-Control: max-age=60, stale-if-error=3600
-```
-
-If the origin is unavailable, the stale response can be served for up to 3600 seconds past expiry.
-
-**Client behavior:** When the client holds a stale cached response with a `stale-if-error` directive, it first attempts a normal request to the origin (including conditional validation headers). If the origin returns a 5xx status code or the connection fails entirely, the client checks whether the cached entry's age is within the `stale-if-error` grace window. If so, the stale cached response is returned transparently instead of the error. If the grace window has expired, the original error is propagated.
+With `Cache-Control: max-age=60, stale-if-error=3600`, the client first
+contacts the origin, sending available validators. A 5xx response or an
+eligible transport error permits fallback for up to 3600 seconds after expiry.
+The overall request deadline still applies. An `Unsupported` error always
+reaches the caller, including for IP literals and clients without load balancing.
 
 ## Conditional Validation
 
-When a cached response becomes stale, the cache performs conditional validation:
-
-1. If the cached response has an `ETag`, the request includes `If-None-Match`
-2. If the cached response has a `Last-Modified` date, the request includes `If-Modified-Since`
-3. A `304 Not Modified` response refreshes the cache entry without transferring the body
+When validation is needed, the client sends `If-None-Match` for a stored
+`ETag` and `If-Modified-Since` for a stored `Last-Modified`. A `304 Not Modified`
+response lets that request reuse the cached body. The stored metadata and
+freshness lifetime remain unchanged, so a later request may validate again.
 
 ## Vary and Host
 
-The cache matches the request fields named by `Vary`, including names spread
-across multiple `Vary` header lines. A response with `Vary: Host` is stored and
+The cache compares every value of each request field named by `Vary` in
+order, including fields listed across multiple `Vary` lines. A response with
+`Vary: *` is never stored. A response with `Vary: Host` is stored and
 reused only when the request supplies Host before connection selection. Explicit
 Host values and Host supplied for automatic message signing can be matched this
 way.
@@ -92,13 +92,13 @@ use aioduct::{CacheConfig, HttpCache};
 let cache = HttpCache::with_config(CacheConfig::default());
 ```
 
-| Method | Default | Description |
+| Field | Default | Description |
 |--------|---------|-------------|
-| `max_entries()` | `256` | Maximum number of cached responses |
+| `max_entries` | `256` | Maximum number of response variants. Zero disables storage |
 
 ## What Gets Cached
 
-Only responses to safe, idempotent methods (`GET`, `HEAD`) with cacheable status codes (200, 301, etc.) are cached. Unsafe methods (`POST`, `PUT`, `DELETE`, `PATCH`) invalidate matching cache entries.
+Only responses to safe, idempotent methods (`GET`, `HEAD`) with cacheable status codes (200, 301, etc.) are cached. Requests with `Range` bypass the cache, and the cache never stores `206 Partial Content`. Unsafe methods (`POST`, `PUT`, `DELETE`, `PATCH`) invalidate matching cache entries.
 
 ## Shared State
 
@@ -121,9 +121,9 @@ use http::{Method, Uri};
 struct MyCacheStore { /* ... */ }
 
 impl CacheStore for MyCacheStore {
-    fn get(&self, method: &Method, uri: &Uri) -> Option<CacheEntry> {
-        // look up entry
-        # None
+    fn get(&self, method: &Method, uri: &Uri) -> Vec<CacheEntry> {
+        // Return all variants for this method and URI.
+        # Vec::new()
     }
     fn put(&self, method: &Method, uri: &Uri, entry: CacheEntry) {
         // store entry
@@ -144,6 +144,7 @@ let cache = HttpCache::with_store(MyCacheStore { /* ... */ });
 let client = TokioClient::builder()
     .cache(cache)
     .build()?;
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 The built-in `InMemoryCacheStore` is available if you need a reference implementation or want to wrap it with additional behavior (metrics, logging, etc.).

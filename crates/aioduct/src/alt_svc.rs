@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use http::Version;
 use lru::LruCache;
 
+use crate::http_field::split_unquoted;
 use crate::pool::PoolOrigin;
 
 const MAX_ALTERNATIVES: usize = 5000;
@@ -216,23 +217,6 @@ pub(crate) fn parse_alt_svc(header_value: &str, age: Duration) -> Option<VecDequ
         }
     }
     recognized.then_some(entries)
-}
-
-fn split_unquoted(s: &str, separator: char) -> impl Iterator<Item = &str> {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    s.split(move |c| {
-        if escaped {
-            escaped = false;
-        } else if c == '"' {
-            in_quotes = !in_quotes;
-        } else if in_quotes && c == '\\' {
-            escaped = true;
-        } else {
-            return c == separator && !in_quotes;
-        }
-        false
-    })
 }
 
 fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {

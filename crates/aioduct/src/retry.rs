@@ -5,6 +5,7 @@ use std::time::Duration;
 use http::{HeaderMap, StatusCode};
 
 use crate::error::AioductError;
+use crate::http_date::parse_http_date;
 
 /// Configuration for automatic request retry with exponential backoff.
 ///
@@ -270,68 +271,15 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(http::header::RETRY_AFTER)?;
     let s = value.to_str().ok()?;
 
-    if let Ok(secs) = s.trim().parse::<u64>() {
+    if s.trim().bytes().all(|b| b.is_ascii_digit())
+        && let Ok(secs) = s.trim().parse::<u64>()
+    {
         return Some(Duration::from_secs(secs));
     }
 
     let target = parse_http_date(s.trim())?;
     let now = std::time::SystemTime::now();
     target.duration_since(now).ok()
-}
-
-fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() < 6 {
-        return None;
-    }
-
-    let day: u64 = parts[1].parse().ok()?;
-    let month = match parts[2].to_lowercase().as_str() {
-        "jan" => 1u64,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let year: u64 = parts[3].parse().ok()?;
-    let time_parts: Vec<&str> = parts[4].split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let hour: u64 = time_parts[0].parse().ok()?;
-    let min: u64 = time_parts[1].parse().ok()?;
-    let sec: u64 = time_parts[2].parse().ok()?;
-
-    let days_before_month = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let m = month.checked_sub(1)? as usize;
-    if m >= 12 {
-        return None;
-    }
-
-    let mut days = year.checked_sub(1970)? * 365;
-    if year > 1970 {
-        days += (year - 1) / 4 - 1969 / 4;
-        days -= (year - 1) / 100 - 1969 / 100;
-        days += (year - 1) / 400 - 1969 / 400;
-    }
-    days += days_before_month[m];
-    if month > 2
-        && (year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)))
-    {
-        days += 1;
-    }
-    days += day.checked_sub(1)?;
-
-    let unix_secs = days * 86400 + hour * 3600 + min * 60 + sec;
-    Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs))
 }
 
 /// A token-bucket retry budget that prevents retry storms.
@@ -701,22 +649,12 @@ mod tests {
 
     #[test]
     fn parse_retry_after_http_date_in_future() {
-        let future = std::time::SystemTime::now() + Duration::from_secs(3600);
-        let secs = future
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-        let dur = epoch
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap();
-        let days = dur.as_secs() / 86400;
-        let year = 1970 + days / 365;
-        let formatted = format!("Wed, 01 Jan {year} 12:00:00 GMT");
         let mut headers = HeaderMap::new();
-        headers.insert(http::header::RETRY_AFTER, formatted.parse().unwrap());
-        // May or may not parse depending on exact date math, just ensure no panic
-        let _ = parse_retry_after(&headers);
+        headers.insert(
+            http::header::RETRY_AFTER,
+            "Thu, 01 Jan 2099 00:00:00 GMT".parse().unwrap(),
+        );
+        assert!(parse_retry_after(&headers).is_some_and(|delay| !delay.is_zero()));
     }
 
     #[test]
@@ -935,5 +873,22 @@ mod tests {
             .boxed_unsync();
         let body = RequestBody::Streaming(streaming_body);
         assert!(body.try_clone().is_none());
+    }
+
+    #[test]
+    fn retry_after_rejects_overflow_and_invalid_calendar_values() {
+        for invalid in [
+            "Wed, 21 Oct 18446744073709551615 07:28:00 GMT",
+            "Wed, 31 Feb 2099 07:28:00 GMT",
+            "+10",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, invalid.parse().unwrap());
+            assert_eq!(parse_retry_after(&headers), None);
+        }
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")
+        );
     }
 }

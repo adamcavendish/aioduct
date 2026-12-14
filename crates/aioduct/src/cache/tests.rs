@@ -7,6 +7,8 @@ use bytes::Bytes;
 use http::header::{CACHE_CONTROL, ETAG, EXPIRES, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+use crate::error::AioductError;
+
 mod expires_freshness;
 mod helpers;
 mod store_behavior;
@@ -188,7 +190,7 @@ fn test_cache_private_not_stored() {
 }
 
 #[test]
-fn test_cache_must_revalidate() {
+fn must_revalidate_allows_fresh_reuse() {
     let cache = HttpCache::new();
     let uri: Uri = "http://example.com/reval".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -206,12 +208,10 @@ fn test_cache_must_revalidate() {
         &HeaderMap::new(),
     );
 
-    match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
-        CacheLookup::Stale { validators, .. } => {
-            assert_eq!(validators.etag.as_deref(), Some("\"v1\""));
-        }
-        _ => panic!("expected stale due to must-revalidate"),
-    }
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+        CacheLookup::Fresh(_)
+    ));
 }
 
 #[test]
@@ -585,6 +585,8 @@ fn test_cached_response_into_http_response() {
         headers: HeaderMap::new(),
         body: Bytes::from("resp"),
         age: Duration::from_secs(42),
+        captured_at: Instant::now(),
+        staleness: Duration::ZERO,
     };
     let resp = cached.into_http_response();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -725,12 +727,9 @@ fn test_staleness_with_future_expires_is_fresh() {
 
 #[test]
 fn test_staleness_via_expires_with_swr_serves_fresh() {
-    // expires in the past + stale-while-revalidate: staleness() goes
-    // through the expires path (lines 59-64) and serves via swr
     let cache = HttpCache::new();
     let uri: Uri = "http://example.com/exp-swr-staleness".parse().unwrap();
     let mut headers = HeaderMap::new();
-    // Only expires (no max-age) so staleness() uses the expires path
     headers.insert(EXPIRES, "Thu, 01 Jan 2020 00:00:00 GMT".parse().unwrap());
     headers.insert(
         CACHE_CONTROL,
@@ -746,8 +745,6 @@ fn test_staleness_via_expires_with_swr_serves_fresh() {
         &HeaderMap::new(),
     );
 
-    // staleness() returns Some(since_epoch - expires_since) via the expires path
-    // and since staleness < swr, it should serve as Fresh
     match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
         CacheLookup::Fresh(entry) => {
             assert_eq!(entry.body, Bytes::from("swr via expires"));
@@ -758,14 +755,14 @@ fn test_staleness_via_expires_with_swr_serves_fresh() {
 
 #[test]
 fn test_cacheable_status_codes() {
-    let cacheable = [200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501];
+    let cacheable = [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501];
     for code in cacheable {
         assert!(
             is_cacheable_status(StatusCode::from_u16(code).unwrap()),
             "status {code} should be cacheable"
         );
     }
-    let not_cacheable = [201, 202, 302, 303, 307, 400, 401, 403, 500, 502, 503];
+    let not_cacheable = [201, 202, 206, 302, 303, 307, 400, 401, 403, 500, 502, 503];
     for code in not_cacheable {
         assert!(
             !is_cacheable_status(StatusCode::from_u16(code).unwrap()),
@@ -807,144 +804,53 @@ fn test_cache_last_modified_validator() {
 }
 
 #[test]
-fn test_parse_cache_control_non_ascii_returns_defaults() {
-    // When Cache-Control header value is non-ASCII, to_str() fails and
-    // parse_cache_control returns default directives (line 509)
+fn malformed_cache_control_disables_storage() {
     let mut headers = HeaderMap::new();
-    // Insert raw bytes that are not valid UTF-8
     headers.insert(
         CACHE_CONTROL,
         http::HeaderValue::from_bytes(b"max-age=3600, \xff\xfe").unwrap(),
     );
-    let directives = parse_cache_control(&headers);
-    // All fields should be at their defaults since parsing bailed
-    assert!(directives.max_age.is_none());
-    assert!(!directives.no_store);
-    assert!(!directives.no_cache);
-    assert!(!directives.private);
-    assert!(!directives.must_revalidate);
-    assert!(!directives.immutable);
-    assert!(directives.stale_while_revalidate.is_none());
-    assert!(directives.stale_if_error.is_none());
+    assert!(parse_cache_control(&headers).no_store);
 }
 
 #[test]
-fn test_vary_matches_with_vary_but_no_stored_headers_returns_true() {
-    // When entry has `vary` set but `request_vary_headers` is None,
-    // vary_matches should return true (line 629)
-    let entry = CacheEntry {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from("data"),
-        stored_at: Instant::now(),
-        max_age: Some(Duration::from_secs(3600)),
-        expires_at: None,
-        etag: None,
-        last_modified: None,
-        must_revalidate: false,
-        immutable: false,
-        stale_while_revalidate: None,
-        stale_if_error: None,
-        vary: Some(vec!["accept-encoding".to_string()]),
-        request_vary_headers: None, // <-- this is the key: vary is Some but stored headers is None
-    };
-    let request_headers = HeaderMap::new();
-    assert!(vary_matches(&entry, &request_headers));
+fn expires_lifetime_accounts_for_upstream_age() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::DATE,
+        "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+    );
+    headers.insert(EXPIRES, "Sun, 06 Nov 1994 08:50:37 GMT".parse().unwrap());
+    headers.insert(AGE, 65u64.into());
+    let now = httpdate_parse("Sun, 06 Nov 1994 08:49:47 GMT").unwrap();
+    let (age, lifetime) = cache_timing(&headers, None, now);
+    assert_eq!(age, Duration::from_secs(65));
+    assert_eq!(lifetime, Some(Duration::from_secs(60)));
+    headers.remove(AGE);
+    assert_eq!(cache_timing(&headers, None, now).0, Duration::from_secs(10));
 }
 
 #[test]
-fn test_staleness_returns_none_when_max_age_not_exceeded() {
-    // When age < max_age, staleness() returns None (covers line 57)
-    let entry = CacheEntry {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from("fresh"),
-        stored_at: Instant::now(), // just created, age ~0
-        max_age: Some(Duration::from_secs(3600)),
-        expires_at: None,
-        etag: None,
-        last_modified: None,
-        must_revalidate: false,
-        immutable: false,
-        stale_while_revalidate: None,
-        stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+fn stale_if_error_without_freshness_limit_does_not_reset_age() {
+    let cache = HttpCache::new();
+    let uri = "https://example.com/".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "stale-if-error=30".parse().unwrap());
+    headers.insert(ETAG, r#""v1""#.parse().unwrap());
+    headers.insert(AGE, 60u64.into());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::new(),
+        &HeaderMap::new(),
+    );
+    let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+    else {
+        panic!("expected a stale entry");
     };
-    // staleness should be None since entry is fresh
-    assert!(entry.staleness().is_none());
-}
-
-#[test]
-fn test_staleness_returns_none_when_expires_in_future() {
-    // When expires is in the future, staleness() returns None (covers lines 66-68)
-    let entry = CacheEntry {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from("fresh-expires"),
-        stored_at: Instant::now(),
-        max_age: None, // no max-age, so staleness checks expires
-        expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
-        etag: None,
-        last_modified: None,
-        must_revalidate: false,
-        immutable: false,
-        stale_while_revalidate: None,
-        stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
-    };
-    // staleness should be None since expires is in the future
-    assert!(entry.staleness().is_none());
-}
-
-#[test]
-fn test_staleness_returns_none_when_no_max_age_no_expires() {
-    // When there is neither max_age nor expires_at, staleness() returns None
-    // (covers the final None at line 68)
-    let entry = CacheEntry {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from("no-info"),
-        stored_at: Instant::now(),
-        max_age: None,
-        expires_at: None,
-        etag: None,
-        last_modified: None,
-        must_revalidate: false,
-        immutable: false,
-        stale_while_revalidate: None,
-        stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
-    };
-    assert!(entry.staleness().is_none());
-}
-
-#[test]
-fn test_staleness_returns_some_when_max_age_exceeded() {
-    // When age > max_age, staleness() returns Some(age - max_age)
-    let entry = CacheEntry {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from("stale"),
-        stored_at: Instant::now() - Duration::from_secs(120), // 120s old
-        max_age: Some(Duration::from_secs(60)),               // max-age is 60s
-        expires_at: None,
-        etag: None,
-        last_modified: None,
-        must_revalidate: false,
-        immutable: false,
-        stale_while_revalidate: None,
-        stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
-    };
-    let staleness = entry.staleness();
-    assert!(staleness.is_some());
-    // Should be ~60s of staleness
-    let staleness = staleness.unwrap();
-    assert!(staleness >= Duration::from_secs(59));
+    assert!(!cached.within_stale_window(Duration::from_secs(30)));
 }
 
 #[test]
@@ -983,15 +889,13 @@ fn test_poisoned_lock_put_is_noop() {
         body: Bytes::from("data"),
         stored_at: Instant::now(),
         max_age: Some(Duration::from_secs(60)),
-        expires_at: None,
         etag: None,
         last_modified: None,
-        must_revalidate: false,
-        immutable: false,
+        no_cache: false,
+        initial_age: Duration::ZERO,
         stale_while_revalidate: None,
         stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+        request_vary_headers: Vec::new(),
     };
     // put should silently return on poisoned lock
     store.put(&Method::GET, &uri, entry);
@@ -1043,7 +947,6 @@ fn test_cache_no_header_returns_default_directives() {
     assert!(!directives.no_cache);
     assert!(!directives.private);
     assert!(!directives.must_revalidate);
-    assert!(!directives.immutable);
 }
 
 #[test]
@@ -1102,4 +1005,235 @@ fn test_no_cache_with_etag_is_stored() {
         1,
         "no-cache with etag validator should be stored"
     );
+}
+
+#[test]
+fn cache_control_combines_lines_and_respects_quoted_pairs() {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        CACHE_CONTROL,
+        r#"ext="a\", no-store, b", max-age="60""#.parse().unwrap(),
+    );
+    let parsed = parse_cache_control(&headers);
+    assert!(!parsed.no_store);
+    assert_eq!(parsed.max_age, Some(Duration::from_secs(60)));
+    headers.append(CACHE_CONTROL, "no-store".parse().unwrap());
+    assert!(!is_response_cacheable(StatusCode::OK, &headers));
+}
+
+#[test]
+fn cache_respects_restrictions_across_field_lines() {
+    let uri = "http://example.com/".parse().unwrap();
+    for (control, stored) in [
+        ("no-store", false),
+        (r#"private="X-User, X-Id""#, false),
+        ("no-cache", true),
+        (r#"no-cache="X-User""#, true),
+    ] {
+        let cache = HttpCache::new();
+        let mut headers = HeaderMap::new();
+        headers.append(CACHE_CONTROL, "max-age=60, immutable".parse().unwrap());
+        headers.append(CACHE_CONTROL, control.parse().unwrap());
+        headers.insert(ETAG, "\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::new(),
+            &HeaderMap::new(),
+        );
+        assert_eq!(!cache.is_empty(), stored, "{control}");
+        assert!(
+            !matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Fresh(_)
+            ),
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn cache_capacity_applies_to_new_variants_only() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    for capacity in [0, 2] {
+        let cache = HttpCache::with_config(CacheConfig {
+            max_entries: capacity,
+        });
+        for path in ["first", "second", "second"] {
+            let uri = format!("http://example.com/{path}").parse().unwrap();
+            cache.store(
+                &Method::GET,
+                &uri,
+                StatusCode::OK,
+                &headers,
+                &Bytes::new(),
+                &HeaderMap::new(),
+            );
+        }
+        assert_eq!(cache.len(), capacity);
+    }
+}
+
+#[test]
+fn cache_age_is_preserved_and_replaced_once() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    let uri = "https://example.com/".parse().unwrap();
+    for age in [30u64, 61] {
+        let cache = HttpCache::new();
+        headers.insert(AGE, age.into());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::new(),
+            &HeaderMap::new(),
+        );
+        match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
+            CacheLookup::Fresh(cached) if age == 30 => {
+                let response = cached.into_http_response();
+                assert_eq!(response.headers().get_all(AGE).iter().count(), 1);
+                assert!(
+                    response.headers()[AGE]
+                        .to_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                        >= 30
+                );
+            }
+            CacheLookup::Miss if age == 61 => {}
+            _ => panic!("incorrect cache lookup for Age {age}"),
+        }
+    }
+}
+
+#[test]
+fn cache_dates_handle_pre_epoch_and_invalid_days() {
+    assert!(httpdate_parse("Wed, 31 Dec 1969 23:59:59 GMT").unwrap() < SystemTime::UNIX_EPOCH);
+    assert!(httpdate_parse("Sun, 00 Mar 2020 00:00:00 GMT").is_none());
+}
+
+#[test]
+fn stale_reuse_obeys_revalidation_directives_and_time_since_expiry() {
+    let uri = "https://example.com/".parse().unwrap();
+    for restriction in [
+        "must-revalidate",
+        "proxy-revalidate",
+        "s-maxage=60",
+        "no-cache",
+        "",
+    ] {
+        let cache = HttpCache::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CACHE_CONTROL,
+            format!("max-age=60, stale-if-error=10, {restriction}")
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(AGE, 62u64.into());
+        headers.insert(ETAG, "\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::new(),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale {
+            cached,
+            stale_if_error,
+            ..
+        } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected validation for {restriction}");
+        };
+        assert_eq!(stale_if_error.is_some(), restriction.is_empty());
+        assert!(!cached.within_stale_window(Duration::from_secs(1)));
+        assert!(cached.within_stale_window(Duration::from_secs(10)));
+        headers.append(CACHE_CONTROL, "stale-while-revalidate=10".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::new(),
+            &HeaderMap::new(),
+        );
+        assert_eq!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Fresh(_)
+            ),
+            restriction.is_empty()
+        );
+    }
+}
+
+#[test]
+fn range_and_no_store_requests_do_not_populate_the_cache() {
+    let cache = HttpCache::new();
+    let uri = "https://example.com/".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    let mut range = HeaderMap::new();
+    range.insert(RANGE, "bytes=0-9".parse().unwrap());
+    let mut no_store = HeaderMap::new();
+    no_store.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    let empty = HeaderMap::new();
+    for request in [&range, &no_store] {
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::new(),
+            request,
+        );
+        assert!(cache.is_empty());
+    }
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::PARTIAL_CONTENT,
+        &headers,
+        &Bytes::new(),
+        &empty,
+    );
+    assert!(cache.is_empty());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::new(),
+        &empty,
+    );
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &range),
+        CacheLookup::Miss
+    ));
+    let mut refresh = HeaderMap::new();
+    refresh.insert(CACHE_CONTROL, "no-cache".parse().unwrap());
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &refresh),
+        CacheLookup::Miss
+    ));
+}
+
+#[test]
+fn stale_if_error_preserves_capability_errors_for_every_origin() {
+    for url in ["https://example.com/", "http://127.0.0.1/"] {
+        let error = AioductError::Unsupported("unsupported route".into());
+        assert!(!allows_stale_on_error(&error));
+        assert!(!allows_stale_on_error(
+            &error.with_url(url.parse().unwrap())
+        ));
+    }
 }

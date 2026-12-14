@@ -3,9 +3,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 
-use aioduct_bench::*;
+use aioduct_bench::{BODY_1M, BODY_64K};
 
-use super::shared::*;
+use super::shared::{
+    AIODUCT_H1, HYPER_UTIL_H1, ISAHC, REQWEST, RT, h1_1m_url, h1_64k_url, h1_echo_url, h1_small_url,
+};
 
 fn bench_h1_get(c: &mut Criterion) {
     let url = h1_small_url();

@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    A, Arc, B, BoxFuture, Bytes, Duration, HttpEngineSend, Peer, SocketAddr, StatusCode,
+    TcpConnector, TokioRuntime, Trace, Version, assert_alias_occupancy, cancel_after_submission,
+    get, h2_peer, io, one_shot, pause_b_dns_after, recovery, refund_while_signing, reply, retry,
+    tls, verify_tls_policy, zero_wait_alias,
+};
 use bytes::Buf;
 
 const MAPPED: &str = "[::ffff:127.0.0.1]";

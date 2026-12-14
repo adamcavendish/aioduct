@@ -1,6 +1,11 @@
 #[cfg(feature = "rustls")]
 use super::super::RecordingObserver;
-use super::*;
+use super::{
+    Bytes, DelayedConnector, DelayedResolver, Duration, Full, HttpEngineSend, PendingConnector,
+    PendingResolver, TcpConnector, TokioRuntime, assert_connect_timeout,
+};
+#[cfg(feature = "rustls")]
+use super::{SocketAddr, io, pending, start_stalled_tcp_server};
 
 #[tokio::test]
 async fn dns_resolution_uses_the_connection_deadline() {

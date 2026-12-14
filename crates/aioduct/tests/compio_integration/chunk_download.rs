@@ -6,7 +6,10 @@ use aioduct::{AioductError, HttpCache, Probe, RetryBudget, RetryConfig, Validato
 use aioduct_test_server::raw::{raw_server, raw_streaming_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::*;
+use super::{
+    Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
+    start_server_with_tokio,
+};
 
 #[test]
 fn compio_zero_download_limits_fail_before_url_parsing() {

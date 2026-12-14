@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group};
 
-use super::shared::*;
+use super::shared::RT;
 
 fn bench_checkout_checkin_roundtrip(c: &mut Criterion) {
     let mut group = c.benchmark_group("micro_pool/checkout_checkin");

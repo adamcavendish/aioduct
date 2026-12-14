@@ -12,13 +12,15 @@ use tokio::net::TcpListener;
 
 use crate::ConnectionCounter;
 
-pub type HandlerResult = Result<Response<Full<Bytes>>, Infallible>;
-
-pub async fn hello(_req: Request<hyper::body::Incoming>) -> HandlerResult {
+pub async fn hello(
+    _req: Request<hyper::body::Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     Ok(Response::new(Full::new(Bytes::from("hello aioduct"))))
 }
 
-pub async fn echo(req: Request<hyper::body::Incoming>) -> HandlerResult {
+pub async fn echo(
+    req: Request<hyper::body::Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     use http_body_util::BodyExt;
 
     let method = req.method().to_string();
@@ -37,7 +39,9 @@ pub async fn echo(req: Request<hyper::body::Incoming>) -> HandlerResult {
     Ok(Response::new(Full::new(Bytes::from(body))))
 }
 
-pub async fn echo_headers(req: Request<hyper::body::Incoming>) -> HandlerResult {
+pub async fn echo_headers(
+    req: Request<hyper::body::Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let host = req
         .headers()
         .get("host")
@@ -63,7 +67,7 @@ pub async fn h1_server() -> (SocketAddr, ConnectionCounter) {
 pub async fn h1_server_with<F, Fut>(handler: F) -> (SocketAddr, ConnectionCounter)
 where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-    Fut: Future<Output = HandlerResult> + Send,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
@@ -173,7 +177,7 @@ pub fn spawn_h1_server() -> SocketAddr {
 pub fn spawn_h1_server_with<F, Fut>(handler: F) -> SocketAddr
 where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-    Fut: Future<Output = HandlerResult> + Send,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -211,7 +215,7 @@ impl H1Server {
     pub fn spawn<F, Fut>(handler: F) -> Self
     where
         F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-        Fut: Future<Output = HandlerResult> + Send + 'static,
+        Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
     {
         Self::start(async move {
             let (addr, counter) = h1_server_with(handler).await;
@@ -225,7 +229,7 @@ impl H1Server {
     pub fn spawn_tls<F, Fut>(handler: F) -> (Self, rustls::pki_types::CertificateDer<'static>)
     where
         F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-        Fut: Future<Output = HandlerResult> + Send + 'static,
+        Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
     {
         Self::start(crate::tls::tls_server_with(&[b"http/1.1"], handler))
     }

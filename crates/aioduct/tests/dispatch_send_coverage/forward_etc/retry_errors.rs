@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, AtomicU32, Duration, Ordering};
 
 async fn failing_client() -> (aioduct::TokioClient, Arc<AtomicU32>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

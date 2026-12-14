@@ -3,9 +3,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 
-use aioduct_bench::*;
+use aioduct_bench::{BODY_1M, BODY_64K, SSE_EVENT_COUNT};
 
-use super::shared::*;
+use super::shared::{
+    AIODUCT_H1, REQWEST, RT, h1_64k_url, h1_echo_url, h1_small_url, range_url, sse_url,
+};
 
 fn bench_sse_consume(c: &mut Criterion) {
     let url = sse_url();

@@ -405,6 +405,7 @@ fn response_has_no_content(request_method: &http::Method, status: http::StatusCo
 /// Created via [`HttpEngineSend::forward`]. Strips hop-by-hop headers, rewrites the URI
 /// to target the upstream, and streams the body through without buffering.
 /// Bypasses client response processing (redirects, cookies, cache, decompression).
+#[must_use = "call .send() to send the request"]
 pub struct ForwardBuilderSend<
     'a,
     R: RuntimePoll,

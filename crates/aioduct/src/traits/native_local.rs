@@ -15,6 +15,7 @@ use crate::runtime::{ConnectorLocal, RuntimeLocal};
 /// Returned by [`HttpClient::request()`] on [`HttpEngineLocal`]. Internally wraps
 /// a standard [`RequestBuilderLocal`](crate::request::RequestBuilderLocal) with an
 /// owned client reference.
+#[must_use = "call .send() to send the request"]
 pub struct OwnedRequestBuilderLocal<
     R: RuntimeLocal,
     C: ConnectorLocal + Clone,

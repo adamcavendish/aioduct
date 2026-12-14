@@ -20,10 +20,10 @@ let client = TokioClient::builder()
 1. When a response contains `Set-Cookie` headers, the jar stores each cookie keyed by domain
 2. On subsequent requests, matching cookies are sent in the `Cookie` header
 3. Cookies with the `Secure` flag are only sent over HTTPS
-4. If a response sets a cookie with the same name, it replaces the existing one
-5. Cookies with `Max-Age=0` or a past `Expires` date are removed from the jar
-6. The `Path` attribute is respected — cookies are only sent for matching request paths
-7. Domain matching supports subdomains — a cookie for `example.com` is sent to `sub.example.com`
+4. A new cookie replaces an existing one with the same name, domain, and path.
+5. A valid `Max-Age` takes precedence over `Expires` regardless of attribute order.
+6. A missing, empty, or relative `Path` defaults to the request directory.
+7. Cookies without `Domain` are scoped to the exact request host.
 
 ## Example: Session-Based API
 
@@ -81,9 +81,7 @@ for cookie in jar.cookies() {
     if let Some(domain) = cookie.domain() {
         println!("  domain: {domain}");
     }
-    if let Some(path) = cookie.path() {
-        println!("  path: {path}");
-    }
+    println!("  path: {}", cookie.path());
     println!("  secure: {}", cookie.secure());
     println!("  http_only: {}", cookie.http_only());
 }
@@ -96,7 +94,7 @@ for cookie in jar.cookies() {
 | `name()` | `&str` | Cookie name |
 | `value()` | `&str` | Cookie value |
 | `domain()` | `Option<&str>` | Domain attribute (defaults to request domain) |
-| `path()` | `Option<&str>` | Path attribute |
+| `path()` | `&str` | Effective path |
 | `secure()` | `bool` | Whether the cookie requires HTTPS |
 | `http_only()` | `bool` | Whether the cookie is HTTP-only |
 | `same_site()` | `Option<&SameSite>` | SameSite attribute (Strict, Lax, or None) |
@@ -106,8 +104,8 @@ for cookie in jar.cookies() {
 aioduct parses the `SameSite` attribute from `Set-Cookie` headers per the RFC 6265bis draft:
 
 - **`Strict`** — cookie is only sent in first-party context (same-site requests)
-- **`Lax`** — cookie is sent on top-level navigations and same-site requests (browser default)
-- **`None`** — cookie is sent in all contexts (requires `Secure` flag)
+- **`Lax`** — the client treats cross-site requests as unsafe and has no top-level navigation exception
+- **`None`** — allows cross-site requests subject to the usual domain, path, and transport checks
 
 ```rust
 # use aioduct::cookie::SameSite;
@@ -128,7 +126,7 @@ for cookie in jar.cookies() {
 
 aioduct enforces cookie prefix validation per RFC 6265bis:
 
-- **`__Host-`** — requires `Secure`, exact domain match (no `Domain` attribute pointing elsewhere), and `Path=/`
+- **`__Host-`** — requires `Secure`, no `Domain` attribute, and an explicit `Path=/`
 - **`__Secure-`** — requires `Secure` flag
 
 Cookies that fail prefix validation are silently rejected.
@@ -137,15 +135,15 @@ Cookies that fail prefix validation are silently rejected.
 
 ### Domain Matching
 
-Cookies use RFC-compliant domain matching with subdomain support:
+The `Domain` attribute controls subdomain matching.
 
-- A cookie stored for `example.com` matches requests to `example.com` and `sub.example.com`
+- A cookie with `Domain=example.com` matches requests to `example.com` and `sub.example.com`
 - A cookie stored for `sub.example.com` does **not** match `example.com` or `other.example.com`
 - Leading dots in the `Domain` attribute are stripped (`Domain=.example.com` becomes `example.com`)
 
 ### Path Scoping
 
-When a `Set-Cookie` header includes a `Path` attribute, the cookie is only sent for requests whose path starts with the cookie's path:
+A cookie path matches exactly or at a directory boundary. For example, this cookie covers `/api/users` and excludes `/apix`.
 
 ```text
 Set-Cookie: token=abc; Path=/api
@@ -158,9 +156,7 @@ Set-Cookie: token=abc; Path=/api
 
 ### Expiration
 
-Cookies are expired and removed from the jar when:
-
-- `Max-Age=0` or a negative value is received
-- An `Expires` date in the past is received (RFC 7231 date format: `Wed, 21 Oct 2015 07:28:00 GMT`)
-
-Expired cookies are never stored; setting `Max-Age=0` on an existing cookie removes it.
+The last valid `Max-Age` determines the lifetime. Zero and negative values
+remove the matching cookie. If no valid `Max-Age` is present, a past `Expires`
+date removes it. Invalid dates are ignored. The jar skips expired cookies
+when building request headers.

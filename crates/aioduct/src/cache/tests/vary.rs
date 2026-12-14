@@ -158,11 +158,45 @@ fn unresolved_host_cannot_use_existing_fresh_or_stale_variants() {
         // recorded the automatic H1 Host as absent.
         let mut entry = cache.store.get(&Method::GET, &uri).pop().unwrap();
         cache.clear();
-        entry.request_vary_headers = Some(vec![("host".to_owned(), None)]);
+        entry.request_vary_headers = vec![(http::header::HOST, Vec::new())];
         cache.store.put(&Method::GET, &uri, entry);
         assert!(matches!(
             cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
             CacheLookup::Miss
         ));
     }
+}
+
+#[test]
+fn vary_matches_every_field_line_as_bytes() {
+    let cache = HttpCache::new();
+    let uri = "https://example.com/".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    headers.insert(http::header::VARY, "x-tag".parse().unwrap());
+    let mut request = HeaderMap::new();
+    request.append("x-tag", "first".parse().unwrap());
+    request.append("x-tag", http::HeaderValue::from_bytes(b"\x80").unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::new(),
+        &request,
+    );
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &request),
+        CacheLookup::Fresh(_)
+    ));
+    request.insert("x-tag", "first".parse().unwrap());
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &request),
+        CacheLookup::Miss
+    ));
+    request.append("x-tag", http::HeaderValue::from_bytes(b"\x81").unwrap());
+    assert!(matches!(
+        cache.lookup(&Method::GET, &uri, &request),
+        CacheLookup::Miss
+    ));
 }

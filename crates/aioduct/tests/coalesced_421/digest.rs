@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    A, Arc, B, Bytes, Duration, Mutex, Peer, RetryDecision, RetryOutcome, StatusCode, TcpConnector,
+    TokioRuntime, get, h2_peer_responding, retry,
+};
 use aioduct::{
     AioductError, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
     MessageSignatureError, RetryBudget,

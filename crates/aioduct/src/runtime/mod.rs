@@ -1,6 +1,8 @@
 pub(crate) mod endpoint_resolution;
 pub(crate) mod executor;
 mod fallback_resolver;
+#[cfg(any(test, feature = "smol", feature = "compio"))]
+mod read_buf;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub(crate) mod system_resolver;
 pub(crate) mod task_group;
@@ -192,21 +194,18 @@ impl Resolve for StaticResolver {
     }
 }
 
-#[cfg(feature = "tokio")]
 /// Tokio runtime implementation.
 #[cfg(feature = "tokio")]
 pub mod tokio_rt;
 #[cfg(feature = "tokio")]
 pub use tokio_rt::TokioRuntime;
 
-#[cfg(feature = "smol")]
 /// Smol runtime implementation.
 #[cfg(feature = "smol")]
 pub mod smol_rt;
 #[cfg(feature = "smol")]
 pub use smol_rt::SmolRuntime;
 
-#[cfg(feature = "compio")]
 /// Compio runtime implementation.
 #[cfg(feature = "compio")]
 pub mod compio_rt;
@@ -217,7 +216,7 @@ pub use compio_rt::CompioRuntime;
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use std::task::Poll;
+    use std::task::{Context, Poll, Waker};
 
     #[tokio::test]
     async fn resolve_default_resolve_all_wraps_single() {
@@ -572,18 +571,7 @@ mod tests {
     #[test]
     fn dummy_stream_read_returns_ready_ok() {
         use hyper::rt::Read;
-        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-        fn dummy_raw_waker() -> RawWaker {
-            fn no_op(_: *const ()) {}
-            fn clone(ptr: *const ()) -> RawWaker {
-                RawWaker::new(ptr, &VTABLE)
-            }
-
-            const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        let waker = unsafe { Waker::from_raw(dummy_raw_waker()) };
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
         let mut buf = [0u8; 64];
         let mut read_buf = hyper::rt::ReadBuf::new(&mut buf);
@@ -594,18 +582,7 @@ mod tests {
     #[test]
     fn dummy_stream_write_returns_zero() {
         use hyper::rt::Write;
-        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-        fn dummy_raw_waker() -> RawWaker {
-            fn no_op(_: *const ()) {}
-            fn clone(ptr: *const ()) -> RawWaker {
-                RawWaker::new(ptr, &VTABLE)
-            }
-
-            const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        let waker = unsafe { Waker::from_raw(dummy_raw_waker()) };
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
         let result = Pin::new(&mut stream).poll_write(&mut cx, b"hello");
         match result {
@@ -617,18 +594,7 @@ mod tests {
     #[test]
     fn dummy_stream_flush_returns_ready_ok() {
         use hyper::rt::Write;
-        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-        fn dummy_raw_waker() -> RawWaker {
-            fn no_op(_: *const ()) {}
-            fn clone(ptr: *const ()) -> RawWaker {
-                RawWaker::new(ptr, &VTABLE)
-            }
-
-            const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        let waker = unsafe { Waker::from_raw(dummy_raw_waker()) };
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
         let result = Pin::new(&mut stream).poll_flush(&mut cx);
         assert!(matches!(result, Poll::Ready(Ok(()))));
@@ -637,18 +603,7 @@ mod tests {
     #[test]
     fn dummy_stream_shutdown_returns_ready_ok() {
         use hyper::rt::Write;
-        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-        fn dummy_raw_waker() -> RawWaker {
-            fn no_op(_: *const ()) {}
-            fn clone(ptr: *const ()) -> RawWaker {
-                RawWaker::new(ptr, &VTABLE)
-            }
-
-            const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        let waker = unsafe { Waker::from_raw(dummy_raw_waker()) };
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut stream = DummyStream;
         let result = Pin::new(&mut stream).poll_shutdown(&mut cx);
         assert!(matches!(result, Poll::Ready(Ok(()))));

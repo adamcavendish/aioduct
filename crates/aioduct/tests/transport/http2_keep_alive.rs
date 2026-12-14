@@ -76,7 +76,7 @@ macro_rules! send_idle_reuse_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
-                use super::super::super::*;
+                use super::super::super::{Duration, RuntimeCompletion, spawn_keep_alive_peer};
 
                 #[test]
                 fn idle_ping_allows_reuse() {
@@ -124,7 +124,7 @@ mod contract {
     #[cfg(feature = "compio")]
     mod compio {
         mod core {
-            use super::super::super::*;
+            use super::super::super::{Duration, RuntimeCompletion, spawn_keep_alive_peer};
 
             #[test]
             fn idle_ping_allows_reuse() {

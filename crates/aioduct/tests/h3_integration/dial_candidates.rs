@@ -1,4 +1,4 @@
-use super::*;
+use super::{Bytes, Duration, HttpEngineSend, TcpConnector, TokioRuntime};
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 

@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Arc, AtomicU32, Bytes, ConnectorSend, Duration, Full, Future, HttpEngineSend, Infallible,
+    IpAddr, Ordering, Response, SocketAddr, TcpConnector, TokioRuntime, io, valid_forward_request,
+};
 // ── Pool Key Bug-Finding Tests ────────────────────────────────────────
 
 // PoolKey must normalize default ports so http://host/ and

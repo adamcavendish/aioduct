@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    Duration, HttpEngineSend, ProxyChain, ProxyConfig, TcpConnector, TokioRuntime,
+    assert_connect_timeout, start_delayed_two_hop_chain, start_stalled_tcp_server,
+};
+#[cfg(feature = "rustls")]
+use super::{start_connect_then_stall, start_tls_connect_then_stall};
 use crate::RecordingObserver;
 
 #[cfg(feature = "rustls")]

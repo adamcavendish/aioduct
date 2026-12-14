@@ -28,6 +28,7 @@ impl SseStreamExt for crate::wasi_p2::WasiSseStream {
 }
 
 /// An owned request builder for the WASI client.
+#[must_use = "call .send() to send the request"]
 pub struct OwnedWasiRequestBuilder<O = crate::observer::NoopObserver>
 where
     O: crate::observer::Observer,

@@ -51,7 +51,11 @@ macro_rules! send_dns_contract {
     ($name:ident, $runtime:ident, $client:ident, $blocking:ident) => {
         mod $name {
             mod core {
-                use super::super::super::*;
+                use super::super::super::{
+                    AddressFamily, Duration, FallbackResolver, H1Server, Ordering,
+                    RuntimeCompletion, StaticResolver, SystemResolver, counting_resolver,
+                    fetch_localhost, hello, localhost, spawn_forced_server,
+                };
                 use aioduct::runtime::$runtime;
                 use aioduct::$client;
 
@@ -216,7 +220,7 @@ macro_rules! send_dns_contract {
 
             #[cfg(feature = "blocking")]
             mod blocking {
-                use super::super::super::*;
+                use super::super::super::{AddressFamily, Duration, H1Server, hello, localhost};
                 use aioduct::$client;
 
                 #[test]
@@ -247,7 +251,11 @@ mod contract {
     #[cfg(feature = "compio")]
     mod compio {
         mod core {
-            use super::super::super::*;
+            use super::super::super::{
+                AddressFamily, Duration, FallbackResolver, H1Server, Ordering, RuntimeCompletion,
+                StaticResolver, SystemResolver, counting_resolver, fetch_localhost, hello,
+                localhost, spawn_forced_server,
+            };
             use aioduct::CompioClient;
             use aioduct::runtime::CompioRuntime;
 
@@ -415,7 +423,7 @@ mod contract {
 
         #[cfg(feature = "blocking")]
         mod blocking {
-            use super::super::super::*;
+            use super::super::super::{AddressFamily, Duration, H1Server, hello, localhost};
             use aioduct::CompioClient;
 
             #[test]

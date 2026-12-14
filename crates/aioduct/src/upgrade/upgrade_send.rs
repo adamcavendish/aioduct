@@ -56,10 +56,8 @@ impl SendIo {
     }
 }
 
-type H1Result = Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>;
-
 pub(crate) struct PendingUpgradeSend {
-    ready: oneshot::Receiver<H1Result>,
+    ready: oneshot::Receiver<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
     close: CloseOnDrop,
 }
 
@@ -148,6 +146,7 @@ impl tokio::io::AsyncRead for RawUpgraded {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // SAFETY: Hyper reborrows only the unfilled tail and preserves initialized bytes.
         let n = unsafe {
             let mut hbuf = hyper::rt::ReadBuf::uninit(buf.unfilled_mut());
             match hyper::rt::Read::poll_read(std::pin::Pin::new(&mut *self), cx, hbuf.unfilled()) {
@@ -156,6 +155,7 @@ impl tokio::io::AsyncRead for RawUpgraded {
                 Poll::Pending => return Poll::Pending,
             }
         };
+        // SAFETY: Hyper filled exactly n bytes in the borrowed Tokio tail.
         unsafe { buf.assume_init(n) };
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -220,7 +220,7 @@ impl hyper::rt::Read for UpgradedSend {
             return std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         }
         let available = buf.remaining();
-        // The child cursor borrows the caller's unfilled memory. Only a
+        // SAFETY: the child cursor borrows the caller's unfilled memory. Only a
         // successful read's initialized extent is committed to its parent.
         let result = unsafe {
             let mut child = hyper::rt::ReadBuf::uninit(buf.as_mut());
@@ -232,6 +232,7 @@ impl hyper::rt::Read for UpgradedSend {
         };
         match result {
             Poll::Ready(Ok(delivered)) => {
+                // SAFETY: delivered is the filled length of this cursor's child buffer.
                 unsafe {
                     buf.advance(delivered);
                 }
@@ -320,6 +321,7 @@ impl tokio::io::AsyncRead for UpgradedSend {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // SAFETY: Hyper reborrows only the unfilled tail and preserves initialized bytes.
         let n = unsafe {
             let mut hbuf = hyper::rt::ReadBuf::uninit(buf.unfilled_mut());
             match hyper::rt::Read::poll_read(std::pin::Pin::new(&mut *self), cx, hbuf.unfilled()) {
@@ -328,9 +330,7 @@ impl tokio::io::AsyncRead for UpgradedSend {
                 Poll::Pending => return Poll::Pending,
             }
         };
-        // `unfilled_mut` exposes Tokio's uninitialized tail, while the
-        // Hyper cursor tracks initialization independently.  Publish the
-        // bytes as initialized before advancing Tokio's logical fill cursor.
+        // SAFETY: Hyper filled exactly n bytes in the borrowed Tokio tail.
         unsafe { buf.assume_init(n) };
         buf.advance(n);
         Poll::Ready(Ok(()))

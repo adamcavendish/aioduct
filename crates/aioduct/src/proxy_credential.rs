@@ -63,56 +63,54 @@ pub struct EnvCredentialResolver;
 
 impl CredentialResolver for EnvCredentialResolver {
     fn resolve(&self, _key: &str) -> Option<(String, String)> {
-        let user = std::env::var("AIODUCT_PROXY_USER").ok()?;
-        let pass = std::env::var("AIODUCT_PROXY_PASS").ok()?;
-        if user.is_empty() {
-            return None;
-        }
-        Some((user, pass))
+        env_credentials(|name| std::env::var(name).ok())
     }
+}
+
+fn env_credentials(read: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let user = read("AIODUCT_PROXY_USER")?;
+    let pass = read("AIODUCT_PROXY_PASS")?;
+    if user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    Some((user, pass))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Serializes env var mutations to prevent flakiness under `--test-threads > 1`.
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn env_resolver_reads_vars() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        unsafe {
-            std::env::set_var("AIODUCT_PROXY_USER", "testuser");
-            std::env::set_var("AIODUCT_PROXY_PASS", "testpass");
-        }
-        let resolver = EnvCredentialResolver;
-        let result = resolver.resolve("proxy:8080");
-        assert_eq!(
-            result,
-            Some(("testuser".to_string(), "testpass".to_string()))
-        );
-        unsafe {
-            std::env::remove_var("AIODUCT_PROXY_USER");
-            std::env::remove_var("AIODUCT_PROXY_PASS");
-        }
+        let result = env_credentials(|name| match name {
+            "AIODUCT_PROXY_USER" => Some("testuser".to_owned()),
+            "AIODUCT_PROXY_PASS" => Some("testpass".to_owned()),
+            _ => None,
+        });
+        assert_eq!(result, Some(("testuser".to_owned(), "testpass".to_owned())));
     }
 
     #[test]
     fn env_resolver_returns_none_when_vars_missing() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        unsafe {
-            std::env::remove_var("AIODUCT_PROXY_USER");
-            std::env::remove_var("AIODUCT_PROXY_PASS");
+        for missing in ["AIODUCT_PROXY_USER", "AIODUCT_PROXY_PASS"] {
+            for value in [None, Some("")] {
+                assert_eq!(
+                    env_credentials(|name| {
+                        if name == missing {
+                            value.map(str::to_owned)
+                        } else {
+                            Some("present".to_owned())
+                        }
+                    }),
+                    None
+                );
+            }
         }
-        let resolver = EnvCredentialResolver;
-        assert_eq!(resolver.resolve("proxy:8080"), None);
     }
 
     #[test]
     fn composite_resolver_tries_in_order() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        let r1 = EnvCredentialResolver; // won't match (env vars not set)
+        let r1 = CompositeResolver::new();
         struct StaticResolver(&'static str, &'static str);
         impl CredentialResolver for StaticResolver {
             fn resolve(&self, _key: &str) -> Option<(String, String)> {
@@ -122,10 +120,6 @@ mod tests {
         let r2 = StaticResolver("chain_user", "chain_pass");
 
         let composite = CompositeResolver::new().push(r1).push(r2);
-        unsafe {
-            std::env::remove_var("AIODUCT_PROXY_USER");
-            std::env::remove_var("AIODUCT_PROXY_PASS");
-        }
         assert_eq!(
             composite.resolve("proxy:8080"),
             Some(("chain_user".to_string(), "chain_pass".to_string()))

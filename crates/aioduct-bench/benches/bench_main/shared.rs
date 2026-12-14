@@ -6,7 +6,10 @@ use bytes::Bytes;
 use http_body_util::Full;
 use tokio::runtime::Runtime;
 
-use aioduct_bench::*;
+use aioduct_bench::{
+    BODY_1M, BODY_64K, JSON_BODY, SSE_EVENT_COUNT, start_echo_server, start_h2c_echo_server,
+    start_h2c_server, start_http1_server, start_range_server, start_sse_server,
+};
 
 // ── Type aliases ────────────────────────────────────────────────────────────
 

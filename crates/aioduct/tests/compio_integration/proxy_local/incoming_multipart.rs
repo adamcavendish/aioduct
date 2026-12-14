@@ -11,7 +11,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use super::*;
+use super::{
+    CompioRuntime, Duration, HttpEngineLocal, TcpConnector, start_counting_http_proxy_tokio,
+};
 
 use aioduct_test_support::proxy_incoming_multipart as support;
 

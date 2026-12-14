@@ -32,6 +32,7 @@ pub struct WasiClient<O = NoopObserver> {
 
 /// Builder for configuring a [`WasiClient`].
 #[derive(Debug, Clone)]
+#[must_use = "call .build() to create the client"]
 pub struct WasiClientBuilder<O = NoopObserver> {
     default_headers: HeaderMap,
     builder_error: Option<BuilderError>,
@@ -202,6 +203,7 @@ impl<O> Clone for WasiClient<O> {
 
 /// A request being built before sending.
 #[derive(Debug)]
+#[must_use = "call .send() to send the request"]
 pub struct WasiRequestBuilder<'a, O = NoopObserver>
 where
     O: Observer,

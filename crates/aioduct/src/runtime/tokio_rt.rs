@@ -145,6 +145,8 @@ impl super::SocketConfig for TokioIo<tokio::net::TcpStream> {
         const IPPROTO_TCP: std::ffi::c_int = 6;
         const TCP_FASTOPEN_CONNECT: std::ffi::c_int = 30;
         let optval: std::ffi::c_int = 1;
+        // SAFETY: the borrowed socket stays open for this synchronous call.
+        // The pointer and length describe the live c_int option value.
         unsafe {
             let ret = setsockopt(
                 fd,
@@ -339,6 +341,7 @@ where
         cx: &mut Context<'_>,
         mut buf: rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
+        // SAFETY: Tokio borrows only the unfilled tail and preserves initialized bytes.
         let n = unsafe {
             let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
             match tokio::io::AsyncRead::poll_read(self.project().inner, cx, &mut tbuf) {
@@ -346,6 +349,7 @@ where
                 other => return other,
             }
         };
+        // SAFETY: n is the initialized prefix reported by that same Tokio buffer.
         unsafe {
             buf.advance(n);
         }

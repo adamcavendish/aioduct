@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    TcpConnector, TestObserver, TokioRuntime, h1_server, h1_server_with, h2_server_with,
+};
 // ── 38. HSTS store_from_response via HTTPS ────────────────────────────────────
 
 #[cfg(feature = "rustls")]

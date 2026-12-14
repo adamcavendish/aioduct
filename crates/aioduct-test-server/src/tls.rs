@@ -13,7 +13,6 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::ConnectionCounter;
 use crate::TokioExec;
-use crate::h1::HandlerResult;
 
 pub struct TlsCert {
     pub cert_der: CertificateDer<'static>,
@@ -113,7 +112,7 @@ pub async fn tls_h2_server_with<F, Fut>(
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
 where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-    Fut: Future<Output = HandlerResult> + Send + 'static,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
     let cert = generate_self_signed(&["localhost"]);
     let counter = ConnectionCounter::new();
@@ -164,7 +163,7 @@ pub async fn tls_server_with<F, Fut>(
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
 where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-    Fut: Future<Output = HandlerResult> + Send + 'static,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
     let cert = generate_self_signed(&["localhost"]);
     let counter = ConnectionCounter::new();

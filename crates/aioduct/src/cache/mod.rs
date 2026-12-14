@@ -2,20 +2,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use http::header::{AGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use http::header::{
+    AGE, ETAG, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RANGE,
+    VARY,
+};
 use http::{HeaderMap, Method, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+
 mod headers;
 mod policy;
 mod store;
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) use policy::is_response_cacheable;
+pub(crate) use policy::{allows_stale_on_error, is_response_cacheable};
 pub use store::{CacheStore, InMemoryCacheStore};
 
 #[cfg(test)]
-use headers::httpdate_parse;
-use headers::{parse_cache_control, parse_expires};
+use crate::http_date::parse_http_date as httpdate_parse;
+use headers::{cache_timing, parse_cache_control};
 use policy::{is_cacheable_method, is_cacheable_status, is_unsafe_method, vary_matches};
+
+pub(crate) fn can_store_request(method: &Method, headers: &HeaderMap) -> bool {
+    is_cacheable_method(method)
+        && !headers.contains_key(RANGE)
+        && !parse_cache_control(headers).no_store
+}
 
 /// A cached HTTP response entry stored by a [`CacheStore`].
 #[derive(Clone)]
@@ -25,50 +36,18 @@ pub struct CacheEntry {
     pub(crate) body: Bytes,
     pub(crate) stored_at: Instant,
     pub(crate) max_age: Option<Duration>,
-    pub(crate) expires_at: Option<SystemTime>,
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
-    pub(crate) must_revalidate: bool,
-    pub(crate) immutable: bool,
+    pub(crate) no_cache: bool,
+    pub(crate) initial_age: Duration,
     pub(crate) stale_while_revalidate: Option<Duration>,
     pub(crate) stale_if_error: Option<Duration>,
-    pub(crate) vary: Option<Vec<String>>,
-    pub(crate) request_vary_headers: Option<Vec<(String, Option<String>)>>,
+    pub(crate) request_vary_headers: Vec<(HeaderName, Vec<HeaderValue>)>,
 }
 
 impl CacheEntry {
-    fn is_fresh(&self) -> bool {
-        if let Some(max_age) = self.max_age {
-            return self.stored_at.elapsed() < max_age;
-        }
-        if let Some(expires) = self.expires_at {
-            return SystemTime::now() < expires;
-        }
-        false
-    }
-
-    fn age(&self) -> Duration {
-        self.stored_at.elapsed()
-    }
-
-    fn staleness(&self) -> Option<Duration> {
-        let age = self.age();
-        if let Some(max_age) = self.max_age {
-            if age > max_age {
-                return Some(age - max_age);
-            }
-            return None;
-        }
-        if let Some(expires) = self.expires_at {
-            if let Ok(since_epoch) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
-                && let Ok(expires_since) = expires.duration_since(SystemTime::UNIX_EPOCH)
-                && since_epoch > expires_since
-            {
-                return Some(since_epoch - expires_since);
-            }
-            return None;
-        }
-        None
+    fn staleness(&self, age: Duration) -> Option<Duration> {
+        age.checked_sub(self.max_age.unwrap_or_default())
     }
 
     fn has_validators(&self) -> bool {
@@ -79,7 +58,7 @@ impl CacheEntry {
 /// Configuration for the HTTP cache.
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
-    /// Maximum number of entries the cache can hold.
+    /// Maximum number of response variants. Zero disables storage.
     pub max_entries: usize,
 }
 
@@ -155,7 +134,12 @@ impl HttpCache {
         uri: &Uri,
         request_headers: &HeaderMap,
     ) -> CacheLookup {
-        if !is_cacheable_method(method) {
+        if !is_cacheable_method(method) || request_headers.contains_key(RANGE) {
+            return CacheLookup::Miss;
+        }
+
+        let request = parse_cache_control(request_headers);
+        if request.no_cache || request.no_store {
             return CacheLookup::Miss;
         }
 
@@ -171,55 +155,40 @@ impl HttpCache {
             return CacheLookup::Miss;
         };
 
-        if entry.is_fresh() && !entry.must_revalidate {
-            return CacheLookup::Fresh(CachedResponse {
-                status: entry.status,
-                headers: entry.headers.clone(),
-                body: entry.body.clone(),
-                age: entry.age(),
-            });
+        let captured_at = Instant::now();
+        let age = entry
+            .initial_age
+            .saturating_add(captured_at.saturating_duration_since(entry.stored_at));
+        let staleness = entry.staleness(age);
+        let reusable = !entry.no_cache
+            && (staleness.is_none()
+                || entry
+                    .stale_while_revalidate
+                    .zip(staleness)
+                    .is_some_and(|(window, stale)| stale <= window));
+        let stale_if_error = entry.stale_if_error;
+        if !reusable && !entry.has_validators() && stale_if_error.is_none() {
+            return CacheLookup::Miss;
         }
-
-        // immutable entries skip revalidation while fresh
-        if entry.immutable && entry.is_fresh() {
-            return CacheLookup::Fresh(CachedResponse {
-                status: entry.status,
-                headers: entry.headers.clone(),
-                body: entry.body.clone(),
-                age: entry.age(),
-            });
+        let cached = CachedResponse {
+            age,
+            captured_at,
+            staleness: staleness.unwrap_or_default(),
+            status: entry.status,
+            headers: entry.headers,
+            body: entry.body,
+        };
+        if reusable {
+            return CacheLookup::Fresh(cached);
         }
-
-        // stale-while-revalidate: serve stale content within the grace window
-        if let Some(swr) = entry.stale_while_revalidate
-            && let Some(staleness) = entry.staleness()
-            && staleness <= swr
-        {
-            return CacheLookup::Fresh(CachedResponse {
-                status: entry.status,
-                headers: entry.headers.clone(),
-                body: entry.body.clone(),
-                age: entry.age(),
-            });
+        CacheLookup::Stale {
+            validators: Validators {
+                etag: entry.etag,
+                last_modified: entry.last_modified,
+            },
+            cached,
+            stale_if_error,
         }
-
-        if entry.has_validators() {
-            return CacheLookup::Stale {
-                validators: Validators {
-                    etag: entry.etag.clone(),
-                    last_modified: entry.last_modified.clone(),
-                },
-                cached: CachedResponse {
-                    status: entry.status,
-                    headers: entry.headers.clone(),
-                    body: entry.body.clone(),
-                    age: entry.age(),
-                },
-                stale_if_error: entry.stale_if_error,
-            };
-        }
-
-        CacheLookup::Miss
     }
 
     pub(crate) fn store(
@@ -231,7 +200,7 @@ impl HttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
     ) {
-        if !is_cacheable_method(method) || !is_cacheable_status(status) {
+        if !can_store_request(method, request_headers) || !is_cacheable_status(status) {
             return;
         }
 
@@ -246,50 +215,42 @@ impl HttpCache {
             return;
         }
 
-        let mut vary_names = Vec::new();
-        for value in headers.get_all(http::header::VARY) {
+        let mut names = Vec::new();
+        for value in headers.get_all(VARY) {
             let Ok(value) = value.to_str() else {
                 return;
             };
-            vary_names.extend(
-                value
-                    .split(',')
-                    .map(|name| name.trim().to_ascii_lowercase()),
-            );
+            for field in value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                let Ok(name) = HeaderName::from_bytes(field.as_bytes()) else {
+                    return;
+                };
+                if name == "*" || policy::unresolved_host(&name, request_headers) {
+                    return;
+                }
+                names.push(name);
+            }
         }
-        let vary = (!vary_names.is_empty()).then_some(vary_names);
-        if vary
-            .as_deref()
-            .is_some_and(|names| policy::has_unresolved_host(names, request_headers))
-        {
-            return;
-        }
+        names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        names.dedup();
+        let request_vary_headers = names
+            .into_iter()
+            .map(|name| {
+                let values = request_headers.get_all(&name).iter().cloned().collect();
+                (name, values)
+            })
+            .collect();
 
-        let request_vary_headers = vary.as_ref().map(|vary_names| {
-            vary_names
-                .iter()
-                .map(|name| {
-                    let val = http::header::HeaderName::from_bytes(name.as_bytes())
-                        .ok()
-                        .and_then(|hn| request_headers.get(&hn))
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from);
-                    (name.clone(), val)
-                })
-                .collect::<Vec<_>>()
-        });
-
+        let (initial_age, max_age) = cache_timing(headers, directives.max_age, SystemTime::now());
         let entry = CacheEntry {
             status,
             headers: headers.clone(),
             body: body.clone(),
             stored_at: Instant::now(),
-            max_age: directives.max_age,
-            expires_at: if directives.max_age.is_none() {
-                parse_expires(headers)
-            } else {
-                None
-            },
+            max_age,
             etag: headers
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
@@ -298,11 +259,10 @@ impl HttpCache {
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .map(String::from),
-            must_revalidate: directives.must_revalidate,
-            immutable: directives.immutable,
+            no_cache: directives.no_cache,
+            initial_age,
             stale_while_revalidate: directives.stale_while_revalidate,
             stale_if_error: directives.stale_if_error,
-            vary,
             request_vary_headers,
         };
 
@@ -338,7 +298,9 @@ pub(crate) struct CachedResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
-    pub age: Duration,
+    age: Duration,
+    captured_at: Instant,
+    staleness: Duration,
 }
 
 pub(crate) struct Validators {
@@ -362,26 +324,21 @@ impl Validators {
 }
 
 impl CachedResponse {
-    pub fn into_http_response(self) -> http::Response<crate::body::RequestBodySend> {
-        use http_body_util::BodyExt;
+    pub(crate) fn within_stale_window(&self, window: Duration) -> bool {
+        self.staleness.saturating_add(self.captured_at.elapsed()) <= window
+    }
 
-        let mut builder = http::Response::builder().status(self.status);
-        for (name, value) in &self.headers {
-            builder = builder.header(name, value);
-        }
-        if let Ok(age_secs) = http::HeaderValue::from_str(&self.age.as_secs().to_string()) {
-            builder = builder.header(AGE, age_secs);
-        }
-        // SAFETY: the builder uses a valid status code and headers that were
-        // already validated when the response was originally received and cached.
-        #[allow(clippy::expect_used)]
-        builder
-            .body(
-                http_body_util::Full::new(self.body)
-                    .map_err(|never| match never {})
-                    .boxed_unsync(),
-            )
-            .expect("cached response build should not fail")
+    pub fn into_http_response(self) -> http::Response<crate::body::RequestBodySend> {
+        let age = self.age.saturating_add(self.captured_at.elapsed());
+        let mut response = http::Response::new(
+            Full::new(self.body)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        );
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers;
+        let _ = response.headers_mut().try_insert(AGE, age.as_secs().into());
+        response
     }
 }
 

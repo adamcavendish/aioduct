@@ -57,7 +57,7 @@ impl hyper::rt::Read for UpgradedLocal {
             return std::pin::Pin::new(&mut *self.io).poll_read(cx, buf);
         }
         let available = buf.remaining();
-        // Reborrow unfilled memory, then commit only the successful initialized extent.
+        // SAFETY: Hyper preserves initialization when reborrowing the unfilled tail.
         let result = unsafe {
             let mut child = hyper::rt::ReadBuf::uninit(buf.as_mut());
             match std::pin::Pin::new(&mut *self.io).poll_read(cx, child.unfilled()) {
@@ -68,6 +68,7 @@ impl hyper::rt::Read for UpgradedLocal {
         };
         match result {
             Poll::Ready(Ok(delivered)) => {
+                // SAFETY: delivered is the filled length of this cursor's child buffer.
                 unsafe {
                     buf.advance(delivered);
                 }

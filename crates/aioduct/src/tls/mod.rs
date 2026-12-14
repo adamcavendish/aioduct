@@ -23,6 +23,9 @@ use std::io;
 use std::pin::Pin;
 
 #[cfg(feature = "rustls")]
+use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+
+#[cfg(feature = "rustls")]
 use crate::error::AioductError;
 
 #[cfg(feature = "rustls")]
@@ -165,7 +168,6 @@ impl TlsInfo {
 /// Extract DNS Subject Alternative Names from a DER-encoded certificate.
 #[cfg(feature = "rustls")]
 pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
-    use x509_parser::prelude::*;
     let Ok((_, cert)) = X509Certificate::from_der(der) else {
         return std::sync::Arc::from([]);
     };

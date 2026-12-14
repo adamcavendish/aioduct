@@ -7,7 +7,10 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::*;
+use super::{
+    AtomicOrdering, Duration, HttpEngineSend, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
+    connect_proxy,
+};
 
 use aioduct_test_support::proxy_incoming_multipart as support;
 

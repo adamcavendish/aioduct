@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Arc, AtomicUsize, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Request,
+    Response, SmolExec, SmolIo, SmolRuntime, SocketAddr, server_http1, service_fn,
+};
 
 use aioduct::runtime::smol_rt::TcpConnector as SmolTcpConnector;
 use std::pin::Pin;
@@ -13,9 +16,8 @@ const UPSTREAM_GREETING: &[u8] = b"smol-upstream-greeting";
 const DOWNSTREAM_PAYLOAD: &[u8] = b"smol-downstream-payload";
 const UPSTREAM_ACK: &[u8] = b"smol-upstream-ack";
 
-type TunnelResult = Result<Vec<u8>, String>;
-type TunnelReport = oneshot::Receiver<TunnelResult>;
-type TunnelSender = Arc<Mutex<Option<oneshot::Sender<TunnelResult>>>>;
+type TunnelReport = oneshot::Receiver<Result<Vec<u8>, String>>;
+type TunnelSender = Arc<Mutex<Option<oneshot::Sender<Result<Vec<u8>, String>>>>>;
 
 async fn hyper_shutdown<T>(io: &mut T) -> Result<(), String>
 where
@@ -26,7 +28,7 @@ where
         .map_err(|error| format!("tunnel shutdown failed: {error}"))
 }
 
-fn send_report(sender: &TunnelSender, result: TunnelResult) {
+fn send_report(sender: &TunnelSender, result: Result<Vec<u8>, String>) {
     if let Some(sender) = sender.lock().unwrap().take() {
         let _ = sender.send(result);
     }

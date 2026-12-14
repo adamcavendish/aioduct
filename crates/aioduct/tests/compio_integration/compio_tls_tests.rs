@@ -187,7 +187,8 @@ fn start_mtls_h1_server(
 // ── Tests ────────────────────────────────────────────────────────
 
 fn self_signed_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
     (cert_der, key_der)
@@ -505,13 +506,19 @@ fn test_compio_tls_hsts_store_from_https_response() {
             .build_local()
             .unwrap();
 
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client
+            .get_local(&format!("https://localhost:{}/", addr.port()))
+            .unwrap()
+            .force_addr(addr)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hsts ok");
 
         // HSTS should be stored because this was an HTTPS response
         assert!(
-            hsts.should_upgrade("127.0.0.1"),
+            hsts.should_upgrade("localhost"),
             "HSTS should be stored from HTTPS responses with STS header"
         );
     });

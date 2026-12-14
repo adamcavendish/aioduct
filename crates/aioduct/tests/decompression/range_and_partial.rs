@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    Arc, Bytes, Full, HttpEngineSend, Infallible, Request, Response, TcpConnector, TokioRuntime,
+    h1_server_with,
+};
+#[cfg(feature = "gzip")]
+use super::{AtomicU32, Mutex, Ordering};
 
 fn sample_payload() -> Vec<u8> {
     b"AIODUCT-RANGE-PAYLOAD-".repeat(40)

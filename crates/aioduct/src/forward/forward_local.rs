@@ -32,6 +32,7 @@ type ResponseHook = Box<dyn FnOnce(&mut Response)>;
 ///
 /// Created via [`HttpEngineLocal::forward_local`]. Mirrors [`super::ForwardBuilderSend`]
 /// for completion-based runtimes.
+#[must_use = "call .send() to send the request"]
 pub struct ForwardBuilderLocal<
     'a,
     R: RuntimeLocal,

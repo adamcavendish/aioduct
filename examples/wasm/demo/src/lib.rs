@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use base64::Engine;
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::prelude::wasm_bindgen;
 
 use aioduct::WasmClient;
 

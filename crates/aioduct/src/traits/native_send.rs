@@ -15,6 +15,7 @@ use crate::runtime::{ConnectorSend, RuntimePoll};
 /// Returned by [`HttpClient::request()`] on [`HttpEngineSend`]. Internally wraps
 /// a standard [`RequestBuilderSend`](crate::request::RequestBuilderSend) with an
 /// owned client reference.
+#[must_use = "call .send() to send the request"]
 pub struct OwnedRequestBuilderSend<
     R: RuntimePoll,
     C: ConnectorSend,

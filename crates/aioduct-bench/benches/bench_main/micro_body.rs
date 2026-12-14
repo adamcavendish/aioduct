@@ -4,7 +4,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group};
 use http_body::Body;
 
-use super::shared::*;
+use super::shared::RT;
 
 const BODY_SIZE: usize = 64 * 1024;
 

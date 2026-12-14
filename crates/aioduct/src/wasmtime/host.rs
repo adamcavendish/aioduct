@@ -181,6 +181,7 @@ impl WasiHttpHooks for WasiHttpHost {
 
 /// Builder for [`WasiHttpHost`].
 #[derive(Default)]
+#[must_use = "call .build() to create the host"]
 pub struct WasiHttpHostBuilder {
     transport: Option<TransportConfig>,
     policy: Option<ExactOriginPolicy>,

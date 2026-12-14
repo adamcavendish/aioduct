@@ -193,9 +193,9 @@ coverage-lcov:
 
 # Run Miri on unsafe code paths
 miri:
-    cargo +nightly miri test -p aioduct --features tokio,json --lib -- client::h2_peer_settings::tests
-    cargo +nightly miri test -p aioduct --features tokio,json -- observer::transport::into_inner
-    cargo +nightly miri test -p aioduct --features tokio,json -- observation_lifecycle
+    cargo +nightly miri test -p aioduct --features tokio,json,precise-timing --lib -- \
+        client::h2_peer_settings::tests runtime::read_buf::tests \
+        observer::transport::tests observer::continuation::tests
 
 # Run Miri on all tests (comprehensive, slow)
 miri-all:

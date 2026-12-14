@@ -69,7 +69,7 @@ and protocol boundaries.
 
 hyper 1.x provides raw connection-level primitives. hyper-util wraps them in a legacy `Client` that mimics hyper 0.x behavior. aioduct skips hyper-util entirely and implements:
 
-- **IO adapters** (TokioIo, SmolIo): Bridge runtime-specific `AsyncRead`/`AsyncWrite` to `hyper::rt::Read`/`hyper::rt::Write`. Each is ~50 lines of unsafe pin projection.
+- **I/O adapters** bridge Tokio, smol, and compio streams to `hyper::rt::Read` and `hyper::rt::Write`. Adapters that accept a mutable byte slice initialize the unfilled region before reading.
 - **HTTP/2 task executors**: Separate internal `PollExecutor` and
   `CompletionExecutor` implementations delegate to the active runtime's
   `spawn_send` or `spawn_local` operation. Both use `PhantomData<fn() -> R>` so

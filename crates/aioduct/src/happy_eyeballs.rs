@@ -253,12 +253,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{mpsc, oneshot};
+
     use super::*;
     use crate::runtime::{ConnectorLocal, ConnectorSend, TransportLifetime};
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::timeout::race_deadline;
 
     fn test_ticket() -> std::future::Ready<io::Result<crate::runtime::transport::DialTicket>> {
         std::future::ready(Ok(crate::runtime::transport::DialTicket::new().0))
@@ -275,7 +279,7 @@ mod tests {
     async fn connect_happy_eyeballs<R: crate::runtime::RuntimePoll, C: ConnectorSend>(
         connector: &C,
         addrs: &[SocketAddr],
-        local: Option<std::net::IpAddr>,
+        local: Option<IpAddr>,
     ) -> io::Result<(C::Stream, SocketAddr)> {
         race::<R, _, _, _, _>(
             addrs,
@@ -300,7 +304,7 @@ mod tests {
     >(
         connector: &C,
         addrs: &[SocketAddr],
-        local: Option<std::net::IpAddr>,
+        local: Option<IpAddr>,
     ) -> io::Result<(C::Stream, SocketAddr)> {
         race::<R, _, _, _, _>(
             addrs,
@@ -366,31 +370,29 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct PendingConnector {
-        started: Arc<AtomicUsize>,
-        dropped: Arc<AtomicUsize>,
-        finished: Arc<tokio::sync::Notify>,
+        started: mpsc::UnboundedSender<PendingAttempt>,
     }
 
-    struct AttemptGuard(Arc<AtomicUsize>);
-
-    impl Drop for AttemptGuard {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
+    struct PendingAttempt {
+        addr: SocketAddr,
+        finished: oneshot::Receiver<()>,
     }
 
     async fn pending_attempt(
         connector: PendingConnector,
+        addr: SocketAddr,
         mut lifetime: TransportLifetime,
     ) -> io::Result<DummyStream> {
-        connector.started.fetch_add(1, Ordering::SeqCst);
-        let guard = AttemptGuard(Arc::clone(&connector.dropped));
+        let (finish, finished) = oneshot::channel();
+        connector
+            .started
+            .send(PendingAttempt { addr, finished })
+            .unwrap();
         lifetime.close_requested().await;
-        drop(guard);
         lifetime.finish(Ok(()));
-        connector.finished.notify_one();
+        let _ = finish.send(());
         Err(io::ErrorKind::Interrupted.into())
     }
 
@@ -399,10 +401,10 @@ mod tests {
 
         fn connect(
             &self,
-            _addr: SocketAddr,
+            addr: SocketAddr,
             lifetime: TransportLifetime,
         ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-            pending_attempt(self.clone(), lifetime)
+            pending_attempt(self.clone(), addr, lifetime)
         }
     }
 
@@ -411,11 +413,50 @@ mod tests {
 
         async fn connect(
             &self,
-            _addr: SocketAddr,
+            addr: SocketAddr,
             lifetime: TransportLifetime,
         ) -> io::Result<Self::Stream> {
-            pending_attempt(self.clone(), lifetime).await
+            pending_attempt(self.clone(), addr, lifetime).await
         }
+    }
+
+    async fn assert_parent_cancellation<R: RuntimeCompletion>(
+        connect: impl AsyncFnOnce(
+            &PendingConnector,
+            &[SocketAddr],
+            Option<IpAddr>,
+        ) -> io::Result<(DummyStream, SocketAddr)>,
+    ) {
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let connector = PendingConnector { started };
+        let addrs = pending_addrs();
+        let check = async {
+            // The stagger controls admission, not when the executor polls the second dial.
+            // Drop the race only after both connectors have actually started.
+            let mut pending = Vec::new();
+            let both_started = async {
+                for addr in addrs {
+                    let attempt = attempts.recv().await.unwrap();
+                    assert_eq!(attempt.addr, addr);
+                    pending.push(attempt);
+                }
+            };
+            let result = race_deadline(connect(&connector, &addrs, None), both_started).await;
+            assert!(
+                result.is_none(),
+                "a pending dial completed before cancellation"
+            );
+            for attempt in pending {
+                assert!(
+                    attempt.finished.await.is_ok(),
+                    "{} dropped without acknowledging close",
+                    attempt.addr
+                );
+            }
+        };
+        race_deadline(check, R::sleep(Duration::from_secs(5)))
+            .await
+            .expect("both dials should start and acknowledge parent cancellation");
     }
 
     #[derive(Default)]
@@ -782,7 +823,7 @@ mod tests {
 
     #[cfg(any(feature = "tokio", feature = "compio"))]
     #[derive(Default, Clone)]
-    struct RecordDials<C>(C, Arc<Mutex<Vec<Instant>>>);
+    struct RecordDials<C>(C, std::sync::Arc<Mutex<Vec<Instant>>>);
 
     #[cfg(feature = "tokio")]
     impl<C: ConnectorSend> ConnectorSend for RecordDials<C> {
@@ -985,36 +1026,12 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn parent_cancellation_signals_tokio_attempts() {
-        use crate::runtime::RuntimeCompletion;
         use crate::runtime::tokio_rt::TokioRuntime;
 
-        let connector = PendingConnector::default();
-        let started = Arc::clone(&connector.started);
-        let dropped = Arc::clone(&connector.dropped);
-        let result = crate::timeout::race_deadline(
-            connect_happy_eyeballs::<TokioRuntime, PendingConnector>(
-                &connector,
-                &pending_addrs(),
-                None,
-            ),
-            TokioRuntime::sleep(HAPPY_EYEBALLS_DELAY + Duration::from_millis(100)),
+        assert_parent_cancellation::<TokioRuntime>(
+            connect_happy_eyeballs::<TokioRuntime, PendingConnector>,
         )
         .await;
-
-        assert!(result.is_none(), "the cancellation deadline should win");
-        assert_eq!(started.load(Ordering::SeqCst), 2);
-        assert!(
-            crate::timeout::race_deadline(
-                async {
-                    while dropped.load(Ordering::SeqCst) != 2 {
-                        connector.finished.notified().await;
-                    }
-                },
-                TokioRuntime::sleep(Duration::from_secs(5))
-            )
-            .await
-            .is_some()
-        );
     }
 
     #[cfg(feature = "compio")]
@@ -1108,38 +1125,13 @@ mod tests {
     #[cfg(feature = "compio")]
     #[test]
     fn parent_cancellation_signals_compio_attempts() {
-        use crate::runtime::RuntimeCompletion;
         use crate::runtime::compio_rt::CompioRuntime;
 
-        compio_runtime::Runtime::new().unwrap().block_on(async {
-            let connector = PendingConnector::default();
-            let started = Arc::clone(&connector.started);
-            let dropped = Arc::clone(&connector.dropped);
-            let result = crate::timeout::race_deadline(
-                connect_happy_eyeballs_local::<CompioRuntime, PendingConnector>(
-                    &connector,
-                    &pending_addrs(),
-                    None,
-                ),
-                CompioRuntime::sleep(HAPPY_EYEBALLS_DELAY + Duration::from_millis(100)),
-            )
-            .await;
-
-            assert!(result.is_none(), "the cancellation deadline should win");
-            assert_eq!(started.load(Ordering::SeqCst), 2);
-            assert!(
-                crate::timeout::race_deadline(
-                    async {
-                        while dropped.load(Ordering::SeqCst) != 2 {
-                            connector.finished.notified().await;
-                        }
-                    },
-                    CompioRuntime::sleep(Duration::from_secs(5))
-                )
-                .await
-                .is_some()
-            );
-        });
+        compio_runtime::Runtime::new().unwrap().block_on(
+            assert_parent_cancellation::<CompioRuntime>(
+                connect_happy_eyeballs_local::<CompioRuntime, PendingConnector>,
+            ),
+        );
     }
 
     #[cfg(feature = "tokio")]
@@ -1149,7 +1141,7 @@ mod tests {
         let connector = TcpConnector;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
         let result = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
             &connector,
             &[addr],
@@ -1169,7 +1161,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good_addr = listener.local_addr().unwrap();
         let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
         let result = connect_happy_eyeballs::<TokioRuntime, TcpConnector>(
             &connector,
             &[bad_addr, good_addr],
@@ -1187,7 +1179,7 @@ mod tests {
             let connector = TcpConnector;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+            let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
             let result = connect_happy_eyeballs_local::<CompioRuntime, TcpConnector>(
                 &connector,
                 &[addr],
@@ -1207,7 +1199,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let good_addr = listener.local_addr().unwrap();
             let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-            let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+            let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
             let result = connect_happy_eyeballs_local::<CompioRuntime, TcpConnector>(
                 &connector,
                 &[bad_addr, good_addr],
@@ -1290,38 +1282,11 @@ mod tests {
     #[cfg(feature = "smol")]
     #[test]
     fn parent_cancellation_signals_smol_attempts() {
-        use crate::runtime::RuntimeCompletion;
         use crate::runtime::smol_rt::SmolRuntime;
 
-        smol::block_on(async {
-            let connector = PendingConnector::default();
-            let started = Arc::clone(&connector.started);
-            let dropped = Arc::clone(&connector.dropped);
-            let result = crate::timeout::race_deadline(
-                connect_happy_eyeballs::<SmolRuntime, PendingConnector>(
-                    &connector,
-                    &pending_addrs(),
-                    None,
-                ),
-                SmolRuntime::sleep(HAPPY_EYEBALLS_DELAY + Duration::from_millis(100)),
-            )
-            .await;
-
-            assert!(result.is_none(), "the cancellation deadline should win");
-            assert_eq!(started.load(Ordering::SeqCst), 2);
-            assert!(
-                crate::timeout::race_deadline(
-                    async {
-                        while dropped.load(Ordering::SeqCst) != 2 {
-                            connector.finished.notified().await;
-                        }
-                    },
-                    SmolRuntime::sleep(Duration::from_secs(5))
-                )
-                .await
-                .is_some()
-            );
-        });
+        smol::block_on(assert_parent_cancellation::<SmolRuntime>(
+            connect_happy_eyeballs::<SmolRuntime, PendingConnector>,
+        ));
     }
 
     #[cfg(feature = "smol")]
@@ -1332,7 +1297,7 @@ mod tests {
             let connector = TcpConnector;
             let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+            let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
             let result = connect_happy_eyeballs::<SmolRuntime, TcpConnector>(
                 &connector,
                 &[addr],

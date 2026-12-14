@@ -216,7 +216,7 @@ mod contract {
                             for waiter in [first, second] {
                                 let error = waiter.await.err().unwrap();
                                 assert!(matches!(&error, AioductError::Unsupported(msg) if msg == "no discovery"));
-                                assert!(!client.core.allows_stale_on_error(&uri, &error));
+                                assert!(!crate::cache::allows_stale_on_error(&error));
                             }
                             assert!(calls.is_empty());
                         }).unwrap();
