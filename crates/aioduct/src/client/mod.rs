@@ -14,6 +14,7 @@ mod dispatch_send;
 mod engine_local;
 mod engine_send;
 mod execute_local;
+mod execute_machine;
 mod execute_send;
 mod h2_peer_settings;
 mod proxy_connect;

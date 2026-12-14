@@ -35,6 +35,20 @@ pub(crate) struct RejectedAlias {
     origin: PoolOrigin,
 }
 
+#[cfg(test)]
+impl RejectedAlias {
+    pub(crate) fn for_test(host: &str) -> Self {
+        Self {
+            connection: ConnectionAssociation::allocate(),
+            origin: PoolOrigin {
+                scheme: Scheme::HTTPS,
+                host: host.to_owned(),
+                port: Some(443),
+            },
+        }
+    }
+}
+
 /// Immutable routing evidence for one waiting request. DNS is evaluated by
 /// dispatch. Only the selected physical connection needs a WebPKI check.
 #[cfg(feature = "rustls")]

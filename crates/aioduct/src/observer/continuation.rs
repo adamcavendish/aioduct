@@ -28,6 +28,44 @@ pub(crate) trait AttemptStartObserver {
     fn started(&self, attempt: u64, method: &Method, uri: &Uri, at: Instant);
 }
 
+pub(crate) trait AttemptExecutionObserver {
+    fn response_disposition(
+        &self,
+        attempt: u64,
+        response: ResponseInfo,
+        disposition: ResponseDisposition,
+    );
+
+    fn failed(&self, attempt: u64, error: &crate::error::AioductError);
+
+    fn stop_cleanup(&self, attempt: u64);
+}
+
+impl<T: AttemptExecutionObserver> AttemptExecutionObserver for Option<&T> {
+    fn response_disposition(
+        &self,
+        attempt: u64,
+        response: ResponseInfo,
+        disposition: ResponseDisposition,
+    ) {
+        if let Some(observer) = self {
+            observer.response_disposition(attempt, response, disposition);
+        }
+    }
+
+    fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
+        if let Some(observer) = self {
+            observer.failed(attempt, error);
+        }
+    }
+
+    fn stop_cleanup(&self, attempt: u64) {
+        if let Some(observer) = self {
+            observer.stop_cleanup(attempt);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NoopAttemptStartObserver;
 
@@ -401,6 +439,27 @@ macro_rules! attempt_diagnostics {
                     attempt,
                     completed: false,
                 })
+            }
+        }
+
+        impl AttemptExecutionObserver for $ty {
+            fn response_disposition(
+                &self,
+                attempt: u64,
+                response: ResponseInfo,
+                disposition: ResponseDisposition,
+            ) {
+                <$ty>::response_disposition(self, attempt, response, disposition);
+            }
+
+            fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
+                <$ty>::failed(self, attempt, error);
+            }
+
+            fn stop_cleanup(&self, attempt: u64) {
+                if let Some(cleanup) = self.cleanup(attempt) {
+                    cleanup.finish(super::CleanupState::Stopped, None);
+                }
             }
         }
     };

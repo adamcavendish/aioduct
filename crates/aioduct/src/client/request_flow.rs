@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use http::header::{
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
     HOST, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION,
@@ -7,8 +8,9 @@ use http::header::{
 };
 use http::{Method, StatusCode, Uri};
 
-use super::HttpEngineCore;
+use super::{HttpEngineCore, ResponseProcessing, boxed_response_from_bytes};
 use crate::body::RequestBody;
+use crate::cache::{can_store_request, is_response_cacheable};
 use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
 use crate::pool::PoolOrigin;
@@ -483,6 +485,69 @@ impl<B> HttpEngineCore<B> {
         }
 
         Ok(Some((next_uri, next_method, next_body, effective_fragment)))
+    }
+
+    /// Decompress a transport response when decompression is enabled.
+    ///
+    /// RFC 9110 §9.3.2: HEAD responses carry representation metadata without a
+    /// body; do not strip `Content-Encoding` or `Content-Length` by running
+    /// decompression.
+    pub(super) fn decompress_response_if_needed(
+        &self,
+        resp: Response,
+        method: &Method,
+        no_decompression: bool,
+        max_download_bytes: Option<u64>,
+    ) -> Result<Response, AioductError> {
+        if !no_decompression && !self.accept_encoding.is_empty() && *method != Method::HEAD {
+            resp.decompress(&self.accept_encoding, max_download_bytes)
+        } else {
+            Ok(resp)
+        }
+    }
+
+    pub(super) fn should_cache_response(
+        &self,
+        bypass_cache: bool,
+        method: &Method,
+        request_headers: &HeaderMap,
+        status: StatusCode,
+        response_headers: &HeaderMap,
+    ) -> bool {
+        !bypass_cache
+            && self.cache.is_some()
+            && can_store_request(method, request_headers)
+            && is_response_cacheable(status, response_headers)
+    }
+
+    pub(super) fn store_cached_response(
+        &self,
+        processing: ResponseProcessing,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body_bytes: Bytes,
+        fragment: Option<String>,
+    ) -> Response {
+        let ResponseProcessing {
+            method,
+            uri,
+            request_headers,
+            ..
+        } = processing;
+        if let Some(ref cache) = self.cache {
+            cache.store(
+                &method,
+                &uri,
+                status,
+                headers,
+                &body_bytes,
+                &request_headers,
+            );
+        }
+        let cached_resp = boxed_response_from_bytes(status, headers, body_bytes);
+        let mut response = Response::from_boxed(cached_resp, uri);
+        response.set_fragment(fragment);
+        response
     }
 }
 
