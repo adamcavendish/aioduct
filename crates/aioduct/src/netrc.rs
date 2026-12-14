@@ -16,10 +16,33 @@ pub struct Netrc {
 }
 
 /// A single machine entry from a .netrc file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct NetrcEntry {
     login: String,
     password: String,
+}
+
+#[derive(Debug)]
+struct NetrcToken {
+    value: String,
+    quoted: bool,
+}
+
+#[derive(Debug, Default)]
+enum ActiveSection {
+    #[default]
+    None,
+    Machine(String, NetrcEntry),
+    Default(NetrcEntry),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedValue {
+    Keyword,
+    MachineName,
+    Login,
+    Password,
+    IgnoreValue,
 }
 
 impl Netrc {
@@ -41,36 +64,89 @@ impl Netrc {
     pub fn parse(content: &str) -> Self {
         let mut entries = HashMap::new();
         let mut default = None;
+        let mut section = ActiveSection::None;
+        let mut expected = ExpectedValue::Keyword;
+        let mut skipping_macdef = false;
 
-        let tokens: Vec<&str> = content.split_whitespace().collect();
-        let mut i = 0;
+        for raw_line in content.split('\n') {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if skipping_macdef {
+                if line.bytes().all(|b| b.is_ascii_whitespace()) {
+                    skipping_macdef = false;
+                }
+                continue;
+            }
 
-        while i < tokens.len() {
-            match tokens[i] {
-                "machine" => {
-                    i += 1;
-                    if i >= tokens.len() {
-                        break;
+            let mut saw_macdef_on_line = false;
+            for token in tokenize_netrc_line(line) {
+                match expected {
+                    ExpectedValue::MachineName => {
+                        let normalized = normalize_host(&token.value);
+                        if !normalized.is_empty() {
+                            section = ActiveSection::Machine(normalized, NetrcEntry::default());
+                        }
+                        expected = ExpectedValue::Keyword;
                     }
-                    let machine = tokens[i].to_string();
-                    i += 1;
-                    let entry = parse_entry(&tokens, &mut i);
-                    if let Some(entry) = entry {
-                        entries.insert(machine, entry);
+                    ExpectedValue::Login => {
+                        if let ActiveSection::Machine(_, entry) | ActiveSection::Default(entry) =
+                            &mut section
+                        {
+                            entry.login = token.value;
+                        }
+                        expected = ExpectedValue::Keyword;
                     }
-                }
-                "default" => {
-                    i += 1;
-                    let entry = parse_entry(&tokens, &mut i);
-                    if let Some(entry) = entry {
-                        default = Some(Arc::new(entry));
+                    ExpectedValue::Password => {
+                        if let ActiveSection::Machine(_, entry) | ActiveSection::Default(entry) =
+                            &mut section
+                        {
+                            entry.password = token.value;
+                        }
+                        expected = ExpectedValue::Keyword;
                     }
-                }
-                _ => {
-                    i += 1;
+                    ExpectedValue::IgnoreValue => {
+                        expected = ExpectedValue::Keyword;
+                    }
+                    ExpectedValue::Keyword => {
+                        if token.quoted {
+                            continue;
+                        }
+                        match token.value.as_str() {
+                            "machine" => {
+                                flush_section(&mut section, &mut entries, &mut default);
+                                expected = ExpectedValue::MachineName;
+                            }
+                            "default" => {
+                                flush_section(&mut section, &mut entries, &mut default);
+                                section = ActiveSection::Default(NetrcEntry::default());
+                            }
+                            "login" => {
+                                expected = ExpectedValue::Login;
+                            }
+                            "password" | "passwd" => {
+                                expected = ExpectedValue::Password;
+                            }
+                            "account" => {
+                                expected = ExpectedValue::IgnoreValue;
+                            }
+                            "macdef" => {
+                                expected = ExpectedValue::IgnoreValue;
+                                saw_macdef_on_line = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
+
+            if saw_macdef_on_line {
+                if expected == ExpectedValue::IgnoreValue {
+                    expected = ExpectedValue::Keyword;
+                }
+                skipping_macdef = true;
+            }
         }
+
+        flush_section(&mut section, &mut entries, &mut default);
 
         Self {
             entries: Arc::new(entries),
@@ -79,7 +155,10 @@ impl Netrc {
     }
 
     fn lookup(&self, host: &str) -> Option<(&str, &str)> {
-        if let Some(entry) = self.entries.get(host) {
+        let normalized = normalize_host(host);
+        if !normalized.is_empty()
+            && let Some(entry) = self.entries.get(&normalized)
+        {
             return Some((&entry.login, &entry.password));
         }
         if let Some(ref entry) = self.default {
@@ -89,45 +168,87 @@ impl Netrc {
     }
 }
 
-fn parse_entry(tokens: &[&str], i: &mut usize) -> Option<NetrcEntry> {
-    let mut login = None;
-    let mut password = None;
+fn normalize_host(host: &str) -> String {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.to_ascii_lowercase()
+}
 
-    while *i < tokens.len() {
-        match tokens[*i] {
-            "login" => {
-                *i += 1;
-                if *i < tokens.len() {
-                    login = Some(tokens[*i].to_string());
-                }
-                *i += 1;
+fn flush_section(
+    section: &mut ActiveSection,
+    entries: &mut HashMap<String, NetrcEntry>,
+    default: &mut Option<Arc<NetrcEntry>>,
+) {
+    match std::mem::take(section) {
+        ActiveSection::None => {}
+        ActiveSection::Machine(machine, entry) => {
+            if !machine.is_empty() {
+                entries.entry(machine).or_insert(entry);
             }
-            "password" | "passwd" => {
-                *i += 1;
-                if *i < tokens.len() {
-                    password = Some(tokens[*i].to_string());
-                }
-                *i += 1;
-            }
-            "account" | "macdef" => {
-                *i += 1;
-                if *i < tokens.len() {
-                    *i += 1;
-                }
-            }
-            "machine" | "default" => {
-                break;
-            }
-            _ => {
-                *i += 1;
+        }
+        ActiveSection::Default(entry) => {
+            if default.is_none() {
+                *default = Some(Arc::new(entry));
             }
         }
     }
+}
 
-    Some(NetrcEntry {
-        login: login.unwrap_or_default(),
-        password: password.unwrap_or_default(),
-    })
+fn tokenize_netrc_line(line: &str) -> Vec<NetrcToken> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut value = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => {
+                        let Some(escaped) = chars.next() else {
+                            break;
+                        };
+                        match escaped {
+                            'n' => value.push('\n'),
+                            'r' => value.push('\r'),
+                            't' => value.push('\t'),
+                            other => value.push(other),
+                        }
+                    }
+                    other => value.push(other),
+                }
+            }
+            tokens.push(NetrcToken {
+                value,
+                quoted: true,
+            });
+        } else {
+            let mut value = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_whitespace() {
+                    break;
+                }
+                value.push(c);
+                chars.next();
+            }
+            tokens.push(NetrcToken {
+                value,
+                quoted: false,
+            });
+        }
+    }
+
+    tokens
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,8 +283,13 @@ impl Netrc {
 
         let is_secure = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
         let host = uri.host().unwrap_or("");
-        let is_loopback =
-            host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+        if host.is_empty() {
+            return;
+        }
+        let is_loopback = host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]";
 
         if !is_secure && !is_loopback {
             return;
@@ -376,7 +502,7 @@ mod tests {
     fn multiple_defaults_first_wins() {
         let netrc =
             Netrc::parse("default login first password p1\ndefault login second password p2");
-        assert_eq!(netrc.lookup("any.host"), Some(("second", "p2")));
+        assert_eq!(netrc.lookup("any.host"), Some(("first", "p1")));
     }
 
     #[test]
@@ -510,5 +636,115 @@ mod tests {
         let mut req = http::Request::builder().uri(&uri).body(()).unwrap();
         netrc.apply(req.headers_mut(), &uri);
         assert!(req.headers().contains_key("authorization"));
+    }
+
+    #[test]
+    fn hash_comments_are_ignored() {
+        let netrc = Netrc::parse(
+            "# machine fake.com login bad password bad\n\
+             \t# default login evil password evil\n\
+             machine real.com login alice password p#ss # inline comment\n\
+             machine quoted.com login \"#user\" password \"#pass\" # trailing\n",
+        );
+        assert_eq!(netrc.lookup("fake.com"), None);
+        assert_eq!(netrc.lookup("unknown.com"), None);
+        assert_eq!(netrc.lookup("real.com"), Some(("alice", "p#ss")));
+        assert_eq!(netrc.lookup("quoted.com"), Some(("#user", "#pass")));
+    }
+
+    #[test]
+    fn quoted_strings_and_escapes_are_parsed() {
+        let netrc = Netrc::parse(
+            "machine example.com login \"alice smith\" password \"p@ss \\\"word\\\" \\\\ \\t\\n\\r\"\n\
+             machine empty.com login \"\" password \"\"\n\
+             machine kw.com login \"machine\" password \"default\"\n",
+        );
+        assert_eq!(
+            netrc.lookup("example.com"),
+            Some(("alice smith", "p@ss \"word\" \\ \t\n\r"))
+        );
+        assert_eq!(netrc.lookup("empty.com"), Some(("", "")));
+        assert_eq!(netrc.lookup("kw.com"), Some(("machine", "default")));
+    }
+
+    #[test]
+    fn macdef_body_skipped_through_blank_line() {
+        let netrc = Netrc::parse(
+            "machine first.com\n\
+               login alice\n\
+               password secret\n\
+               macdef init\n\
+                 machine bogus.com login bad password bad\n\
+                 default login evil password evil\n\
+                 password overwritten\n\
+             \n\
+             machine second.com\r\n\
+               login bob\r\n\
+               password bobpass\r\n\
+               macdef cleanup\r\n\
+                 machine bogus2.com login x password y\r\n\
+             \r\n\
+             machine third.com login carol password carolpass\n",
+        );
+        assert_eq!(netrc.lookup("first.com"), Some(("alice", "secret")));
+        assert_eq!(netrc.lookup("bogus.com"), None);
+        assert_eq!(netrc.lookup("bogus2.com"), None);
+        assert_eq!(netrc.lookup("unknown.com"), None);
+        assert_eq!(netrc.lookup("second.com"), Some(("bob", "bobpass")));
+        assert_eq!(netrc.lookup("third.com"), Some(("carol", "carolpass")));
+    }
+
+    #[test]
+    fn duplicate_machine_first_wins_and_machine_beats_default() {
+        let netrc = Netrc::parse(
+            "default login fallback password fpass\n\
+             machine example.com login first password p1\n\
+             machine example.com login second password p2\n",
+        );
+        assert_eq!(netrc.lookup("example.com"), Some(("first", "p1")));
+        assert_eq!(netrc.lookup("other.com"), Some(("fallback", "fpass")));
+    }
+
+    #[test]
+    fn host_lookup_is_case_insensitive_and_handles_ipv6_brackets() {
+        let netrc = Netrc::parse(
+            "machine API.Example.COM login alice password secret\n\
+             machine ::1 login v6user password v6pass\n\
+             machine [2001:db8::1] login bracketed password bpass\n\
+             machine \"\" login ignored password ignored\n",
+        );
+        assert_eq!(netrc.lookup("api.example.com"), Some(("alice", "secret")));
+        assert_eq!(netrc.lookup("API.EXAMPLE.COM"), Some(("alice", "secret")));
+        assert_eq!(netrc.lookup("::1"), Some(("v6user", "v6pass")));
+        assert_eq!(netrc.lookup("[::1]"), Some(("v6user", "v6pass")));
+        assert_eq!(netrc.lookup("2001:db8::1"), Some(("bracketed", "bpass")));
+        assert_eq!(netrc.lookup("[2001:db8::1]"), Some(("bracketed", "bpass")));
+        assert_eq!(netrc.lookup(""), None);
+
+        let uri: Uri = "http://[::1]:8080/path".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &uri);
+        assert!(headers.contains_key(AUTHORIZATION));
+
+        let local_netrc = Netrc::parse("machine localhost login u password p\n");
+        let uri_upper: Uri = "http://LOCALHOST:8080/path".parse().unwrap();
+        let mut headers_upper = HeaderMap::new();
+        local_netrc.apply(&mut headers_upper, &uri_upper);
+        assert!(headers_upper.contains_key(AUTHORIZATION));
+    }
+
+    #[test]
+    fn malformed_unicode_and_control_inputs_never_panic() {
+        for input in [
+            "machine example.com login \"unterminated",
+            "machine example.com login \"trailing\\",
+            "machine \u{0000}\u{0007} login 日本語 password 🔑\"unclosed\n",
+            "macdef\n  machine fake login a password b",
+            "macdef init\n  no blank line at eof",
+            "\"\" \"\" \"\"",
+            "###\r\n\r\n",
+        ] {
+            let _ = Netrc::parse(input);
+        }
     }
 }
