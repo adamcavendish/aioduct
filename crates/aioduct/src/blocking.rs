@@ -1,3 +1,5 @@
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
+use std::future::Future;
 use std::marker::PhantomData;
 use std::time::Duration;
 
@@ -48,6 +50,11 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
     /// Get a reference to the inner async client.
     pub fn inner(&self) -> &C {
         &self.inner
+    }
+
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
+    pub(crate) fn drive_for_test<F: Future>(&self, future: F) -> F::Output {
+        R::block_on_session(&self.session, future).unwrap()
     }
 
     /// Start a GET request.

@@ -9,7 +9,7 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::endpoint_resolution::system_list_answers;
+use super::system_resolver::discover;
 use super::tcp_transport::TcpTransport;
 use super::{
     BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
@@ -254,7 +254,8 @@ impl super::ConnectorSend for TcpConnector {
 
 // ── DefaultResolver ───────────────────────────────────────────────────────
 
-/// Default DNS resolver using smol's `net::resolve`.
+/// Uses smol's `net::resolve` for ordinary lookups and dedicated system
+/// workers for endpoint discovery.
 pub struct DefaultResolver;
 
 impl Resolve for DefaultResolver {
@@ -291,7 +292,7 @@ impl Resolve for DefaultResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        system_list_answers(self.resolve_all(&query.host, query.port), query)
+        discover(query)
     }
 }
 

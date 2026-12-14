@@ -1,3 +1,5 @@
+mod discovery;
+
 use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -5,12 +7,16 @@ use std::pin::Pin;
 
 use blocking::unblock;
 
-use super::{EndpointAnswers, EndpointQuery, Resolve, endpoint_resolution::system_list_answers};
+pub(super) use discovery::discover;
+pub(crate) use discovery::for_client;
+
+use super::{EndpointAnswers, EndpointQuery, Resolve};
 
 /// An OS DNS resolver that can run on any native executor.
 ///
-/// Explicit system lookups use the shared worker pool of the `blocking` crate.
-/// Clients without an explicit resolver use their runtime's own DNS adapter.
+/// Ordinary lookups use the shared worker pool of the `blocking` crate.
+/// Endpoint discovery uses a separate, bounded pool across native runtimes.
+/// Dropping the answers stops waiting but cannot interrupt an active OS call.
 ///
 /// ```
 /// use aioduct::{StaticResolver, SystemResolver};
@@ -59,7 +65,7 @@ impl Resolve for SystemResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        system_list_answers(self.resolve_all(&query.host, query.port), query)
+        discover(query)
     }
 }
 

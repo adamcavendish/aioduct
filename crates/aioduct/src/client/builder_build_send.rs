@@ -150,8 +150,7 @@ where
                     .to_owned(),
             ));
         }
-        let client_side_load_balancing = this.build_client_side_load_balancing()?;
-        let resolver = this.build_resolver();
+        let resolver = this.build_resolver()?;
         let self_ = this;
 
         let exchange_limit = self_.pool_exchange_limit()?;
@@ -313,7 +312,7 @@ where
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,
                 proxy_chain: self_.proxy_chain,
-                client_side_load_balancing,
+                client_side_load_balancing: self_.client_side_load_balancing.map(Arc::new),
                 resolver,
                 auto_tune: self_.auto_tune,
                 http2: self_.http2,

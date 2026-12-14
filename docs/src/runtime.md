@@ -39,8 +39,9 @@ implements this trait.
 
 ### Native DNS resolution
 
-Each client uses its runtime's `default_resolver()`, including blocking clients.
-Enabling another runtime feature leaves that selection unchanged. Tokio uses
+For ordinary requests, native clients use their runtime's `default_resolver()`,
+including blocking clients. Enabling another runtime feature leaves that
+selection unchanged. Tokio uses
 `tokio::net::lookup_host`, smol uses `smol::net::resolve`, and compio runs the
 OS lookup through `compio_runtime::spawn_blocking`.
 
@@ -51,10 +52,9 @@ opt into a second lookup. IP literals and requests with `.force_addr()`
 bypass hostname resolution.
 
 `SystemResolver` is now a distinct type. It works on any native executor,
-including inside `StaticResolver` and `FallbackResolver`. It submits OS
-lookups to the shared worker pool of the `blocking` crate. Its worker limit
-is independent of the client's executor. Dropping a lookup cannot stop an
-OS call already in progress. Custom runtimes inherit this resolver when
+including inside `StaticResolver` and `FallbackResolver`. Its `resolve` and
+`resolve_all` methods submit OS lookups to the shared worker pool of the
+`blocking` crate. Custom runtimes inherit this resolver when
 a native runtime feature is enabled and can override `default_resolver()`
 to supply their own adapter or return `None`.
 
@@ -141,6 +141,32 @@ Implement `resolve_endpoints` when a caller needs complete address sets,
 their origin and expiry, or authoritative negative answers. Calling this
 method directly performs one lookup. It does not start background refresh
 or change how the HTTP client selects connections.
+
+### System lookups during discovery
+
+For `resolve_endpoints`, the native default resolvers and explicit
+`SystemResolver` run OS lookups in a dedicated, process-wide pool. It currently
+allows 32 concurrent calls. Workers start on demand and exit after 30 seconds
+of inactivity. Waiting for capacity is asynchronous
+and counts against the original query deadline. Calling a resolver directly
+uses the process limit without assigning unrelated lookups to one client.
+
+A client configured for load balancing currently shares a limit of four
+calls across its clones and the system branches of `StaticResolver` and
+`FallbackResolver`.
+Only one OS lookup per host and port can run at a time for that client.
+The resolver asks the OS for the full address list even on a partial refresh.
+A timed-out lookup keeps its slot until the OS returns. A later query can
+stop waiting at its own deadline and never receives the old query's result.
+
+Closing the last client or blocking session does not wait for these workers.
+A permanently stuck OS call still occupies one slot. When all slots are busy,
+new system discovery calls wait for capacity or their deadline. An OS failure
+or timeout provides no evidence that the endpoint set is empty.
+
+Hickory and custom asynchronous resolvers keep their own execution model.
+Custom resolvers that start independent tasks must manage their own cancellation
+and concurrency limits.
 
 ### Migrating a resolver to 0.3
 

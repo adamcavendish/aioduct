@@ -18,6 +18,8 @@ use crate::http2::Http2Config;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+use crate::runtime::system_resolver;
 use crate::runtime::{Resolve, RuntimeCompletion, StaticResolver};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
@@ -208,35 +210,36 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
 }
 
 impl<R, C, O> HttpEngineBuilder<R, C, O> {
-    pub(super) fn build_client_side_load_balancing(
-        &mut self,
-    ) -> Result<Option<Arc<ClientSideLoadBalancingConfig>>, AioductError> {
-        let Some(config) = self.client_side_load_balancing.take() else {
-            return Ok(None);
-        };
-        #[cfg(unix)]
-        if self.unix_socket.is_some() {
-            return Err(AioductError::Unsupported(
-                "client-side load balancing is unavailable over a Unix socket".into(),
-            ));
-        }
-        config.validate(self.address_family, self.local_address)?;
-        Ok(Some(Arc::new(config)))
-    }
-
-    pub(super) fn build_resolver(&mut self) -> Option<Arc<dyn Resolve>>
+    pub(super) fn build_resolver(&mut self) -> Result<Option<Arc<dyn Resolve>>, AioductError>
     where
         R: RuntimeCompletion,
     {
-        let fallback = self.resolver.take().or_else(R::default_resolver);
-        let Some(overrides) = self.static_resolves.take() else {
-            return fallback;
-        };
-        let mut resolver = StaticResolver::new(fallback);
-        for (host, addrs) in overrides {
-            resolver.add(host, addrs);
+        if let Some(config) = &self.client_side_load_balancing {
+            #[cfg(unix)]
+            if self.unix_socket.is_some() {
+                return Err(AioductError::Unsupported(
+                    "client-side load balancing is unavailable over a Unix socket".into(),
+                ));
+            }
+            config.validate(self.address_family, self.local_address)?;
         }
-        Some(Arc::new(resolver))
+
+        let fallback = self.resolver.take().or_else(R::default_resolver);
+        let resolver: Option<Arc<dyn Resolve>> =
+            if let Some(overrides) = self.static_resolves.take() {
+                let mut resolver = StaticResolver::new(fallback);
+                for (host, addrs) in overrides {
+                    resolver.add(host, addrs);
+                }
+                Some(Arc::new(resolver))
+            } else {
+                fallback
+            };
+        #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+        if self.client_side_load_balancing.is_some() {
+            return Ok(resolver.map(system_resolver::for_client));
+        }
+        Ok(resolver)
     }
 
     pub(super) fn pool_exchange_limit(&self) -> Result<Option<NonZeroUsize>, AioductError> {
