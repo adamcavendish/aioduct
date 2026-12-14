@@ -28,6 +28,7 @@ impl SseStreamExt for crate::wasm::WasmSseStream {
 }
 
 /// An owned request builder for the WASM client.
+#[must_use = "call .send() to send the request"]
 pub struct OwnedWasmRequestBuilder<O = crate::observer::NoopObserver>
 where
     O: crate::observer::Observer,

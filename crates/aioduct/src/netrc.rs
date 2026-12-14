@@ -132,25 +132,21 @@ fn parse_entry(tokens: &[&str], i: &mut usize) -> Option<NetrcEntry> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn default_netrc_path() -> Result<PathBuf, io::Error> {
-    if let Ok(path) = std::env::var("NETRC") {
+    if let Some(path) = std::env::var_os("NETRC") {
         return Ok(PathBuf::from(path));
     }
 
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
 
-    let path = PathBuf::from(home).join(".netrc");
+    let path = home.join(".netrc");
     if path.exists() {
         return Ok(path);
     }
 
-    let alt_path = PathBuf::from(
-        std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default(),
-    )
-    .join("_netrc");
+    let alt_path = home.join("_netrc");
     if alt_path.exists() {
         return Ok(alt_path);
     }
@@ -189,8 +185,6 @@ impl Netrc {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn parse_simple_netrc() {
@@ -405,173 +399,84 @@ mod tests {
 
     #[test]
     fn load_from_file_succeeds() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("test_netrc");
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            writeln!(f, "machine file.example.com login fuser password fpass").unwrap();
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test_netrc");
+        std::fs::write(
+            &path,
+            "machine file.example.com login fuser password fpass\n",
+        )
+        .unwrap();
         let netrc = Netrc::load(&path).unwrap();
         assert_eq!(netrc.lookup("file.example.com"), Some(("fuser", "fpass")));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
     fn credentials_from_path() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_mw_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("test_netrc_mw");
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            writeln!(f, "machine netrc.example.com login mwuser password mwpass").unwrap();
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test_netrc_mw");
+        std::fs::write(
+            &path,
+            "machine netrc.example.com login mwuser password mwpass\n",
+        )
+        .unwrap();
         let netrc = Netrc::load(&path).unwrap();
         let uri: http::Uri = "https://netrc.example.com/test".parse().unwrap();
         let mut req = http::Request::builder().uri(&uri).body(()).unwrap();
         netrc.apply(req.headers_mut(), &uri);
         assert!(req.headers().contains_key("authorization"));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
     fn default_netrc_path_via_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_env_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("custom_netrc");
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            writeln!(f, "machine env.example.com login envuser password envpass").unwrap();
+        const CHILD: &str = "AIODUCT_TEST_NETRC_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let expected = match case.as_str() {
+                "override" => "custom",
+                "alternate" => "_netrc",
+                "home" | "missing" => ".netrc",
+                _ => panic!("unexpected netrc case"),
+            };
+            assert_eq!(default_netrc_path().unwrap(), home.join(expected));
+            if case != "missing" {
+                let netrc = Netrc::load_default().unwrap();
+                assert_eq!(netrc.lookup("example.com"), Some(("user", "pass")));
+                let uri: Uri = "https://example.com/test".parse().unwrap();
+                let mut headers = HeaderMap::new();
+                netrc.apply(&mut headers, &uri);
+                assert!(headers.contains_key(AUTHORIZATION));
+            }
+            return;
         }
-        unsafe { std::env::set_var("NETRC", path.to_str().unwrap()) };
-        let result = default_netrc_path();
-        unsafe { std::env::remove_var("NETRC") };
-        assert_eq!(result.unwrap(), path);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
-    }
 
-    #[test]
-    fn default_netrc_path_falls_back_to_home_dotnetrc() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_home_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let netrc_path = dir.join(".netrc");
-        {
-            let mut f = std::fs::File::create(&netrc_path).unwrap();
-            writeln!(f, "machine home.example.com login hu password hp").unwrap();
+        // Exercise the real environment lookup without changing the test runner's HOME.
+        let dir = tempfile::tempdir().unwrap();
+        for (case, file) in [
+            ("missing", None),
+            ("alternate", Some("_netrc")),
+            ("home", Some(".netrc")),
+            ("override", Some("custom")),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "netrc::tests::default_netrc_path_via_env",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env("HOME", dir.path())
+                .env_remove("NETRC");
+            // Leave earlier files in place to check precedence.
+            if let Some(file) = file {
+                let path = dir.path().join(file);
+                std::fs::write(&path, "machine example.com login user password pass\n").unwrap();
+                if case == "override" {
+                    command.env("NETRC", &path);
+                }
+            }
+            assert!(command.status().unwrap().success(), "{case}");
         }
-        unsafe { std::env::remove_var("NETRC") };
-        let saved_home = std::env::var("HOME").ok();
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
-        let result = default_netrc_path();
-        if let Some(h) = saved_home {
-            unsafe { std::env::set_var("HOME", h) };
-        } else {
-            unsafe { std::env::remove_var("HOME") };
-        }
-        assert_eq!(result.unwrap(), netrc_path);
-        let _ = std::fs::remove_file(&netrc_path);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn default_netrc_path_falls_back_to_underscore_netrc() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_alt_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let alt_path = dir.join("_netrc");
-        {
-            let mut f = std::fs::File::create(&alt_path).unwrap();
-            writeln!(f, "machine alt.example.com login au password ap").unwrap();
-        }
-        let dotnetrc = dir.join(".netrc");
-        let _ = std::fs::remove_file(&dotnetrc);
-
-        unsafe { std::env::remove_var("NETRC") };
-        let saved_home = std::env::var("HOME").ok();
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
-        let result = default_netrc_path();
-        if let Some(h) = saved_home {
-            unsafe { std::env::set_var("HOME", h) };
-        } else {
-            unsafe { std::env::remove_var("HOME") };
-        }
-        assert_eq!(result.unwrap(), alt_path);
-        let _ = std::fs::remove_file(&alt_path);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn default_netrc_path_returns_dotnetrc_when_neither_exists() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join("aioduct_netrc_neither_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::remove_file(dir.join(".netrc"));
-        let _ = std::fs::remove_file(dir.join("_netrc"));
-
-        unsafe { std::env::remove_var("NETRC") };
-        let saved_home = std::env::var("HOME").ok();
-        unsafe { std::env::set_var("HOME", dir.to_str().unwrap()) };
-        let result = default_netrc_path();
-        if let Some(h) = saved_home {
-            unsafe { std::env::set_var("HOME", h) };
-        } else {
-            unsafe { std::env::remove_var("HOME") };
-        }
-        assert_eq!(result.unwrap(), dir.join(".netrc"));
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn load_default_via_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_load_default_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("load_default_netrc");
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            writeln!(f, "machine ld.example.com login ldu password ldp").unwrap();
-        }
-        unsafe { std::env::set_var("NETRC", path.to_str().unwrap()) };
-        let netrc = Netrc::load_default().unwrap();
-        unsafe { std::env::remove_var("NETRC") };
-        assert_eq!(netrc.lookup("ld.example.com"), Some(("ldu", "ldp")));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn credentials_from_default_via_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        use std::io::Write;
-        let dir = std::env::temp_dir().join("aioduct_netrc_mw_default_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("mw_default_netrc");
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            writeln!(f, "machine mwd.example.com login mwdu password mwdp").unwrap();
-        }
-        unsafe { std::env::set_var("NETRC", path.to_str().unwrap()) };
-        let netrc = Netrc::load_default().unwrap();
-        unsafe { std::env::remove_var("NETRC") };
-
-        let uri: http::Uri = "https://mwd.example.com/test".parse().unwrap();
-        let mut req = http::Request::builder().uri(&uri).body(()).unwrap();
-        netrc.apply(req.headers_mut(), &uri);
-        assert!(req.headers().contains_key("authorization"));
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

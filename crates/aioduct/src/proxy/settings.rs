@@ -46,25 +46,17 @@ impl ProxySettings {
     /// Reads `HTTP_PROXY` / `http_proxy`, `HTTPS_PROXY` / `https_proxy`,
     /// and `NO_PROXY` / `no_proxy`. The uppercase variant takes precedence.
     pub fn from_env() -> Self {
-        Self::from_env_variables(
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            NoProxy::from_env(),
-        )
+        Self::from_env_variables(|name| std::env::var(name), NoProxy::from_env())
     }
 
     pub(super) fn from_env_variables(
-        http_upper: &str,
-        http_lower: &str,
-        https_upper: &str,
-        https_lower: &str,
+        read: impl Fn(&str) -> Result<String, std::env::VarError>,
         no_proxy: NoProxy,
     ) -> Self {
-        let (http_proxy, http_proxy_error) = capture_env_proxy(env_proxy(http_upper, http_lower));
+        let (http_proxy, http_proxy_error) =
+            capture_env_proxy(env_proxy(&read, "HTTP_PROXY", "http_proxy"));
         let (https_proxy, https_proxy_error) =
-            capture_env_proxy(env_proxy(https_upper, https_lower));
+            capture_env_proxy(env_proxy(&read, "HTTPS_PROXY", "https_proxy"));
         Self {
             http_proxy,
             https_proxy,
@@ -229,10 +221,14 @@ fn uses_https_proxy(uri: &Uri) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
 }
 
-pub(super) fn env_proxy(upper: &str, lower: &str) -> Result<Option<ProxyConfig>, BuilderError> {
-    let (name, value) = match std::env::var(upper) {
+pub(super) fn env_proxy(
+    read: impl Fn(&str) -> Result<String, std::env::VarError>,
+    upper: &str,
+    lower: &str,
+) -> Result<Option<ProxyConfig>, BuilderError> {
+    let (name, value) = match read(upper) {
         Ok(value) => (upper, value),
-        Err(std::env::VarError::NotPresent) => match std::env::var(lower) {
+        Err(std::env::VarError::NotPresent) => match read(lower) {
             Ok(value) => (lower, value),
             Err(std::env::VarError::NotPresent) => return Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {

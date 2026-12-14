@@ -1,4 +1,4 @@
-use super::*;
+use super::{CompioRuntime, Duration, HttpEngineLocal, TcpConnector};
 
 // ── HTTP CONNECT tunnel proxy for HTTPS via local engine (connect_tunnel_local) ─
 

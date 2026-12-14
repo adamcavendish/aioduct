@@ -135,6 +135,8 @@ impl super::SocketConfig for CompioTcpStream {
         const IPPROTO_TCP: std::ffi::c_int = 6;
         const TCP_FASTOPEN_CONNECT: std::ffi::c_int = 30;
         let optval: std::ffi::c_int = 1;
+        // SAFETY: the borrowed socket stays open for this synchronous call.
+        // The pointer and length describe the live c_int option value.
         unsafe {
             let ret = setsockopt(
                 fd,
@@ -306,20 +308,10 @@ impl Read for CompioTcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: rt::ReadBufCursor<'_>,
+        buf: rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().project();
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(buf.as_mut().as_mut_ptr() as *mut u8, buf.as_mut().len())
-        };
-        match this.poll_fd.poll_read(cx, dst) {
-            Poll::Ready(Ok(n)) => {
-                unsafe { buf.advance(n) };
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        super::read_buf::poll_initialized(buf, |dst| this.poll_fd.poll_read(cx, dst))
     }
 }
 
@@ -410,21 +402,11 @@ where
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: rt::ReadBufCursor<'_>,
+        buf: rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        let slice = unsafe {
-            let uninit = buf.as_mut();
-            std::ptr::write_bytes(uninit.as_mut_ptr(), 0, uninit.len());
-            std::slice::from_raw_parts_mut(uninit.as_mut_ptr() as *mut u8, uninit.len())
-        };
-        match futures_io::AsyncRead::poll_read(self.project().inner, cx, slice) {
-            Poll::Ready(Ok(n)) => {
-                unsafe { buf.advance(n) };
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+        super::read_buf::poll_initialized(buf, |dst| {
+            futures_io::AsyncRead::poll_read(self.project().inner, cx, dst)
+        })
     }
 }
 
@@ -473,19 +455,12 @@ impl Resolve for DefaultResolver {
         host: &str,
         port: u16,
     ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(AssertSend(async move {
-            let addrs = compio_runtime::spawn_blocking(move || {
-                use std::net::ToSocketAddrs;
-                addr.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>())
-            })
-            .await
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-            let addrs = addrs?;
-            addrs.into_iter().next().ok_or_else(|| {
+        let addresses = self.resolve_all(host, port);
+        Box::pin(async move {
+            addresses.await?.into_iter().next().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
             })
-        }))
+        })
     }
 
     fn resolve_all(
@@ -494,7 +469,7 @@ impl Resolve for DefaultResolver {
         port: u16,
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
         let addr = format!("{host}:{port}");
-        Box::pin(AssertSend(async move {
+        Box::pin(async move {
             let addrs = compio_runtime::spawn_blocking(move || {
                 use std::net::ToSocketAddrs;
                 addr.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>())
@@ -509,30 +484,11 @@ impl Resolve for DefaultResolver {
                 ));
             }
             Ok(addrs)
-        }))
+        })
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
         discover(query)
-    }
-}
-
-/// Wrapper that unsafely implements `Send` for a `!Send` future.
-///
-/// # Safety
-///
-/// Only safe in compio's thread-per-core model where futures never cross
-/// thread boundaries.
-struct AssertSend<F>(F);
-
-unsafe impl<F> Send for AssertSend<F> {}
-
-impl<F: Future> Future for AssertSend<F> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
-        inner.poll(cx)
     }
 }
 

@@ -93,6 +93,17 @@ impl CacheStore for InMemoryCacheStore {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        if inner.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = inner.entries.get_mut(&key).and_then(|variants| {
+            variants
+                .iter_mut()
+                .find(|e| e.request_vary_headers == entry.request_vary_headers)
+        }) {
+            *existing = entry;
+            return;
+        }
         let total_variants: usize = inner.entries.values().map(|v| v.len()).sum();
         if total_variants >= inner.max_entries
             && let Some(oldest_key) = find_oldest_entry(&inner.entries)
@@ -110,15 +121,7 @@ impl CacheStore for InMemoryCacheStore {
                 variants.swap_remove(oldest_idx);
             }
         }
-        let variants = inner.entries.entry(key).or_default();
-        if let Some(existing) = variants
-            .iter_mut()
-            .find(|e| e.request_vary_headers == entry.request_vary_headers)
-        {
-            *existing = entry;
-        } else {
-            variants.push(entry);
-        }
+        inner.entries.entry(key).or_default().push(entry);
     }
 
     fn remove(&self, method: &Method, uri: &Uri) {

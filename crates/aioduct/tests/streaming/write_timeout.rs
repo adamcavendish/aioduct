@@ -37,7 +37,10 @@ fn check(version: Version, upload: Upload, send: impl FnOnce(String) -> AioductE
     // Keep the incoming body alive without consuming it or sending headers.
     let hold = |request| async move {
         let _hold = request;
-        std::future::pending::<h1::HandlerResult>().await
+        std::future::pending::<
+            Result<http::Response<http_body_util::Full<Bytes>>, std::convert::Infallible>,
+        >()
+        .await
     };
     let server = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -64,7 +67,7 @@ fn check(version: Version, upload: Upload, send: impl FnOnce(String) -> AioductE
 macro_rules! cases {
     ($name:ident, $runtime:ident, $client:ident, $post:ident) => {
         mod $name {
-            use super::*;
+            use super::{Duration, RuntimeCompletion, Upload, Version, body, check};
             use aioduct::runtime::$runtime;
             use aioduct::$client;
 

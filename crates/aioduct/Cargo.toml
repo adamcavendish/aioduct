@@ -86,7 +86,6 @@ rustls-native-certs = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
-serde_urlencoded = { workspace = true, optional = true }
 smol = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time", "io-util", "sync"], optional = true }
@@ -113,6 +112,7 @@ blocking = { workspace = true, optional = true }
 event-listener.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
+serde_urlencoded = { workspace = true, optional = true }
 socket2.workspace = true
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, features = ["p2"], optional = true }
@@ -144,6 +144,7 @@ quinn = { workspace = true, features = ["runtime-tokio", "runtime-smol"] }
 rcgen.workspace = true
 rustls = { workspace = true, features = ["std", "tls12"] }
 smol.workspace = true
+tempfile.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "test-util", "macros", "io-util", "sync"] }
 tokio-rustls.workspace = true

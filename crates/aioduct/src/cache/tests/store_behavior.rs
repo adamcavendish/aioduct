@@ -83,15 +83,13 @@ fn test_in_memory_store_get_put_remove() {
         body: Bytes::from("body"),
         stored_at: Instant::now(),
         max_age: Some(Duration::from_secs(60)),
-        expires_at: None,
         etag: None,
         last_modified: None,
-        must_revalidate: false,
-        immutable: false,
+        no_cache: false,
+        initial_age: Duration::ZERO,
         stale_while_revalidate: None,
         stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+        request_vary_headers: Vec::new(),
     };
     store.put(&Method::GET, &uri, entry);
     assert_eq!(store.len(), 1);
@@ -139,15 +137,13 @@ fn test_in_memory_store_eviction_oldest() {
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
         max_age: Some(Duration::from_secs(3600)),
-        expires_at: None,
         etag: None,
         last_modified: None,
-        must_revalidate: false,
-        immutable: false,
+        no_cache: false,
+        initial_age: Duration::ZERO,
         stale_while_revalidate: None,
         stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+        request_vary_headers: Vec::new(),
     };
 
     let uri_a: Uri = "http://example.com/a".parse().unwrap();
@@ -178,15 +174,13 @@ fn test_in_memory_store_put_existing_key_no_eviction() {
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
         max_age: Some(Duration::from_secs(3600)),
-        expires_at: None,
         etag: None,
         last_modified: None,
-        must_revalidate: false,
-        immutable: false,
+        no_cache: false,
+        initial_age: Duration::ZERO,
         stale_while_revalidate: None,
         stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+        request_vary_headers: Vec::new(),
     };
 
     let uri_a: Uri = "http://example.com/a".parse().unwrap();
@@ -211,15 +205,13 @@ fn test_in_memory_store_separate_method_keys() {
         body: Bytes::from("get-body"),
         stored_at: Instant::now(),
         max_age: Some(Duration::from_secs(60)),
-        expires_at: None,
         etag: None,
         last_modified: None,
-        must_revalidate: false,
-        immutable: false,
+        no_cache: false,
+        initial_age: Duration::ZERO,
         stale_while_revalidate: None,
         stale_if_error: None,
-        vary: None,
-        request_vary_headers: None,
+        request_vary_headers: Vec::new(),
     };
     let head_entry = CacheEntry {
         body: Bytes::from("head-body"),

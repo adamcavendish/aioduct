@@ -5,8 +5,17 @@ use crate::error::AioductError;
 use http::Uri;
 use std::sync::{Arc, Mutex};
 
-/// Serializes env var mutations to prevent flakiness under `--test-threads > 1`.
-pub(super) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) fn proxy_env<'a>(
+    values: &'a [(&str, &str)],
+) -> impl Fn(&str) -> Result<String, std::env::VarError> + 'a {
+    move |name| {
+        values
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+            .ok_or(std::env::VarError::NotPresent)
+    }
+}
 
 #[test]
 fn no_proxy_wildcard_matches_everything() {
@@ -518,116 +527,115 @@ fn proxy_for_no_host_still_checks_scheme() {
 
 #[test]
 fn env_proxy_socks5() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_SOCKS5_UPPER", "socks5://proxy:1080") };
-    let result = env_proxy("TEST_SOCKS5_UPPER", "test_socks5_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "socks5://proxy:1080")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     assert_eq!(result.unwrap().scheme, ProxyScheme::Socks5);
-    unsafe { std::env::remove_var("TEST_SOCKS5_UPPER") };
 }
 
 #[test]
 fn env_proxy_socks4() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_SOCKS4_UPPER", "socks4://proxy:1080") };
-    let result = env_proxy("TEST_SOCKS4_UPPER", "test_socks4_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "socks4://proxy:1080")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     assert_eq!(result.unwrap().scheme, ProxyScheme::Socks4);
-    unsafe { std::env::remove_var("TEST_SOCKS4_UPPER") };
 }
 
 #[test]
 fn env_proxy_socks4a() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_SOCKS4A_UPPER", "socks4a://proxy:1080") };
-    let result = env_proxy("TEST_SOCKS4A_UPPER", "test_socks4a_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "socks4a://proxy:1080")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     assert_eq!(result.unwrap().scheme, ProxyScheme::Socks4a);
-    unsafe { std::env::remove_var("TEST_SOCKS4A_UPPER") };
 }
 
 #[test]
 fn env_proxy_http() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_HTTP_PROXY_UPPER", "http://proxy:8080") };
-    let result = env_proxy("TEST_HTTP_PROXY_UPPER", "test_http_proxy_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "http://proxy:8080")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     assert_eq!(result.unwrap().scheme, ProxyScheme::Http);
-    unsafe { std::env::remove_var("TEST_HTTP_PROXY_UPPER") };
 }
 
 #[test]
 fn env_proxy_https_scheme() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_HTTPS_PROXY_VAL", "https://secure-proxy:443") };
-    let result = env_proxy("TEST_HTTPS_PROXY_VAL", "test_https_proxy_val_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "https://secure-proxy:443")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.scheme, ProxyScheme::Https);
     assert!(cfg.uri.to_string().contains("secure-proxy"));
-    unsafe { std::env::remove_var("TEST_HTTPS_PROXY_VAL") };
 }
 
 #[test]
 fn env_proxy_bare_hostname() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_BARE_HOST_PROXY", "proxy-host:3128") };
-    let result = env_proxy("TEST_BARE_HOST_PROXY", "test_bare_host_proxy_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("HTTP_PROXY", "proxy-host:3128")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.scheme, ProxyScheme::Http);
     assert!(cfg.uri.to_string().contains("proxy-host:3128"));
-    unsafe { std::env::remove_var("TEST_BARE_HOST_PROXY") };
 }
 
 #[test]
 fn env_proxy_empty_value() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::set_var("TEST_EMPTY_PROXY", "") };
-    let result = env_proxy("TEST_EMPTY_PROXY", "test_empty_proxy_lower").unwrap();
+    let result = env_proxy(proxy_env(&[("HTTP_PROXY", "")]), "HTTP_PROXY", "http_proxy").unwrap();
     assert!(result.is_none());
-    unsafe { std::env::remove_var("TEST_EMPTY_PROXY") };
 }
 
 #[test]
 fn env_proxy_missing() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::remove_var("TEST_MISSING_UPPER") };
-    unsafe { std::env::remove_var("test_missing_lower") };
-    let result = env_proxy("TEST_MISSING_UPPER", "test_missing_lower").unwrap();
+    let result = env_proxy(proxy_env(&[]), "HTTP_PROXY", "http_proxy").unwrap();
     assert!(result.is_none());
 }
 
 #[test]
 fn env_proxy_lowercase_fallback() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe { std::env::remove_var("TEST_LOWER_UPPER") };
-    unsafe { std::env::set_var("test_lower_lower", "http://proxy:80") };
-    let result = env_proxy("TEST_LOWER_UPPER", "test_lower_lower").unwrap();
+    let result = env_proxy(
+        proxy_env(&[("http_proxy", "http://proxy:80")]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap();
     assert!(result.is_some());
-    unsafe { std::env::remove_var("test_lower_lower") };
 }
 
 #[test]
 fn malformed_uppercase_env_proxy_takes_precedence_over_valid_lowercase() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    unsafe {
-        std::env::set_var("TEST_INVALID_PROXY_UPPER", "http://proxy.test:99999");
-        std::env::set_var("test_invalid_proxy_lower", "http://proxy.test:8080");
-    }
-
-    let error = env_proxy("TEST_INVALID_PROXY_UPPER", "test_invalid_proxy_lower").unwrap_err();
-    assert!(
-        error
-            .into_error()
-            .to_string()
-            .contains("TEST_INVALID_PROXY_UPPER")
-    );
-
-    unsafe {
-        std::env::remove_var("TEST_INVALID_PROXY_UPPER");
-        std::env::remove_var("test_invalid_proxy_lower");
-    }
+    let error = env_proxy(
+        proxy_env(&[
+            ("HTTP_PROXY", "http://proxy.test:99999"),
+            ("http_proxy", "http://proxy.test:8080"),
+        ]),
+        "HTTP_PROXY",
+        "http_proxy",
+    )
+    .unwrap_err();
+    assert!(error.into_error().to_string().contains("HTTP_PROXY"));
 }
 
 #[test]
@@ -948,48 +956,32 @@ fn proxy_chain_resolves_only_hops_without_proxy_authorization_headers() {
 
 #[test]
 fn proxy_for_resolves_credentials_when_missing() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    use crate::proxy_credential::EnvCredentialResolver;
-    unsafe {
-        std::env::set_var("AIODUCT_PROXY_USER", "envuser");
-        std::env::set_var("AIODUCT_PROXY_PASS", "envpass");
-    }
+    let (resolver, calls) = recording_credential_resolver();
     let settings = ProxySettings::all(ProxyConfig::http("http://proxy:8080").unwrap())
-        .proxy_credential_resolver(EnvCredentialResolver);
+        .proxy_credential_resolver(resolver);
     let uri: Uri = "http://example.com/path".parse().unwrap();
     let proxy = settings.proxy_for(&uri).unwrap();
     let auth = proxy.auth.as_ref().unwrap();
-    assert_eq!(auth.username, "envuser");
-    assert_eq!(auth.password, "envpass");
-    unsafe {
-        std::env::remove_var("AIODUCT_PROXY_USER");
-        std::env::remove_var("AIODUCT_PROXY_PASS");
-    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(auth.username, "resolved");
+    assert_eq!(auth.password, "credential");
 }
 
 #[test]
 fn proxy_for_does_not_override_existing_auth() {
-    let _guard = ENV_MUTEX.lock().unwrap();
-    use crate::proxy_credential::EnvCredentialResolver;
-    unsafe {
-        std::env::set_var("AIODUCT_PROXY_USER", "envuser");
-        std::env::set_var("AIODUCT_PROXY_PASS", "envpass");
-    }
+    let (resolver, calls) = recording_credential_resolver();
     let settings = ProxySettings::all(
         ProxyConfig::http("http://proxy:8080")
             .unwrap()
             .basic_auth("explicit", "auth"),
     )
-    .proxy_credential_resolver(EnvCredentialResolver);
+    .proxy_credential_resolver(resolver);
     let uri: Uri = "http://example.com/path".parse().unwrap();
     let proxy = settings.proxy_for(&uri).unwrap();
     let auth = proxy.auth.as_ref().unwrap();
+    assert!(calls.lock().unwrap().is_empty());
     assert_eq!(auth.username, "explicit");
     assert_eq!(auth.password, "auth");
-    unsafe {
-        std::env::remove_var("AIODUCT_PROXY_USER");
-        std::env::remove_var("AIODUCT_PROXY_PASS");
-    }
 }
 
 #[test]

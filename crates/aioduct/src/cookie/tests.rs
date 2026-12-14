@@ -1026,3 +1026,45 @@ fn cross_subdomain_cookie_deduplication() {
         "cookie should be deduplicated: got '{cookie_str}' (expected only session=new)"
     );
 }
+
+#[test]
+fn cookie_lifetime_uses_last_valid_max_age_before_expires() {
+    for attrs in [
+        "Expires=Wed, 01 Jan 2020 00:00:00 GMT; Max-Age=3600",
+        "Max-Age=0; Max-Age=3600; Max-Age=invalid",
+        "Max-Age=9223372036854775807",
+    ] {
+        let cookie = parse_set_cookie(&format!("k=v; {attrs}"), "example.com", "/").unwrap();
+        assert!(!cookie.expired, "{attrs}");
+        assert!(cookie.expires_at.unwrap() > SystemTime::now());
+    }
+}
+
+#[test]
+fn cookie_invalid_calendar_fields_are_ignored() {
+    for date in [
+        "Sun, 00 Mar 2020 00:00:00 GMT",
+        "Sun, 31 Feb 2020 00:00:00 GMT",
+        "Sun, 01 Jan 18446744073709551615 00:00:00 GMT",
+    ] {
+        let cookie = parse_set_cookie(&format!("k=v; Expires={date}"), "example.com", "/").unwrap();
+        assert!(!cookie.expired && cookie.expires_at.is_none(), "{date}");
+    }
+}
+
+#[test]
+fn invalid_paths_use_request_directory_but_cannot_satisfy_host_prefix() {
+    for suffix in ["", "; Path=", "; Path=relative"] {
+        let cookie =
+            parse_set_cookie(&format!("id=abc{suffix}"), "example.com", "/api/item").unwrap();
+        assert_eq!(cookie.path(), "/api");
+        assert!(
+            parse_set_cookie(
+                &format!("__Host-id=abc; Secure{suffix}"),
+                "example.com",
+                "/"
+            )
+            .is_none()
+        );
+    }
+}

@@ -1,5 +1,7 @@
 use std::time::{Duration, SystemTime};
 
+use crate::http_date::assemble_http_date;
+
 pub(super) fn parse_http_date(s: &str) -> Option<SystemTime> {
     parse_imf_fixdate(s)
         .or_else(|| parse_rfc850(s))
@@ -94,30 +96,17 @@ pub(super) fn compute_unix_time(
     min: u64,
     sec: u64,
 ) -> Option<SystemTime> {
-    if year < 1970 {
-        return Some(SystemTime::UNIX_EPOCH);
-    }
-
-    let days_before_month = [0u64, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let m = month.checked_sub(1)? as usize;
-    if m >= 12 {
+    // Cookie dates use the RFC 6265 two-digit year rules and exclude leap seconds.
+    if year < 1601 || sec > 59 {
         return None;
     }
-
-    let mut days = (year - 1970) * 365;
-    if year > 1970 {
-        days += (year - 1) / 4 - 1969 / 4;
-        days -= (year - 1) / 100 - 1969 / 100;
-        days += (year - 1) / 400 - 1969 / 400;
-    }
-    days += days_before_month[m];
-    if month > 2
-        && (year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)))
-    {
-        days += 1;
-    }
-    days += day - 1;
-
-    let unix_secs = days * 86400 + hour * 3600 + min * 60 + sec;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs))
+    let date = assemble_http_date(
+        year.try_into().ok()?,
+        month.try_into().ok()?,
+        day.try_into().ok()?,
+        hour.try_into().ok()?,
+        min.try_into().ok()?,
+        sec.try_into().ok()?,
+    )?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(date.unix_secs.max(0) as u64))
 }

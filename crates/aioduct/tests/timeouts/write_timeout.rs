@@ -1,11 +1,14 @@
-use super::*;
+use super::{
+    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+    h1_server_with,
+};
 
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 
 async fn echo_body(
     request: hyper::Request<hyper::body::Incoming>,
-) -> aioduct_test_server::h1::HandlerResult {
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let bytes = request.into_body().collect().await.unwrap().to_bytes();
     Ok(Response::new(Full::new(bytes)))
 }

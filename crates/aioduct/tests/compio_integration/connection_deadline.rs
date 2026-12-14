@@ -9,7 +9,7 @@ use aioduct::runtime::ConnectorLocal;
 use aioduct::runtime::compio_rt::CompioTcpStream;
 use aioduct::{AioductError, ProxyChain, ProxyConfig, Resolve};
 
-use super::*;
+use super::{CompioRuntime, Duration, HttpEngineLocal, TcpConnector};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);

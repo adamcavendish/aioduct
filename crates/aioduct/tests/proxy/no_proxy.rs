@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime, connect_proxy,
+    h1_server, h1_server_with,
+};
 
 #[tokio::test]
 async fn test_proxy_settings_no_proxy_bypass() {

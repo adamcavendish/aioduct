@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
+    service_fn, start_server_with_tokio,
+};
 
 #[test]
 fn test_compio_cache_basic() {
@@ -45,10 +48,7 @@ fn test_compio_cache_stale_if_error_on_5xx() {
                 // First request: return cacheable response with short max-age and stale-if-error
                 Ok::<_, Infallible>(
                     Response::builder()
-                        .header(
-                            "cache-control",
-                            "max-age=0, must-revalidate, stale-if-error=3600",
-                        )
+                        .header("cache-control", "max-age=0, stale-if-error=3600")
                         .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::from("fresh data")))
                         .unwrap(),
@@ -115,7 +115,7 @@ fn test_compio_cache_stale_if_error_on_network_error() {
                                             Response::builder()
                                                 .header(
                                                     "cache-control",
-                                                    "max-age=0, must-revalidate, stale-if-error=3600",
+                                                    "max-age=0, stale-if-error=3600",
                                                 )
                                                 .header("etag", "\"v1\"")
                                                 .body(Full::new(Bytes::from("cached from server")))

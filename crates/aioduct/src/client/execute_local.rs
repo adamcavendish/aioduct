@@ -353,8 +353,8 @@ where
                     let attempt = counter.map(crate::observer::RequestAttemptCounter::current);
                     if resp.status().is_server_error()
                         && let Some(sie_duration) = stale_if_error
-                        && let Some(ref cached) = cache_entry
-                        && cached.age <= sie_duration
+                        && let Some(cached) =
+                            cache_entry.take_if(|cached| cached.within_stale_window(sie_duration))
                     {
                         if let Some(observer) = attempt_observer {
                             observer.response_disposition(
@@ -376,20 +376,12 @@ where
                         if let Some(cleanup) = cleanup {
                             cleanup.drained(&result);
                         }
-                        // SAFETY: cache_entry is guaranteed Some by the let-chain
-                        // guard above. Use take() to move ownership out.
-                        if let Some(cached) = cache_entry.take() {
-                            let http_resp = cached.into_http_response();
-                            let mut response = Response::from_boxed(http_resp, current_uri);
-                            response.set_fragment(original_fragment.clone());
-                            return Ok(PendingResponse::ready(
-                                response,
-                                crate::observer::ResponseSource::CacheStaleIfError,
-                            ));
-                        }
-                        // Unreachable: if the guard matched, cache_entry was Some.
-                        return Err(AioductError::Other(
-                            "stale cache entry unexpectedly missing".into(),
+                        let http_resp = cached.into_http_response();
+                        let mut response = Response::from_boxed(http_resp, current_uri);
+                        response.set_fragment(original_fragment.clone());
+                        return Ok(PendingResponse::ready(
+                            response,
+                            crate::observer::ResponseSource::CacheStaleIfError,
                         ));
                     }
                     resp
@@ -406,9 +398,9 @@ where
                         return Err(e);
                     }
                     if let Some(sie_duration) = stale_if_error
-                        && self.core.allows_stale_on_error(&current_uri, &e)
+                        && crate::cache::allows_stale_on_error(&e)
                         && let Some(cached) = cache_entry
-                        && cached.age <= sie_duration
+                        && cached.within_stale_window(sie_duration)
                     {
                         let http_resp = cached.into_http_response();
                         let mut response = Response::from_boxed(http_resp, current_uri);
@@ -706,8 +698,10 @@ where
 
         if !bypass_cache && let Some(ref cache) = self.core.cache {
             let status = resp.status();
-            let headers = resp.headers().clone();
-            if crate::cache::is_response_cacheable(status, &headers) {
+            if crate::cache::can_store_request(&method, &request_headers)
+                && crate::cache::is_response_cacheable(status, resp.headers())
+            {
+                let headers = resp.headers().clone();
                 let fragment = resp.fragment().map(str::to_owned);
                 let body_bytes = resp.bytes().await?;
                 cache.store(

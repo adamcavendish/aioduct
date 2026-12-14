@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group};
 
-use super::shared::*;
+use super::shared::{
+    AIODUCT_H1, AIODUCT_H1_LARGE_POOL, AIODUCT_H2, REQWEST, RT, h1_small_url, h2c_small_url,
+};
 
 fn bench_h1_concurrent_10(c: &mut Criterion) {
     let url = h1_small_url();

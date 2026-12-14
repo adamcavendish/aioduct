@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group};
 
-use super::shared::*;
+use super::shared::{AIODUCT_H1, AIODUCT_H2, RT, h1_small_url, h2c_small_url};
 
 const NO_POOL_MAX_ITERS: u64 = 200;
 

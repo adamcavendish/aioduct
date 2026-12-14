@@ -156,11 +156,9 @@ const LOCAL_WORKER_QUEUE: usize = 64;
 const BODY_CHANNEL_CAPACITY: usize = 16;
 
 #[cfg(feature = "compio")]
-type BodyFrame = Result<Frame<Bytes>, crate::AioductError>;
+type BodyFrameSender = mpsc::Sender<Result<Frame<Bytes>, crate::AioductError>>;
 #[cfg(feature = "compio")]
-type BodyFrameSender = mpsc::Sender<BodyFrame>;
-#[cfg(feature = "compio")]
-type BodyFrameReceiver = mpsc::Receiver<BodyFrame>;
+type BodyFrameReceiver = mpsc::Receiver<Result<Frame<Bytes>, crate::AioductError>>;
 
 /// Host transport wrapper for compio's thread-local native runtime.
 ///

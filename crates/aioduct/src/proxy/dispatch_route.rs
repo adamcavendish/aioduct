@@ -275,7 +275,6 @@ mod tests {
 
     #[test]
     fn malformed_env_proxy_configuration_fails_during_pre_io_route_resolution() {
-        let _guard = crate::proxy::tests::ENV_MUTEX.lock().unwrap();
         let uri = "http://would-require-dns.invalid/resource"
             .parse::<Uri>()
             .unwrap();
@@ -284,15 +283,11 @@ mod tests {
             "http://proxy.test:not-a-port",
             "http://proxy.test:99999",
         ] {
-            unsafe {
-                std::env::set_var("TEST_ROUTE_PROXY_UPPER", value);
-                std::env::set_var("test_route_proxy_lower", "http://proxy.test:8080");
-            }
             let settings = ProxySettings::from_env_variables(
-                "TEST_ROUTE_PROXY_UPPER",
-                "test_route_proxy_lower",
-                "TEST_ROUTE_HTTPS_PROXY_UPPER",
-                "test_route_https_proxy_lower",
+                crate::proxy::tests::proxy_env(&[
+                    ("HTTP_PROXY", value),
+                    ("http_proxy", "http://proxy.test:8080"),
+                ]),
                 crate::proxy::NoProxy::default(),
             );
 
@@ -300,33 +295,20 @@ mod tests {
                 ProxyDispatchRoute::resolve(&uri, None, Some(&settings), ProtocolHint::Auto, None)
                     .unwrap_err();
             assert!(
-                matches!(&error, AioductError::InvalidUrl(message) if message.contains("TEST_ROUTE_PROXY_UPPER")),
+                matches!(&error, AioductError::InvalidUrl(message) if message.contains("HTTP_PROXY")),
                 "unexpected route error for {value}: {error}"
             );
-        }
-
-        unsafe {
-            std::env::remove_var("TEST_ROUTE_PROXY_UPPER");
-            std::env::remove_var("test_route_proxy_lower");
         }
     }
 
     #[test]
     fn explicit_proxy_precedence_does_not_surface_unused_env_errors() {
-        let _guard = crate::proxy::tests::ENV_MUTEX.lock().unwrap();
-        unsafe {
-            std::env::set_var("TEST_PRECEDENCE_HTTP_PROXY", "http://proxy.test:99999");
-            std::env::set_var("test_precedence_http_proxy", "http://proxy.test:8080");
-            std::env::set_var(
-                "TEST_PRECEDENCE_HTTPS_PROXY",
-                "http://secure-proxy.test:8443",
-            );
-        }
         let settings = ProxySettings::from_env_variables(
-            "TEST_PRECEDENCE_HTTP_PROXY",
-            "test_precedence_http_proxy",
-            "TEST_PRECEDENCE_HTTPS_PROXY",
-            "test_precedence_https_proxy",
+            crate::proxy::tests::proxy_env(&[
+                ("HTTP_PROXY", "http://proxy.test:99999"),
+                ("http_proxy", "http://proxy.test:8080"),
+                ("HTTPS_PROXY", "http://secure-proxy.test:8443"),
+            ]),
             crate::proxy::NoProxy::default(),
         );
 
@@ -390,12 +372,6 @@ mod tests {
             .is_proxied(),
             "an explicit HTTP proxy must replace its stored environment error"
         );
-
-        unsafe {
-            std::env::remove_var("TEST_PRECEDENCE_HTTP_PROXY");
-            std::env::remove_var("test_precedence_http_proxy");
-            std::env::remove_var("TEST_PRECEDENCE_HTTPS_PROXY");
-        }
     }
 
     #[test]

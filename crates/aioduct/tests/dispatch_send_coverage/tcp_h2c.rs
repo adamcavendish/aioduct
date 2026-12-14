@@ -1,4 +1,9 @@
-use super::*;
+#[cfg(feature = "rustls")]
+use super::TestObserver;
+use super::{
+    Arc, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response, TcpConnector,
+    TokioRuntime, h1_server, h1_server_with, h2_server_with,
+};
 // ── 56. Unix socket connection path (dispatch_send lines 593-634) ───────────
 
 #[cfg(unix)]

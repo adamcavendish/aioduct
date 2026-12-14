@@ -45,7 +45,7 @@ const BODY_LEN: usize = 128 * 1024;
 
 async fn respond(
     req: http::Request<::hyper::body::Incoming>,
-) -> aioduct_test_server::h1::HandlerResult {
+) -> Result<http::Response<Full<Bytes>>, std::convert::Infallible> {
     assert_eq!(req.version(), http::Version::HTTP_2);
     let data = if req.uri().path() == "/held" {
         Bytes::from(vec![0x61; BODY_LEN])

@@ -1,4 +1,9 @@
-use super::*;
+#[cfg(feature = "rustls")]
+use super::install_crypto;
+use super::{
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    TcpConnector, TokioRuntime, h1_server_with,
+};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 1. HSTS upgrade during execute loop
@@ -58,8 +63,8 @@ async fn hsts_stores_sts_header_from_response() {
 
     // Verify the host is NOT in HSTS store initially
     assert!(
-        !store.should_upgrade("127.0.0.1"),
-        "HSTS store should not know about 127.0.0.1 initially"
+        !store.should_upgrade("localhost"),
+        "HSTS store should not know about localhost initially"
     );
 
     let (addr, cert_der, _counter) =
@@ -76,15 +81,15 @@ async fn hsts_stores_sts_header_from_response() {
     let cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[cert])
-        .danger_accept_invalid_hostnames(true)
         .hsts(store.clone())
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
 
     let resp = client
-        .get(&format!("https://127.0.0.1:{}/", addr.port()))
+        .get(&format!("https://localhost:{}/", addr.port()))
         .unwrap()
+        .force_addr(addr)
         .send()
         .await
         .unwrap();
@@ -94,7 +99,7 @@ async fn hsts_stores_sts_header_from_response() {
 
     // After making HTTPS request, HSTS store should record the host
     assert!(
-        store.should_upgrade("127.0.0.1"),
+        store.should_upgrade("localhost"),
         "HSTS store should record host from Strict-Transport-Security response header"
     );
 }

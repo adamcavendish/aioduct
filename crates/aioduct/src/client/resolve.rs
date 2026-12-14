@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use http::Uri;
 use http::uri::Authority;
 
 use crate::error::AioductError;
@@ -11,14 +10,6 @@ use super::HttpEngineCore;
 impl<B> HttpEngineCore<B> {
     pub(super) fn load_balancing_applies(&self, authority: &Authority) -> bool {
         self.client_side_load_balancing.is_some() && parse_ip_literal(authority.host()).is_none()
-    }
-
-    pub(super) fn allows_stale_on_error(&self, uri: &Uri, error: &AioductError) -> bool {
-        // A capability error on a managed origin is not a transient outage.
-        !matches!(error.inner().unwrap_or(error), AioductError::Unsupported(_))
-            || !uri
-                .authority()
-                .is_some_and(|authority| self.load_balancing_applies(authority))
     }
 
     pub(super) fn check_load_balancing_route(

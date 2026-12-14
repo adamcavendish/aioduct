@@ -487,7 +487,8 @@ behavior on those targets.
   contain NUL bytes.
 - SOCKS5 usernames and passwords are limited to 255 bytes each.
 - `EnvCredentialResolver` applies the same credentials to all proxies and
-  ignores the resolver key. Custom resolvers can use the canonical key for
+  ignores the resolver key. Both `AIODUCT_PROXY_USER` and `AIODUCT_PROXY_PASS`
+  must be set and nonempty. Custom resolvers can use the canonical key for
   per-proxy resolution.
 - An ECH-enabled origin rustls configuration cannot be used for the outer TLS
   connection to an HTTPS proxy; the route is rejected before proxy transport

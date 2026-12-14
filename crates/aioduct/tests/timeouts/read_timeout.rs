@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+    h1_server_with,
+};
 
 #[tokio::test]
 async fn test_read_timeout_does_not_apply_to_headers() {

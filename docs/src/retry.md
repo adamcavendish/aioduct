@@ -132,7 +132,9 @@ When a server responds with a `Retry-After` header on a retryable status respons
 - **Seconds**: `Retry-After: 120` — wait 120 seconds
 - **HTTP-date**: `Retry-After: Wed, 21 Oct 2026 07:28:00 GMT` — wait until the specified time
 
-If the `Retry-After` value is missing or unparseable, the normal backoff delay is used.
+The seconds form accepts decimal digits only. HTTP dates may use IMF-fixdate,
+RFC 850, or asctime format. A missing value, a signed number such as `+10`,
+an invalid calendar date, or a date in the past uses the normal backoff delay.
 
 `Retry-After` is only considered after a retryable status response. Transport
 errors and timeout retries use the configured exponential backoff.

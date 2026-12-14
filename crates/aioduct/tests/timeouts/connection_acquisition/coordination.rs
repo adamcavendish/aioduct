@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Arc, AtomicUsize, DelayAfterFirstConnector, Duration, HttpEngineSend, PendingConnector,
+    TcpConnector, TokioRuntime, assert_connect_timeout, start_delayed_stale_h1_server,
+};
 
 #[tokio::test]
 async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {

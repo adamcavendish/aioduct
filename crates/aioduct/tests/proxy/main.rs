@@ -8,7 +8,21 @@ use aioduct_test_support::mixed_chain;
 mod no_proxy;
 mod socks;
 
-use common::*;
+use common::{
+    Arc, AtomicBool, AtomicOrdering, AtomicUsize, Bytes, Duration, EXPECTED_PROXY_AUTH, Full,
+    HttpEngineSend, Infallible, ProxyKeepaliveCountingConnector, Response, SocketAddr,
+    TcpConnector, TcpListener, TokioRuntime, assert_connect_for_target_has_auth, captured_connects,
+    closing_proxy_endpoint, connect_proxy, connect_proxy_with_capture, connect_target, h1_server,
+    h1_server_with,
+};
+#[cfg(feature = "rustls-aws-lc-rs")]
+use common::{ConnectorSend, io};
+#[cfg(feature = "rustls")]
+use common::{
+    client_config_trusting, negotiated_tls_server, socks4_proxy, socks5_proxy, tls_connect_proxy,
+    tls_connect_proxy_observing_client_certificate, tls_connect_proxy_with_capture,
+    tls_connect_proxy_without_alpn, tls_h2_only_proxy,
+};
 
 #[cfg(feature = "rustls-aws-lc-rs")]
 #[derive(Clone, Default)]
@@ -1182,9 +1196,6 @@ fn test_https_proxy_constructor_without_port() {
 }
 
 // --- Integration tests ---
-
-/// Serializes env var mutations in integration tests.
-static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 async fn system_proxy_integration() {
@@ -2392,26 +2403,34 @@ async fn proxy_with_redirect_routing() {
     );
 }
 
-#[tokio::test]
-async fn credential_resolver_global_env() {
-    // EnvCredentialResolver applies global credentials (ignores key).
+#[test]
+fn credential_resolver_global_env() {
     use aioduct::{CredentialResolver, EnvCredentialResolver};
 
-    let _env_guard = ENV_MUTEX.lock().await;
-
-    // The resolver reads from env; using defaults means no proxy-user is set.
-    // The resolver is a no-op when no env vars are set.
-    // Clear env vars that might have been inherited from the test process.
-    // ENV_MUTEX serializes proxy env tests; remove_var is unsafe in Rust 2024.
-    unsafe {
-        std::env::remove_var("AIODUCT_PROXY_USER");
-        std::env::remove_var("AIODUCT_PROXY_PASS");
+    const CHILD: &str = "AIODUCT_TEST_PROXY_CREDENTIALS";
+    if let Ok(case) = std::env::var(CHILD) {
+        let expected = (case == "set").then(|| ("user".to_owned(), "pass".to_owned()));
+        for key in ["proxy:8080", "other:3128"] {
+            assert_eq!(EnvCredentialResolver.resolve(key), expected);
+        }
+        return;
     }
 
-    let resolver = EnvCredentialResolver;
-    let result = resolver.resolve("any-key");
-    // With no env vars set, resolver returns None (no credentials).
-    assert!(result.is_none());
+    for case in ["missing", "empty-password", "set"] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "credential_resolver_global_env", "--nocapture"])
+            .env(CHILD, case)
+            .env_remove("AIODUCT_PROXY_USER")
+            .env_remove("AIODUCT_PROXY_PASS");
+        if case != "missing" {
+            command.env("AIODUCT_PROXY_USER", "user").env(
+                "AIODUCT_PROXY_PASS",
+                if case == "set" { "pass" } else { "" },
+            );
+        }
+        assert!(command.status().unwrap().success(), "{case}");
+    }
 }
 
 #[tokio::test]

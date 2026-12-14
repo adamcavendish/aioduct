@@ -1,4 +1,4 @@
-use super::*;
+use super::{Bytes, Duration, install_crypto_provider};
 use aioduct::AddressFamily;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

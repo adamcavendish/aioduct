@@ -194,6 +194,7 @@ impl<O> Clone for WasmClient<O> {
 }
 
 /// Builder for configuring a [`WasmClient`].
+#[must_use = "call .build() to create the client"]
 pub struct WasmClientBuilder<O = NoopObserver> {
     default_headers: HeaderMap,
     timeout: Option<Duration>,
@@ -277,6 +278,7 @@ impl<O> WasmClientBuilder<O> {
 }
 
 /// A request builder for the WASM client.
+#[must_use = "call .send() to send the request"]
 pub struct WasmRequestBuilder<'a, O = NoopObserver>
 where
     O: Observer,

@@ -126,6 +126,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
 }
 
 /// A blocking request builder.
+#[must_use = "call .send() to send the request"]
 pub struct BlockingRequestBuilder<C: HttpClient, R: BlockingRuntime> {
     inner: C::RequestBuilder,
     session: R::Session,

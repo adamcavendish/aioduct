@@ -1,6 +1,9 @@
 mod chunk_download;
 mod retry_errors;
-use super::*;
+use super::{
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    TcpConnector, TestObserver, TokioRuntime, h1_server, h1_server_with, h2_server_with,
+};
 // ── 73. Forward strip_prefix exercises path rewriting ────────────────────────
 
 #[tokio::test]

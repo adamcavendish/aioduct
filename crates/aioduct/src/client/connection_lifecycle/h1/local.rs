@@ -1,12 +1,20 @@
-use super::*;
-use crate::body::RequestBodyLocal;
-use crate::client::HttpEngineLocal;
-use crate::runtime::RuntimeLocal;
-use futures_channel::mpsc;
-use futures_core::Stream;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::task::Poll;
+
+use futures_channel::mpsc;
+use futures_core::Stream;
+use http_body::Body;
+
+use super::{H1Return, HttpEngineCore, attach};
+use crate::body::RequestBodyLocal;
+use crate::client::HttpEngineLocal;
+use crate::pool::{PoolKey, PooledConnection};
+use crate::response::Response;
+use crate::runtime::RuntimeLocal;
 
 /// The Local response pipeline initially passes a Send body through shared
 /// hooks. Only a terminal message crosses that boundary. The pool and sender

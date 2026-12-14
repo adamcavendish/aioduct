@@ -1,6 +1,8 @@
 use std::fmt;
 use std::net::IpAddr;
 
+use crate::http_field::{is_token, parse_quoted_string_strict, split_unquoted};
+
 /// A single element of the `Forwarded` header (RFC 7239).
 ///
 /// Each element represents one proxy hop. Use the builder methods to set
@@ -76,31 +78,6 @@ fn trim_ows(s: &str) -> &str {
     s.trim_matches(is_ows)
 }
 
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_tchar)
-}
-
 fn needs_quoting(s: &str) -> bool {
     !is_token(s)
 }
@@ -169,7 +146,6 @@ pub fn format_forwarded(elements: &[ForwardedElement]) -> String {
 /// silently skipped.
 pub fn parse_forwarded(value: &str) -> Vec<ForwardedElement> {
     split_unquoted(value, ',')
-        .into_iter()
         .filter_map(parse_forwarded_element)
         .collect()
 }
@@ -240,56 +216,6 @@ fn parse_forwarded_element(segment: &str) -> Option<ForwardedElement> {
     }
 
     has_any.then_some(elem)
-}
-
-/// Splits `input` on `delimiter` only outside quoted strings (honoring `\` escapes).
-fn split_unquoted(input: &str, delimiter: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    for (idx, ch) in input.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = true;
-        } else if ch == delimiter {
-            parts.push(&input[start..idx]);
-            start = idx + ch.len_utf8();
-        }
-    }
-    parts.push(&input[start..]);
-    parts
-}
-
-/// Parses a strictly terminated RFC 9110 §5.6.4 quoted-string and returns
-/// `(unescaped, remainder)`.
-fn parse_quoted_string_strict(input: &str) -> Option<(String, &str)> {
-    let after_open = input.strip_prefix('"')?;
-    let mut output = String::new();
-    let mut chars = after_open.char_indices();
-
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '\\' => {
-                let (_, escaped) = chars.next()?;
-                output.push(escaped);
-            }
-            '"' => return Some((output, &after_open[idx + ch.len_utf8()..])),
-            other => output.push(other),
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]

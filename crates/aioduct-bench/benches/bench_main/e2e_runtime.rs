@@ -1,6 +1,6 @@
 use criterion::{Criterion, criterion_group};
 
-use super::shared::*;
+use super::shared::{AIODUCT_H1, RT, h1_1m_url, h1_64k_url, h1_small_url};
 
 // ── Small body ───────────────────────────────────────────────────────────────
 

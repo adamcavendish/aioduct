@@ -1,4 +1,4 @@
-use super::*;
+use super::{Duration, HttpEngineSend, RecordingObserver, TcpConnector, TokioRuntime};
 
 #[cfg(feature = "rustls")]
 #[tokio::test]

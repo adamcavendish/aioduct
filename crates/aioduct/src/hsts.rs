@@ -1,14 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use http::header::HeaderValue;
 
+use crate::http_field::{directive, split_unquoted};
+
 #[derive(Clone, Debug)]
 struct HstsEntry {
     include_subdomains: bool,
-    expires_at: Instant,
+    received: Instant,
+    max_age: Duration,
+}
+
+impl HstsEntry {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.max_age
+            .saturating_sub(now.saturating_duration_since(self.received))
+    }
 }
 
 /// Thread-safe HTTP Strict Transport Security store.
@@ -52,22 +63,23 @@ impl HstsStore {
                 store.remove(&host);
             } else {
                 let now = Instant::now();
-                if store.len() >= 1024 {
-                    store.retain(|_, e| now < e.expires_at);
-                }
-                if store.len() >= 1024
-                    && let Some(oldest_key) = store
-                        .iter()
-                        .min_by_key(|(_, e)| e.expires_at)
-                        .map(|(k, _)| k.clone())
-                {
-                    store.remove(&oldest_key);
+                if store.len() >= 1024 && !store.contains_key(&host) {
+                    store.retain(|_, e| !e.remaining(now).is_zero());
+                    if store.len() >= 1024
+                        && let Some(oldest_key) = store
+                            .iter()
+                            .min_by_key(|(_, e)| e.remaining(now))
+                            .map(|(k, _)| k.clone())
+                    {
+                        store.remove(&oldest_key);
+                    }
                 }
                 store.insert(
                     host,
                     HstsEntry {
                         include_subdomains,
-                        expires_at: now + max_age,
+                        received: now,
+                        max_age,
                     },
                 );
             }
@@ -83,8 +95,9 @@ impl HstsStore {
             return false;
         };
 
+        let now = Instant::now();
         if let Some(entry) = store.get(&host)
-            && Instant::now() < entry.expires_at
+            && !entry.remaining(now).is_zero()
         {
             return true;
         }
@@ -95,7 +108,7 @@ impl HstsStore {
             domain = &domain[dot_pos + 1..];
             if let Some(entry) = store.get(domain)
                 && entry.include_subdomains
-                && Instant::now() < entry.expires_at
+                && !entry.remaining(now).is_zero()
             {
                 return true;
             }
@@ -119,18 +132,11 @@ fn canonical_host(host: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(rest) = host.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let (addr, suffix) = rest.split_at(end);
-        let suffix = &suffix[1..];
-        if !suffix.is_empty() {
-            let port = suffix.strip_prefix(':')?;
-            if port.parse::<u16>().is_err() {
-                return None;
-            }
-        }
-        host = addr;
-    } else if host.matches(':').count() == 1
+    // RFC 6797 §§8.1.1 and 8.3 exclude IP literals from storage and matching.
+    if host.starts_with('[') {
+        return None;
+    }
+    if host.matches(':').count() == 1
         && let Some((name, port)) = host.rsplit_once(':')
         && !name.is_empty()
         && port.parse::<u16>().is_ok()
@@ -139,7 +145,7 @@ fn canonical_host(host: &str) -> Option<String> {
     }
 
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() { None } else { Some(host) }
+    (!host.is_empty() && !host.contains(':') && host.parse::<IpAddr>().is_err()).then_some(host)
 }
 
 fn parse_hsts(value: &HeaderValue) -> Option<(Duration, bool)> {
@@ -147,13 +153,26 @@ fn parse_hsts(value: &HeaderValue) -> Option<(Duration, bool)> {
     let mut max_age = None;
     let mut include_subdomains = false;
 
-    for part in s.split(';') {
-        let part = part.trim().to_lowercase();
-        if let Some(age_str) = part.strip_prefix("max-age=") {
-            if let Ok(secs) = age_str.trim().trim_matches('"').parse::<u64>() {
-                max_age = Some(Duration::from_secs(secs));
+    // RFC 6797 §6.1 rejects the whole field for malformed or repeated directives.
+    let mut seen = HashSet::new();
+    for part in split_unquoted(s, ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (name, value) = directive(part)?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("max-age") {
+            let digits = value?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-        } else if part == "includesubdomains" {
+            max_age = Some(Duration::from_secs(digits.parse().unwrap_or(u64::MAX)));
+        } else if name.eq_ignore_ascii_case("includesubdomains") {
+            if value.is_some() {
+                return None;
+            }
             include_subdomains = true;
         }
     }
@@ -230,24 +249,22 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_ipv6_hosts_are_canonicalized() {
+    fn ip_literals_never_store_or_inherit_hsts() {
         let store = HstsStore::new();
-        let headers = hsts_headers("max-age=31536000");
-        store.store_from_response("[::1]", &headers);
-
-        assert!(store.should_upgrade("::1"));
-        assert!(store.should_upgrade("[::1]"));
-    }
-
-    #[test]
-    fn bracketed_ipv6_authorities_with_ports_are_canonicalized() {
-        let store = HstsStore::new();
-        let headers = hsts_headers("max-age=31536000");
-        store.store_from_response("[::1]:443", &headers);
-
-        assert!(store.should_upgrade("::1"));
-        assert!(store.should_upgrade("[::1]"));
-        assert!(store.should_upgrade("[::1]:80"));
+        let headers = hsts_headers("max-age=31536000; includeSubDomains");
+        store.store_from_response("0.0.1", &headers);
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:443",
+            "::1",
+            "[::1]",
+            "[::1]:443",
+            "[v1.example]",
+        ] {
+            store.store_from_response(host, &headers);
+            assert!(!store.should_upgrade(host), "{host}");
+        }
+        assert_eq!(store.inner.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -392,5 +409,35 @@ mod tests {
             !store.should_upgrade("example.com"),
             "max-age=-1 should be ignored, no entry should be stored"
         );
+    }
+
+    #[test]
+    fn hsts_ignores_invalid_directives_and_quoted_separators() {
+        let store = HstsStore::new();
+        for value in [
+            "max-age=10; MAX-AGE=20",
+            "max-age=10; includeSubDomains=true",
+            "max-age=10; x; X",
+            r#"max-age="10"#,
+            r#"ext="a; max-age=60; b""#,
+        ] {
+            store.store_from_response("example.com", &hsts_headers(value));
+            assert!(!store.should_upgrade("example.com"), "{value}");
+        }
+        store.store_from_response(
+            "example.com",
+            &hsts_headers(r#"ext="a; includeSubDomains; b"; max-age=60"#),
+        );
+        assert!(store.should_upgrade("example.com"));
+        assert!(!store.should_upgrade("sub.example.com"));
+    }
+
+    #[test]
+    fn hsts_large_max_age_does_not_poison_store() {
+        let store = HstsStore::new();
+        store.store_from_response("example.com", &hsts_headers("max-age=18446744073709551615"));
+        assert!(store.should_upgrade("example.com"));
+        store.store_from_response("example.com", &hsts_headers("max-age=0"));
+        assert!(!store.should_upgrade("example.com"));
     }
 }

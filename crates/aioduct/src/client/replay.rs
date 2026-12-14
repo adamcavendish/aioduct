@@ -54,7 +54,6 @@ pub(crate) struct FinalizedCacheState {
     cache_entry: Option<crate::cache::CachedResponse>,
     stale_if_error: Option<std::time::Duration>,
     request_headers: HeaderMap,
-    captured_at: std::time::Instant,
 }
 
 impl FinalizedCacheState {
@@ -67,15 +66,11 @@ impl FinalizedCacheState {
             cache_entry,
             stale_if_error,
             request_headers,
-            captured_at: std::time::Instant::now(),
         }
     }
 
     pub(crate) fn cache_entry(&self) -> Option<crate::cache::CachedResponse> {
-        self.cache_entry.clone().map(|mut entry| {
-            entry.age = entry.age.saturating_add(self.captured_at.elapsed());
-            entry
-        })
+        self.cache_entry.clone()
     }
 
     pub(crate) fn stale_if_error(&self) -> Option<std::time::Duration> {

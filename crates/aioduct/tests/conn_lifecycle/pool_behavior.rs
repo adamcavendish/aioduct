@@ -1,4 +1,4 @@
-use super::*;
+use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, client, client_with_timeout};
 // ── Pool Reuse ─────────────────────────────────────────────────────────
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use super::*;
+use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
 
 // Stacked encodings must be decoded in order instead of treating the complete
 // Content-Encoding value as one token.
@@ -54,7 +54,7 @@ async fn stacked_content_encoding_not_handled() {
 
 #[cfg(feature = "gzip")]
 mod case_insensitive_encoding {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;

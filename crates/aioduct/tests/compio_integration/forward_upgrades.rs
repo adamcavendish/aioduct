@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Request, Response,
+    SocketAddr, TcpConnector, server_http1, service_fn,
+};
 use aioduct_test_server::upgrade::{hyper_read, hyper_write_all};
 
 fn start_reusable_upgrade_server() -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {

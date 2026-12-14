@@ -456,6 +456,11 @@ Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) wi
 
 **Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngineLocal`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
 
+The smol and compio adapters use Hyper’s `ReadBufCursor::initialize_unfilled`
+before handing a `&mut [u8]` to a reader. Only a successful read advances
+the cursor. A reader that reports more bytes than the available space gets
+an `InvalidData` error.
+
 ## HTTP/2 Task Executors
 
 hyper's HTTP/2 client handshake requires an `Executor` to drive background

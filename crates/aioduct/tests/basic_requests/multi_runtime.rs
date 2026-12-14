@@ -156,7 +156,23 @@ macro_rules! send_basic_request_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
-                use super::super::super::*;
+                use super::super::super::{
+                    AUTHORIZATION,
+                    H1Server,
+                    HeaderMap,
+                    HeaderName,
+                    HeaderValue,
+                    RuntimeCompletion,
+                    StatusCode,
+                    USER_AGENT,
+                    assert_https_only_error,
+                    echo_header,
+                    hello,
+                    spawn_fixed_length_server,
+                    spawn_not_found_server,
+                    spawn_post_echo_server,
+                    spawn_proxy_auth_fixture,
+                };
                 use aioduct::$client as Client;
                 use aioduct::runtime::$runtime;
 
@@ -343,7 +359,12 @@ mod contract {
     #[cfg(feature = "compio")]
     mod compio {
         mod core {
-            use super::super::super::*;
+            use super::super::super::{
+                AUTHORIZATION, H1Server, HeaderMap, HeaderName, HeaderValue, RuntimeCompletion,
+                StatusCode, USER_AGENT, assert_https_only_error, echo_header, hello,
+                spawn_fixed_length_server, spawn_not_found_server, spawn_post_echo_server,
+                spawn_proxy_auth_fixture,
+            };
             use aioduct::CompioClient as Client;
             use aioduct::runtime::CompioRuntime;
 

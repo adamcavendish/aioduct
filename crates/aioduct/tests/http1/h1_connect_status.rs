@@ -125,7 +125,10 @@ async fn serve_after_204(listener: TcpListener, greeting: bool) -> io::Result<()
 macro_rules! connect_cases {
     ($module:ident, $runtime:ident, $client:ident, $build:ident, $forward:ident) => {
         mod $module {
-            use super::*;
+            use super::{
+                Duration, HttpClient, RequestBuilderExt, RuntimeCompletion, TcpListener, check,
+                connect_request, serve_after_204,
+            };
 
             fn run(statuses: &[u16]) {
                 aioduct::runtime::$runtime::block_on(async {

@@ -320,7 +320,14 @@ macro_rules! send_content_header_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
-                use super::super::super::*;
+                use super::super::super::{
+                    HeaderMap,
+                    RedirectPolicy,
+                    RuntimeCompletion,
+                    assert_post_303_strips_default_content_headers,
+                    assert_post_303_with_redirect_policy_none,
+                    explicit_content_header_pairs,
+                };
 
                 aioduct_test_support::native_client_cases!(
                     $runtime,
@@ -369,7 +376,11 @@ mod contract {
     #[cfg(feature = "compio")]
     mod compio {
         mod core {
-            use super::super::super::*;
+            use super::super::super::{
+                HeaderMap, RedirectPolicy, RuntimeCompletion,
+                assert_post_303_strips_default_content_headers,
+                assert_post_303_with_redirect_policy_none, explicit_content_header_pairs,
+            };
 
             aioduct_test_support::native_client_cases!(
                 CompioRuntime,

@@ -33,6 +33,11 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
 - `max-age` — how long (in seconds) the browser/client should remember to use HTTPS
 - `includeSubDomains` — also apply the policy to all subdomains
 
+The client considers only the first header field. It ignores malformed
+policies and duplicate directives, including repeated `max-age`. A malformed
+policy leaves the existing entry intact. IP literals (IPv4 and IPv6) are
+excluded from both storage and upgrade checks.
+
 ## Subdomain Matching
 
 When `includeSubDomains` is set for `example.com`:

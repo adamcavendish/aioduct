@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    TcpConnector, TestObserver, TokioRuntime, echo, h1_server, h1_server_with,
+};
 
 #[tokio::test]
 async fn https_only_rejects_http_url() {

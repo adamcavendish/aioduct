@@ -1,8 +1,17 @@
-use super::*;
+#[cfg(feature = "gzip")]
+use super::{Arc, AtomicU32, Ordering};
+use super::{
+    Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
+};
+#[cfg(any(feature = "gzip", feature = "deflate", feature = "brotli"))]
+use super::{Duration, raw_streaming_server};
 
 #[cfg(feature = "gzip")]
 mod gzip_tests {
-    use super::*;
+    use super::{
+        Arc, AtomicU32, Bytes, Full, HttpEngineSend, Infallible, Ordering, Response, TcpConnector,
+        TokioRuntime, h1_server_with,
+    };
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -197,7 +206,10 @@ mod gzip_tests {
 
 #[cfg(feature = "deflate")]
 mod deflate_tests {
-    use super::*;
+    use super::{
+        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+        h1_server_with,
+    };
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
@@ -263,7 +275,10 @@ mod deflate_tests {
 
 #[cfg(feature = "brotli")]
 mod brotli_tests {
-    use super::*;
+    use super::{
+        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+        h1_server_with,
+    };
     use std::io::Write;
 
     fn brotli_compress(input: &[u8]) -> Vec<u8> {
@@ -365,7 +380,10 @@ mod brotli_tests {
 
 #[cfg(feature = "zstd")]
 mod zstd_tests {
-    use super::*;
+    use super::{
+        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+        h1_server_with,
+    };
 
     #[tokio::test]
     async fn zstd_decompression() {
@@ -458,7 +476,7 @@ mod zstd_tests {
 
 #[cfg(feature = "gzip")]
 mod fragmented_gzip {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -515,7 +533,7 @@ mod fragmented_gzip {
 
 #[cfg(feature = "deflate")]
 mod fragmented_deflate {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
@@ -571,7 +589,7 @@ mod fragmented_deflate {
 
 #[cfg(feature = "brotli")]
 mod fragmented_brotli {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]

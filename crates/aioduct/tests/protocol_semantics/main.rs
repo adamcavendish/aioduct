@@ -507,7 +507,7 @@ async fn h1_response_version_is_h11() {
 
 #[cfg(feature = "rustls")]
 mod tls_tests {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime};
 
     fn install_provider() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -923,7 +923,7 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 mod h3_edge_case_tests {
-    use super::*;
+    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime};
 
     fn install_provider() {
         aioduct_test_server::tls::install_crypto_provider();
