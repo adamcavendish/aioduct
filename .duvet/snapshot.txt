@@ -6,6 +6,32 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test,todo]:    URI reference used to generate the target URI (i.e., the redirection
     TEXT[!MUST,implementation,test,todo]:    inherits the original reference's fragment, if any).
 
+  SECTION: [Content-Range](#section-14.4)
+    TEXT[!MUST,implementation,test]:    If a 206 (Partial Content) response contains a Content-Range header
+    TEXT[!MUST,implementation,test]:    field with a range unit (Section 14.1) that the recipient does not
+    TEXT[!MUST,implementation,test]:    understand, the recipient MUST NOT attempt to recombine it with a
+    TEXT[!MUST,implementation,test]:    stored representation.
+    TEXT[!MUST,implementation,test]:    A Content-Range field value is invalid if it contains a range-resp
+    TEXT[!MUST,implementation,test]:    that has a last-pos value less than its first-pos value, or a
+    TEXT[!MUST,implementation,test]:    complete-length value less than or equal to its last-pos value.  The
+    TEXT[!MUST,implementation,test]:    recipient of an invalid Content-Range MUST NOT attempt to recombine
+    TEXT[!MUST,implementation,test]:    the received content with a stored representation.
+    TEXT[implementation,test]:    The complete-length in a 416 response indicates the current length of
+    TEXT[implementation,test]:    the selected representation.
+    TEXT[implementation,test]:    The Content-Range header field has no meaning for status codes that
+    TEXT[implementation,test]:    do not explicitly describe its semantic.  For this specification,
+    TEXT[implementation,test]:    only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
+    TEXT[implementation,test]:    codes describe a meaning for Content-Range.
+
+  SECTION: [206 Partial Content](#section-15.3.7)
+    TEXT[!MUST,implementation,test]:    A client MUST inspect a 206 response's Content-Type and Content-Range
+    TEXT[!MUST,implementation,test]:    field(s) to determine what parts are enclosed and whether additional
+    TEXT[!MUST,implementation,test]:    requests are needed.
+
+  SECTION: [Multiple Parts](#section-15.3.7.2)
+    TEXT[!MUST,implementation,test]:    client that cannot process a "multipart/byteranges" response MUST NOT
+    TEXT[!MUST,implementation,test]:    generate a request that asks for multiple ranges.
+
   SECTION: [Redirection 3xx](#section-15.4)
     TEXT[implementation,test]: 307
     TEXT[implementation,test]:       |  (Temporary Redirect) and 308 (Permanent Redirect) [RFC7538]
@@ -21,3 +47,14 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    resource resides temporarily under a different URI and the user agent
     TEXT[!MUST,implementation,test]:    MUST NOT change the request method if it performs an automatic
     TEXT[!MUST,implementation,test]:    redirection to that URI.
+
+  SECTION: [416 Range Not Satisfiable](#section-15.5.17)
+    TEXT[implementation,test]:       |  *Note:* Because servers are free to ignore Range, many
+    TEXT[implementation,test]:       |  implementations will respond with the entire selected
+    TEXT[implementation,test]:       |  representation in a 200 (OK) response.  That is partly because
+    TEXT[implementation,test]:       |  most clients are prepared to receive a 200 (OK) to complete the
+    TEXT[implementation,test]:       |  task (albeit less efficiently) and partly because clients might
+    TEXT[implementation,test]:       |  not stop making an invalid range request until they have
+    TEXT[implementation,test]:       |  received a complete representation.  Thus, clients cannot
+    TEXT[implementation,test]:       |  depend on receiving a 416 (Range Not Satisfiable) response even
+    TEXT[implementation,test]:       |  when it is most appropriate.

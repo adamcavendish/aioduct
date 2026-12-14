@@ -266,6 +266,10 @@ impl ExpectedChunkRange {
         (self.end - self.start) + 1
     }
 
+    //= references/rfc/rfc9110.txt#section-15.3.7.2
+    //# A
+    //# client that cannot process a "multipart/byteranges" response MUST NOT
+    //# generate a request that asks for multiple ranges.
     fn range_header_value(self) -> Result<HeaderValue, AioductError> {
         HeaderValue::from_str(&format!("bytes={}-{}", self.start, self.end))
             .map_err(|e| AioductError::Other(Box::new(e)))
@@ -303,6 +307,10 @@ struct ParsedSinglePart206 {
     complete_length: Option<u64>,
 }
 
+//= references/rfc/rfc9110.txt#section-15.3.7
+//# A client MUST inspect a 206 response's Content-Type and Content-Range
+//# field(s) to determine what parts are enclosed and whether additional
+//# requests are needed.
 fn parse_single_part_content_range(
     headers: &HeaderMap,
     context: &str,
@@ -721,6 +729,11 @@ mod tests {
         assert_eq!(huge.last().unwrap().len(), 1);
     }
 
+    //= references/rfc/rfc9110.txt#section-15.3.7
+    //= type=test
+    //# A client MUST inspect a 206 response's Content-Type and Content-Range
+    //# field(s) to determine what parts are enclosed and whether additional
+    //# requests are needed.
     #[test]
     fn validate_part_headers_checks_prefix_subrange_total_multipart_validator_and_cl() {
         let range = ExpectedChunkRange::new(4, 7, 12).unwrap();

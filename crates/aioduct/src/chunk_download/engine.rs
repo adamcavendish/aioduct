@@ -806,6 +806,10 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
         }
         Probe::Get => {
             let probe_end = config.probe_get_end();
+            //= references/rfc/rfc9110.txt#section-15.3.7.2
+            //# A
+            //# client that cannot process a "multipart/byteranges" response MUST NOT
+            //# generate a request that asks for multiple ranges.
             let probe_range = HeaderValue::from_str(&format!("bytes=0-{probe_end}"))
                 .map_err(|e| AioductError::Other(Box::new(e)))?;
 
@@ -820,6 +824,20 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
                     ctx.handle_probe_get_partial(resp, probe_end, attempt, &mut guard)
                         .await
                 }
+                //= references/rfc/rfc9110.txt#section-14.4
+                //# The complete-length in a 416 response indicates the current length of
+                //# the selected representation.
+                //
+                //= references/rfc/rfc9110.txt#section-15.5.17
+                //# |  *Note:* Because servers are free to ignore Range, many
+                //# |  implementations will respond with the entire selected
+                //# |  representation in a 200 (OK) response.  That is partly because
+                //# |  most clients are prepared to receive a 200 (OK) to complete the
+                //# |  task (albeit less efficiently) and partly because clients might
+                //# |  not stop making an invalid range request until they have
+                //# |  received a complete representation.  Thus, clients cannot
+                //# |  depend on receiving a 416 (Range Not Satisfiable) response even
+                //# |  when it is most appropriate.
                 StatusCode::RANGE_NOT_SATISFIABLE => {
                     let range = resp.content_range();
                     drop(resp);

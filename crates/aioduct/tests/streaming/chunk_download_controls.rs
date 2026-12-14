@@ -187,6 +187,20 @@ async fn probe_get_single_206_covers_whole_object_without_validator_or_second_re
     assert_eq!(result.data.as_ref(), payload);
 }
 
+//= references/rfc/rfc9110.txt#section-14.4
+//# The complete-length in a 416 response indicates the current length of
+//# the selected representation.
+//
+//= references/rfc/rfc9110.txt#section-15.5.17
+//# |  *Note:* Because servers are free to ignore Range, many
+//# |  implementations will respond with the entire selected
+//# |  representation in a 200 (OK) response.  That is partly because
+//# |  most clients are prepared to receive a 200 (OK) to complete the
+//# |  task (albeit less efficiently) and partly because clients might
+//# |  not stop making an invalid range request until they have
+//# |  received a complete representation.  Thus, clients cannot
+//# |  depend on receiving a 416 (Range Not Satisfiable) response even
+//# |  when it is most appropriate.
 #[tokio::test]
 async fn probe_get_handles_416_empty_200_ignore_range_wildcard_and_404() {
     let wildcard_requests = Arc::new(AtomicUsize::new(0));

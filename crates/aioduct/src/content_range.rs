@@ -40,11 +40,19 @@ impl ContentRange {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         let trimmed = value.trim_matches([' ', '\t']);
         let (unit, rest) = trimmed.split_once(' ')?;
+        //= references/rfc/rfc9110.txt#section-14.4
+        //# If a 206 (Partial Content) response contains a Content-Range header
+        //# field with a range unit (Section 14.1) that the recipient does not
+        //# understand, the recipient MUST NOT attempt to recombine it with a
+        //# stored representation.
         if !unit.eq_ignore_ascii_case("bytes") {
             return None;
         }
         let (range_part, total_part) = rest.split_once('/')?;
 
+        //= references/rfc/rfc9110.txt#section-14.4
+        //# The complete-length in a 416 response indicates the current length of
+        //# the selected representation.
         if range_part == "*" {
             let complete_length = parse_rfc_digits(total_part)?;
             return Some(Self {
@@ -55,6 +63,12 @@ impl ContentRange {
         let (first_str, last_str) = range_part.split_once('-')?;
         let first = parse_rfc_digits(first_str)?;
         let last = parse_rfc_digits(last_str)?;
+        //= references/rfc/rfc9110.txt#section-14.4
+        //# A Content-Range field value is invalid if it contains a range-resp
+        //# that has a last-pos value less than its first-pos value, or a
+        //# complete-length value less than or equal to its last-pos value.  The
+        //# recipient of an invalid Content-Range MUST NOT attempt to recombine
+        //# the received content with a stored representation.
         if last < first {
             return None;
         }
@@ -87,6 +101,16 @@ impl ContentRange {
     /// - a `416 Range Not Satisfiable` with a single valid unsatisfied byte
     ///   range (`bytes */complete-length`).
     pub(crate) fn from_response(status: StatusCode, headers: &HeaderMap) -> Option<Self> {
+        //= references/rfc/rfc9110.txt#section-14.4
+        //# The Content-Range header field has no meaning for status codes that
+        //# do not explicitly describe its semantic.  For this specification,
+        //# only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
+        //# codes describe a meaning for Content-Range.
+        //
+        //= references/rfc/rfc9110.txt#section-15.3.7
+        //# A client MUST inspect a 206 response's Content-Type and Content-Range
+        //# field(s) to determine what parts are enclosed and whether additional
+        //# requests are needed.
         let expect_satisfied = match status {
             StatusCode::PARTIAL_CONTENT => {
                 if is_multipart_byteranges(headers) {
@@ -194,6 +218,10 @@ mod tests {
 
     use super::*;
 
+    //= references/rfc/rfc9110.txt#section-14.4
+    //= type=test
+    //# The complete-length in a 416 response indicates the current length of
+    //# the selected representation.
     #[test]
     fn parse_accepts_valid_rfc9110_values() {
         let range = ContentRange::parse("bytes 0-3/12").unwrap();
@@ -243,6 +271,20 @@ mod tests {
         assert_eq!(full_u64_span.complete_length(), None);
     }
 
+    //= references/rfc/rfc9110.txt#section-14.4
+    //= type=test
+    //# If a 206 (Partial Content) response contains a Content-Range header
+    //# field with a range unit (Section 14.1) that the recipient does not
+    //# understand, the recipient MUST NOT attempt to recombine it with a
+    //# stored representation.
+    //
+    //= references/rfc/rfc9110.txt#section-14.4
+    //= type=test
+    //# A Content-Range field value is invalid if it contains a range-resp
+    //# that has a last-pos value less than its first-pos value, or a
+    //# complete-length value less than or equal to its last-pos value.  The
+    //# recipient of an invalid Content-Range MUST NOT attempt to recombine
+    //# the received content with a stored representation.
     #[test]
     fn parse_rejects_invalid_rfc9110_values() {
         for invalid in [
@@ -287,6 +329,23 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-14.4
+    //= type=test
+    //# The complete-length in a 416 response indicates the current length of
+    //# the selected representation.
+    //
+    //= references/rfc/rfc9110.txt#section-14.4
+    //= type=test
+    //# The Content-Range header field has no meaning for status codes that
+    //# do not explicitly describe its semantic.  For this specification,
+    //# only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
+    //# codes describe a meaning for Content-Range.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7
+    //= type=test
+    //# A client MUST inspect a 206 response's Content-Type and Content-Range
+    //# field(s) to determine what parts are enclosed and whether additional
+    //# requests are needed.
     #[test]
     fn from_response_enforces_rfc9110_status_and_header_rules() {
         let mut satisfied = HeaderMap::new();

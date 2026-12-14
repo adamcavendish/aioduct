@@ -89,6 +89,18 @@ fn content_length_non_numeric() {
     assert_eq!(resp.content_length(), None);
 }
 
+//= references/rfc/rfc9110.txt#section-14.4
+//= type=test
+//# The Content-Range header field has no meaning for status codes that
+//# do not explicitly describe its semantic.  For this specification,
+//# only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
+//# codes describe a meaning for Content-Range.
+//
+//= references/rfc/rfc9110.txt#section-15.3.7
+//= type=test
+//# A client MUST inspect a 206 response's Content-Type and Content-Range
+//# field(s) to determine what parts are enclosed and whether additional
+//# requests are needed.
 #[test]
 fn content_range_enforces_rfc9110_status_and_header_semantics() {
     let satisfied = Response::new(
