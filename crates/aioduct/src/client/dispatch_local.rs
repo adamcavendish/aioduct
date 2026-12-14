@@ -289,7 +289,7 @@ where
             {
                 crate::pool::TcpAdmission::Reuse(connection) => Some(connection),
                 crate::pool::TcpAdmission::Dial(dials, active) => {
-                    preselected_dial = Some((deadline, (dials, active)));
+                    preselected_dial = Some((deadline, (dials, *active)));
                     None
                 }
             }

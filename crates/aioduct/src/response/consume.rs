@@ -234,4 +234,130 @@ mod tests {
         let end = stream.next().await;
         assert!(end.is_none());
     }
+
+    #[tokio::test]
+    async fn bytes_empty_body_returns_empty() {
+        let body = http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let inner = http::Response::builder()
+            .status(200)
+            .body(ResponseBodySend::from_boxed(body))
+            .unwrap();
+        let resp = Response::new(inner, "http://example.com/".parse().unwrap());
+        let bytes = resp.bytes().await.unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bytes_single_frame_avoids_copy_even_with_empty_frames_and_trailers() {
+        let payload = Bytes::from(vec![b'a'; 128]);
+        let expected_ptr = payload.as_ptr();
+        let frames: Vec<Result<Frame<Bytes>, crate::error::AioductError>> = vec![
+            Ok(Frame::data(Bytes::new())),
+            Ok(Frame::data(payload)),
+            Ok(Frame::data(Bytes::new())),
+            Ok(Frame::trailers(http::HeaderMap::new())),
+        ];
+        let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let resp = Response::from_boxed(
+            http::Response::new(body),
+            "http://example.com/".parse().unwrap(),
+        );
+        let collected = resp.bytes().await.unwrap();
+        assert_eq!(collected.len(), 128);
+        assert_eq!(
+            collected.as_ptr(),
+            expected_ptr,
+            "single non-empty frame should be returned without copying"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_multi_frame_clamps_untrusted_size_hint() {
+        struct HugeHintBody {
+            frames: std::collections::VecDeque<Frame<Bytes>>,
+        }
+
+        impl http_body::Body for HugeHintBody {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                std::task::Poll::Ready(self.frames.pop_front().map(Ok))
+            }
+
+            fn size_hint(&self) -> http_body::SizeHint {
+                let mut hint = http_body::SizeHint::new();
+                hint.set_lower(u64::MAX / 2);
+                hint
+            }
+        }
+
+        let body = HugeHintBody {
+            frames: std::collections::VecDeque::from([
+                Frame::data(Bytes::from_static(b"hello ")),
+                Frame::data(Bytes::from_static(b"world")),
+                Frame::data(Bytes::from_static(b"!")),
+            ]),
+        }
+        .boxed_unsync();
+        let resp = Response::from_boxed(
+            http::Response::new(body),
+            "http://example.com/".parse().unwrap(),
+        );
+        let collected = resp.bytes().await.unwrap();
+        assert_eq!(collected, "hello world!");
+    }
+
+    #[cfg(feature = "charset")]
+    #[tokio::test]
+    async fn text_with_charset_utf8_fast_path_matches_encoding_rs_for_bom_and_invalid_utf8() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"plain ascii",
+            "héllo 世界".as_bytes(),
+            b"\xEF\xBB\xBFhello with utf8 bom",
+            b"\xEF\xBB\xBF",
+            b"\xEF\xBB",
+            b"\xFF\xFEh\x00i\x00",
+            b"\xFE\xFF\x00h\x00i",
+            b"bad \xFF\xFE middle",
+            b"\xF0\x90\x80invalid",
+        ];
+
+        for raw in cases {
+            let expected = encoding_rs::UTF_8.decode(raw).0.into_owned();
+            for content_type in [
+                None,
+                Some("text/plain"),
+                Some("text/plain; charset=utf-8"),
+                Some("text/plain; charset=UTF8"),
+                Some("text/plain; charset=made-up-encoding"),
+            ] {
+                let body = http_body_util::Full::new(Bytes::from(raw.to_vec()))
+                    .map_err(|never| match never {})
+                    .boxed_unsync();
+                let mut builder = http::Response::builder().status(200);
+                if let Some(ct) = content_type {
+                    builder = builder.header("content-type", ct);
+                }
+                let inner = builder.body(ResponseBodySend::from_boxed(body)).unwrap();
+                let resp = Response::new(inner, "http://example.com/".parse().unwrap());
+                let default_enc = if content_type == Some("text/plain; charset=made-up-encoding") {
+                    "iso-8859-1"
+                } else {
+                    "utf-8"
+                };
+                let actual = resp.text_with_charset(default_enc).await.unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for bytes={raw:?} content_type={content_type:?}"
+                );
+            }
+        }
+    }
 }

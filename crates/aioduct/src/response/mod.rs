@@ -240,7 +240,7 @@ pub struct Response<B = ResponseBodySend> {
     pub(crate) pending_upgrade: Option<Box<crate::upgrade::PendingUpgrade>>,
     url: Uri,
     remote_addr: Option<SocketAddr>,
-    tls_info: Option<crate::tls::TlsInfo>,
+    tls_info: Option<Arc<crate::tls::TlsInfo>>,
     fragment: Option<String>,
 }
 
@@ -312,7 +312,7 @@ impl<B> Response<B> {
         self.remote_addr = addr;
     }
 
-    pub(crate) fn set_tls_info(&mut self, info: Option<crate::tls::TlsInfo>) {
+    pub(crate) fn set_tls_info(&mut self, info: Option<Arc<crate::tls::TlsInfo>>) {
         self.tls_info = info;
     }
 
@@ -341,7 +341,7 @@ impl<B> Response<B> {
 
     /// Returns TLS handshake info (peer certificate), if the connection used TLS.
     pub fn tls_info(&self) -> Option<&crate::tls::TlsInfo> {
-        self.tls_info.as_ref()
+        self.tls_info.as_deref()
     }
 
     /// Returns the HTTP status code.
@@ -534,20 +534,53 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
 
     /// Consume the response body and return it as bytes.
     pub async fn bytes(self) -> Result<Bytes, AioductError> {
-        use http_body_util::BodyExt;
+        // Cap speculative pre-allocation from untrusted Content-Length hints
+        // so an oversized header cannot trigger a huge allocation before data
+        // arrives.
+        const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+
+        enum CollectedBytes {
+            Empty,
+            Single(Bytes),
+            Many(BytesMut),
+        }
 
         let mut body = std::pin::pin!(self.inner.into_body());
-        let mut buf = bytes::BytesMut::new();
+        let mut collected = CollectedBytes::Empty;
 
         loop {
             match body.as_mut().frame().await {
                 Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        buf.extend_from_slice(&data);
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        match &mut collected {
+                            CollectedBytes::Empty => collected = CollectedBytes::Single(data),
+                            CollectedBytes::Single(first) => {
+                                let required = first.len().saturating_add(data.len());
+                                let remaining =
+                                    usize::try_from(http_body::Body::size_hint(&*body).lower())
+                                        .unwrap_or(usize::MAX);
+                                let extra =
+                                    remaining.min(MAX_PREALLOC_BYTES.saturating_sub(required));
+                                let mut buf =
+                                    BytesMut::with_capacity(required.saturating_add(extra));
+                                buf.extend_from_slice(first);
+                                buf.extend_from_slice(&data);
+                                collected = CollectedBytes::Many(buf);
+                            }
+                            CollectedBytes::Many(buf) => buf.extend_from_slice(&data),
+                        }
                     }
                 }
                 Some(Err(e)) => return Err(e),
-                None => return Ok(buf.freeze()),
+                None => {
+                    return Ok(match collected {
+                        CollectedBytes::Empty => Bytes::new(),
+                        CollectedBytes::Single(bytes) => bytes,
+                        CollectedBytes::Many(buf) => buf.freeze(),
+                    });
+                }
             }
         }
     }
@@ -561,7 +594,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
         #[cfg(not(feature = "charset"))]
         {
             let bytes = self.bytes().await?;
-            String::from_utf8(bytes.to_vec()).map_err(|e| AioductError::Other(Box::new(e)))
+            String::from_utf8(Vec::from(bytes)).map_err(|e| AioductError::Other(Box::new(e)))
         }
     }
 
@@ -572,16 +605,12 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
         let content_type = self
             .headers()
             .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<mime::Mime>().ok());
-        let encoding_name = content_type
-            .as_ref()
-            .and_then(|mime| mime.get_param("charset"))
-            .map(|charset| charset.as_str())
-            .unwrap_or(default_encoding);
-        let encoding = encoding_rs::Encoding::for_label(encoding_name.as_bytes())
-            .unwrap_or(encoding_rs::UTF_8);
+            .and_then(|v| v.to_str().ok());
+        let encoding = resolve_text_encoding(content_type, default_encoding);
         let bytes = self.bytes().await?;
+        if encoding == encoding_rs::UTF_8 {
+            return Ok(decode_utf8_bytes(bytes));
+        }
         let (text, _, _) = encoding.decode(&bytes);
         Ok(text.into_owned())
     }
@@ -615,5 +644,43 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
             return None;
         }
         Some(self.json().await)
+    }
+}
+
+#[cfg(feature = "charset")]
+fn resolve_text_encoding(
+    content_type: Option<&str>,
+    default_encoding: &str,
+) -> &'static encoding_rs::Encoding {
+    if let Some(ct) = content_type
+        && ct.as_bytes().contains(&b';')
+        && let Ok(mime) = ct.parse::<mime::Mime>()
+        && let Some(charset) = mime.get_param("charset")
+    {
+        return encoding_for_label(charset.as_str());
+    }
+    encoding_for_label(default_encoding)
+}
+
+#[cfg(feature = "charset")]
+fn encoding_for_label(label: &str) -> &'static encoding_rs::Encoding {
+    if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
+        return encoding_rs::UTF_8;
+    }
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
+#[cfg(feature = "charset")]
+fn decode_utf8_bytes(bytes: Bytes) -> String {
+    // Preserve `encoding_rs::Encoding::decode` WHATWG BOM sniffing (UTF-8, UTF-16LE, UTF-16BE).
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return encoding_rs::UTF_8.decode(&bytes).0.into_owned();
+    }
+    match String::from_utf8(Vec::from(bytes)) {
+        Ok(text) => text,
+        Err(err) => encoding_rs::UTF_8.decode(err.as_bytes()).0.into_owned(),
     }
 }

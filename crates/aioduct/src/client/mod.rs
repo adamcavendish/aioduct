@@ -362,6 +362,9 @@ pub(super) fn precompute_default_headers(
 /// Uses `url::Url` because `http::Uri` strips fragments per RFC 7230.
 /// Returns `None` if parsing fails or the URL has no fragment.
 pub(crate) fn extract_fragment(raw_url: &str) -> Option<String> {
+    if !raw_url.as_bytes().contains(&b'#') {
+        return None;
+    }
     url::Url::parse(raw_url)
         .ok()
         .and_then(|u| u.fragment().map(|f| f.to_owned()))

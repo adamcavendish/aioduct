@@ -30,7 +30,10 @@ use crate::runtime::RuntimeCompletion;
 
 pub(crate) enum TcpAdmission<B> {
     Reuse(PooledConnection<B>),
-    Dial(DialCandidates<PooledConnection<B>>, ActiveReservation<B>),
+    Dial(
+        DialCandidates<PooledConnection<B>>,
+        Box<ActiveReservation<B>>,
+    ),
 }
 
 /// Only the initial lookup of an H3 version retry can borrow an idle H1
@@ -171,7 +174,7 @@ impl<B: 'static> ConnectionPool<B> {
             .acquire_tcp::<R, O>(key, false, connection, observer)
             .await?
         {
-            TcpAdmission::Dial(dials, active) => Ok((dials, active)),
+            TcpAdmission::Dial(dials, active) => Ok((dials, *active)),
             TcpAdmission::Reuse(_) => unreachable!("fresh-only acquisition only reserves dials"),
         }
     }
@@ -302,7 +305,7 @@ impl<B: 'static> ConnectionPool<B> {
                             }
                             return TcpAdmission::Dial(
                                 physical.dial_candidates(key, Some(reservation)),
-                                active,
+                                Box::new(active),
                             );
                         }
                         Acquired::Stream(conn, owner) => (conn, owner),

@@ -161,7 +161,7 @@ pub(crate) struct PooledConnection<B> {
     pub(super) member: Option<TcpMember>,
     pub(crate) h1_request_close: bool,
     pub(crate) remote_addr: Option<SocketAddr>,
-    pub(crate) tls_info: Option<crate::tls::TlsInfo>,
+    pub(crate) tls_info: Option<Arc<crate::tls::TlsInfo>>,
     pub(crate) tls_handshake_duration: Option<Duration>,
     /// Subject Alternative Names from peer cert (for connection coalescing).
     pub(crate) sans: Arc<[String]>,

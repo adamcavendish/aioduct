@@ -564,7 +564,7 @@ where
             {
                 Some(TcpAdmission::Reuse(conn)) => Some(conn),
                 Some(TcpAdmission::Dial(dials, active)) => {
-                    admitted_dial = Some((dials, active));
+                    admitted_dial = Some((dials, *active));
                     None
                 }
                 None => None,
@@ -1050,7 +1050,7 @@ where
             {
                 Some(TcpAdmission::Reuse(conn)) => Some(conn),
                 Some(TcpAdmission::Dial(dials, active)) => {
-                    admitted_dial = Some((dials, active));
+                    admitted_dial = Some((dials, *active));
                     None
                 }
                 None => unreachable!("bounded TCP admission always supplies a stream or dial"),
