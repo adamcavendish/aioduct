@@ -286,6 +286,33 @@ fn an_expired_or_unpolled_query_never_reaches_a_worker() {
     assert!(started.is_closed() && started.is_empty());
 }
 
+// Supply one known member, then stall a real system refresh on the worker.
+struct WarmSystem(Gate);
+
+impl Resolve for WarmSystem {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+        SystemResolver.resolve(host, port)
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+        if query.selection == EndpointSelection::Initial {
+            let mut initial = StaticResolver::new(None);
+            initial.add(query.host.clone(), vec!["127.0.0.1:443".parse().unwrap()]);
+            return Box::pin(initial.resolve_endpoints(query).map(|item| {
+                item.map(|mut answer| {
+                    answer.valid_until = Some(Instant::now());
+                    answer
+                })
+            }));
+        }
+        GATE.set(&self.0, || SystemResolver.resolve_endpoints(query))
+    }
+}
+
 mod contract {
     macro_rules! runtime_tests {
         ($name:ident, $runtime:ident, $client:ident, $blocking:ident, $build:ident) => {
@@ -294,6 +321,37 @@ mod contract {
                     use super::super::super::*;
                     use crate::runtime::$runtime;
                     use crate::{RuntimeCompletion, $client};
+
+                    #[test]
+                    fn warm_requests_and_shutdown_do_not_wait_for_a_blocked_refresh() {
+                        let (gate, started) = channel::unbounded();
+                        let release = $runtime::block_on(async {
+                            let config = crate::ClientSideLoadBalancingConfig::default()
+                                .min_refresh_interval(Duration::from_millis(5));
+                            let client = $client::builder()
+                                .resolver(WarmSystem(gate))
+                                .client_side_load_balancing(config)
+                                .$build()
+                                .unwrap();
+                            let uri = "https://localhost/".parse().unwrap();
+                            let _active = client
+                                .discover(&uri, Default::default())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let release = started.recv().await.unwrap();
+                            for _ in 0..100 {
+                                let result =
+                                    client.discover(&uri, Default::default()).now_or_never();
+                                assert!(matches!(result, Some(Ok(Some(_)))));
+                            }
+                            assert!(started.is_empty());
+                            drop(client);
+                            release
+                        })
+                        .unwrap();
+                        release.send(()).unwrap();
+                    }
 
                     #[test]
                     fn runtime_and_client_can_close_during_system_discovery() {
@@ -336,6 +394,31 @@ mod contract {
                 mod blocking {
                     use super::super::super::*;
                     use crate::{$blocking, $client};
+
+                    #[test]
+                    fn blocking_shutdown_does_not_join_a_warm_refresh() {
+                        let (gate, started) = channel::unbounded();
+                        let config = crate::ClientSideLoadBalancingConfig::default()
+                            .min_refresh_interval(Duration::from_millis(5));
+                        let inner = $client::builder()
+                            .resolver(WarmSystem(gate))
+                            .client_side_load_balancing(config)
+                            .$build()
+                            .unwrap();
+                        let client = $blocking::new(inner).unwrap();
+                        let uri = "https://localhost/".parse().unwrap();
+                        let release = client.drive_for_test(async {
+                            let _active = client
+                                .inner()
+                                .discover(&uri, Default::default())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            started.recv().await.unwrap()
+                        });
+                        drop(client);
+                        release.send(()).unwrap();
+                    }
 
                     #[test]
                     fn closing_the_last_session_does_not_join_the_dns_worker() {

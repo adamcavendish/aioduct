@@ -11,6 +11,7 @@ use compio_runtime::FutureExt;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
+use super::executor::Session;
 use super::system_resolver::discover;
 use super::{
     BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
@@ -65,7 +66,9 @@ impl BlockingRuntime for CompioRuntime {
             .1
             .try_borrow_mut()
             .map_err(|_| crate::error::AioductError::BlockingNestedSession)?;
-        Ok(session.0.0.block_on(future))
+        Ok(Session::enter(&session.0.0, || {
+            session.0.0.block_on(future)
+        }))
     }
 }
 

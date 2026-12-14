@@ -802,3 +802,34 @@ fn failed_or_missing_connector_receipt_keeps_the_physical_slot() {
 
 #[cfg(all(feature = "tokio", feature = "tower"))]
 mod tower;
+
+#[test]
+fn discovery_and_fifo_waiters_compete_for_one_budget_and_release_on_drop_or_expiry() {
+    let pool = pool::<()>(1, 0, 2);
+    let key = key("service.test");
+    let _reserved = reserve(&pool, &key);
+    let mut fifo = wait(&pool, &key);
+    assert!(poll(&mut fifo).is_pending());
+    let follower = pool.wait_for_discovery(key.clone(), None).unwrap();
+    assert!(pool.wait_for_discovery(key.clone(), None).is_none());
+    assert!(matches!(
+        poll(&mut wait(&pool, &key)),
+        Poll::Ready(Err(AcquireError::QueueFull))
+    ));
+    drop(follower);
+    let expired = pool
+        .wait_for_discovery(key.clone(), Some(Instant::now()))
+        .unwrap();
+    let mut next = wait(&pool, &key);
+    assert!(poll(&mut next).is_pending());
+    drop(expired);
+    assert!(pool.wait_for_discovery(key.clone(), None).is_none());
+    drop(fifo);
+    let _unbounded = pool.wait_for_discovery(key.clone(), None).unwrap();
+    drop(next);
+    let _expired = pool
+        .wait_for_discovery(key.clone(), Some(Instant::now()))
+        .unwrap();
+    let _replacement = pool.wait_for_discovery(key.clone(), None).unwrap();
+    assert!(pool.wait_for_discovery(key.clone(), None).is_none());
+}

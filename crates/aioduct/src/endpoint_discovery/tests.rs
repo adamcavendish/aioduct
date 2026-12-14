@@ -1,15 +1,18 @@
 use super::*;
+#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
+use crate::EndpointDiscoveryErrorKind::{Permanent, ServFail, Timeout, Transient};
 use crate::{NoEndpointsReason, retry::is_retryable_error};
 
 fn discovery(source: AioductError) -> AioductError {
     AioductError::EndpointDiscovery {
-        source: Box::new(source),
+        kind: EndpointDiscoveryErrorKind::classify(&source),
+        message: source.to_string(),
     }
     .with_url("https://infer.test/".parse().unwrap())
 }
 
 #[test]
-fn discovery_preserves_the_resolver_error_and_only_retries_transient_failures() {
+fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
     for (kind, retry) in [
         (ErrorKind::TimedOut, true),
         (ErrorKind::ConnectionReset, true),
@@ -19,14 +22,12 @@ fn discovery_preserves_the_resolver_error_and_only_retries_transient_failures() 
         let error = discovery(AioductError::Io(kind.into()));
         assert!(error.is_dns());
         assert_eq!(error.is_timeout(), kind == ErrorKind::TimedOut);
-        assert_eq!(
-            error
-                .root_cause()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            kind
+        assert!(
+            matches!(error.inner(), Some(AioductError::EndpointDiscovery {
+            kind: EndpointDiscoveryErrorKind::Io(io), message
+        }) if *io == kind && !message.is_empty())
         );
+        assert!(error.root_cause().is::<AioductError>());
         assert_eq!(is_retryable_error(&error), retry);
     }
     assert!(is_retryable_error(&discovery(AioductError::Timeout)));
@@ -38,20 +39,26 @@ fn discovery_preserves_the_resolver_error_and_only_retries_transient_failures() 
 #[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
 #[test]
 fn hickory_transient_errors_are_classified_without_parsing_messages() {
-    for (source, retry, timeout) in [
-        (NetError::Timeout, true, true),
+    for (source, expected, retry, timeout) in [
+        (NetError::Timeout, Timeout, true, true),
+        (NetError::Busy, Transient, true, false),
         (
             NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail)),
+            ServFail,
             true,
             false,
         ),
         (
             NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)),
+            Permanent,
             false,
             false,
         ),
     ] {
         let error = discovery(AioductError::Other(Box::new(source)));
+        assert!(
+            matches!(error.inner(), Some(AioductError::EndpointDiscovery {kind, ..}) if *kind == expected)
+        );
         assert_eq!(is_retryable_error(&error), retry, "{error:?}");
         assert_eq!(error.is_timeout(), timeout);
     }

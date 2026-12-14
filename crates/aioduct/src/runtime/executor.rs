@@ -1,7 +1,35 @@
 use std::future::Future;
 use std::marker::PhantomData;
+use std::task::Poll;
 
 use super::{RuntimeLocal, RuntimePoll};
+
+// A blocking session's executor stops between calls. A task on another
+// session must be able to drive the same lookup. The smol executor remains
+// active independently of block_on, as do ordinary background workers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Session(Option<usize>);
+
+#[cfg(any(feature = "tokio", feature = "compio"))]
+scoped_tls::scoped_thread_local!(static SESSION: Session);
+
+impl Session {
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    pub(super) fn enter<T, U>(runtime: &T, run: impl FnOnce() -> U) -> U {
+        // The runtime has a stable address in its Arc or Rc. It drops its
+        // tasks before releasing the allocation. Never dereference this ID.
+        let session = Self(Some(std::ptr::from_ref(runtime).addr()));
+        SESSION.set(&session, run)
+    }
+
+    pub(crate) fn current() -> Self {
+        #[cfg(any(feature = "tokio", feature = "compio"))]
+        if SESSION.is_set() {
+            return SESSION.with(|session| *session);
+        }
+        Self(None)
+    }
+}
 
 /// Send executor for hyper's HTTP/2 handshake — spawns onto a work-stealing pool.
 pub(crate) struct PollExecutor<R>(PhantomData<fn() -> R>);
@@ -54,4 +82,19 @@ where
 /// Create a [`CompletionExecutor`] for the given runtime.
 pub(crate) fn completion_executor<R: RuntimeLocal>() -> CompletionExecutor<R> {
     CompletionExecutor(PhantomData)
+}
+
+/// Give other tasks a turn even when all the awaited operations were ready.
+pub(crate) async fn yield_once() {
+    let mut yielded = false;
+    futures_util::future::poll_fn(move |context| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }

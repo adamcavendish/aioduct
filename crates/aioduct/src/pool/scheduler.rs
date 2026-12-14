@@ -69,6 +69,22 @@ pub(crate) struct PhysicalId(u64);
 
 type WaiterId = u64;
 
+type DiscoveryTicket = (Option<Instant>, WaiterId);
+
+struct DiscoveryWait<T> {
+    pool: Weak<Mutex<State<T>>>,
+    ticket: DiscoveryTicket,
+}
+
+impl<T> Drop for DiscoveryWait<T> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            state.discovery.remove(&self.ticket);
+        }
+    }
+}
+
 pub(super) struct Limits {
     /// Zero means unlimited physical capacity, not unlimited waiters.
     pub(super) connections: usize,
@@ -189,6 +205,7 @@ pub(super) struct State<T> {
     dial_capacity: HashMap<CapacityKey, Arc<event_listener::Event>>,
     idle: HashMap<PoolKey, VecDeque<PhysicalId>>,
     waiters: BTreeMap<WaiterId, Waiter<T>>,
+    discovery: BTreeMap<DiscoveryTicket, PoolKey>,
     waiter_deadlines: BTreeSet<(Instant, WaiterId)>,
     deadline_changed: Option<Arc<event_listener::Event>>,
     waiting: HashMap<CapacityKey, VecDeque<WaiterId>>,
@@ -306,11 +323,35 @@ impl<T> Scheduler<T> {
                 dial_capacity: HashMap::new(),
                 idle: HashMap::new(),
                 waiters: BTreeMap::new(),
+                discovery: BTreeMap::new(),
                 waiter_deadlines: BTreeSet::new(),
                 deadline_changed: None,
                 waiting: HashMap::new(),
             })
         }))
+    }
+
+    // A DNS follower consumes the same budget as a FIFO waiter, but cannot
+    // accept a transport yet. Its own deadline timer drives its wakeup.
+    pub(super) fn wait_for_discovery(
+        &self,
+        key: PoolKey,
+        deadline: Option<Instant>,
+    ) -> Option<impl Drop + use<T>> {
+        let mut effects = Effects::default();
+        let ticket = {
+            let mut state = self.lock_state();
+            (!state.waiters_full(Instant::now(), &mut effects)).then(|| {
+                let ticket = (deadline, state.next_id());
+                state.discovery.insert(ticket, key);
+                DiscoveryWait {
+                    pool: Arc::downgrade(&self.0),
+                    ticket,
+                }
+            })
+        };
+        effects.run();
+        ticket
     }
 
     /// Native admission selects queueing separately from the deadline.
@@ -830,6 +871,28 @@ impl<T> State<T> {
         Some(waiter)
     }
 
+    fn waiters_full(&mut self, now: Instant, effects: &mut Effects<T>) -> bool {
+        if self.waiters.len() + self.discovery.len() < self.limits.waiters {
+            return false;
+        }
+        // A stalled executor may still own an expired wait guard.
+        // Reclaim one slot for this caller. Unbounded waits sort before
+        // finite ones and must not hide an expired ticket.
+        if let Some((&ticket @ (Some(_), _), _)) = self
+            .discovery
+            .range(..=(Some(now), WaiterId::MAX))
+            .next_back()
+        {
+            self.discovery.remove(&ticket);
+            return false;
+        }
+        if !self.waiters.is_empty() {
+            self.expire_waiters(now, effects);
+            self.schedule(now, effects);
+        }
+        self.waiters.len() + self.discovery.len() >= self.limits.waiters
+    }
+
     fn expire_waiters(&mut self, now: Instant, effects: &mut Effects<T>) {
         while let Some(&(end, id)) = self.waiter_deadlines.first()
             && end <= now
@@ -1124,11 +1187,7 @@ impl<T> Acquire<T> {
             {
                 Poll::Ready(Err(AcquireError::Capacity))
             } else if self.queue {
-                if state.waiters.len() >= state.limits.waiters && !state.waiters.is_empty() {
-                    state.expire_waiters(now, effects);
-                    state.schedule(now, effects);
-                }
-                if state.waiters.len() >= state.limits.waiters {
+                if state.waiters_full(now, effects) {
                     Poll::Ready(Err(AcquireError::QueueFull))
                 } else {
                     let id = state.next_id();

@@ -9,7 +9,7 @@ use crate::proxy::ProxyDispatchRoute;
 use super::HttpEngineCore;
 
 impl<B> HttpEngineCore<B> {
-    fn load_balancing_applies(&self, authority: &Authority) -> bool {
+    pub(super) fn load_balancing_applies(&self, authority: &Authority) -> bool {
         self.client_side_load_balancing.is_some() && parse_ip_literal(authority.host()).is_none()
     }
 
@@ -29,11 +29,7 @@ impl<B> HttpEngineCore<B> {
         if !self.load_balancing_applies(route.destination().authority()) {
             return Ok(());
         }
-        if route.is_proxied() {
-            return Err(AioductError::Unsupported(
-                "client-side load balancing is unavailable through a proxy".into(),
-            ));
-        }
+        check_direct(route)?;
         if force_addr.is_some() {
             return Ok(());
         }
@@ -175,6 +171,15 @@ impl<B> HttpEngineCore<B> {
             }
         }
     }
+}
+
+pub(super) fn check_direct(route: &ProxyDispatchRoute) -> Result<(), AioductError> {
+    if route.is_proxied() {
+        return Err(AioductError::Unsupported(
+            "client-side load balancing is unavailable through a proxy".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {

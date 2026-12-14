@@ -130,6 +130,11 @@ impl<B> Scheduler<PooledConnection<B>> {
         for waiter in state.waiters.values() {
             rows.entry(waiter.key.clone()).or_default().waiters += 1;
         }
+        for ((deadline, _), key) in &state.discovery {
+            if deadline.is_none_or(|end| end > now) {
+                rows.entry(key.clone()).or_default().waiters += 1;
+            }
+        }
         rows
     }
 }

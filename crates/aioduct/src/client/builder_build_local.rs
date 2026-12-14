@@ -7,6 +7,7 @@ use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
+use super::discovery::Discovery;
 use super::{HttpEngineCore, HttpEngineLocal};
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
@@ -207,7 +208,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 cookie_jar: self.cookie_jar,
                 proxy: self.proxy,
                 proxy_chain: self.proxy_chain,
-                client_side_load_balancing: self.client_side_load_balancing.map(Arc::new),
+                client_side_load_balancing: self
+                    .client_side_load_balancing
+                    .map(Discovery::new)
+                    .map(Arc::new),
                 resolver,
                 auto_tune: self.auto_tune,
                 http2: self.http2,

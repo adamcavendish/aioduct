@@ -8,6 +8,7 @@ mod connect_protocol_local;
 mod connect_protocol_send;
 mod connection_deadline;
 mod connection_lifecycle;
+mod discovery;
 mod dispatch_local;
 mod dispatch_send;
 mod engine_local;
@@ -111,7 +112,6 @@ pub(crate) use replay::{
 use crate::body::RequestBodyLocal;
 use crate::body::RequestBodySend;
 use crate::cache::HttpCache;
-use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -160,7 +160,7 @@ pub struct HttpEngineCore<B> {
     pub(crate) cookie_jar: Option<CookieJar>,
     pub(crate) proxy: Option<ProxySettings>,
     pub(crate) proxy_chain: Option<ProxyChain>,
-    client_side_load_balancing: Option<Arc<ClientSideLoadBalancingConfig>>,
+    client_side_load_balancing: Option<Arc<discovery::Discovery>>,
     pub(crate) resolver: Option<Arc<dyn Resolve>>,
     pub(crate) auto_tune: Option<crate::auto_tune::AutoTuneConfig>,
     pub(crate) http2: Option<Http2Config>,

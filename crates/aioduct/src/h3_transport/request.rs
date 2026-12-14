@@ -10,6 +10,7 @@ use crate::body::RequestBodySend;
 use crate::error::{AioductError, UnsupportedCapability};
 use crate::response::Response;
 use crate::runtime::RuntimePoll;
+use crate::runtime::executor::yield_once;
 
 type H3SendStream = h3::client::RequestStream<super::quinn_adapter::SendStream<Bytes>, Bytes>;
 pub(super) type H3RecvStream = h3::client::RequestStream<super::quinn_adapter::RecvStream, Bytes>;
@@ -609,20 +610,6 @@ where
         }
         error => h3_error(operation, error).into(),
     })
-}
-
-async fn yield_once() {
-    let mut yielded = false;
-    futures_util::future::poll_fn(move |context| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 fn dispatch_error(error: &AioductError) -> Option<&H3DispatchError> {

@@ -696,3 +696,109 @@ fn expiry_before_any_usable_answer_retains_the_cold_lookup_timeout() {
     assert_eq!(result.retry, Some(Both));
     assert_eq!(table.selection(), EndpointSelection::Initial);
 }
+
+#[test]
+fn zero_ttl_and_backoff_do_not_move_the_stale_cutoff() {
+    let now = Instant::now();
+    let config = crate::ClientSideLoadBalancingConfig::default()
+        .min_refresh_interval(Duration::from_secs(2))
+        .max_stale(Duration::from_millis(500));
+    let mut schedule = Schedule::default();
+    let mut table = table();
+    let mut a = answer(&scope(Ipv4), Ipv4, Addresses(vec![v4(1)]));
+    a.valid_until = Some(now);
+    publish(&mut table, now, a);
+    schedule.last_start = Some(now);
+    assert_eq!(
+        schedule.next(&table, &config, now),
+        NextRefresh::Sleep(Duration::from_secs(2))
+    );
+    let cutoff = now + Duration::from_millis(500);
+    assert_eq!(
+        table
+            .eligible(cutoff - Duration::from_nanos(1), &config)
+            .count(),
+        1
+    );
+    assert_eq!(table.eligible(cutoff, &config).count(), 0);
+    let start = now + Duration::from_secs(2);
+    assert_eq!(
+        schedule.next(&table, &config, start),
+        NextRefresh::Start(Ipv4)
+    );
+    let id = table.begin(Ipv4, None);
+    table.observe(id, start, Err(AioductError::Timeout));
+    schedule.finish(&table.finish(id).unwrap(), start);
+    assert_eq!(table.eligible(start, &config).count(), 0);
+    assert_eq!(table.eligible(start, &Default::default()).count(), 1);
+    assert_eq!(table.members()[0].generation, 1);
+}
+
+#[test]
+fn schedules_and_expires_sources_independently_including_mapped_addresses() {
+    let now = Instant::now();
+    let mut table = table();
+    let config = crate::ClientSideLoadBalancingConfig::default().max_stale(Duration::ZERO);
+    let id = table.begin(Both, None);
+    let mut a = answer(&scope(Both), Ipv4, Addresses(vec![v4(1), v4(2)]));
+    let due = now + Duration::from_secs(2);
+    a.valid_until = Some(due);
+    table.observe(id, now, Ok(a));
+    let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
+    table.observe(
+        id,
+        now,
+        Ok(answer(&scope(Both), Ipv6, Addresses(vec![mapped, v6(1)]))),
+    );
+    let mut schedule = Schedule::default();
+    schedule.finish(&table.finish(id).unwrap(), now);
+    assert_eq!(
+        schedule.next(&table, &config, due),
+        NextRefresh::Start(Ipv4)
+    );
+    assert_eq!(
+        table
+            .eligible(due, &config)
+            .map(|m| m.address)
+            .collect::<Vec<_>>(),
+        [v4(1), v6(1)]
+    );
+    let later = now + Duration::from_secs(5);
+    assert_eq!(
+        schedule.next(&table, &config, later),
+        NextRefresh::Start(Both)
+    );
+    assert_eq!(table.eligible(later, &config).count(), 0);
+}
+
+#[test]
+fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
+    let now = Instant::now();
+    let mut table = dual(now);
+    let config = Default::default();
+    let mut schedule = Schedule::default();
+    let mut start = now;
+    for round in 0..10 {
+        let id = table.begin(Ipv4, None);
+        table.observe(id, start, Ok(answer(&scope(Both), Ipv4, NxDomain)));
+        schedule.finish(&table.finish(id).unwrap(), start);
+        let NextRefresh::Sleep(delay) = schedule.next(&table, &config, start) else {
+            panic!("expected retry delay")
+        };
+        let ceiling = Duration::from_secs((2 << round).min(30));
+        assert!((ceiling / 2..=ceiling).contains(&delay));
+        start += delay;
+        assert_eq!(
+            schedule.next(&table, &config, start),
+            NextRefresh::Start(Both)
+        );
+    }
+    let id = table.begin(Both, None);
+    table.observe(id, start, Ok(answer(&scope(Both), Both, NoData)));
+    schedule.finish(&table.finish(id).unwrap(), start);
+    assert!(table.confirmed_empty());
+    assert_eq!(
+        schedule.next(&table, &config, start),
+        NextRefresh::Sleep(Duration::from_secs(5))
+    );
+}

@@ -12,9 +12,9 @@ use crate::AioductError;
 #[derive(Debug, Clone)]
 #[must_use = "pass the config to .client_side_load_balancing() to apply it"]
 pub struct ClientSideLoadBalancingConfig {
-    refresh_interval: Duration,
-    min_refresh_interval: Duration,
-    max_stale: Option<Duration>,
+    pub(crate) refresh_interval: Duration,
+    pub(crate) min_refresh_interval: Duration,
+    pub(crate) max_stale: Option<Duration>,
 }
 
 impl Default for ClientSideLoadBalancingConfig {

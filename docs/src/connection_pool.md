@@ -192,6 +192,15 @@ also applies with `no_connection_reuse()`.
 the client. Its default is 256. A full queue, including a configured bound
 of zero, returns `PoolLimitKind::MaxWaiters` with the configured limit.
 Immediately available resources can be claimed without a ticket.
+
+The [internal discovery driver](runtime.md#shared-refresh-lifecycle) uses
+the same limit. A request starting a shared lookup needs no ticket. Each
+follower waiting for an initial lookup or a required refresh counts in
+`pool_stats().waiters` and in the row for its origin. The ticket expires at
+the caller's deadline, even if the caller is paused. Completion or cancellation
+also releases the ticket before the request can enter the transport queue.
+Requests with an eligible address skip this wait.
+
 Each FIFO ticket carries the earliest of the total request, connection and
 pool wait deadlines. When a transport returns a forwarded request intact
 before submission, its replacement ticket also carries any first-byte
@@ -369,7 +378,7 @@ for host in &stats.hosts {
 | `reusable_connections` | `usize` | Physical connections eligible for a new checkout with local capacity available |
 | `in_flight_requests` | `usize` | Occupied local exchange slots, including unopened reservations and retained protocol work |
 | `draining_connections` | `usize` | Transports withdrawn from further HTTP use or finishing disposal |
-| `waiters` | `usize` | Queued and assigned tickets still awaiting claim |
+| `waiters` | `usize` | Queued and assigned tickets awaiting claim, plus unexpired discovery followers |
 | `hosts` | `Vec<PoolHostStats>` | The same five gauges per pool key, with scheme, authority, protocol hint and opaque route label |
 
 A live multiplexed connection can have both spare capacity and several charged requests. Reaching its exchange limit makes it temporarily unavailable. Draining begins when it stops accepting future exchanges. A completed H3 response can still occupy an exchange slot until its physical connection retires. An HTTP/1 upgrade ends the HTTP exchange and keeps its physical slot occupied for the tunnel.

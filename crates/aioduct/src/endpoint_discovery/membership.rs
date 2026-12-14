@@ -1,6 +1,9 @@
 //! DNS membership of one origin. The owner serializes publication with admission.
 //! Polling a resolver or waiting for a refresh never requires a borrow of the table.
 
+mod schedule;
+pub(crate) use schedule::{NextRefresh, Schedule};
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -212,11 +215,8 @@ pub(crate) enum Publication {
     Published,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by refresh scheduling")
-)]
 pub(crate) struct RoundResult {
+    requested: EndpointFamilies,
     pub(crate) retry: Option<EndpointFamilies>,
     pub(crate) failure: Option<AioductError>,
 }
@@ -228,13 +228,6 @@ pub(crate) struct Membership {
     round: Option<Round>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the refresh driver will own one membership table per origin"
-    )
-)]
 impl Membership {
     pub(crate) fn new(family: AddressFamily, local: Option<IpAddr>) -> Result<Self, AioductError> {
         Ok(Self {
@@ -247,6 +240,24 @@ impl Membership {
 
     pub(crate) fn members(&self) -> &[Member] {
         &self.view.members
+    }
+
+    // A caller that arrives after an early answer expired needs a lookup
+    // that can still refresh a retained address. Finishing the other family
+    // of the old round is insufficient evidence of a refresh failure.
+    pub(crate) fn refreshing_members(&self) -> Option<RoundId> {
+        let round = self.round.as_ref()?;
+        let pending = round.confirmed.missing(round.requested)?;
+        if self.confirmed_empty() && !round.pinned {
+            // This round already published the empty view. It is not a recheck.
+            return None;
+        }
+        (self.members().is_empty()
+            || self
+                .members()
+                .iter()
+                .any(|member| member.sources.overlaps(pending)))
+        .then_some(self.id)
     }
 
     pub(crate) fn selection(&self) -> EndpointSelection {
@@ -415,7 +426,11 @@ impl Membership {
         if retry.is_none() {
             failure = None;
         }
-        Some(RoundResult { retry, failure })
+        Some(RoundResult {
+            requested: round.requested,
+            retry,
+            failure,
+        })
     }
 }
 
