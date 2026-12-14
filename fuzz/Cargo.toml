@@ -1,0 +1,30 @@
+[package]
+name = "aioduct-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime"] }
+arbitrary = "1"
+http = "1"
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "parse_link_headers"
+path = "fuzz_targets/parse_link_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_forwarded"
+path = "fuzz_targets/parse_forwarded.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,72 @@
+name: Fuzz
+
+on:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+      - "xtask/src/fuzz.rs"
+      - "crates/aioduct/src/link.rs"
+      - "crates/aioduct/src/forwarded.rs"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Maximum fuzz duration per target in seconds"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_FUZZ_VERSION: "0.13.2"
+      CARGO_INCREMENTAL: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - parse_link_headers
+          - parse_forwarded
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@just
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+          shared-key: fuzz-nightly
+      - name: Cache cargo-fuzz binary
+        id: cargo-fuzz-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: Install pinned cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
+      - name: Build and replay committed fuzz seeds
+        run: just fuzz-check "${{ matrix.target }}"
+      - name: Run bounded fuzz exploration
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: just fuzz-explore "${{ matrix.target }}" "${{ inputs.max_total_time || '300' }}"
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: warn
