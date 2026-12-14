@@ -16,6 +16,7 @@ mod base_url_tests;
 mod builder_tests;
 mod execute_machine_tests;
 mod flow_tests;
+mod proxy_connect_machine_tests;
 mod redirect_tests;
 
 use super::*;
