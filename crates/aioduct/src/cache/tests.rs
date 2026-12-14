@@ -1317,3 +1317,379 @@ fn stale_if_error_preserves_capability_errors_for_every_origin() {
         ));
     }
 }
+
+//= references/rfc/rfc9111.txt#section-1.2.2
+//= type=test
+//# If a cache receives a delta-seconds value
+//# greater than the greatest integer it can represent, or if any of its
+//# subsequent calculations overflows, the cache MUST consider the value
+//# to be 2147483648 (2^31) or the greatest positive integer it can
+//# conveniently represent.
+#[test]
+fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
+    const OVERFLOW_DELTA: &str = "99999999999999999999999999";
+    let max_secs = Duration::from_secs(u64::MAX);
+
+    // Overflowing delta-seconds values saturate to u64::MAX seconds in Cache-Control directives.
+    let mut cc_headers = HeaderMap::new();
+    cc_headers.insert(
+        CACHE_CONTROL,
+        format!(
+            "max-age={OVERFLOW_DELTA}, stale-while-revalidate={OVERFLOW_DELTA}, stale-if-error={OVERFLOW_DELTA}"
+        )
+        .parse()
+        .unwrap(),
+    );
+    let directives = parse_cache_control(&cc_headers);
+    assert_eq!(directives.max_age, Some(max_secs));
+    assert_eq!(directives.stale_while_revalidate, Some(max_secs));
+    assert_eq!(directives.stale_if_error, Some(max_secs));
+
+    let mut s_maxage_headers = HeaderMap::new();
+    s_maxage_headers.insert(
+        CACHE_CONTROL,
+        format!("s-maxage={OVERFLOW_DELTA}").parse().unwrap(),
+    );
+    assert_eq!(
+        parse_cache_control(&s_maxage_headers).max_age,
+        Some(max_secs)
+    );
+
+    // Overflowing Age header saturates to u64::MAX seconds in cache_timing.
+    let now = httpdate_parse("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+    let mut age_headers = HeaderMap::new();
+    age_headers.insert(AGE, OVERFLOW_DELTA.parse().unwrap());
+    let (age, lifetime) = cache_timing(&age_headers, Some(max_secs), now);
+    assert_eq!(age, max_secs);
+    assert_eq!(lifetime, Some(max_secs));
+
+    // End-to-end store + lookup with overflowing max-age stays fresh without overflow.
+    let cache = HttpCache::new();
+    let fresh_uri: Uri = "http://example.com/overflow-fresh".parse().unwrap();
+    let mut fresh_headers = HeaderMap::new();
+    fresh_headers.insert(
+        CACHE_CONTROL,
+        format!("max-age={OVERFLOW_DELTA}").parse().unwrap(),
+    );
+    cache.store(
+        &Method::GET,
+        &fresh_uri,
+        StatusCode::OK,
+        &fresh_headers,
+        &Bytes::from("fresh"),
+        &HeaderMap::new(),
+    );
+    match cache.lookup(&Method::GET, &fresh_uri, &HeaderMap::new()) {
+        CacheLookup::Fresh(resp) => {
+            assert_eq!(resp.body, Bytes::from("fresh"));
+        }
+        _ => panic!("expected fresh entry for overflowing max-age"),
+    }
+
+    // End-to-end store + lookup with overflowing Age + max-age saturates without panic or wrap.
+    let stale_uri: Uri = "http://example.com/overflow-age".parse().unwrap();
+    let mut overflow_age_headers = HeaderMap::new();
+    overflow_age_headers.insert(
+        CACHE_CONTROL,
+        format!("max-age={OVERFLOW_DELTA}").parse().unwrap(),
+    );
+    overflow_age_headers.insert(AGE, OVERFLOW_DELTA.parse().unwrap());
+    overflow_age_headers.insert(ETAG, "\"overflow\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &stale_uri,
+        StatusCode::OK,
+        &overflow_age_headers,
+        &Bytes::from("aged"),
+        &HeaderMap::new(),
+    );
+    match cache.lookup(&Method::GET, &stale_uri, &HeaderMap::new()) {
+        CacheLookup::Stale { cached, .. } => {
+            let response = cached.into_http_response();
+            assert_eq!(
+                response.headers()[AGE].to_str().unwrap(),
+                u64::MAX.to_string()
+            );
+        }
+        _ => panic!("expected stale entry when overflowing Age saturates to max-age"),
+    }
+
+    // Direct store entry at Duration::MAX verifies Age + elapsed saturates without panic or wrap.
+    let store = InMemoryCacheStore::new(16);
+    let max_uri: Uri = "http://example.com/duration-max-age".parse().unwrap();
+    let stored_at = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
+    store.put(
+        &Method::GET,
+        &max_uri,
+        CacheEntry {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from("max-age"),
+            stored_at,
+            max_age: Some(max_secs),
+            etag: Some("\"max\"".to_owned()),
+            last_modified: None,
+            no_cache: false,
+            initial_age: Duration::MAX,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            request_vary_headers: Vec::new(),
+        },
+    );
+    let custom_cache = HttpCache::with_store(store);
+    match custom_cache.lookup(&Method::GET, &max_uri, &HeaderMap::new()) {
+        CacheLookup::Stale { cached, .. } => {
+            assert_eq!(cached.age, Duration::MAX);
+            assert!(cached.within_stale_window(Duration::MAX));
+            let response = cached.into_http_response();
+            assert_eq!(
+                response.headers()[AGE].to_str().unwrap(),
+                u64::MAX.to_string()
+            );
+        }
+        _ => panic!("expected stale entry for Duration::MAX initial_age"),
+    }
+}
+
+//= references/rfc/rfc9111.txt#section-5.2.2.10
+//= type=test
+//# The s-maxage response directive indicates that, for a shared cache,
+//# the maximum age specified by this directive overrides the maximum age
+//# specified by either the max-age directive or the Expires header
+//# field.
+#[test]
+fn s_maxage_overrides_conflicting_expires_shorter_and_longer() {
+    let now = httpdate_parse("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+
+    // Shorter Expires (10s) overridden by longer s-maxage (3600s).
+    let mut shorter_expires_headers = HeaderMap::new();
+    shorter_expires_headers.insert(
+        http::header::DATE,
+        "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+    );
+    shorter_expires_headers.insert(EXPIRES, "Sun, 06 Nov 1994 08:49:47 GMT".parse().unwrap());
+    shorter_expires_headers.insert(CACHE_CONTROL, "s-maxage=3600".parse().unwrap());
+    let directives = parse_cache_control(&shorter_expires_headers);
+    let (_, lifetime) = cache_timing(&shorter_expires_headers, directives.max_age, now);
+    assert_eq!(lifetime, Some(Duration::from_secs(3600)));
+
+    // Longer Expires (3600s) overridden by shorter s-maxage (30s).
+    let mut longer_expires_headers = HeaderMap::new();
+    longer_expires_headers.insert(
+        http::header::DATE,
+        "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+    );
+    longer_expires_headers.insert(EXPIRES, "Sun, 06 Nov 1994 09:49:37 GMT".parse().unwrap());
+    longer_expires_headers.insert(CACHE_CONTROL, "s-maxage=30".parse().unwrap());
+    let directives = parse_cache_control(&longer_expires_headers);
+    let (_, lifetime) = cache_timing(&longer_expires_headers, directives.max_age, now);
+    assert_eq!(lifetime, Some(Duration::from_secs(30)));
+
+    // End-to-end: past Expires overridden by positive s-maxage -> Fresh.
+    let cache = HttpCache::new();
+    let fresh_uri: Uri = "http://example.com/s-maxage-beats-past-expires"
+        .parse()
+        .unwrap();
+    let mut past_expires = HeaderMap::new();
+    past_expires.insert(CACHE_CONTROL, "s-maxage=3600".parse().unwrap());
+    past_expires.insert(EXPIRES, "Thu, 01 Jan 2020 00:00:00 GMT".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &fresh_uri,
+        StatusCode::OK,
+        &past_expires,
+        &Bytes::from("fresh-via-s-maxage"),
+        &HeaderMap::new(),
+    );
+    match cache.lookup(&Method::GET, &fresh_uri, &HeaderMap::new()) {
+        CacheLookup::Fresh(resp) => {
+            assert_eq!(resp.body, Bytes::from("fresh-via-s-maxage"));
+        }
+        _ => panic!("expected fresh when s-maxage overrides past Expires"),
+    }
+
+    // End-to-end: far-future Expires overridden by s-maxage=0 -> Stale (with validator).
+    let stale_uri: Uri = "http://example.com/s-maxage-beats-future-expires"
+        .parse()
+        .unwrap();
+    let mut future_expires = HeaderMap::new();
+    future_expires.insert(CACHE_CONTROL, "s-maxage=0".parse().unwrap());
+    future_expires.insert(EXPIRES, "Thu, 01 Jan 2099 00:00:00 GMT".parse().unwrap());
+    future_expires.insert(ETAG, "\"s-maxage-zero\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &stale_uri,
+        StatusCode::OK,
+        &future_expires,
+        &Bytes::from("stale-via-s-maxage"),
+        &HeaderMap::new(),
+    );
+    match cache.lookup(&Method::GET, &stale_uri, &HeaderMap::new()) {
+        CacheLookup::Stale { validators, .. } => {
+            assert_eq!(validators.etag.as_deref(), Some("\"s-maxage-zero\""));
+        }
+        _ => panic!("expected stale when s-maxage=0 overrides future Expires"),
+    }
+}
+
+//= references/rfc/rfc9111.txt#section-5.3
+//= type=test
+//# A cache recipient MUST interpret invalid date formats, especially the
+//# value "0", as representing a time in the past (i.e., "already
+//# expired").
+#[test]
+fn invalid_expires_formats_are_treated_as_already_expired() {
+    let now = httpdate_parse("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+
+    for (idx, invalid_expires) in ["0", "-1", "not-a-date"].into_iter().enumerate() {
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPIRES, invalid_expires.parse().unwrap());
+
+        // cache_timing returns no positive freshness lifetime for invalid Expires values.
+        let (age, lifetime) = cache_timing(&headers, None, now);
+        assert_eq!(age, Duration::ZERO, "unexpected age for {invalid_expires}");
+        assert_eq!(
+            lifetime, None,
+            "invalid Expires {invalid_expires:?} must not produce a freshness lifetime"
+        );
+
+        // End-to-end without validators: treated as already expired -> Miss (never Fresh).
+        let cache = HttpCache::new();
+        let uri: Uri = format!("http://example.com/invalid-expires-{idx}")
+            .parse()
+            .unwrap();
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from("expired"),
+            &HeaderMap::new(),
+        );
+        assert!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Miss
+            ),
+            "invalid Expires {invalid_expires:?} without validators must not serve Fresh"
+        );
+
+        // End-to-end with validator: treated as already expired -> Stale requiring revalidation.
+        headers.insert(ETAG, format!("\"inv-{idx}\"").parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from("expired-with-etag"),
+            &HeaderMap::new(),
+        );
+        match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
+            CacheLookup::Stale { validators, .. } => {
+                assert_eq!(validators.etag, Some(format!("\"inv-{idx}\"")));
+            }
+            _ => panic!(
+                "invalid Expires {invalid_expires:?} with ETag must be Stale (already expired)"
+            ),
+        }
+    }
+}
+
+//= references/rfc/rfc9111.txt#section-5.3
+//= type=test
+//# If a response includes a Cache-Control header field with the max-age
+//# directive (Section 5.2.2.1), a recipient MUST ignore the Expires
+//# header field.  Likewise, if a response includes the s-maxage
+//# directive (Section 5.2.2.10), a shared cache recipient MUST ignore
+//# the Expires header field.
+#[test]
+fn max_age_and_s_maxage_ignore_conflicting_expires_header() {
+    let now = httpdate_parse("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+
+    for directive in ["max-age", "s-maxage"] {
+        // Positive max-age / s-maxage ignores invalid ("0") and past Expires headers.
+        for expired in ["0", "Thu, 01 Jan 2020 00:00:00 GMT"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CACHE_CONTROL, format!("{directive}=3600").parse().unwrap());
+            headers.insert(EXPIRES, expired.parse().unwrap());
+
+            let parsed = parse_cache_control(&headers);
+            let (_, lifetime) = cache_timing(&headers, parsed.max_age, now);
+            assert_eq!(
+                lifetime,
+                Some(Duration::from_secs(3600)),
+                "{directive}=3600 must ignore Expires: {expired}"
+            );
+
+            let cache = HttpCache::new();
+            let uri: Uri = "http://example.com/cc-ignores-past-expires"
+                .parse()
+                .unwrap();
+            cache.store(
+                &Method::GET,
+                &uri,
+                StatusCode::OK,
+                &headers,
+                &Bytes::from("fresh-body"),
+                &HeaderMap::new(),
+            );
+            match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
+                CacheLookup::Fresh(resp) => {
+                    assert_eq!(resp.body, Bytes::from("fresh-body"));
+                }
+                _ => panic!("expected Fresh when {directive}=3600 overrides Expires: {expired}"),
+            }
+        }
+
+        // Zero max-age / s-maxage ignores a far-future Expires header.
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, format!("{directive}=0").parse().unwrap());
+        headers.insert(EXPIRES, "Thu, 01 Jan 2099 00:00:00 GMT".parse().unwrap());
+
+        let parsed = parse_cache_control(&headers);
+        let (_, lifetime) = cache_timing(&headers, parsed.max_age, now);
+        assert_eq!(
+            lifetime,
+            Some(Duration::ZERO),
+            "{directive}=0 must ignore far-future Expires"
+        );
+
+        let cache = HttpCache::new();
+        let uri: Uri = "http://example.com/cc-zero-ignores-future-expires"
+            .parse()
+            .unwrap();
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from("stale-no-validator"),
+            &HeaderMap::new(),
+        );
+        assert!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Miss
+            ),
+            "{directive}=0 without validators must ignore future Expires and return Miss"
+        );
+
+        headers.insert(ETAG, "\"zero\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from("stale-with-validator"),
+            &HeaderMap::new(),
+        );
+        match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
+            CacheLookup::Stale { validators, .. } => {
+                assert_eq!(validators.etag.as_deref(), Some("\"zero\""));
+            }
+            _ => panic!("{directive}=0 with ETag must ignore future Expires and return Stale"),
+        }
+    }
+}

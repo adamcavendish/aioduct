@@ -2800,3 +2800,101 @@ fn verification_policy_rejects_failed_verifier_callback() {
         Some(MessageSignatureError::VerificationFailed)
     ));
 }
+
+//= references/rfc/rfc9421.txt#section-4.2
+//= type=test
+//# Multiple Signature fields MAY be included in a single HTTP message.
+//# The signature labels MUST be unique across all field values.
+#[test]
+fn duplicate_signature_labels_are_rejected_in_single_and_multiple_header_lines() {
+    let generated = MessageSignatureHeaders {
+        label: "sig2".to_owned(),
+        signature_input: HeaderValue::from_static("sig2=(\"@method\")"),
+        signature: HeaderValue::from_static("sig2=:AQID:"),
+    };
+
+    // Case 1: duplicate label within a single Signature header field.
+    let mut single_line = HeaderMap::new();
+    single_line.insert(
+        "signature-input",
+        HeaderValue::from_static("sig1=(\"@method\")"),
+    );
+    single_line.insert(
+        "signature",
+        HeaderValue::from_static("sig1=:AAAA:, sig1=:BBBB:"),
+    );
+
+    let err = MessageSignature::from_headers(&single_line, "sig1").unwrap_err();
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::DuplicateSignatureLabel { header, label })
+            if *header == "signature" && label == "sig1"
+    ));
+
+    let mut single_line_insert = single_line.clone();
+    let err = generated
+        .clone()
+        .insert_into(&mut single_line_insert)
+        .unwrap_err();
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::DuplicateSignatureLabel { header, label })
+            if *header == "signature" && label == "sig1"
+    ));
+    assert_eq!(single_line_insert, single_line);
+
+    // Case 2: duplicate label across multiple Signature header lines.
+    let mut multi_line = HeaderMap::new();
+    multi_line.insert(
+        "signature-input",
+        HeaderValue::from_static("other=(\"@path\"), sig1=(\"@method\")"),
+    );
+    multi_line.append(
+        "signature",
+        HeaderValue::from_static("other=:CCCC:, sig1=:AAAA:"),
+    );
+    multi_line.append("signature", HeaderValue::from_static("sig1=:BBBB:"));
+
+    for requested_label in ["sig1", "other"] {
+        let err = MessageSignature::from_headers(&multi_line, requested_label).unwrap_err();
+        assert!(matches!(
+            err.message_signature(),
+            Some(MessageSignatureError::DuplicateSignatureLabel { header, label })
+                if *header == "signature" && label == "sig1"
+        ));
+    }
+
+    let mut multi_line_insert = multi_line.clone();
+    let err = generated
+        .clone()
+        .insert_into(&mut multi_line_insert)
+        .unwrap_err();
+    assert!(matches!(
+        err.message_signature(),
+        Some(MessageSignatureError::DuplicateSignatureLabel { header, label })
+            if *header == "signature" && label == "sig1"
+    ));
+    assert_eq!(multi_line_insert, multi_line);
+
+    // Positive contrast: multiple Signature header lines with unique labels are accepted.
+    let mut valid_multi_line = HeaderMap::new();
+    valid_multi_line.append(
+        "signature-input",
+        HeaderValue::from_static("sig1=(\"@method\")"),
+    );
+    valid_multi_line.append(
+        "signature-input",
+        HeaderValue::from_static("other=(\"@path\")"),
+    );
+    valid_multi_line.append("signature", HeaderValue::from_static("sig1=:AAAA:"));
+    valid_multi_line.append("signature", HeaderValue::from_static("other=:BBBB:"));
+
+    let sig1 = MessageSignature::from_headers(&valid_multi_line, "sig1").unwrap();
+    assert_eq!(sig1.signature(), &[0x00, 0x00, 0x00]);
+    let other = MessageSignature::from_headers(&valid_multi_line, "other").unwrap();
+    assert_eq!(other.signature(), &[0x04, 0x10, 0x41]);
+
+    generated.insert_into(&mut valid_multi_line).unwrap();
+    let sig2 = MessageSignature::from_headers(&valid_multi_line, "sig2").unwrap();
+    assert_eq!(sig2.signature(), &[1, 2, 3]);
+}
