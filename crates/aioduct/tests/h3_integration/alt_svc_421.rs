@@ -183,6 +183,11 @@ fn origin_421_can_advertise_h3() {
     check(Advertisement::FromOrigin421);
 }
 
+//= references/rfc/rfc7838.txt#section-3
+//# A field value containing the special value "clear" indicates that the
+//# origin requests all alternatives for that origin to be invalidated
+//# (including those specified in the same response, in case of an
+//# invalid reply containing both "clear" and alternative services).
 #[test]
 fn origin_421_combines_separate_alt_svc_lines_with_clear_precedence() {
     check(Advertisement::SeparateLinesOnOrigin421("h3"));
@@ -291,6 +296,10 @@ async fn forwarding_a_421_leaves_discovery_to_the_downstream_client() {
     assert_eq!((peers.tcp.requests(), peers.a.requests()), (2, 0));
 }
 
+//= references/rfc/rfc7838.txt#section-3.1
+//# When an Alt-Svc response header field is received from an origin, its
+//# value invalidates and replaces all cached alternative services for
+//# that origin.
 #[tokio::test]
 async fn late_421_clear_removes_the_current_advertisement() {
     use std::sync::Arc;

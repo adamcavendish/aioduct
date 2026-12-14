@@ -1,0 +1,16 @@
+# Tracked RFC 9421 HTTP Message Signatures compliance gaps and unverified edge cases (TODOs, not exceptions).
+
+[[todo]]
+target = "references/rfc/rfc9421.txt#section-4.2"
+feature = "signature-duplicate-label-tests"
+reason = '''
+MessageSignatureHeaders::insert_into and MessageSignature::from_headers enforce
+unique labels across combined Signature field values via reject_duplicate_labels,
+but unit tests currently exercise duplicate-label rejection only on
+Signature-Input and Accept-Signature (not directly on Signature or across
+multiple separate Signature header lines).
+'''
+quote = '''
+Multiple Signature fields MAY be included in a single HTTP message.
+The signature labels MUST be unique across all field values.
+'''

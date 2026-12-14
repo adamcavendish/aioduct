@@ -1,3 +1,23 @@
+SPECIFICATION: references/rfc/rfc7838.txt
+  SECTION: [The Alt-Svc HTTP Header Field](#section-3)
+    TEXT[implementation,test,todo]:    A field value containing the special value "clear" indicates that the
+    TEXT[implementation,test,todo]:    origin requests all alternatives for that origin to be invalidated
+    TEXT[implementation,test,todo]:    (including those specified in the same response, in case of an
+    TEXT[implementation,test,todo]:    invalid reply containing both "clear" and alternative services).
+    TEXT[!MUST,implementation,test]: Unknown parameters MUST be ignored.  That
+    TEXT[!MUST,implementation,test]:    is, the values (alt-value) they appear in MUST be processed as if the
+    TEXT[!MUST,implementation,test]:    unknown parameter was not present.
+    TEXT[!MUST,implementation,test]:    Note that all field elements that allow "quoted-string" syntax MUST
+    TEXT[!MUST,implementation,test]:    be processed as per Section 3.2.6 of [RFC7230].
+
+  SECTION: [Caching Alt-Svc Header Field Values](#section-3.1)
+    TEXT[implementation,test]:    When an alternative service is advertised using Alt-Svc, it is
+    TEXT[implementation,test]:    considered fresh for 24 hours from generation of the message.  This
+    TEXT[implementation,test]:    can be modified with the "ma" (max-age) parameter.
+    TEXT[implementation,test]:    When an Alt-Svc response header field is received from an origin, its
+    TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
+    TEXT[implementation,test]:    that origin.
+
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test,todo]:    If the Location value provided in a 3xx (Redirection) response does
@@ -108,3 +128,18 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,todo]:    header field.  Likewise, if a response includes the s-maxage
     TEXT[!MUST,implementation,todo]:    directive (Section 5.2.2.10), a shared cache recipient MUST ignore
     TEXT[!MUST,implementation,todo]:    the Expires header field.
+
+SPECIFICATION: references/rfc/rfc9421.txt
+  SECTION: [The Signature-Input HTTP Field](#section-4.1)
+    TEXT[!MUST,implementation,test]:    Multiple Signature-Input fields MAY be included in a single HTTP
+    TEXT[!MUST,implementation,test]:    message.  The signature labels MUST be unique across all field
+    TEXT[!MUST,implementation,test]:    values.
+
+  SECTION: [The Signature HTTP Field](#section-4.2)
+    TEXT[!MUST,implementation,todo]:    Multiple Signature fields MAY be included in a single HTTP message.
+    TEXT[!MUST,implementation,todo]:    The signature labels MUST be unique across all field values.
+
+  SECTION: [Processing an Accept-Signature](#section-5.2)
+    TEXT[!MUST,implementation,test]:    By this process, a signature applied to a target message MUST have
+    TEXT[!MUST,implementation,test]:    the same label, MUST include the same set of covered components, MUST
+    TEXT[!MUST,implementation,test]:    process all requested parameters, and MAY have additional parameters.

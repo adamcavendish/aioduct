@@ -1,0 +1,16 @@
+# Tracked RFC 7838 Alt-Svc compliance gaps and unverified edge cases (TODOs, not exceptions).
+
+[[todo]]
+target = "references/rfc/rfc7838.txt#section-3"
+feature = "alt-svc-clear-case-sensitivity"
+reason = '''
+parse_alt_svc_headers invalidates all alternatives including coexisting entries
+when "clear" appears, but currently matches "clear" ASCII case-insensitively
+rather than enforcing RFC 7838 Section 3's case-sensitive `%s"clear"` ABNF.
+'''
+quote = '''
+A field value containing the special value "clear" indicates that the
+origin requests all alternatives for that origin to be invalidated
+(including those specified in the same response, in case of an
+invalid reply containing both "clear" and alternative services).
+'''
