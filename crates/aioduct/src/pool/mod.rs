@@ -975,6 +975,7 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn with_max_idle_per_host(self, max_idle_per_host: usize) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
             inner.max_idle_per_host = max_idle_per_host;
+            inner.physical.set_idle_limit(max_idle_per_host);
         }
         self
     }
@@ -1267,9 +1268,12 @@ impl<B: 'static> ConnectionPool<B> {
             retired.dispose();
             return;
         }
-        // An exclusive sender is already idle at checkin. Multiplexed senders
-        // can still have live exchanges; their watcher retires the last one.
-        if !multiplexed && inner.idle_timeout.is_zero() {
+        // Only an H1 handoff carries its idle age back into the pool.
+        // An H2 sender can lack an exchange budget and still serve aliases.
+        let expired_handoff = previous_idle_since.is_some()
+            && connection.is_h1()
+            && now.saturating_duration_since(since) >= inner.idle_timeout;
+        if !multiplexed && (inner.idle_timeout.is_zero() || expired_handoff) {
             Expiry::Idle.record(&inner.counters);
             let retired = RetiredIdle::new(connection, &inner.physical);
             drop(guard);

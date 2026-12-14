@@ -25,7 +25,7 @@ use crate::pool::{
 
 const MAX_RECYCLED_QUEUE_CAP: usize = 64;
 
-fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<VecDeque<T>>) {
+pub(super) fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<VecDeque<T>>) {
     queue.clear();
     let cap = queue.capacity();
     if cap > 0
@@ -87,7 +87,11 @@ impl<T> State<T> {
         let mut eligible = H1Waiters::default();
         for id in self.waiting.get(capacity).into_iter().flatten() {
             let waiter = &self.waiters[id];
-            if !waiter.reuse || waiter.key.h1_reuse_protocol() != Some(hint) {
+            // Balanced tickets inspect the entire compatible cache in schedule().
+            if waiter.balance.is_some()
+                || !waiter.reuse
+                || waiter.key.h1_reuse_protocol() != Some(hint)
+            {
                 continue;
             }
             // A stale DNS offer is returned by schedule() during handoff.
@@ -922,7 +926,10 @@ impl<B: 'static> State<PooledConnection<B>> {
             let Some(queue) = self.cached.get_mut(key) else {
                 break;
             };
-            let entry = &queue[index];
+            // A previous offer may have scheduled other cached H1 senders.
+            let Some(entry) = queue.get(index) else {
+                continue;
+            };
             let member = entry.connection.member;
             let Some(id) = entry
                 .connection
@@ -975,10 +982,8 @@ impl<B: 'static> State<PooledConnection<B>> {
                         connection,
                         idle_since: since,
                     };
-                    self.cached
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(index, idle_entry);
+                    let queue = self.cached.entry(key.clone()).or_default();
+                    queue.insert(index.min(queue.len()), idle_entry);
                 }
             }
         }
@@ -1133,6 +1138,12 @@ impl<B: 'static> State<PooledConnection<B>> {
                     }
                     remove_idle_key = queue.is_empty();
                     let mut conn = entry.connection;
+                    if let Some(member) = conn.member
+                        && let Some(id) = conn.physical_id
+                        && let Some(record) = self.physical.get_mut(&id)
+                    {
+                        record.load = members.charge(owner, member);
+                    }
                     conn.pool = ctx.pool_weak.clone();
                     conn.key = Some(owner.clone());
                     result = Some(conn);

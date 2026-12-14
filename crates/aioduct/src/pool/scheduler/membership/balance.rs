@@ -1,0 +1,345 @@
+//! Least outstanding requests for a single direct TCP origin. Selection,
+//! reservation and cursor advancement all run under the scheduler lock.
+
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::time::Instant;
+
+use super::{Permit, TcpMember, TcpMembership, View};
+use crate::AddressFamily;
+use crate::pool::h2_exchange::ExchangeUnavailable;
+use crate::pool::scheduler::cache::recycle_queue;
+use crate::pool::scheduler::{
+    AcquireError, CacheReturn, CapacityKey, Effects, HttpUse, Limits, MemberLoad, NativeAdmission,
+    Phase, PhysicalId, PhysicalRecord, RequestLoad, State, WaiterId,
+};
+use crate::pool::{IdleConnection, PoolKey};
+
+/// A reserved expansion can only be displaced by an immediately usable sender.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::pool::scheduler) enum Candidates {
+    Fresh,
+    All,
+    Warm,
+}
+
+impl Candidates {
+    pub(in crate::pool::scheduler) fn for_request(reuse: bool) -> Self {
+        if reuse { Self::All } else { Self::Fresh }
+    }
+}
+
+/// A blocked member cannot use a newly freed physical slot. Expansions
+/// and fallback dials yield to existing credit before comparing load.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Admission {
+    Ready,
+    DialAfterReuse,
+    AtCapacity,
+    Blocked,
+}
+
+#[derive(Default)]
+struct Availability {
+    warm: bool,
+    full: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Slot {
+    // The first admission allocates one counter per member generation.
+    load: Option<MemberLoad>,
+    rank: u64,
+    available: Availability,
+}
+
+impl View {
+    pub(super) fn renew(
+        mut permits: HashMap<TcpMember, Permit>,
+        previous: Option<&Self>,
+        seed: &impl BuildHasher,
+    ) -> Self {
+        // The pool's randomized hash seed staggers clients. DNS reorderings
+        // and renewals preserve the tie order, cursor and live counters.
+        for (member, permit) in &mut permits {
+            if let Some(old) = previous.and_then(|view| view.permits.get(member)) {
+                permit.h1_followers = old.h1_followers;
+                permit.slot.load = old.slot.load.clone();
+                permit.slot.rank = old.slot.rank;
+            } else {
+                permit.slot.rank = seed.hash_one(member);
+            }
+        }
+        Self {
+            permits,
+            after: previous.and_then(|view| view.after),
+        }
+    }
+
+    fn available(&mut self, member: Option<TcpMember>) -> Option<&mut Availability> {
+        Some(&mut self.permits.get_mut(&member?)?.slot.available)
+    }
+}
+
+impl TcpMember {
+    fn is_fallback(self, family: AddressFamily) -> bool {
+        match family {
+            AddressFamily::PreferIpv4 => self.address.is_ipv6(),
+            AddressFamily::PreferIpv6 => self.address.is_ipv4(),
+            // Discovery already intersected strict filters and local bind.
+            AddressFamily::Any | AddressFamily::Ipv4Only | AddressFamily::Ipv6Only => false,
+        }
+    }
+}
+
+impl TcpMembership {
+    pub(in crate::pool::scheduler) fn is_fallback_dial(
+        &self,
+        key: &PoolKey,
+        member: TcpMember,
+        family: AddressFamily,
+        now: Instant,
+    ) -> bool {
+        member.is_fallback(family)
+            && self.view(key).is_some_and(|view| {
+                view.permits
+                    .iter()
+                    .any(|(other, permit)| !other.is_fallback(family) && permit.valid(now))
+            })
+    }
+
+    pub(in crate::pool::scheduler) fn charge(
+        &mut self,
+        key: &PoolKey,
+        member: TcpMember,
+    ) -> Option<RequestLoad> {
+        let view = self.by_origin.get_mut(&key.origin)?;
+        let slot = &mut view.permits.get_mut(&member)?.slot;
+        let load = slot.load.get_or_insert_with(Default::default);
+        load.add(1);
+        Some(RequestLoad(load.clone()))
+    }
+
+    pub(in crate::pool::scheduler) fn advance(
+        &mut self,
+        key: &PoolKey,
+        balance: Option<AddressFamily>,
+        member: Option<TcpMember>,
+    ) {
+        if balance.is_some()
+            && let Some(member) = member
+            && let Some(view) = self.by_origin.get_mut(&key.origin)
+            && let Some(permit) = view.permits.get(&member)
+        {
+            view.after = Some(permit.slot.rank);
+        }
+    }
+}
+
+enum CachedH1 {
+    Ready(PhysicalId, TcpMember),
+    Expired(PhysicalId),
+}
+
+fn cached_h1<T>(
+    entry: &IdleConnection<T>,
+    native: &NativeAdmission<T>,
+    physical: &HashMap<PhysicalId, PhysicalRecord<T>>,
+    limits: &Limits,
+    now: Instant,
+) -> Option<CachedH1> {
+    let id = (native.h1_id)(&entry.connection)?;
+    let record = physical.get(&id)?;
+    let member = record.member?;
+    if record.phase != Phase::Attached {
+        return None;
+    }
+    if limits.expired(record.created, entry.idle_since, now) {
+        return Some(CachedH1::Expired(id));
+    }
+    (native.ready)(&entry.connection).then_some(CachedH1::Ready(id, member))
+}
+
+impl<T> State<T> {
+    /// A balanced ticket can change members on any capacity notification.
+    /// Move the exclusive sender into the normal revocable handoff, preserving
+    /// its age if the recipient cancels before claim.
+    pub(in crate::pool::scheduler) fn assign_cached_h1(
+        &mut self,
+        key: &PoolKey,
+        member: TcpMember,
+        now: Instant,
+        effects: &mut Effects<T>,
+    ) -> Option<PhysicalId> {
+        let mut queue = self.cached.get_mut(key)?;
+        let mut selected = None;
+        for index in (0..queue.len()).rev() {
+            let native = self.native.as_ref()?;
+            let entry = queue.get(index)?;
+            match cached_h1(entry, native, &self.physical, &self.limits, now) {
+                Some(CachedH1::Expired(id)) => {
+                    // Preserve age for expiry accounting after unlock. Pending
+                    // disposal already covers one waiter's demand for a slot.
+                    let entry = queue.remove(index)?;
+                    effects.push_cache(CacheReturn {
+                        put: native.put,
+                        value: entry.connection,
+                        key: key.clone(),
+                        since: entry.idle_since,
+                    });
+                    self.reclaim_spare(id);
+                    queue = self.cached.get_mut(key)?;
+                }
+                Some(CachedH1::Ready(id, owner)) if owner == member => {
+                    selected = Some((id, queue.remove(index)?));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if queue.is_empty()
+            && let Some(queue) = self.cached.remove(key)
+        {
+            recycle_queue(queue, &mut self.recycled_queue);
+        }
+        let (id, entry) = selected?;
+        let record = self.physical.get_mut(&id)?;
+        record.idle_since = entry.idle_since;
+        record.value = Some(entry.connection);
+        record.load = self.members.charge(key, member);
+        record.phase = Phase::Assigned;
+        Some(id)
+    }
+
+    /// Mark only the compatible buckets of this origin, then score each
+    /// eligible member once. The scratch space is reused across arrivals.
+    ///
+    /// # Panics
+    ///
+    /// Each ID in the idle queue must reference a registered physical connection.
+    pub(in crate::pool::scheduler) fn select_member(
+        &mut self,
+        key: &PoolKey,
+        capacity: &CapacityKey,
+        family: AddressFamily,
+        candidates: Candidates,
+        ticket: Option<WaiterId>,
+        now: Instant,
+    ) -> Result<TcpMember, AcquireError> {
+        let reuse = candidates != Candidates::Fresh;
+        let free = self.limits.connections == 0
+            || self
+                .counts
+                .get(capacity)
+                .is_none_or(|usage| usage.total < self.limits.connections);
+        let native = self.native.as_ref().ok_or(AcquireError::Closed)?;
+        let view = self
+            .members
+            .by_origin
+            .get_mut(&key.origin)
+            .ok_or(AcquireError::Withdrawn)?;
+        for permit in view.permits.values_mut() {
+            permit.slot.available = Availability::default();
+        }
+        if reuse && let Some(owner) = key.h1_reuse_key().as_deref() {
+            for id in self.idle.get(owner).into_iter().flatten() {
+                let record = &self.physical[id];
+                if let Some(slot) = view.available(record.member)
+                    && !record.expired(&self.limits, Some(native), now)
+                {
+                    slot.warm = true;
+                }
+            }
+            for entry in self.cached.get(owner).into_iter().flatten() {
+                if let Some(CachedH1::Ready(_, member)) =
+                    cached_h1(entry, native, &self.physical, &self.limits, now)
+                    && let Some(slot) = view.available(Some(member))
+                {
+                    slot.warm = true;
+                }
+            }
+        }
+        let multiplex = reuse && key.allows_tcp_h2();
+        if multiplex && !self.cached.is_empty() {
+            // Reuse one owned lookup key for all compatible protocol hints.
+            let mut owner = key.clone();
+            for protocol in key.stream_hints() {
+                owner.protocol = protocol;
+                for entry in self.cached.get(&owner).into_iter().flatten() {
+                    let Some(record) = entry.stream_id.and_then(|id| self.physical.get(&id)) else {
+                        continue;
+                    };
+                    if record.phase == Phase::Attached
+                        && let Some(slot) = view.available(record.member)
+                        && let HttpUse::Multiplex(budget) = &record.http
+                        && (native.ready)(&entry.connection)
+                    {
+                        match budget.availability(ticket) {
+                            Ok(()) => slot.warm = true,
+                            Err(ExchangeUnavailable::Full) => slot.full += 1,
+                            Err(ExchangeUnavailable::Ineligible) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let eligible = view
+            .permits
+            .iter()
+            .filter(|(_, permit)| permit.valid(now))
+            .map(|(&member, permit)| (member, &permit.slot));
+        let mut warm_count = 0;
+        let mut has_preferred = false;
+        for (member, slot) in eligible.clone() {
+            warm_count += usize::from(slot.available.warm);
+            has_preferred |= !member.is_fallback(family);
+        }
+        if candidates == Candidates::Warm && warm_count == 0 {
+            return Err(AcquireError::Http2Busy);
+        }
+        let prefer_warm = self.limits.idle != 0 && warm_count >= self.limits.idle;
+        // Only a real assignment advances the cursor. When all resources are
+        // busy, keep a valid member for the ticket's expiry timer and rescore
+        // the entire view on the next wake, including other negotiations.
+        let mut negotiation =
+            (multiplex && candidates != Candidates::Warm && !self.negotiating.is_empty())
+                .then(|| (capacity.clone(), None));
+        eligible
+            .filter(|(_, slot)| candidates != Candidates::Warm || slot.available.warm)
+            .min_by_key(|(member, slot)| {
+                let warm = slot.available.warm;
+                let fallback = member.is_fallback(family);
+                let blocked = !warm
+                    && (slot.available.full >= self.h2_limit.get()
+                        || negotiation.as_mut().is_some_and(|key| {
+                            key.1 = Some(*member);
+                            self.negotiating.contains_key(key)
+                        }));
+                let admission = if blocked {
+                    Admission::Blocked
+                } else if !warm && !free {
+                    Admission::AtCapacity
+                } else if !warm
+                    && warm_count != 0
+                    && (slot.available.full > 0 || (fallback && has_preferred))
+                {
+                    // With no preferred addresses the remaining family competes
+                    // normally, including cold members with zero load.
+                    Admission::DialAfterReuse
+                } else {
+                    Admission::Ready
+                };
+                let load = slot.load.as_ref().map_or(0, MemberLoad::outstanding);
+                (
+                    admission,
+                    fallback,
+                    load,
+                    prefer_warm && !warm && load == 0,
+                    view.after.is_some_and(|last| slot.rank <= last),
+                    slot.rank,
+                )
+            })
+            .map(|(member, _)| member)
+            .ok_or(AcquireError::Stale)
+    }
+}

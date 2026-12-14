@@ -1,17 +1,23 @@
 //! TCP membership is a reuse constraint inside a route. It never partitions
 //! the physical limit, idle retention, waiter budget or FIFO.
 
+mod balance;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use super::{AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId};
+use super::{
+    Acquire, AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
+};
 use crate::endpoint_discovery::membership::Member;
 use crate::pool::{
-    ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProxyRoute, RetiredIdle,
-    SanIndex,
+    ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
+    RetiredIdle, SanIndex,
 };
+pub(super) use balance::Candidates;
+use balance::Slot;
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,18 +35,21 @@ impl From<&Member> for TcpMember {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct Permit {
     position: usize,
     until: Option<Instant>,
+    // Only tickets already waiting when this generation negotiated H1
+    // can follow that result, even if they were targeting another member.
+    h1_followers: Option<(ProtocolHint, WaiterId)>,
+    slot: Slot,
 }
 
 impl Permit {
-    fn valid(self, now: Instant) -> bool {
+    fn valid(&self, now: Instant) -> bool {
         self.until.is_none_or(|end| now < end)
     }
 
-    fn shortens(self, previous: Self) -> bool {
+    fn shortens(&self, previous: &Self) -> bool {
         self.until
             .is_some_and(|end| previous.until.is_none_or(|old| end < old))
     }
@@ -48,11 +57,16 @@ impl Permit {
 
 #[derive(Default)]
 pub(super) struct TcpMembership {
-    by_origin: HashMap<PoolOrigin, HashMap<TcpMember, Permit>>,
+    by_origin: HashMap<PoolOrigin, View>,
+}
+
+struct View {
+    permits: HashMap<TcpMember, Permit>,
+    after: Option<u64>,
 }
 
 impl TcpMembership {
-    fn view(&self, key: &PoolKey) -> Option<&HashMap<TcpMember, Permit>> {
+    fn view(&self, key: &PoolKey) -> Option<&View> {
         if key.proxy_route != ProxyRoute::DIRECT
             || key.forced_addr.is_some()
             || key.h3_endpoint.is_some()
@@ -62,12 +76,30 @@ impl TcpMembership {
         self.by_origin.get(&key.origin)
     }
 
+    pub(super) fn record_h1(&mut self, key: &PoolKey, member: TcpMember, next_id: WaiterId) {
+        if let Some(view) = self.by_origin.get_mut(&key.origin)
+            && let Some(permit) = view.permits.get_mut(&member)
+        {
+            permit.h1_followers = Some((key.protocol, next_id));
+        }
+    }
+
+    pub(super) fn h1_peer(
+        &self,
+        key: &PoolKey,
+        member: TcpMember,
+        ticket: WaiterId,
+    ) -> Option<SocketAddr> {
+        let (protocol, end) = self.view(key)?.permits.get(&member)?.h1_followers?;
+        (protocol == key.protocol && ticket < end).then_some(member.address)
+    }
+
     // Membership controls retention. Staleness only suspends new claims:
     // reconfirmation can make the existing sender eligible again.
     pub(super) fn current_member(&self, key: &PoolKey, member: Option<TcpMember>) -> bool {
         member.is_none_or(|member| {
             self.view(key)
-                .is_some_and(|view| view.contains_key(&member))
+                .is_some_and(|view| view.permits.contains_key(&member))
         })
     }
 
@@ -79,7 +111,7 @@ impl TcpMembership {
     ) -> Result<Option<Instant>, AcquireError> {
         let permit = self
             .view(key)
-            .and_then(|view| view.get(&member))
+            .and_then(|view| view.permits.get(&member))
             .ok_or(AcquireError::Withdrawn)?;
         if !permit.valid(now) {
             return Err(AcquireError::Stale);
@@ -89,10 +121,58 @@ impl TcpMembership {
 
     pub(super) fn first_eligible(&self, key: &PoolKey, now: Instant) -> Option<TcpMember> {
         self.view(key)?
+            .permits
             .iter()
             .filter(|(_, permit)| permit.valid(now))
             .min_by_key(|(_, permit)| permit.position)
             .map(|(member, _)| *member)
+    }
+}
+
+impl<T> Acquire<T> {
+    /// The scheduler just rechecked all older tickets and this ticket's
+    /// offer. Only a new arrival needs a fresh selection here.
+    pub(super) fn member_window(
+        &mut self,
+        state: &mut State<T>,
+        capacity: &CapacityKey,
+        now: Instant,
+    ) -> Result<Option<Instant>, AcquireError> {
+        if self.ticket.is_none()
+            && let Some(family) = self.balance
+        {
+            self.member = Some(state.select_member(
+                &self.key,
+                capacity,
+                family,
+                Candidates::for_request(self.reuse),
+                None,
+                now,
+            )?);
+        }
+        let Some(selected) = self.member else {
+            return Ok(None);
+        };
+        let member = if let Some(id) = self.ticket {
+            state
+                .waiters
+                .get(&id)
+                .ok_or(AcquireError::Timeout)?
+                .member
+                .unwrap_or(selected)
+        } else {
+            selected
+        };
+        let window = state.members.claim_window(&self.key, member, now);
+        // If the previous member disappeared and schedule could find no
+        // replacement, a remaining nonempty view has expired in full.
+        if self.balance.is_some()
+            && window == Err(AcquireError::Withdrawn)
+            && state.members.view(&self.key).is_some()
+        {
+            return Err(AcquireError::Stale);
+        }
+        window
     }
 }
 
@@ -165,12 +245,19 @@ impl<B> TcpPublisher<B> {
         &self,
         members: impl Iterator<Item = (&'a Member, Option<Instant>)>,
     ) -> Publication<B> {
-        let current = members
-            .enumerate()
-            .map(|(position, (member, until))| {
-                (TcpMember::from(member), Permit { position, until })
-            })
-            .collect::<HashMap<_, _>>();
+        let mut current = HashMap::with_capacity(members.size_hint().0);
+        for (member, until) in members {
+            let position = current.len();
+            current.insert(
+                TcpMember::from(member),
+                Permit {
+                    position,
+                    until,
+                    h1_followers: None,
+                    slot: Slot::default(),
+                },
+            );
+        }
         let origin = &self.origin;
         let pool = self.pool.upgrade();
         let mut effects = Effects::default();
@@ -181,22 +268,31 @@ impl<B> TcpPublisher<B> {
             let scheduler = &inner.physical;
             let mut state = scheduler.lock_state();
             let previous = state.members.by_origin.get(origin);
-            if previous.map_or(!current.is_empty(), |old| *old != current) {
+            let unchanged = previous.is_some_and(|view| {
+                view.permits.len() == current.len()
+                    && current.iter().all(|(id, new)| {
+                        view.permits.get(id).is_some_and(|old| {
+                            old.until == new.until && old.position == new.position
+                        })
+                    })
+            });
+            if !unchanged && (previous.is_some() || !current.is_empty()) {
                 // Renewing an unchanged set must not scan the transport
                 // registry, touch active streams or disturb idle ordering.
                 let mut withdrawn = false;
                 let mut shortened = false;
-                for (id, old) in previous.into_iter().flatten() {
+                for (id, old) in previous.into_iter().flat_map(|view| &view.permits) {
                     let Some(new) = current.get(id) else {
                         withdrawn = true;
                         break;
                     };
-                    shortened |= new.shortens(*old);
+                    shortened |= new.shortens(old);
                 }
                 let previous = if current.is_empty() {
                     state.members.by_origin.remove(origin)
                 } else {
-                    state.members.by_origin.insert(origin.clone(), current)
+                    let view = View::renew(current, previous, state.members.by_origin.hasher());
+                    state.members.by_origin.insert(origin.clone(), view)
                 };
                 // Later candidates wait outside the FIFO. Re-arm their
                 // timers on shorter cutoffs even if capacity did not change.
@@ -221,7 +317,11 @@ impl<B> TcpPublisher<B> {
                     );
                 }
                 // A ticket may still be parked across an empty view.
-                state.refresh_tickets(origin, previous.as_ref(), &mut effects);
+                state.refresh_tickets(
+                    origin,
+                    previous.as_ref().map(|view| &view.permits),
+                    &mut effects,
+                );
             }
         }
         Publication {
@@ -258,7 +358,7 @@ impl<B> State<PooledConnection<B>> {
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let current = self.members.by_origin.get(origin);
+        let current = self.members.by_origin.get(origin).map(|view| &view.permits);
         let removed = |member: Option<TcpMember>| {
             member.is_some_and(|id| !current.is_some_and(|set| set.contains_key(&id)))
         };
@@ -309,7 +409,17 @@ impl<B> State<PooledConnection<B>> {
         effects: &mut Effects<PooledConnection<B>>,
     ) {
         let now = Instant::now();
-        let view = self.members.by_origin.get(origin);
+        let view = self.members.by_origin.get(origin).map(|view| &view.permits);
+        // A newly usable member can serve a balanced ticket even if its
+        // previous destination is still eligible and busy.
+        let added = view.is_some_and(|set| {
+            set.iter().any(|(id, permit)| {
+                permit.valid(now)
+                    && !previous
+                        .and_then(|old| old.get(id))
+                        .is_some_and(|old| old.valid(now))
+            })
+        });
         for waiter in self.waiters.values_mut() {
             let Some(member) = waiter.member else {
                 continue;
@@ -320,10 +430,11 @@ impl<B> State<PooledConnection<B>> {
             // A live extension leaves the earlier timer armed. It will
             // recheck the renewed permission without waking the whole FIFO.
             // A stale destination may now have an eligible replacement.
-            if let Some(current) = view.and_then(|set| set.get(&member))
+            if !(added && waiter.balance.is_some() && waiter.assignment.is_none())
+                && let Some(current) = view.and_then(|set| set.get(&member))
                 && let Some(old) = previous.and_then(|set| set.get(&member))
                 && old.valid(now)
-                && !current.shortens(*old)
+                && !current.shortens(old)
             {
                 continue;
             }

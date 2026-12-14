@@ -9,7 +9,6 @@ use std::time::Instant;
 use aioduct_test_server::tls::generate_self_signed;
 
 use super::*;
-use crate::NoEndpointsReason;
 use crate::body::RequestBodySend;
 use crate::pool::PooledConnection;
 use crate::pool::scheduler::Assignment;
@@ -33,21 +32,26 @@ fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
         .unwrap()
 }
 
-async fn establish(
+async fn establish(pool: &Pool, key: &PoolKey, selected: Member, conn: Connection) -> Connection {
+    let admission = acquire::<TokioRuntime, _>(pool, key, selected)
+        .await
+        .unwrap();
+    assert_eq!(address(&admission), selected.address);
+    attach(pool, key, admission, conn).await
+}
+
+async fn attach(
     pool: &Pool,
     key: &PoolKey,
-    selected: Member,
+    admission: TcpAdmission<RequestBodySend>,
     mut conn: Connection,
 ) -> Connection {
-    let TcpAdmission::Dial(dials, mut active) = acquire::<TokioRuntime, _>(pool, key, selected)
-        .await
-        .unwrap()
-    else {
+    let selected = address(&admission);
+    let TcpAdmission::Dial(dials, mut active) = admission else {
         panic!("expected a fresh member connection")
     };
-    assert_eq!(dials.member_address(), Some(selected.address));
     let (candidate, _ticket, _receipt) = dials.start::<TokioRuntime>().await.unwrap();
-    conn.remote_addr = Some(selected.address);
+    conn.remote_addr = Some(selected);
     conn.task_group = Some(candidate.group());
     assert!(candidate.attach(&mut conn));
     pool.attach_active_reservation(&mut conn, &mut active);
@@ -597,3 +601,5 @@ async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
         assert_eq!(pool.snapshot().connections, 0);
     }
 }
+
+mod balance;

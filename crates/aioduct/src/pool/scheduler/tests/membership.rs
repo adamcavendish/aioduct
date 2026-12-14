@@ -1,6 +1,7 @@
 //! Exercise the native pool directly. No public request selects a member yet.
 
 use std::io;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,7 +12,6 @@ use std::time::{Duration, Instant};
 use http::uri::Scheme;
 
 use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
-use crate::AioductError;
 use crate::body::RequestBodySend;
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
@@ -19,6 +19,7 @@ use crate::observer::SendAttemptObserver;
 use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::runtime::RuntimeCompletion;
 use crate::timeout::race_deadline;
+use crate::{AddressFamily, AioductError, NoEndpointsReason};
 
 fn key() -> PoolKey {
     PoolKey::new(Scheme::HTTPS, "service.test".parse().unwrap())
@@ -59,6 +60,128 @@ async fn acquire<R: RuntimeCompletion, B: 'static>(
         None,
     )
     .await
+}
+
+async fn balanced<R: RuntimeCompletion, B: 'static>(
+    pool: &ConnectionPool<B>,
+    key: &PoolKey,
+    family: AddressFamily,
+    reuse: bool,
+) -> Result<TcpAdmission<B>, AioductError> {
+    let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
+    pool.acquire_tcp::<R, SendAttemptObserver>(
+        key,
+        TcpReuse::Balanced { family, reuse },
+        &mut budget,
+        None,
+    )
+    .await
+}
+
+fn address<B>(admission: &TcpAdmission<B>) -> SocketAddr {
+    match admission {
+        TcpAdmission::Dial(dials, _) => dials.member_address().unwrap(),
+        TcpAdmission::Reuse(conn) => conn.remote_addr.unwrap(),
+    }
+}
+
+async fn provisional<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    let next = || balanced::<R, _>(pool, &key, AddressFamily::Any, /* reuse */ false);
+    let first = next().await.unwrap();
+    let second = next().await.unwrap();
+    let (x, y) = (address(&first), address(&second));
+    assert_ne!(x, y);
+    pool.publish_tcp_members(&key.origin, &[b, a]);
+    // Equal load after a refresh continues the existing rotation.
+    let third = next().await.unwrap();
+    assert_eq!(address(&third), x);
+    drop(second);
+    let fourth = next().await.unwrap();
+    assert_eq!(address(&fourth), y);
+    // A failure returns load even before the disposal receipts arrive.
+    let TcpAdmission::Dial(dials, owner) = fourth else {
+        panic!()
+    };
+    let (candidate, _ticket, receipt) = dials.start::<R>().await.unwrap();
+    drop(third);
+    drop(candidate);
+    drop(owner);
+    assert_eq!(address(&next().await.unwrap()), y);
+    receipt.await;
+    drop(first);
+    assert_eq!(pool.snapshot().connections, 0);
+    let x = address(&next().await.unwrap());
+    let y = address(&next().await.unwrap());
+    assert_ne!(x, y);
+}
+
+async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
+    let key = key();
+    let a = member(1, 1);
+    let b = Member {
+        address: ([0u16, 0, 0, 0, 0, 0, 0, 1], 443).into(),
+        ..member(2, 2)
+    };
+    pool.publish_tcp_members(&key.origin, &[a]);
+    let next = || balanced::<R, _>(pool, &key, AddressFamily::PreferIpv4, /* reuse */ true);
+    let first = next().await.unwrap();
+    assert_eq!(address(&first), a.address);
+    let mut older = Box::pin(next());
+    let mut younger = Box::pin(next());
+    assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());
+    // Publishing B must wake the original FIFO even though A remains valid.
+    pool.publish_tcp_members(&key.origin, &[a, b]);
+    assert_eq!(pool.snapshot().connections, 2);
+    assert!(poll(&mut younger).is_pending());
+    drop(older);
+    assert_eq!(address(&younger.await.unwrap()), b.address);
+    drop(first);
+    for (family, expected) in [
+        (AddressFamily::PreferIpv4, a),
+        (AddressFamily::PreferIpv6, b),
+    ] {
+        assert_eq!(
+            address(
+                &balanced::<R, _>(pool, &key, family, /* reuse */ true)
+                    .await
+                    .unwrap()
+            ),
+            expected.address
+        );
+    }
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(Instant::now())), (&b, None)].into_iter())
+        .run();
+    let only_b = next().await.unwrap();
+    assert_eq!(address(&only_b), b.address);
+    let mut parked = Box::pin(next());
+    assert!(poll(&mut parked).is_pending());
+    pool.tcp_publisher(&key.origin)
+        .publish([(&a, Some(Instant::now()))].into_iter())
+        .run();
+    assert!(matches!(
+        parked.await,
+        Err(AioductError::NoAvailableEndpoints {
+            reason: NoEndpointsReason::MaxStaleExceeded
+        })
+    ));
+    assert!(matches!(
+        next().await,
+        Err(AioductError::NoAvailableEndpoints {
+            reason: NoEndpointsReason::MaxStaleExceeded
+        })
+    ));
+    pool.publish_tcp_members(&key.origin, &[]);
+    assert!(matches!(
+        next().await,
+        Err(AioductError::NoAvailableEndpoints {
+            reason: NoEndpointsReason::ConfirmedEmpty
+        })
+    ));
 }
 
 async fn negotiation<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
@@ -266,6 +389,27 @@ mod contract {
                     use super::super::super::*;
                     use crate::runtime::$runtime;
                     use crate::$client;
+
+                    #[test]
+                    fn provisional_load_returns_on_cancellation_and_failure() {
+                        $runtime::block_on(async {
+                            let client = $client::builder().$build().unwrap();
+                            provisional::<$runtime, _>(&client.core.pool).await;
+                        })
+                        .unwrap();
+                    }
+
+                    #[test]
+                    fn balanced_followers_keep_fifo_across_dns_updates() {
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .pool_max_connections_per_key(2)
+                                .$build()
+                                .unwrap();
+                            cold_queue::<$runtime, _>(&client.core.pool).await;
+                        })
+                        .unwrap();
+                    }
 
                     #[test]
                     fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {

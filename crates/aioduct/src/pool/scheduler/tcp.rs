@@ -26,6 +26,10 @@ use crate::runtime::transport::DialTicket;
 use crate::timeout::race_deadline;
 
 impl<T> Scheduler<T> {
+    pub(in crate::pool) fn set_idle_limit(&self, limit: usize) {
+        self.lock_state().limits.idle = limit;
+    }
+
     pub(crate) fn set_connection_limit(&self, limit: Option<NonZeroUsize>) {
         self.lock_state().limits.connections = limit.map_or(0, NonZeroUsize::get);
     }
@@ -285,14 +289,19 @@ impl<T> Scheduler<T> {
             let mut state = self.lock_state();
             let capacity = CapacityKey::from(key);
             if state.clear_negotiation(key, member, id) {
-                if let Some(peer) = h1_peer {
+                if let Some(member) = member {
+                    if h1_peer == Some(member.address) {
+                        let next_id = state.next_id;
+                        state.members.record_h1(key, member, next_id);
+                    }
+                } else if let Some(peer) = h1_peer {
                     let State {
                         waiting, waiters, ..
                     } = &mut *state;
                     for ticket in waiting.get(&capacity).into_iter().flatten() {
                         if let Some(waiter) = waiters.get_mut(ticket)
                             && waiter.reuse
-                            && waiter.member == member
+                            && waiter.member.is_none()
                             && waiter.key.protocol == key.protocol
                             && waiter.assignment.is_none()
                         {
@@ -346,9 +355,10 @@ impl<T> State<T> {
         prepare_handoff: impl FnOnce(&mut T),
         effects: &mut Effects<T>,
     ) -> H1Offer<T> {
-        let Some(record) = self.physical.get(&id) else {
+        let Some(record) = self.physical.get_mut(&id) else {
             return H1Offer::Retire(value);
         };
+        record.load = None;
         if !self.members.current_member(key, record.member)
             || record.phase != Phase::Attached
             || !record.capacity.matches(key)
@@ -357,10 +367,15 @@ impl<T> State<T> {
         {
             return H1Offer::Retire(value);
         }
-        if self.waiting.is_empty() || !self.waiting.contains_key(&record.capacity) {
+        let waiting = !self.waiting.is_empty() && self.waiting.contains_key(&record.capacity);
+        // A later balanced request can take a cached H1 directly into a
+        // revocable handoff. Keep its return path even without current waiters.
+        if waiting || record.member.is_some() {
+            prepare_handoff(&mut value);
+        }
+        if !waiting {
             return H1Offer::Idle(value);
         }
-        prepare_handoff(&mut value);
         let capacity = record.capacity.clone();
 
         let record = self

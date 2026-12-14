@@ -2,13 +2,6 @@
 //! H2 tracks the upload body and buffered DATA held by Hyper and h2.
 //! H3 also distinguishes cancellation before and after QUIC stream allocation.
 
-use super::connection::ActiveStreamPermit;
-use crate::response::ResponseBodySend;
-use crate::runtime::task_group::{H2DriverState, TaskGroup};
-use bytes::{Buf, Bytes};
-use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt;
-use parking_lot::Mutex;
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -16,6 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use bytes::{Buf, Bytes};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use parking_lot::Mutex;
+
+use super::connection::ActiveStreamPermit;
+use super::scheduler::MemberLoad;
+use crate::response::ResponseBodySend;
+use crate::runtime::task_group::{H2DriverState, TaskGroup};
 
 pub(crate) struct ExchangeBudget {
     protocol: http::Version,
@@ -36,6 +39,9 @@ struct Counts {
     // Idle eviction follows local owners. Admission also counts streams whose
     // local owners ended but whose transport state is still charged.
     live: usize,
+    // Shared with other transports of this member generation. A response
+    // can outlive both its sender and the scheduler's physical record.
+    member_load: Option<MemberLoad>,
     charged: usize,
     accepting: bool,
     abandoned: bool,
@@ -57,6 +63,11 @@ enum Release {
     AwaitingRetirement,
 }
 
+struct ReleaseEffects {
+    close: bool,
+    notify: bool,
+}
+
 impl ExchangeBudget {
     pub(super) fn new(
         protocol: http::Version,
@@ -76,6 +87,7 @@ impl ExchangeBudget {
             handoff_only,
             state: Mutex::new(Counts {
                 live: 1,
+                member_load: None,
                 charged: 1,
                 accepting: true,
                 abandoned: false,
@@ -90,12 +102,20 @@ impl ExchangeBudget {
         (budget, permit)
     }
 
-    pub(super) fn reserve(
-        self: &Arc<Self>,
-        ticket: Option<u64>,
-    ) -> Result<ActiveStreamPermit, ExchangeUnavailable> {
+    // Installed before publication, under the scheduler lock. The initial
+    // stream takes over the pending dial's contribution to the same counter.
+    pub(super) fn track_member(&self, load: MemberLoad) {
         let mut state = self.state.lock();
-        if !self.eligible(&state)
+        load.add(state.live);
+        state.member_load = Some(load);
+    }
+
+    pub(super) fn availability(&self, ticket: Option<u64>) -> Result<(), ExchangeUnavailable> {
+        self.check(&self.state.lock(), ticket)
+    }
+
+    fn check(&self, state: &Counts, ticket: Option<u64>) -> Result<(), ExchangeUnavailable> {
+        if !self.eligible(state)
             || (state.live == 0
                 && self.handoff_only.is_some()
                 && ticket.is_none_or(|id| id > state.last_handoff))
@@ -104,6 +124,18 @@ impl ExchangeBudget {
         }
         if state.charged >= self.limit.get() {
             return Err(ExchangeUnavailable::Full);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(
+        self: &Arc<Self>,
+        ticket: Option<u64>,
+    ) -> Result<ActiveStreamPermit, ExchangeUnavailable> {
+        let mut state = self.state.lock();
+        self.check(&state, ticket)?;
+        if let Some(load) = &state.member_load {
+            load.add(1);
         }
         state.charged += 1;
         state.live += 1;
@@ -123,6 +155,7 @@ impl ExchangeBudget {
             exchange: Arc::new(Exchange {
                 budget: self.clone(),
                 abandoned: AtomicBool::new(false),
+                refund: None,
             }),
             submitted: false,
         })
@@ -229,9 +262,18 @@ impl ExchangeBudget {
     }
 
     fn finish(&self, release: Release) {
+        self.dispatch(self.release(release));
+    }
+
+    // Accounting can run under the scheduler lock. Retirement and waking
+    // the watcher must wait until both the scheduler and pool have unlocked.
+    fn release(&self, release: Release) -> ReleaseEffects {
         let mut state = self.state.lock();
         let was_full = state.charged == self.limit.get();
         state.live -= 1;
+        if let Some(load) = &state.member_load {
+            load.release();
+        }
         match release {
             Release::Reusable => state.charged -= 1,
             Release::Abandoned => state.abandoned = true,
@@ -256,11 +298,14 @@ impl ExchangeBudget {
         if close {
             state.accepting = false;
         }
-        drop(state);
-        if close {
+        ReleaseEffects { close, notify }
+    }
+
+    fn dispatch(&self, effects: ReleaseEffects) {
+        if effects.close {
             self.group.retire();
         }
-        if notify && !self.changed.swap(true, Ordering::Release) {
+        if effects.notify && !self.changed.swap(true, Ordering::Release) {
             self.waker.wake();
         }
     }
@@ -327,11 +372,14 @@ impl Drop for H3Lease {
 struct Exchange {
     budget: Arc<ExchangeBudget>,
     abandoned: AtomicBool,
+    refund: Option<ReleaseEffects>,
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        if !self.abandoned.load(Ordering::Acquire) {
+        if let Some(effects) = self.refund.take() {
+            self.budget.dispatch(effects);
+        } else if !self.abandoned.load(Ordering::Acquire) {
             self.budget.finish(Release::Reusable);
         }
     }
@@ -345,6 +393,20 @@ pub(crate) struct H2Lease {
 }
 
 impl H2Lease {
+    /// Return an unclaimed offer's load and credit before the next selection.
+    /// The discarded sender carries the remaining effects out of the scheduler lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an upload or response shares the exchange. The scheduler
+    /// must exclusively own an unsubmitted offer and refund it only once.
+    pub(super) fn refund_offer(&mut self) {
+        let exchange = Arc::get_mut(&mut self.exchange)
+            .unwrap_or_else(|| unreachable!("only the scheduler owns an unclaimed stream"));
+        debug_assert!(!self.submitted && exchange.refund.is_none());
+        exchange.refund = Some(exchange.budget.release(Release::Reusable));
+    }
+
     pub(crate) fn submit<B>(&mut self, inner: B) -> H2Body<B> {
         self.submitted = true;
         H2Body {
