@@ -132,10 +132,8 @@ jobs:
           - crypto: aws-lc-rs
             features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
           - crypto: wasmtime-smol-ring
-            runtime: smol
             features: "wasmtime,smol,rustls,rustls-ring"
           - crypto: wasmtime-compio-ring
-            runtime: compio
             features: "wasmtime,compio,rustls,rustls-ring"
     steps:
       - uses: actions/checkout@v6
@@ -146,20 +144,34 @@ jobs:
         with:
           shared-key: all-features
       - uses: taiki-e/install-action@nextest
-      - name: Check isolated runtime test suites
-        if: matrix.runtime != ''
-        env:
-          RUNTIME: ${{ matrix.runtime }}
+      - name: Check multi-runtime test matrix
         run: |
-          # Check the shared client, DNS and TLS modules before running the full suites.
-          cargo nextest list -p aioduct --features "${{ matrix.features }}" --message-format json \
-            --test basic_requests --test transport --test redirects --test "${RUNTIME}_integration" \
-            -- multi_runtime:: "dns_tests::${RUNTIME}::" "${RUNTIME}_tls_tests::" |
-            jq -er '
-              .["rust-suites"] | to_entries[] |
-              if any(.value.testcases[]; .["filter-match"].status == "matches" and .ignored == false)
-              then .key else error("No runnable tests in \(.key)") end'
+          cargo xtask check-test-matrix \
+            --features "${{ matrix.features }}" \
+            --write-json "nextest-matrix-${{ matrix.crypto }}.json"
+      - name: Upload test matrix discovery
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-matrix-${{ matrix.crypto }}
+          path: nextest-matrix-${{ matrix.crypto }}.json
       - run: cargo nextest run -p aioduct --features "${{ matrix.features }}"
+
+  test-matrix-parity:
+    name: Test matrix baseline parity
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@just
+      - name: Download test matrix discovery artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: nextest-matrix-*
+          path: nextest-matrix
+          merge-multiple: true
+      - name: Verify cross-profile contract parity
+        run: just check-test-matrix-baseline nextest-matrix
 
   coverage:
     name: Coverage

@@ -49,6 +49,7 @@ clippy-all:
     cargo clippy -p aioduct --features {{ all_features_aws_lc_rs }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_smol_ring }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_compio_ring }} --all-targets -- -D warnings
+    cargo clippy -p xtask --all-targets -- -D warnings
     cargo check --workspace --all-targets
 
 # Run clippy with a specific feature set
@@ -90,6 +91,42 @@ test-all:
 # Run tests with a specific feature set
 test-features features:
     cargo nextest run --features {{ features }}
+
+# Verify multi-runtime contract test symmetry and discovery invariants for one feature set
+check-test-matrix features=all_features_ring:
+    cargo xtask check-test-matrix --features {{ features }}
+
+# Verify xtask unit tests and cross-profile baseline parity from saved nextest JSON files
+check-test-matrix-baseline dir:
+    cargo test -p xtask
+    cargo xtask check-test-matrix \
+        --features {{ all_features_aws_lc_rs }} \
+        --json "{{ dir }}/nextest-matrix-aws-lc-rs.json" \
+        --baseline-features {{ all_features_ring }} \
+        --baseline-json "{{ dir }}/nextest-matrix-ring.json"
+    cargo xtask check-test-matrix \
+        --features {{ wasmtime_features_smol_ring }} \
+        --json "{{ dir }}/nextest-matrix-wasmtime-smol-ring.json" \
+        --baseline-features {{ all_features_ring }} \
+        --baseline-json "{{ dir }}/nextest-matrix-ring.json"
+    cargo xtask check-test-matrix \
+        --features {{ wasmtime_features_compio_ring }} \
+        --json "{{ dir }}/nextest-matrix-wasmtime-compio-ring.json" \
+        --baseline-features {{ all_features_ring }} \
+        --baseline-json "{{ dir }}/nextest-matrix-ring.json"
+
+# Verify multi-runtime contract test matrix and baseline parity across every CI feature set
+[env('CARGO_INCREMENTAL', '0')]
+check-test-matrix-all:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    cargo xtask check-test-matrix --features "{{ all_features_ring }}" --write-json "${tmp_dir}/nextest-matrix-ring.json"
+    cargo xtask check-test-matrix --features "{{ all_features_aws_lc_rs }}" --write-json "${tmp_dir}/nextest-matrix-aws-lc-rs.json"
+    cargo xtask check-test-matrix --features "{{ wasmtime_features_smol_ring }}" --write-json "${tmp_dir}/nextest-matrix-wasmtime-smol-ring.json"
+    cargo xtask check-test-matrix --features "{{ wasmtime_features_compio_ring }}" --write-json "${tmp_dir}/nextest-matrix-wasmtime-compio-ring.json"
+    just check-test-matrix-baseline "${tmp_dir}"
 
 # Run WASI-P2 unit tests under wasmtime
 test-wasi-p2:
@@ -192,7 +229,7 @@ publish:
 # ---------- CI (run everything) ----------
 
 # Run the full CI pipeline locally
-ci: fmt-check clippy-all doc-check book msrv test-all test-wasm test-wasm-worker test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
+ci: fmt-check clippy-all doc-check duvet-check book msrv check-test-matrix-all test-all test-wasm test-wasm-worker test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
 
 # Cross-check the CLI for all cargo-dist targets (requires cross-compilers)
 cross-check:

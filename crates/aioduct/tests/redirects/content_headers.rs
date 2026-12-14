@@ -115,12 +115,6 @@ fn assert_hop_stripped_content_headers(hop: &ObservedHop, label: &str) {
     );
 }
 
-aioduct_test_support::native_client_tests!(
-    post_301_302_303_strips_explicit_content_headers,
-    post_307_308_preserves_content_headers,
-    post_303_then_307_chain_strips_content_headers,
-);
-
 //= references/rfc/rfc9110.txt#section-15.4
 //# 5.  If the request method has been changed to GET or HEAD, remove
 //#     content-specific header fields, including (but not limited to)
@@ -251,107 +245,164 @@ async fn post_303_then_307_chain_strips_content_headers(client: impl HttpClient)
     assert_hop_stripped_content_headers(&hops[2], "303->307 hop 3");
 }
 
-macro_rules! configured_content_header_tests {
-    ($name:ident, $runtime:ident, $client:ident, $build:ident) => {
-        mod $name {
-            use super::*;
-            use aioduct::runtime::$runtime;
-            use aioduct::$client as Client;
+//= references/rfc/rfc9110.txt#section-15.4
+//# 5.  If the request method has been changed to GET or HEAD, remove
+//#     content-specific header fields, including (but not limited to)
+//#     Content-Encoding, Content-Language, Content-Location,
+//#     Content-Type, Content-Length, Digest, Last-Modified.
+async fn assert_post_303_strips_default_content_headers(client: impl HttpClient) {
+    let (server, hops) = spawn_recording_server(|path| {
+        if path == "/start" {
+            (StatusCode::SEE_OTHER, Some("/dst"))
+        } else {
+            (StatusCode::OK, None)
+        }
+    });
 
-            //= references/rfc/rfc9110.txt#section-15.4
-            //# 5.  If the request method has been changed to GET or HEAD, remove
-            //#     content-specific header fields, including (but not limited to)
-            //#     Content-Encoding, Content-Language, Content-Location,
-            //#     Content-Type, Content-Length, Digest, Last-Modified.
+    let resp = client
+        .post(&format!("http://{}/start", server.addr))
+        .unwrap()
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(server.counter.requests(), 2);
+
+    let hops = hops.lock().unwrap();
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].method, Method::POST);
+    assert_eq!(hops[0].path, "/start");
+    assert_eq!(hops[0].body, Bytes::from_static(b"hello"));
+    assert_hop_has_all_content_headers(&hops[0], "default headers hop 1");
+
+    assert_eq!(hops[1].method, Method::GET);
+    assert_eq!(hops[1].path, "/dst");
+    assert!(hops[1].body.is_empty());
+    assert_hop_stripped_content_headers(&hops[1], "default headers hop 2");
+}
+
+async fn assert_post_303_with_redirect_policy_none(client: impl HttpClient) {
+    let (server, hops) = spawn_recording_server(|path| {
+        if path == "/start" {
+            (StatusCode::SEE_OTHER, Some("/dst"))
+        } else {
+            (StatusCode::OK, None)
+        }
+    });
+
+    let mut req = client
+        .post(&format!("http://{}/start", server.addr))
+        .unwrap()
+        .body("hello");
+    for (name, value) in explicit_content_header_pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(LOCATION).map(HeaderValue::as_bytes),
+        Some(b"/dst".as_slice())
+    );
+    assert_eq!(server.counter.requests(), 1);
+
+    let hops = hops.lock().unwrap();
+    assert_eq!(hops.len(), 1);
+    assert_eq!(hops[0].method, Method::POST);
+    assert_eq!(hops[0].path, "/start");
+    assert_eq!(hops[0].body, Bytes::from_static(b"hello"));
+    assert_hop_has_all_content_headers(&hops[0], "policy none hop 1");
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+macro_rules! send_content_header_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod core {
+                use super::super::super::*;
+
+                aioduct_test_support::native_client_cases!(
+                    $runtime,
+                    $client;
+                    post_301_302_303_strips_explicit_content_headers,
+                    post_307_308_preserves_content_headers,
+                    post_303_then_307_chain_strips_content_headers,
+                );
+
+                #[test]
+                fn post_303_strips_default_content_headers() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let default_headers = HeaderMap::from_iter(explicit_content_header_pairs());
+                        let client = aioduct::$client::builder()
+                            .default_headers(default_headers)
+                            .build()
+                            .unwrap();
+                        assert_post_303_strips_default_content_headers(client).await;
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn post_303_with_redirect_policy_none_has_no_second_hop() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let client = aioduct::$client::builder()
+                            .redirect_policy(RedirectPolicy::none())
+                            .build()
+                            .unwrap();
+                        assert_post_303_with_redirect_policy_none(client).await;
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    send_content_header_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    send_content_header_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    mod compio {
+        mod core {
+            use super::super::super::*;
+
+            aioduct_test_support::native_client_cases!(
+                CompioRuntime,
+                CompioClient;
+                post_301_302_303_strips_explicit_content_headers,
+                post_307_308_preserves_content_headers,
+                post_303_then_307_chain_strips_content_headers,
+            );
+
             #[test]
             fn post_303_strips_default_content_headers() {
-                $runtime::block_on(async {
-                    let (server, hops) = spawn_recording_server(|path| {
-                        if path == "/start" {
-                            (StatusCode::SEE_OTHER, Some("/dst"))
-                        } else {
-                            (StatusCode::OK, None)
-                        }
-                    });
-
+                aioduct::runtime::CompioRuntime::block_on(async {
                     let default_headers = HeaderMap::from_iter(explicit_content_header_pairs());
-                    let client = Client::builder()
+                    let client = aioduct::CompioClient::builder()
                         .default_headers(default_headers)
-                        .$build()
+                        .build_local()
                         .unwrap();
-
-                    let resp = HttpClient::post(&client, &format!("http://{}/start", server.addr))
-                        .unwrap()
-                        .body("hello")
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(resp.status(), StatusCode::OK);
-                    assert_eq!(server.counter.requests(), 2);
-
-                    let hops = hops.lock().unwrap();
-                    assert_eq!(hops.len(), 2);
-                    assert_eq!(hops[0].method, Method::POST);
-                    assert_eq!(hops[0].path, "/start");
-                    assert_eq!(hops[0].body, Bytes::from_static(b"hello"));
-                    assert_hop_has_all_content_headers(&hops[0], "default headers hop 1");
-
-                    assert_eq!(hops[1].method, Method::GET);
-                    assert_eq!(hops[1].path, "/dst");
-                    assert!(hops[1].body.is_empty());
-                    assert_hop_stripped_content_headers(&hops[1], "default headers hop 2");
+                    assert_post_303_strips_default_content_headers(client).await;
                 })
                 .unwrap();
             }
 
             #[test]
             fn post_303_with_redirect_policy_none_has_no_second_hop() {
-                $runtime::block_on(async {
-                    let (server, hops) = spawn_recording_server(|path| {
-                        if path == "/start" {
-                            (StatusCode::SEE_OTHER, Some("/dst"))
-                        } else {
-                            (StatusCode::OK, None)
-                        }
-                    });
-
-                    let client = Client::builder()
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let client = aioduct::CompioClient::builder()
                         .redirect_policy(RedirectPolicy::none())
-                        .$build()
+                        .build_local()
                         .unwrap();
-
-                    let mut req =
-                        HttpClient::post(&client, &format!("http://{}/start", server.addr))
-                            .unwrap()
-                            .body("hello");
-                    for (name, value) in explicit_content_header_pairs() {
-                        req = req.header(name, value);
-                    }
-
-                    let resp = req.send().await.unwrap();
-                    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-                    assert_eq!(
-                        resp.headers().get(LOCATION).map(HeaderValue::as_bytes),
-                        Some(b"/dst".as_slice())
-                    );
-                    assert_eq!(server.counter.requests(), 1);
-
-                    let hops = hops.lock().unwrap();
-                    assert_eq!(hops.len(), 1);
-                    assert_eq!(hops[0].method, Method::POST);
-                    assert_eq!(hops[0].path, "/start");
-                    assert_eq!(hops[0].body, Bytes::from_static(b"hello"));
-                    assert_hop_has_all_content_headers(&hops[0], "policy none hop 1");
+                    assert_post_303_with_redirect_policy_none(client).await;
                 })
                 .unwrap();
             }
         }
-    };
+    }
 }
-
-#[cfg(feature = "tokio")]
-configured_content_header_tests!(tokio, TokioRuntime, TokioClient, build);
-#[cfg(feature = "smol")]
-configured_content_header_tests!(smol, SmolRuntime, SmolClient, build);
-#[cfg(feature = "compio")]
-configured_content_header_tests!(compio, CompioRuntime, CompioClient, build_local);

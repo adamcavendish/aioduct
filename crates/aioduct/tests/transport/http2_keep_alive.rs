@@ -63,66 +63,100 @@ fn peer(listener: TcpListener, ping: oneshot::Sender<()>) {
     }
 }
 
-macro_rules! idle_reuse {
-    ($name:ident, $runtime:ident, $client:ident, $build:ident, $get:ident) => {
-        #[test]
-        fn $name() {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let (ping, ack) = oneshot::channel();
-            let server = std::thread::spawn(move || peer(listener, ping));
-            aioduct::runtime::$runtime::block_on(async {
-                let client = aioduct::$client::builder()
-                    .http2_keep_alive_interval(Duration::from_millis(50))
-                    .http2_keep_alive_while_idle(true)
-                    .http2_keep_alive_timeout(Duration::from_secs(1))
-                    .timeout(Duration::from_secs(2))
-                    .$build()
+fn spawn_keep_alive_peer() -> (String, oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (ping, ack) = oneshot::channel();
+    let server = std::thread::spawn(move || peer(listener, ping));
+    (url, ack, server)
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+macro_rules! send_idle_reuse_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod core {
+                use super::super::super::*;
+
+                #[test]
+                fn idle_ping_allows_reuse() {
+                    let (url, ack, server) = spawn_keep_alive_peer();
+                    aioduct::runtime::$runtime::block_on(async {
+                        let client = aioduct::$client::builder()
+                            .http2_keep_alive_interval(Duration::from_millis(50))
+                            .http2_keep_alive_while_idle(true)
+                            .http2_keep_alive_timeout(Duration::from_secs(1))
+                            .timeout(Duration::from_secs(2))
+                            .build()
+                            .unwrap();
+                        let get = async || {
+                            let response = client
+                                .get(&url)
+                                .unwrap()
+                                .h2c_prior_knowledge()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(response.status(), 200);
+                            assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        };
+                        get().await;
+                        assert_eq!(client.pool_stats().in_flight_requests, 0);
+                        ack.await.expect("peer did not acknowledge an idle PING");
+                        get().await;
+                        assert_eq!(client.pool_stats().checkout_hits, 1);
+                    })
                     .unwrap();
-                let get = async || {
-                    let response = client
-                        .$get(&url)
-                        .unwrap()
-                        .h2c_prior_knowledge()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), 200);
-                    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-                };
-                get().await;
-                assert_eq!(client.pool_stats().in_flight_requests, 0);
-                ack.await.expect("peer did not acknowledge an idle PING");
-                get().await;
-                assert_eq!(client.pool_stats().checkout_hits, 1);
-            })
-            .unwrap();
-            server.join().unwrap();
+                    server.join().unwrap();
+                }
+            }
         }
     };
 }
 
-#[cfg(feature = "tokio")]
-idle_reuse!(
-    tokio_idle_ping_allows_reuse,
-    TokioRuntime,
-    TokioClient,
-    build,
-    get
-);
-#[cfg(feature = "smol")]
-idle_reuse!(
-    smol_idle_ping_allows_reuse,
-    SmolRuntime,
-    SmolClient,
-    build,
-    get
-);
-#[cfg(feature = "compio")]
-idle_reuse!(
-    compio_idle_ping_allows_reuse,
-    CompioRuntime,
-    CompioClient,
-    build_local,
-    get_local
-);
+mod contract {
+    #[cfg(feature = "tokio")]
+    send_idle_reuse_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    send_idle_reuse_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    mod compio {
+        mod core {
+            use super::super::super::*;
+
+            #[test]
+            fn idle_ping_allows_reuse() {
+                let (url, ack, server) = spawn_keep_alive_peer();
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let client = aioduct::CompioClient::builder()
+                        .http2_keep_alive_interval(Duration::from_millis(50))
+                        .http2_keep_alive_while_idle(true)
+                        .http2_keep_alive_timeout(Duration::from_secs(1))
+                        .timeout(Duration::from_secs(2))
+                        .build_local()
+                        .unwrap();
+                    let get = async || {
+                        let response = client
+                            .get_local(&url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), 200);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                    };
+                    get().await;
+                    assert_eq!(client.pool_stats().in_flight_requests, 0);
+                    ack.await.expect("peer did not acknowledge an idle PING");
+                    get().await;
+                    assert_eq!(client.pool_stats().checkout_hits, 1);
+                })
+                .unwrap();
+                server.join().unwrap();
+            }
+        }
+    }
+}
