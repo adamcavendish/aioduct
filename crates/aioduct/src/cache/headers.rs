@@ -17,6 +17,12 @@ pub(super) struct CacheDirectives {
     pub stale_if_error: Option<Duration>,
 }
 
+//= references/rfc/rfc9111.txt#section-1.2.2
+//# If a cache receives a delta-seconds value
+//# greater than the greatest integer it can represent, or if any of its
+//# subsequent calculations overflows, the cache MUST consider the value
+//# to be 2147483648 (2^31) or the greatest positive integer it can
+//# conveniently represent.
 fn delta_seconds(value: &str) -> Option<Duration> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -43,10 +49,23 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
             };
             let seconds = || value.as_deref().and_then(delta_seconds);
             if name.eq_ignore_ascii_case("no-store") {
+                //= references/rfc/rfc9111.txt#section-5.2.2.5
+                //# The no-store response directive indicates that a cache MUST NOT store
+                //# any part of either the immediate request or the response and MUST NOT
+                //# use the response to satisfy any other request.
                 directives.no_store = true;
             } else if name.eq_ignore_ascii_case("private") {
+                //= references/rfc/rfc9111.txt#section-5.2.2.7
+                //# The unqualified private response directive indicates that a shared
+                //# cache MUST NOT store the response (i.e., the response is intended for
+                //# a single user).
                 directives.private = true;
             } else if name.eq_ignore_ascii_case("no-cache") {
+                //= references/rfc/rfc9111.txt#section-5.2.2.4
+                //# The no-cache response directive, in its unqualified form (without an
+                //# argument), indicates that the response MUST NOT be used to satisfy
+                //# any other request without forwarding it for validation and receiving
+                //# a successful response; see Section 4.3.
                 directives.no_cache = true;
             } else if name.eq_ignore_ascii_case("must-revalidate")
                 || name.eq_ignore_ascii_case("proxy-revalidate")
@@ -64,10 +83,22 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
             } else if name.eq_ignore_ascii_case("stale-if-error") {
                 directives.stale_if_error = seconds();
             }
+            //= references/rfc/rfc9111.txt#section-5.2.3
+            //# A cache MUST ignore unrecognized
+            //# cache directives.
         }
     }
+    //= references/rfc/rfc9111.txt#section-5.2.2.10
+    //# The s-maxage response directive indicates that, for a shared cache,
+    //# the maximum age specified by this directive overrides the maximum age
+    //# specified by either the max-age directive or the Expires header
+    //# field.
     directives.max_age = shared_age.or(directives.max_age);
-    // RFC 9111 §4.2.4 forbids stale reuse even with a permissive extension.
+    //= references/rfc/rfc9111.txt#section-4.2.4
+    //# A cache MUST NOT generate a stale response if it is prohibited by an
+    //# explicit in-protocol directive (e.g., by a no-cache response
+    //# directive, a must-revalidate response directive, or an applicable
+    //# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
     if directives.must_revalidate || directives.no_cache {
         directives.stale_while_revalidate = None;
         directives.stale_if_error = None;
@@ -91,6 +122,17 @@ pub(super) fn cache_timing(
         .and_then(|v| parse_http_date(v.to_str().ok()?))
         .unwrap_or(now);
     let apparent = now.duration_since(date).unwrap_or_default();
+    //= references/rfc/rfc9111.txt#section-5.3
+    //# If a response includes a Cache-Control header field with the max-age
+    //# directive (Section 5.2.2.1), a recipient MUST ignore the Expires
+    //# header field.  Likewise, if a response includes the s-maxage
+    //# directive (Section 5.2.2.10), a shared cache recipient MUST ignore
+    //# the Expires header field.
+    //
+    //= references/rfc/rfc9111.txt#section-5.3
+    //# A cache recipient MUST interpret invalid date formats, especially the
+    //# value "0", as representing a time in the past (i.e., "already
+    //# expired").
     let lifetime = max_age.or_else(|| {
         let expires = parse_http_date(headers.get(EXPIRES)?.to_str().ok()?)?;
         Some(expires.duration_since(date).unwrap_or_default())

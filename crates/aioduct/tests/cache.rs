@@ -124,6 +124,12 @@ async fn test_cacheable_gzip_response_is_decompressed_before_return_and_cache_hi
         "fresh cache hit must not contact the server again"
     );
 }
+//= references/rfc/rfc9111.txt#section-4.2.4
+//= reason=Verifies end-to-end that a stale must-revalidate response is revalidated via 304 rather than served stale.
+//# A cache MUST NOT generate a stale response if it is prohibited by an
+//# explicit in-protocol directive (e.g., by a no-cache response
+//# directive, a must-revalidate response directive, or an applicable
+//# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
 #[tokio::test]
 async fn test_cache_304_revalidation() {
     let attempt = Arc::new(AtomicU32::new(0));

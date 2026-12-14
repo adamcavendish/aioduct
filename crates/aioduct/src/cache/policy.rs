@@ -46,6 +46,15 @@ pub(crate) fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> 
         return false;
     }
     let directives = parse_cache_control(headers);
+    //= references/rfc/rfc9111.txt#section-5.2.2.5
+    //# The no-store response directive indicates that a cache MUST NOT store
+    //# any part of either the immediate request or the response and MUST NOT
+    //# use the response to satisfy any other request.
+    //
+    //= references/rfc/rfc9111.txt#section-5.2.2.7
+    //# The unqualified private response directive indicates that a shared
+    //# cache MUST NOT store the response (i.e., the response is intended for
+    //# a single user).
     if directives.no_store || directives.private {
         return false;
     }

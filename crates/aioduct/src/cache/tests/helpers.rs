@@ -52,6 +52,17 @@ fn test_is_unsafe_method() {
     assert!(is_unsafe_method(&Method::PATCH));
 }
 
+//= references/rfc/rfc9111.txt#section-5.2.2.5
+//= type=test
+//# The no-store response directive indicates that a cache MUST NOT store
+//# any part of either the immediate request or the response and MUST NOT
+//# use the response to satisfy any other request.
+//
+//= references/rfc/rfc9111.txt#section-5.2.2.7
+//= type=test
+//# The unqualified private response directive indicates that a shared
+//# cache MUST NOT store the response (i.e., the response is intended for
+//# a single user).
 #[test]
 fn test_is_response_cacheable() {
     let mut headers = HeaderMap::new();
