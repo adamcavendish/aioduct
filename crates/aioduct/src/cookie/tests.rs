@@ -633,46 +633,41 @@ fn compute_unix_time_month_zero_returns_none() {
 
 #[test]
 fn parse_rfc850_missing_date_parts() {
-    // "Sunday, 06-Nov 08:49:37 GMT" has only 2 parts in the date
-    // date_parts.len() != 3 should return None (line 304)
-    assert!(parse_rfc850("Sunday, 06-Nov 08:49:37 GMT").is_none());
+    // "Sunday, 06-Nov 08:49:37 GMT" lacks a year token.
+    assert!(parse_cookie_date("Sunday, 06-Nov 08:49:37 GMT").is_none());
 }
 
 #[test]
 fn parse_rfc850_two_digit_year_below_70() {
-    // Two-digit year < 70 gets 2000 added (line 310: year += 2000)
-    let result = parse_rfc850("Monday, 15-Jan-25 10:30:00 GMT");
+    // Two-digit year < 70 gets 2000 added (RFC 6265 §5.1.1 Step 4).
+    let result = parse_cookie_date("Monday, 15-Jan-25 10:30:00 GMT");
     assert!(result.is_some(), "rfc850 with 2-digit year 25 should parse");
-    // Year 25 -> 2025, which is in the past relative to 2026
-    // 2025-01-15 should parse to a valid time
     let t = result.unwrap();
     assert!(t > SystemTime::UNIX_EPOCH);
 }
 
 #[test]
 fn parse_rfc850_two_digit_year_exactly_69() {
-    // Year 69 < 70, so gets 2000 added -> 2069 (future)
-    let result = parse_rfc850("Wednesday, 01-Mar-69 00:00:00 GMT");
+    // Year 69 < 70, so gets 2000 added -> 2069 (future).
+    let result = parse_cookie_date("Wednesday, 01-Mar-69 00:00:00 GMT");
     assert!(result.is_some());
     let t = result.unwrap();
-    // 2069 is well in the future
     assert!(t > SystemTime::now());
 }
 
 #[test]
 fn parse_rfc850_two_digit_year_70_gets_1900() {
-    // Year 70 >= 70 and < 100, so gets 1900 added -> 1970
-    let result = parse_rfc850("Thursday, 01-Jan-70 00:00:01 GMT");
+    // Year 70 >= 70 and < 100, so gets 1900 added -> 1970.
+    let result = parse_cookie_date("Thursday, 01-Jan-70 00:00:01 GMT");
     assert!(result.is_some());
     let t = result.unwrap();
-    // 1970-01-01 00:00:01 is UNIX_EPOCH + 1 second
     assert_eq!(t, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
 }
 
 #[test]
 fn parse_asctime_valid_format() {
     // Standard asctime format: "Wdy Mon DD HH:MM:SS YYYY"
-    let result = parse_asctime("Thu Jan  1 00:00:00 2099");
+    let result = parse_cookie_date("Thu Jan  1 00:00:00 2099");
     assert!(result.is_some());
     let t = result.unwrap();
     assert!(t > SystemTime::now(), "2099 should be in the future");
@@ -680,7 +675,7 @@ fn parse_asctime_valid_format() {
 
 #[test]
 fn parse_asctime_past_date() {
-    let result = parse_asctime("Wed Jan  1 00:00:00 2020");
+    let result = parse_cookie_date("Wed Jan  1 00:00:00 2020");
     assert!(result.is_some());
     let t = result.unwrap();
     assert!(t < SystemTime::now(), "2020 should be in the past");
@@ -762,15 +757,16 @@ fn clear_on_empty_jar_is_noop() {
 
 #[test]
 fn parse_rfc850_invalid_format() {
-    assert!(parse_rfc850("not a date").is_none());
-    assert!(parse_rfc850("Sunday, 06-Nov-94 08:49:37 EST").is_none());
-    assert!(parse_rfc850("Sunday, 06-Nov 08:49:37 GMT").is_none());
+    assert!(parse_cookie_date("not a date").is_none());
+    // RFC 6265 §5.1.1 ignores trailing timezone tokens and treats cookie-dates as UTC.
+    assert!(parse_cookie_date("Sunday, 06-Nov-94 08:49:37 EST").is_some());
+    assert!(parse_cookie_date("Sunday, 06-Nov 08:49:37 GMT").is_none());
 }
 
 #[test]
 fn parse_asctime_invalid_format() {
-    assert!(parse_asctime("not a date").is_none());
-    assert!(parse_asctime("Sun Nov").is_none());
+    assert!(parse_cookie_date("not a date").is_none());
+    assert!(parse_cookie_date("Sun Nov").is_none());
 }
 
 #[test]
@@ -1067,4 +1063,325 @@ fn invalid_paths_use_request_directory_but_cannot_satisfy_host_prefix() {
             .is_none()
         );
     }
+}
+
+// ── RFC 6265 / 6265bis Audit Regression Tests ────────────────────────────
+
+#[test]
+fn attributes_allow_wsp_around_equals_and_flag_values() {
+    let cookie = parse_set_cookie(
+        "  \tsid\t = \tval=1\t ; Domain = EXAMPLE.COM ; Path = /api ; Max-Age = 3600 ; SameSite = Strict ; Secure = true ; HttpOnly = 1 ",
+        "sub.example.com",
+        "/",
+    )
+    .expect("valid cookie with WSP around '=' and values on flag attributes");
+    assert_eq!(cookie.name(), "sid");
+    assert_eq!(cookie.value(), "val=1");
+    assert_eq!(cookie.domain(), Some("example.com"));
+    assert_eq!(cookie.path(), "/api");
+    assert!(cookie.secure());
+    assert!(cookie.http_only());
+    assert_eq!(cookie.same_site(), Some(&SameSite::Strict));
+    assert!(!cookie.expired);
+}
+
+#[test]
+fn ctl_characters_in_set_cookie_rejected() {
+    for raw in [
+        "a=b\r\nInjected: 1",
+        "a\x00=b",
+        "a=b\x7f",
+        "a=b\x0b",
+        "a=b\x0c",
+        "a=b; Path=/\x01",
+    ] {
+        assert!(
+            parse_set_cookie(raw, "example.com", "/").is_none(),
+            "CTL input should be rejected: {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn ip_literals_do_not_suffix_match_domain() {
+    assert!(domain_matches("127.0.0.1", "127.0.0.1"));
+    assert!(!domain_matches("127.0.0.1", "0.0.1"));
+    assert!(!domain_matches("127.0.0.1", "1"));
+    assert!(domain_matches("[::1]", "[::1]"));
+    assert!(!domain_matches("[::ffff:192.0.2.1]", "0.2.1]"));
+    assert!(!domain_matches("::ffff:192.0.2.1", "0.2.1"));
+    assert!(parse_set_cookie("a=1; Domain=0.0.1", "127.0.0.1", "/").is_none());
+}
+
+#[test]
+fn domain_attribute_empty_leading_dots_trailing_dot_and_last_wins() {
+    // Empty Domain= is ignored per RFC 6265 §5.2.3 (remains host-only).
+    let c = parse_set_cookie("a=1; Domain=", "example.com", "/").expect("empty Domain ignored");
+    assert!(c.host_only);
+    assert_eq!(c.domain(), Some("example.com"));
+
+    // Empty cookie_domain never matches a trailing-dot host.
+    assert!(!domain_matches("example.com.", ""));
+    assert!(!domain_matches("", ""));
+
+    // At most ONE leading dot is stripped per RFC 6265 §5.2.3.
+    assert!(parse_set_cookie("a=1; Domain=..example.com", "sub.example.com", "/").is_none());
+
+    // Trailing dot in Domain does not match non-trailing-dot host.
+    assert!(parse_set_cookie("a=1; Domain=example.com.", "example.com", "/").is_none());
+    assert!(parse_set_cookie("a=1; Domain=example.com.", "sub.example.com", "/").is_none());
+
+    // Last valid Domain attribute wins per RFC 6265 §5.3 Step 4.
+    let c = parse_set_cookie(
+        "a=1; Domain=evil.com; Domain=example.com",
+        "sub.example.com",
+        "/",
+    )
+    .expect("last Domain attribute should win");
+    assert_eq!(c.domain(), Some("example.com"));
+    assert!(!c.host_only);
+
+    // Later empty Domain= is ignored, keeping prior valid Domain.
+    let c = parse_set_cookie("a=1; Domain=example.com; Domain=", "sub.example.com", "/")
+        .expect("empty Domain should be ignored");
+    assert_eq!(c.domain(), Some("example.com"));
+    assert!(!c.host_only);
+}
+
+#[test]
+fn host_only_and_jar_domains_are_case_insensitive() {
+    let jar = CookieJar::new();
+    jar.store_from_response("EXAMPLE.COM", "/", &headers_with_cookies(&["sid=1"]));
+
+    let mut req_headers = HeaderMap::new();
+    jar.apply_to_request("example.com", false, "/", None, &mut req_headers);
+    assert_eq!(req_headers.get(COOKIE).unwrap(), "sid=1");
+
+    // Updating and expiring with different host casing must hit the same entry.
+    jar.store_from_response("example.com", "/", &headers_with_cookies(&["sid=2"]));
+    assert_eq!(jar.cookies().len(), 1);
+    assert_eq!(jar.cookies()[0].value(), "2");
+
+    jar.store_from_response(
+        "ExAmPlE.CoM",
+        "/",
+        &headers_with_cookies(&["sid=; Max-Age=0"]),
+    );
+    assert!(jar.cookies().is_empty());
+}
+
+#[test]
+fn is_same_site_treats_distinct_ip_addresses_as_cross_site() {
+    assert!(is_same_site("127.0.0.1", "127.0.0.1"));
+    assert!(!is_same_site("127.0.0.1", "10.0.0.1"));
+    assert!(!is_same_site("192.168.1.1", "10.20.1.1"));
+}
+
+#[test]
+fn path_default_and_match_strip_query_and_fragment() {
+    assert_eq!(default_cookie_path("/api/items?next=/a/b"), "/api");
+    assert_eq!(default_cookie_path("/api?next=/a/b"), "/");
+    assert!(path_matches("/api?foo=1", "/api"));
+    assert!(path_matches("/api#section", "/api"));
+}
+
+#[test]
+fn cookie_date_rfc6265_flexible_formats_and_strict_bounds() {
+    // RFC 6265 §5.1.1 valid flexible formats (past dates -> expired).
+    for past in [
+        "01 Jan 2020 00:00:00 GMT",
+        "Wed, 01-jan-2020 00:00:00 GMT",
+        "Wed, 01 January 2020 00:00:00 UTC",
+        "Sun, 06 Nov 94 08:49:37 GMT",
+        "Sun Nov 6 8:49:37 94",
+        "Wed,01/Jan/2020 00:00:00",
+        "Sunday, 06-Nov-94 08:49:37 EST",
+        "01-Jan-1601 00:00:00",
+    ] {
+        let cookie = parse_set_cookie(&format!("k=v; Expires={past}"), "example.com", "/")
+            .unwrap_or_else(|| panic!("cookie should parse for {past}"));
+        assert!(
+            cookie.expired,
+            "past RFC 6265 date must expire cookie: {past}"
+        );
+    }
+
+    // Two-digit years 0..=69 -> 2000..=2069 (future for 69).
+    let future_69 =
+        parse_set_cookie("k=v; Expires=01 Jan 69 00:00:00", "example.com", "/").unwrap();
+    assert!(!future_69.expired);
+    assert!(future_69.expires_at.is_some());
+
+    // Invalid RFC 6265 dates must be ignored (neither expired nor persistent).
+    for invalid in [
+        "Sun, 31 Dec 1600 23:59:59 GMT",
+        "Sun, 01 Jan 0100 00:00:00 GMT",
+        "Sun, 006 Nov 2020 00:00:00 GMT",
+        "Sun, 06 Nov 2020 008:49:37 GMT",
+        "Sun, 06 Nov 2020 08:49:371 GMT",
+        "Sun, 06 Nov 2020 08:49:60 GMT",
+        "Sun, 06 Nov 2020 25:00:00 12:00:00 GMT",
+        "Sun, 00 06 Nov 2020 08:49:37 GMT",
+    ] {
+        let cookie =
+            parse_set_cookie(&format!("k=v; Expires={invalid}"), "example.com", "/").unwrap();
+        assert!(
+            !cookie.expired && cookie.expires_at.is_none(),
+            "invalid cookie-date must be ignored: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn cookie_prefixes_are_case_insensitive_and_host_rejects_same_domain() {
+    assert!(parse_set_cookie("__secure-tok=1", "example.com", "/").is_none());
+    assert!(parse_set_cookie("__SECURE-tok=1", "example.com", "/").is_none());
+    assert!(parse_set_cookie("__secure-tok=1; Secure", "example.com", "/").is_some());
+
+    assert!(parse_set_cookie("__host-id=1; Path=/", "example.com", "/").is_none());
+    assert!(parse_set_cookie("__HOST-id=1; Secure; Path=/api", "example.com", "/").is_none());
+    assert!(
+        parse_set_cookie(
+            "__Host-id=1; Secure; Path=/; Domain=example.com",
+            "example.com",
+            "/"
+        )
+        .is_none()
+    );
+    assert!(parse_set_cookie("__host-id=1; Secure; Path=/", "example.com", "/").is_some());
+}
+
+#[test]
+fn samesite_none_requires_secure_attribute() {
+    assert!(parse_set_cookie("a=1; SameSite=None", "example.com", "/").is_none());
+    assert!(parse_set_cookie("a=1; SameSite=none", "example.com", "/").is_none());
+    assert!(parse_set_cookie("a=1; SameSite=None; Secure", "example.com", "/").is_some());
+}
+
+#[test]
+fn cookie_header_orders_longer_path_then_creation_time() {
+    let jar = CookieJar::new();
+    jar.store_from_response(
+        "example.com",
+        "/",
+        &headers_with_cookies(&[
+            "first=1; Path=/",
+            "deep=2; Path=/a/b",
+            "second=3; Path=/",
+            "mid=4; Path=/a",
+        ]),
+    );
+    // Updating `first` must preserve its original creation time (before `second`).
+    jar.store_from_response(
+        "example.com",
+        "/",
+        &headers_with_cookies(&["first=updated; Path=/"]),
+    );
+
+    let mut req_headers = HeaderMap::new();
+    jar.apply_to_request("example.com", false, "/a/b/c", None, &mut req_headers);
+    assert_eq!(
+        req_headers.get(COOKIE).unwrap(),
+        "deep=2; mid=4; first=updated; second=3"
+    );
+}
+
+#[test]
+fn parse_set_cookie_panic_free_on_arbitrary_utf8() {
+    for raw in [
+        "",
+        ";;;",
+        "=",
+        "=;",
+        "a=b; \u{0130}ath=/",
+        "a=b; \u{212a}xpires=01 Jan 2020 00:00:00",
+        "€€€=1; Secure; Path=/",
+        "__Host-€=1; Secure; Path=/",
+        "a=b; Domain=.; Path=.; Max-Age=-; Expires=:::",
+    ] {
+        let _ = parse_set_cookie(raw, "example.com", "/");
+    }
+}
+
+#[test]
+fn max_age_rfc6265_edge_cases() {
+    // Leading '+', bare '-', double '-', non-digits must be ignored.
+    for ignored in ["+10", "-", "--1", "10s", "10.5", ""] {
+        let c = parse_set_cookie(&format!("k=v; Max-Age={ignored}"), "example.com", "/").unwrap();
+        assert!(
+            !c.expired && c.expires_at.is_none(),
+            "Max-Age={ignored} must be ignored"
+        );
+    }
+
+    // Zero, negative zero, and huge negative values expire immediately.
+    for expired_val in ["0", "-0", "-1", "-999999999999999999999999999999"] {
+        let c =
+            parse_set_cookie(&format!("k=v; Max-Age={expired_val}"), "example.com", "/").unwrap();
+        assert!(c.expired, "Max-Age={expired_val} must expire immediately");
+    }
+
+    // Overflowing positive Max-Age is clamped to a future representable date.
+    let c = parse_set_cookie(
+        "k=v; Max-Age=999999999999999999999999999999",
+        "example.com",
+        "/",
+    )
+    .unwrap();
+    assert!(!c.expired);
+    assert!(c.expires_at.unwrap() > SystemTime::now());
+}
+
+#[test]
+fn single_dot_domain_attribute_yields_host_only_cookie() {
+    let c = parse_set_cookie("a=1; Domain=example.com; Domain=.", "sub.example.com", "/")
+        .expect("Domain=. produces empty cookie-domain -> host-only per RFC 6265 §5.3 Step 6");
+    assert!(c.host_only);
+    assert_eq!(c.domain(), Some("sub.example.com"));
+}
+
+#[test]
+fn apply_to_request_merges_multiple_manual_cookie_headers_and_skips_empty() {
+    let jar = CookieJar::new();
+    jar.store_from_response("example.com", "/", &headers_with_cookies(&["jar=1"]));
+
+    let mut req_headers = HeaderMap::new();
+    req_headers.append(COOKIE, HeaderValue::from_static(""));
+    req_headers.append(COOKIE, HeaderValue::from_static("m1=a"));
+    req_headers.append(COOKIE, HeaderValue::from_static("m2=b"));
+
+    jar.apply_to_request("example.com", false, "/", None, &mut req_headers);
+    let all: Vec<&str> = req_headers
+        .get_all(COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(all, vec!["m1=a; m2=b; jar=1"]);
+}
+
+#[test]
+fn jar_evicts_expired_cookies_on_read() {
+    let jar = CookieJar::new();
+    {
+        let mut inner = jar.inner.lock().unwrap();
+        inner.by_domain.insert(
+            "example.com".to_owned(),
+            vec![Cookie {
+                name: "stale".to_owned(),
+                value: "1".to_owned(),
+                domain: Some("example.com".to_owned()),
+                path: "/".to_owned(),
+                secure: false,
+                http_only: false,
+                same_site: None,
+                expired: false,
+                expires_at: Some(SystemTime::UNIX_EPOCH),
+                host_only: true,
+                creation_order: 1,
+            }],
+        );
+    }
+    assert!(jar.cookies().is_empty());
+    let inner = jar.inner.lock().unwrap();
+    assert!(inner.by_domain.is_empty());
 }
