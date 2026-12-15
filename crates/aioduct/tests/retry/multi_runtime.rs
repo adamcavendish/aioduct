@@ -170,8 +170,8 @@ fn suppress_503_classifier() -> RetryConfig {
     })
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_retry_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! retry_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -343,175 +343,11 @@ macro_rules! send_retry_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_retry_contract!(tokio, TokioRuntime, TokioClient);
+    retry_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_retry_contract!(smol, SmolRuntime, SmolClient);
+    retry_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use std::time::{Duration, Instant};
-
-            use aioduct::CompioClient as Client;
-            use aioduct::RetryConfig;
-            use aioduct::runtime::CompioRuntime;
-            use http::StatusCode;
-
-            use super::super::super::{
-                RetryRecorder, RuntimeCompletion, fast_retry, retry_503_classifier,
-                suppress_503_classifier,
-            };
-
-            #[test]
-            fn retries_idempotent_get_on_transient_503_and_succeeds() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_fail_then_succeed(
-                        2,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"recovered",
-                    );
-                    let response = Client::new()
-                        .get(&recorder.url())
-                        .unwrap()
-                        .retry(fast_retry(3))
-                        .send()
-                        .await
-                        .unwrap();
-                    recorder
-                        .assert_ok_after_get_attempts(response, "recovered", 3)
-                        .await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn does_not_retry_non_idempotent_post_by_default() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_always_status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"unavailable",
-                    );
-                    let response = Client::new()
-                        .post(&recorder.url())
-                        .unwrap()
-                        .body("payload")
-                        .retry(fast_retry(2))
-                        .send()
-                        .await
-                        .unwrap();
-                    recorder.assert_single_post_attempt(response.status(), b"payload");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn respects_max_retries_cap() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_always_status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"unavailable",
-                    );
-                    let response = Client::new()
-                        .get(&recorder.url())
-                        .unwrap()
-                        .retry(fast_retry(2))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert_eq!(recorder.attempts().len(), 3);
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn honors_retry_after_header_over_backoff() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_retry_after_then_ok("0", b"after-zero");
-                    let started = Instant::now();
-                    let response = Client::new()
-                        .get(&recorder.url())
-                        .unwrap()
-                        .retry(
-                            RetryConfig::default()
-                                .max_retries(2)
-                                .initial_backoff(Duration::from_secs(30))
-                                .max_backoff(Duration::from_secs(30)),
-                        )
-                        .send()
-                        .await
-                        .unwrap();
-                    assert!(
-                        started.elapsed() < Duration::from_secs(2),
-                        "Retry-After: 0 should override 30s initial_backoff"
-                    );
-                    recorder
-                        .assert_ok_after_get_attempts(response, "after-zero", 2)
-                        .await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn custom_classifier_retries_non_idempotent_post_with_buffered_body() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_fail_then_succeed(
-                        1,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"post-ok",
-                    );
-                    let response = Client::new()
-                        .post(&recorder.url())
-                        .unwrap()
-                        .body("replay-me")
-                        .retry(retry_503_classifier())
-                        .send()
-                        .await
-                        .unwrap();
-                    recorder
-                        .assert_retried_post_attempts(response, "post-ok", b"replay-me", 2)
-                        .await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn custom_classifier_suppresses_default_retry() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_always_status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"unavailable",
-                    );
-                    let response = Client::new()
-                        .get(&recorder.url())
-                        .unwrap()
-                        .retry(suppress_503_classifier())
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert_eq!(recorder.attempts().len(), 1);
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn client_default_retry_recovers_transient_503() {
-                CompioRuntime::block_on(async {
-                    let recorder = RetryRecorder::spawn_fail_then_succeed(
-                        1,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        b"client-default",
-                    );
-                    let client = Client::builder().retry(fast_retry(2)).build().unwrap();
-                    let response = client.get(&recorder.url()).unwrap().send().await.unwrap();
-                    recorder
-                        .assert_ok_after_get_attempts(response, "client-default", 2)
-                        .await;
-                })
-                .unwrap();
-            }
-        }
-    }
+    retry_contract!(compio, CompioRuntime, CompioClient);
 }

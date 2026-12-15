@@ -252,8 +252,8 @@ async fn assert_ok_body(response: impl ResponseExt, expected_body: &str) {
     assert_eq!(response.text().await.unwrap(), expected_body);
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_headers_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! headers_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -399,149 +399,11 @@ macro_rules! send_headers_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_headers_contract!(tokio, TokioRuntime, TokioClient);
+    headers_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_headers_contract!(smol, SmolRuntime, SmolClient);
+    headers_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use aioduct::CompioClient as Client;
-            use aioduct::runtime::CompioRuntime;
-            use http::header::{AUTHORIZATION, COOKIE, HeaderValue, USER_AGENT};
-
-            use super::super::super::{
-                CookieJar, CrossOriginRedirectFixture, HeaderOrigin, RuntimeCompletion, X_OVERRIDE,
-                X_TRACE, assert_ok_body, default_contract_headers,
-            };
-
-            #[test]
-            fn cookie_jar_stores_and_sends_matching_cookie() {
-                CompioRuntime::block_on(async {
-                    let origin = HeaderOrigin::spawn_cookie_flow();
-                    let client = Client::builder()
-                        .cookie_jar(CookieJar::new())
-                        .build()
-                        .unwrap();
-
-                    let first = client
-                        .get(&origin.url("/set"))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(first, "cookie-set").await;
-
-                    let second = client
-                        .get(&origin.url("/check"))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(second, "checked").await;
-
-                    origin.assert_cookie_roundtrip();
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn cross_origin_redirect_strips_authorization_and_cookie() {
-                CompioRuntime::block_on(async {
-                    let fixture = CrossOriginRedirectFixture::spawn();
-                    let client = Client::new();
-
-                    let response = client
-                        .get(&fixture.start_url())
-                        .unwrap()
-                        .header(
-                            AUTHORIZATION,
-                            HeaderValue::from_static("Bearer top-secret-token"),
-                        )
-                        .header(COOKIE, HeaderValue::from_static("session=secret-cookie"))
-                        .header(X_TRACE, HeaderValue::from_static("preserve-cross-origin"))
-                        .send()
-                        .await
-                        .unwrap();
-
-                    fixture.assert_sensitive_headers_stripped(response).await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn user_agent_and_default_headers_with_per_request_override() {
-                CompioRuntime::block_on(async {
-                    let origin = HeaderOrigin::spawn_echo_ok(b"ok");
-                    let client = Client::builder()
-                        .user_agent("aioduct-contract/1.0")
-                        .default_headers(default_contract_headers())
-                        .build()
-                        .unwrap();
-
-                    let defaults_resp = client
-                        .get(&origin.url("/defaults"))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(defaults_resp, "ok").await;
-
-                    let override_resp = client
-                        .get(&origin.url("/override"))
-                        .unwrap()
-                        .header(USER_AGENT, HeaderValue::from_static("override-agent/2.0"))
-                        .header(X_OVERRIDE, HeaderValue::from_static("per-request"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(override_resp, "ok").await;
-
-                    origin.assert_default_and_override_headers();
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn basic_auth_emits_authorization_header() {
-                CompioRuntime::block_on(async {
-                    let origin = HeaderOrigin::spawn_echo_ok(b"ok");
-                    let response = Client::new()
-                        .get(&origin.url("/basic"))
-                        .unwrap()
-                        .basic_auth("user", Some("pass"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(response, "ok").await;
-
-                    origin.assert_basic_auth_header("Basic dXNlcjpwYXNz");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn digest_auth_retries_401_challenge() {
-                CompioRuntime::block_on(async {
-                    let origin = HeaderOrigin::spawn_digest_challenge();
-                    let client = Client::builder()
-                        .digest_auth("alice", "s3cr3t")
-                        .build()
-                        .unwrap();
-
-                    let response = client
-                        .get(&origin.url("/protected"))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(response, "authenticated").await;
-
-                    origin.assert_digest_retry_succeeded();
-                })
-                .unwrap();
-            }
-        }
-    }
+    headers_contract!(compio, CompioRuntime, CompioClient);
 }

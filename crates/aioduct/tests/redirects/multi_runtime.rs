@@ -345,8 +345,8 @@ impl HttpsDowngradeFixture {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_redirect_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! redirect_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -449,105 +449,11 @@ macro_rules! send_redirect_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_redirect_contract!(tokio, TokioRuntime, TokioClient);
+    redirect_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_redirect_contract!(smol, SmolRuntime, SmolClient);
+    redirect_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use aioduct::RuntimeCompletion as _;
-            use http::StatusCode;
-
-            use super::super::super::{HopRecorder, one_shot_body};
-
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                follows_absolute_302,
-                follows_relative_302,
-                cross_origin_303_changes_post_to_get,
-                not_modified_is_not_a_redirect,
-                buffered_post_307_preserves_method_and_body,
-                buffered_post_308_preserves_method_and_body,
-            );
-
-            #[test]
-            fn redirect_limit() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let client = aioduct::CompioClient::builder()
-                        .max_redirects(3)
-                        .build()
-                        .unwrap();
-                    super::super::super::rejects_loop(client).await;
-                })
-                .unwrap();
-            }
-
-            async fn assert_streaming_post_rejects_non_replayable(status: StatusCode) {
-                let recorder = HopRecorder::spawn_non_replayable(status);
-                let error = aioduct::CompioClient::new()
-                    .post(&recorder.start_url())
-                    .unwrap()
-                    .body_stream(one_shot_body(b"hello"))
-                    .send()
-                    .await
-                    .unwrap_err();
-                recorder.assert_non_replayable_redirect_error(&error);
-            }
-
-            #[test]
-            fn streaming_post_307_rejects_non_replayable_body_without_contacting_target() {
-                aioduct::runtime::CompioRuntime::block_on(
-                    assert_streaming_post_rejects_non_replayable(StatusCode::TEMPORARY_REDIRECT),
-                )
-                .unwrap();
-            }
-
-            #[test]
-            fn streaming_post_308_rejects_non_replayable_body_without_contacting_target() {
-                aioduct::runtime::CompioRuntime::block_on(
-                    assert_streaming_post_rejects_non_replayable(StatusCode::PERMANENT_REDIRECT),
-                )
-                .unwrap();
-            }
-
-            #[test]
-            fn streaming_post_303_then_307_follows_as_empty_get() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let recorder = HopRecorder::spawn_303_then_307();
-                    let response = aioduct::CompioClient::new()
-                        .post(&recorder.start_url())
-                        .unwrap()
-                        .body_stream(one_shot_body(b"hello"))
-                        .send()
-                        .await
-                        .unwrap();
-                    recorder.assert_303_then_307_response(response).await;
-                })
-                .unwrap();
-            }
-        }
-
-        #[cfg(feature = "rustls")]
-        mod tls {
-            use aioduct::RuntimeCompletion as _;
-
-            #[test]
-            fn https_only_rejects_downgrade_before_contacting_http_target() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let fixture = super::super::super::HttpsDowngradeFixture::spawn();
-                    let client = aioduct::CompioClient::builder()
-                        .tls(fixture.tls_connector())
-                        .https_only(true)
-                        .address_family(aioduct::AddressFamily::Ipv4Only)
-                        .build()
-                        .unwrap();
-                    fixture.assert_rejected(client).await;
-                })
-                .unwrap();
-            }
-        }
-    }
+    redirect_contract!(compio, CompioRuntime, CompioClient);
 }

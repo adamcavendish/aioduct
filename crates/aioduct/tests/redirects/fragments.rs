@@ -293,8 +293,8 @@ fn assert_original_empty_fragment_inherited<B>(response: &aioduct::Response<B>) 
     assert_eq!(response.url().path(), "/target");
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_fragment_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! fragment_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -357,66 +357,11 @@ macro_rules! send_fragment_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_fragment_contract!(tokio, TokioRuntime, TokioClient);
+    fragment_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_fragment_contract!(smol, SmolRuntime, SmolClient);
+    fragment_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use aioduct::RuntimeCompletion as _;
-
-            use super::super::super::{
-                assert_empty_location_fragment_overrides_original,
-                assert_original_empty_fragment_inherited, spawn_fragment_redirect_server,
-                spawn_two_hop_empty_fragment_server,
-            };
-
-            #[test]
-            fn empty_location_fragment_overrides_original() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let server = spawn_fragment_redirect_server("/target#");
-                    let response = aioduct::CompioClient::new()
-                        .get(&format!("http://{}/start#orig", server.addr))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_empty_location_fragment_overrides_original(&response);
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn inherits_original_empty_fragment_when_location_has_none() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let server = spawn_fragment_redirect_server("/target");
-                    let response = aioduct::CompioClient::new()
-                        .get(&format!("http://{}/start#", server.addr))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_original_empty_fragment_inherited(&response);
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn empty_location_fragment_persists_across_subsequent_fragmentless_hop() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let server = spawn_two_hop_empty_fragment_server();
-                    let response = aioduct::CompioClient::new()
-                        .get(&format!("http://{}/start#orig", server.addr))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_original_empty_fragment_inherited(&response);
-                })
-                .unwrap();
-            }
-        }
-    }
+    fragment_contract!(compio, CompioRuntime, CompioClient);
 }
