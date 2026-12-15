@@ -80,9 +80,9 @@ impl<C: ConnectorSend, R: RuntimePoll> Service<ConnectInfo> for ConnectorService
 
     fn call(&mut self, info: ConnectInfo) -> Self::Future {
         let connector = self.connector.clone();
-        Box::pin(
-            async move { connect_send::<R, C>(&connector, info.addr, None, info.ticket).await },
-        )
+        Box::pin(async move {
+            connect_send::<R, C>(&connector, info.addr, info.local, info.ticket).await
+        })
     }
 }
 
@@ -194,6 +194,7 @@ mod tests {
         let info = ConnectInfo::new(
             "http://example.com".parse().unwrap(),
             "127.0.0.1:80".parse().unwrap(),
+            None,
             crate::runtime::transport::DialTicket::new().0,
         );
         let dbg = format!("{info:?}");
@@ -232,6 +233,7 @@ mod tests {
         let info = ConnectInfo::new(
             "http://127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
+            None,
             crate::runtime::transport::DialTicket::new().0,
         );
         let result = connector.connect(info).await;

@@ -8,3 +8,8 @@ mod dns_tests;
 mod http2_keep_alive;
 #[cfg(feature = "tokio")]
 mod tokio_cases;
+#[cfg(all(
+    feature = "tower",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+mod tower_candidates;

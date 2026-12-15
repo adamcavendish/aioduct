@@ -6,6 +6,8 @@ use std::sync::Arc;
 use futures_channel::oneshot;
 use parking_lot::Mutex;
 
+use crate::happy_eyeballs::AttemptStart;
+
 type Finish = oneshot::Sender<io::Result<()>>;
 struct Invocation {
     finish: Finish,
@@ -18,11 +20,27 @@ struct Invocation {
 /// connect errors. Dropping it unfinished leaves disposal unconfirmed.
 #[must_use]
 pub struct TransportLifetime {
+    observed: bool,
     control: TransportControl,
     finish: Finish,
 }
 
 impl TransportLifetime {
+    /// Socket creation and bind can yield before connect. Leave the clock
+    /// revocable until the native operation is ready to start.
+    #[cfg(any(test, feature = "smol", feature = "compio"))]
+    pub(super) fn defer_start(&self) -> TransportControl {
+        if self.observed {
+            let cancelled = {
+                let mut gate = self.control.gate.lock();
+                gate.preparing = true;
+                gate.closing.then(|| std::mem::take(&mut gate.started))
+            };
+            drop(cancelled);
+        }
+        self.control.clone()
+    }
+
     /// Wait for a sticky, best-effort request to close this candidate.
     /// The connector remains responsible for its native operations during cancellation.
     pub async fn close_requested(&mut self) {
@@ -50,6 +68,8 @@ pub(crate) struct TransportControl {
 struct Gate {
     // Taking this sender linearizes invocation against pre-dial revocation.
     unused: Option<Invocation>,
+    started: AttemptStart,
+    preparing: bool,
     closing: bool,
     connector: Option<oneshot::Sender<()>>,
     handoff: Option<oneshot::Sender<()>>,
@@ -61,16 +81,39 @@ enum Listener {
 }
 
 impl TransportControl {
+    fn connector_start(&self) -> AttemptStart {
+        let mut gate = self.gate.lock();
+        if gate.preparing {
+            AttemptStart::default()
+        } else {
+            std::mem::take(&mut gate.started)
+        }
+    }
+
+    #[cfg(any(test, feature = "smol", feature = "compio"))]
+    pub(super) fn begin_connect(&self) -> io::Result<AttemptStart> {
+        let mut gate = self.gate.lock();
+        if gate.closing {
+            return Err(revoked());
+        }
+        Ok(std::mem::take(&mut gate.started))
+    }
+
     pub(crate) fn close(&self) {
-        let (unused, connector, handoff) = {
+        let (unused, cancelled_start, connector, handoff) = {
             let mut gate = self.gate.lock();
             gate.closing = true;
+            let unused = gate.unused.take();
+            let cancelled_start =
+                (unused.is_some() || gate.preparing).then(|| std::mem::take(&mut gate.started));
             (
-                gate.unused.take(),
+                unused,
+                cancelled_start,
                 gate.connector.take(),
                 gate.handoff.take(),
             )
         };
+        drop(cancelled_start);
         if let Some(unused) = unused {
             let _ = unused.returned.send(());
             let _ = unused.finish.send(Ok(()));
@@ -131,7 +174,6 @@ impl Drop for DialGuard {
 }
 
 pub(crate) struct DialTicket {
-    started: crate::happy_eyeballs::AttemptStart,
     control: TransportControl,
     armed: bool,
 }
@@ -158,6 +200,8 @@ impl DialTicket {
         let (returned_tx, returned) = oneshot::channel();
         let control = TransportControl {
             gate: Arc::new(Mutex::new(Gate {
+                started: AttemptStart::default(),
+                preparing: false,
                 unused: Some(Invocation {
                     finish,
                     returned: returned_tx,
@@ -171,14 +215,20 @@ impl DialTicket {
             Self {
                 control,
                 armed: true,
-                started: Default::default(),
             },
             DisposalReceipt { disposal, returned },
         )
     }
 
-    pub(crate) fn with_start(mut self, started: crate::happy_eyeballs::AttemptStart) -> Self {
-        self.started = started;
+    pub(crate) fn with_start(self, started: AttemptStart) -> Self {
+        // Revocation drops the notification even if middleware retains the
+        // ticket. Once invoked, only the supervisor knows when TCP starts.
+        if started.is_observed() {
+            let mut gate = self.control.gate.lock();
+            if gate.unused.is_some() {
+                gate.started = started;
+            }
+        }
         self
     }
 
@@ -187,9 +237,16 @@ impl DialTicket {
     }
 
     pub(crate) fn start(mut self) -> io::Result<(TransportLifetime, oneshot::Sender<()>)> {
-        let invocation = self.control.gate.lock().unused.take().ok_or_else(revoked)?;
+        let (invocation, observed) = {
+            let mut gate = self.control.gate.lock();
+            (
+                gate.unused.take().ok_or_else(revoked)?,
+                gate.started.is_observed(),
+            )
+        };
         self.armed = false;
         let lifetime = TransportLifetime {
+            observed,
             control: self.control.clone(),
             finish: invocation.finish,
         };
@@ -219,7 +276,7 @@ pub(crate) fn test_lifetime() -> TransportLifetime {
 // The task owns both a pending connector future and an unclaimed successful
 // stream. The receiving future only holds a weak offer until it claims it.
 fn supervise<S, F: Future<Output = io::Result<S>>>(
-    mut ticket: DialTicket,
+    ticket: DialTicket,
     connect: impl FnOnce(TransportLifetime) -> F,
 ) -> (
     impl Future<Output = ()>,
@@ -230,10 +287,17 @@ fn supervise<S, F: Future<Output = io::Result<S>>>(
     let (publish, receive) = oneshot::channel();
     let (claim, claimed) = oneshot::channel();
     let run = async move {
-        let started = std::mem::take(&mut ticket.started);
         let result = match ticket.start() {
             Ok((lifetime, returned)) => {
-                let result = started.observe(connect(lifetime)).await;
+                // Custom connectors expose only the outer future. After its
+                // first poll, use that boundary unless the native connector
+                // took responsibility for timing a more precise operation.
+                let result = if lifetime.observed {
+                    AttemptStart::observe_with(|| control.connector_start(), connect(lifetime))
+                        .await
+                } else {
+                    connect(lifetime).await
+                };
                 let _ = returned.send(());
                 result
             }

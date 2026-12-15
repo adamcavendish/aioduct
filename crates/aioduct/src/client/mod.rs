@@ -28,6 +28,7 @@ mod replay;
 mod request_flow;
 mod request_replay;
 mod resolve;
+mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};

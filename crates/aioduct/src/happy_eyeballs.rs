@@ -21,7 +21,9 @@
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::pin::pin;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -32,14 +34,19 @@ use crate::runtime::RuntimeCompletion;
 pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
+#[cfg(test)]
 pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    interleave(addrs)
+}
+
+fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
     // Interleave by family so neither starves the other. The family of the
     // first address leads, preserving any caller-expressed preference (e.g.
     // `AddressFamily::PreferIpv4` puts IPv4 first). RFC 8305 interleaves by
     // family but does not mandate IPv6-first; leading with the first address's
     // family keeps the resolver/preference ordering meaningful.
-    let lead_is_v6 = addrs.first().map(|a| a.is_ipv6()).unwrap_or(true);
-    let (v6, v4): (Vec<&SocketAddr>, Vec<&SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
+    let lead_is_v6 = addrs.first().is_none_or(|&a| a.into().is_ipv6());
+    let (v6, v4): (Vec<&M>, Vec<&M>) = addrs.iter().partition(|&&a| a.into().is_ipv6());
     let mut result = Vec::with_capacity(addrs.len());
     let (mut first, mut second) = if lead_is_v6 {
         (v6.into_iter(), v4.into_iter())
@@ -65,24 +72,109 @@ pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// The native dialing task reports the first poll that actually invoked its
 /// connector. A singleton or the last candidate has no successor to wake.
 #[derive(Default)]
-pub(crate) struct AttemptStart(Option<futures_channel::oneshot::Sender<Instant>>);
+pub(crate) struct AttemptStart {
+    next: Option<futures_channel::oneshot::Sender<Instant>>,
+    fallback: Option<futures_channel::oneshot::Sender<Instant>>,
+    tcp: Option<PendingTcp>,
+}
+
+/// Only managed TCP attempts need to distinguish a pending socket from
+/// middleware waiting before invocation or after the socket has connected.
+#[derive(Clone, Default)]
+pub(crate) struct PendingTcp(Arc<TcpInterval>);
+
+#[derive(Default)]
+struct TcpInterval {
+    start: OnceLock<Instant>,
+    end: OnceLock<Instant>,
+}
+
+impl PendingTcp {
+    /// The supervisor can finish cancellation on another thread before the
+    /// losing attempt drops. Classify at selection time, not at drop time.
+    pub(crate) fn stalled_at(&self, selected: Instant) -> bool {
+        self.0.start.get().is_some_and(|&at| {
+            selected.saturating_duration_since(at) >= HAPPY_EYEBALLS_DELAY
+                && self.0.end.get().is_none_or(|&end| end > selected)
+        })
+    }
+}
 
 impl AttemptStart {
-    fn channel() -> (Self, futures_channel::oneshot::Receiver<Instant>) {
-        let (tx, rx) = futures_channel::oneshot::channel();
-        (Self(Some(tx)), rx)
+    pub(crate) fn track_tcp(&mut self) -> PendingTcp {
+        self.tcp.get_or_insert_default().clone()
     }
 
+    pub(crate) fn channel() -> (Self, futures_channel::oneshot::Receiver<Instant>) {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        (
+            Self {
+                next: Some(tx),
+                ..Self::default()
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn is_observed(&self) -> bool {
+        self.next.is_some() || self.fallback.is_some() || self.tcp.is_some()
+    }
+
+    pub(crate) fn fallback_clock(&mut self) -> futures_channel::oneshot::Receiver<Instant> {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        self.fallback = Some(tx);
+        rx
+    }
+
+    fn record(self, pending: bool) -> Option<PendingTcp> {
+        if !self.is_observed() {
+            return None;
+        }
+        let at = Instant::now();
+        let tcp = self.tcp.filter(|_| pending);
+        if let Some(tcp) = &tcp {
+            let _ = tcp.0.start.set(at);
+        }
+        for tx in [self.next, self.fallback].into_iter().flatten() {
+            let _ = tx.send(at);
+        }
+        tcp
+    }
+
+    #[cfg(feature = "smol")]
+    pub(crate) fn observe_blocking<T>(self, connect: impl FnOnce() -> T) -> T {
+        let tcp = self.record(true);
+        let result = connect();
+        if let Some(tcp) = tcp {
+            let _ = tcp.0.end.set(Instant::now());
+        }
+        result
+    }
+
+    #[cfg(any(test, feature = "compio", all(feature = "http3", feature = "rustls")))]
     pub(crate) async fn observe<F: Future>(self, future: F) -> F::Output {
-        let Some(tx) = self.0 else {
-            return future.await;
-        };
-        let mut tx = Some(tx);
+        if self.is_observed() {
+            Self::observe_with(|| self, future).await
+        } else {
+            future.await
+        }
+    }
+
+    pub(crate) async fn observe_with<F: Future>(
+        start: impl FnOnce() -> Self,
+        future: F,
+    ) -> F::Output {
+        let mut start = Some(start);
+        let mut tcp = None;
         let mut future = pin!(future);
         poll_fn(|cx| {
             let result = future.as_mut().poll(cx);
-            if let Some(tx) = tx.take() {
-                let _ = tx.send(Instant::now());
+            if let Some(take) = start.take() {
+                tcp = take().record(result.is_pending());
+            } else if result.is_ready()
+                && let Some(tcp) = &tcp
+            {
+                let _ = tcp.0.end.set(Instant::now());
             }
             result
         })
@@ -90,9 +182,19 @@ impl AttemptStart {
     }
 }
 
+/// Withdrawal of one address does not invalidate its siblings. Only the
+/// transport adapter knows whether an error permits another attempt.
+pub(crate) enum Attempt<T> {
+    Connected(T),
+    SkipMember,
+    Reroute,
+    RetryableFailure(AioductError),
+    Fatal(AioductError),
+}
+
 enum RaceEvent<T, A> {
-    Completed(usize, Result<T, AioductError>),
-    Admitted(io::Result<A>),
+    Completed(usize, Attempt<T>),
+    Admitted(io::Result<Option<A>>),
 }
 
 /// An address waiting for a physical slot must never stall a viable dial.
@@ -132,6 +234,74 @@ where
     Reserve: Future<Output = io::Result<A>>,
     Dial: Future<Output = Result<T, AioductError>>,
 {
+    race_candidates::<R, _, _, _, _, _>(
+        addrs,
+        /* solo_first */ false,
+        |_| async { reserve().await.map(Some) },
+        |slot, addr, index, started| {
+            let route_is_current = &route_is_current;
+            let connect = &connect;
+            ControlFlow::Continue(async move {
+                if !route_is_current() {
+                    return Attempt::Reroute;
+                }
+                // Unmanaged TCP and QUIC retain their existing retry policy.
+                match observed(observer, kind, addr, index, async {
+                    connect(slot, addr, started).await
+                })
+                .await
+                {
+                    Ok(stream) => Attempt::Connected(stream),
+                    Err(error) => Attempt::RetryableFailure(error),
+                }
+            })
+        },
+    )
+    .await
+}
+
+/// # Panics
+///
+/// The connection attempt sequence must fit the observer's 32-bit counter.
+pub(crate) async fn observed<T>(
+    observer: Option<&impl ConnectAttemptObserver>,
+    kind: TransportKind,
+    addr: SocketAddr,
+    index: usize,
+    connect: impl Future<Output = Result<T, AioductError>>,
+) -> Result<T, AioductError> {
+    let mut scope = observer.and_then(|observer| {
+        observer.connect_attempt_scope(ConnectAttempt {
+            sequence: u32::try_from(index)
+                .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
+            kind,
+            remote_addr: addr,
+        })
+    });
+    let result = connect.await;
+    if let Some(scope) = &mut scope {
+        match &result {
+            Ok(_) => scope.succeeded(),
+            Err(error) => scope.failed(error),
+        }
+    }
+    result
+}
+
+/// Keep the full identity, including any membership generation, through
+/// interleaving and capacity admission. A skipped slot never starts a timer.
+pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
+    addrs: &[M],
+    solo_first: bool,
+    reserve: impl Fn(M) -> Reserve,
+    dial: impl Fn(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
+) -> Result<Option<(T, M)>, AioductError>
+where
+    R: RuntimeCompletion,
+    M: Copy + Into<SocketAddr>,
+    Reserve: Future<Output = io::Result<Option<A>>>,
+    Dial: Future<Output = Attempt<T>>,
+{
     let Some(&first) = addrs.first() else {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -139,47 +309,33 @@ where
         )
         .into());
     };
-    let dial = |slot, addr, index: usize, started| {
-        let connect = &connect;
-        let route_is_current = &route_is_current;
-        async move {
-            if !route_is_current() {
-                return Ok(None);
-            }
-            let mut scope = observer.and_then(|observer| {
-                observer.connect_attempt_scope(ConnectAttempt {
-                    sequence: u32::try_from(index)
-                        .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
-                    kind,
-                    remote_addr: addr,
-                })
-            });
-            let result = connect(slot, addr, started).await;
-            if let Some(scope) = &mut scope {
-                match &result {
-                    Ok(_) => scope.succeeded(),
-                    Err(error) => scope.failed(error),
-                }
-            }
-            result.map(Some)
-        }
-    };
-    let first_slot = reserve().await?;
     if addrs.len() == 1 {
-        return Ok(dial(first_slot, first, 0, AttemptStart::default())
-            .await?
-            .map(|stream| (stream, first)));
+        let Some(slot) = reserve(first).await? else {
+            return Ok(None);
+        };
+        let attempt = match dial(slot, first, 0, AttemptStart::default()) {
+            ControlFlow::Break(ready) => return Ok(Some((ready, first))),
+            ControlFlow::Continue(attempt) => attempt,
+        };
+        return match attempt.await {
+            Attempt::Connected(stream) => Ok(Some((stream, first))),
+            Attempt::SkipMember | Attempt::Reroute => Ok(None),
+            Attempt::RetryableFailure(error) | Attempt::Fatal(error) => Err(error),
+        };
     }
 
-    let addrs = interleave_addrs(addrs);
-    let mut next = 1;
-    let (started, rx) = AttemptStart::channel();
-    let mut starting = Some(rx);
-    let mut attempts = vec![(first, Box::pin(dial(first_slot, first, 0, started)))];
+    let addrs = interleave(addrs);
+    let mut next = 0;
+    let mut starting = None::<futures_channel::oneshot::Receiver<Instant>>;
+    let mut attempts = Vec::<(M, std::pin::Pin<Box<Dial>>)>::new();
+    let mut failure = None;
     let mut last_start = None;
     let mut delay = pin!(None::<R::Sleep>);
     let mut admission = pin!(None::<Reserve>);
     loop {
+        if attempts.is_empty() && next == addrs.len() {
+            return failure.map_or(Ok(None), Err);
+        }
         let event = poll_fn(|cx| {
             let completed = attempts
                 .iter_mut()
@@ -191,23 +347,30 @@ where
             if let Some(rx) = starting.as_mut()
                 && let Poll::Ready(result) = std::pin::Pin::new(rx).poll(cx)
             {
-                let at = result.unwrap_or_else(|_| Instant::now());
-                last_start = Some(at);
                 starting = None;
-                let remaining = HAPPY_EYEBALLS_DELAY.saturating_sub(at.elapsed());
-                delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+                if let Ok(at) = result {
+                    last_start = Some(at);
+                    let spacing = if attempts.is_empty() {
+                        MIN_ATTEMPT_DELAY
+                    } else {
+                        HAPPY_EYEBALLS_DELAY
+                    };
+                    let remaining = spacing.saturating_sub(at.elapsed());
+                    delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+                }
             }
             if let Some(completed) = completed {
                 return Poll::Ready(completed);
             }
-            if next < addrs.len() && starting.is_none() {
+            let waiting_for_first = solo_first && next == 1 && !attempts.is_empty();
+            if next < addrs.len() && starting.is_none() && !waiting_for_first {
                 if admission.is_none()
                     && delay
                         .as_mut()
                         .as_pin_mut()
                         .is_none_or(|timer| timer.poll(cx).is_ready())
                 {
-                    admission.set(Some(reserve()));
+                    admission.set(Some(reserve(addrs[next])));
                 }
                 if let Some(slot) = admission.as_mut().as_pin_mut()
                     && let Poll::Ready(result) = slot.poll(cx)
@@ -220,21 +383,31 @@ where
         .await;
         match event {
             RaceEvent::Completed(index, result) => {
-                let (addr, finished) = attempts.swap_remove(index);
+                // A layer can finish before a supervisor on another thread
+                // reports its first poll. Wait for the receipt or revocation.
+                let (addr, finished) = attempts.remove(index);
                 drop(finished);
                 match result {
-                    Ok(stream) => return Ok(stream.map(|stream| (stream, addr))),
-                    Err(error) if attempts.is_empty() && next == addrs.len() => return Err(error),
-                    Err(_) if attempts.is_empty() && admission.is_none() => {
-                        let remaining = MIN_ATTEMPT_DELAY
-                            .saturating_sub(last_start.map_or(Duration::ZERO, |at| at.elapsed()));
-                        delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
-                    }
-                    Err(_) => {}
+                    Attempt::Connected(stream) => return Ok(Some((stream, addr))),
+                    Attempt::Reroute => return Ok(None),
+                    Attempt::Fatal(error) => return Err(error),
+                    Attempt::RetryableFailure(error) => failure = Some(error),
+                    Attempt::SkipMember => {}
+                }
+                if attempts.is_empty() && admission.is_none() && next < addrs.len() {
+                    let remaining = last_start.map_or(Duration::ZERO, |at| {
+                        MIN_ATTEMPT_DELAY.saturating_sub(at.elapsed())
+                    });
+                    delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
                 }
             }
             RaceEvent::Admitted(slot) => {
                 admission.set(None);
+                delay.set(None);
+                let Some(slot) = slot? else {
+                    next += 1;
+                    continue;
+                };
                 let addr = addrs[next];
                 let (started, rx) = if next + 1 < addrs.len() {
                     let (started, rx) = AttemptStart::channel();
@@ -242,9 +415,14 @@ where
                 } else {
                     (AttemptStart::default(), None)
                 };
+                // Admission may have claimed a sender. Commit that handoff
+                // before polling an older candidate that could now be ready.
+                let attempt = match dial(slot, addr, next, started) {
+                    ControlFlow::Break(ready) => return Ok(Some((ready, addr))),
+                    ControlFlow::Continue(attempt) => attempt,
+                };
                 starting = rx;
-                delay.set(None);
-                attempts.push((addr, Box::pin(dial(slot?, addr, next, started))));
+                attempts.push((addr, Box::pin(attempt)));
                 next += 1;
             }
         }
@@ -571,6 +749,20 @@ mod tests {
     }
 
     #[test]
+    fn tcp_stall_is_measured_at_selection_even_if_cancellation_completed_before_drop() {
+        let pending = PendingTcp::default();
+        let start = Instant::now();
+        let selected = start + HAPPY_EYEBALLS_DELAY;
+        assert!(!pending.stalled_at(selected));
+        pending.0.start.set(start).unwrap();
+        let end = selected + Duration::from_millis(1);
+        pending.0.end.set(end).unwrap();
+        assert!(!pending.stalled_at(selected - Duration::from_nanos(1)));
+        assert!(pending.stalled_at(selected));
+        assert!(!pending.stalled_at(end));
+    }
+
+    #[test]
     fn interleave_leads_with_first_family_v6() {
         // First address is IPv6 → IPv6 leads, families interleaved.
         let addrs = vec![
@@ -756,6 +948,108 @@ mod tests {
         .unwrap();
         assert_eq!(connected_addr, good_addr);
         drop(stream);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn tokio_a_claimed_sender_wins_before_repolling_an_older_dial() {
+        let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
+        let ready = std::cell::Cell::new(false);
+        let winner = race_candidates::<crate::runtime::TokioRuntime, _, _, _, _, _>(
+            &addrs,
+            /* solo_first */ false,
+            |addr| {
+                // The first candidate becomes ready during the warm claim.
+                ready.set(addr == addrs[1]);
+                std::future::ready(Ok(Some(())))
+            },
+            |(), addr, _, started| {
+                if addr == addrs[1] {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(started.observe(poll_fn(|_| {
+                    if ready.get() {
+                        Poll::Ready(Attempt::Connected(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })))
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner.1, addrs[1]);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn tokio_middleware_failure_cannot_overtake_the_first_poll_receipt() {
+        let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
+        let held = Mutex::new(None);
+        let race = race::<crate::runtime::TokioRuntime, _, _, _, _>(
+            &addrs,
+            TransportKind::Tcp,
+            None::<&CandidateRecords>,
+            || std::future::ready(Ok(())),
+            |(), addr, started| {
+                // The supervisor owns the first poll, but its middleware
+                // has already given up waiting on another thread.
+                if addr == addrs[0] {
+                    *held.lock().unwrap() = Some(started);
+                    std::future::ready(Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+                } else {
+                    std::future::ready(Ok(()))
+                }
+            },
+        );
+        let mut race = Box::pin(race);
+        assert!(futures_util::poll!(&mut race).is_pending());
+        let started = held.lock().unwrap().take().unwrap();
+        let at = Instant::now();
+        started.observe(std::future::ready(())).await;
+        assert_eq!(race.await.unwrap().1, addrs[1]);
+        assert!(at.elapsed() >= MIN_ATTEMPT_DELAY);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn tokio_skipped_candidates_neither_wait_for_revoked_tickets_nor_hide_the_last_failure() {
+        let addrs =
+            ["127.0.0.1:1", "127.0.0.1:2", "[::1]:3"].map(|s| s.parse::<SocketAddr>().unwrap());
+        let held = Mutex::new(None);
+        let order = Mutex::new(Vec::new());
+        let result = race_candidates::<crate::runtime::TokioRuntime, _, _, (), _, _>(
+            &addrs,
+            /* solo_first */ false,
+            |addr| {
+                order.lock().unwrap().push(addr);
+                std::future::ready(Ok((addr != addrs[1]).then_some(())))
+            },
+            |(), addr, _, started| {
+                let outcome = if addr == addrs[0] {
+                    let ticket = crate::runtime::transport::DialTicket::new()
+                        .0
+                        .with_start(started);
+                    ticket.control().close();
+                    *held.lock().unwrap() = Some(ticket);
+                    Attempt::SkipMember
+                } else {
+                    Attempt::RetryableFailure(
+                        io::Error::from(io::ErrorKind::ConnectionReset).into(),
+                    )
+                };
+                ControlFlow::Continue(std::future::ready(outcome))
+            },
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(*order.lock().unwrap(), [addrs[0], addrs[2], addrs[1]]);
     }
 
     #[cfg(feature = "tokio")]

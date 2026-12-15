@@ -749,6 +749,24 @@ fn context_message(
     message
 }
 
+/// Transport failures for which a pre-request attempt may try another endpoint.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_retryable_endpoint_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WriteZero
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
+    )
+}
+
 fn is_connect_io_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),

@@ -25,12 +25,10 @@ use crate::body::{RequestBodyLocal, observe_request_body_local};
 use crate::error::AioductError;
 use crate::observer::{
     AcquisitionPhases, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
-    LocalAttemptObserver, LocalConnectionObservationOwner, Observer, PhaseSkipReason,
-    TransportKind,
+    LocalAttemptObserver, Observer, PhaseSkipReason,
 };
-use crate::pool::{Candidate, DialCandidates, PooledConnection, ProtocolHint, TcpAdmission};
+use crate::pool::{Candidate, PooledConnection, ProtocolHint, TcpAdmission};
 use crate::response::Response;
-use crate::runtime::transport::{DialTicket, connect_local};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use crate::timeout::{FirstByte, UploadProgress};
 
@@ -700,71 +698,6 @@ where
                 Ok(DispatchOutcome::RecoverH2(h2_recovery))
             }
         }
-    }
-
-    /// Direct singleton dials retain the configured Tower layer. Bound, racing,
-    /// and first-proxy dials use the native connector as before.
-    pub(super) async fn dial_candidates(
-        &self,
-        dials: &DialCandidates<PooledConnection<RequestBodyLocal>>,
-        addrs: &[SocketAddr],
-        direct_uri: Option<&Uri>,
-        observation: Option<&LocalConnectionObservationOwner>,
-    ) -> Result<
-        (
-            (C::Stream, Candidate<PooledConnection<RequestBodyLocal>>),
-            SocketAddr,
-        ),
-        AioductError,
-    > {
-        let local = self.core.local_address;
-        crate::happy_eyeballs::race::<R, _, _, _, _>(
-            addrs,
-            TransportKind::Tcp,
-            observation,
-            || async {
-                let (candidate, ticket, observe) = dials.start::<R>().await?;
-                R::spawn_local(observe);
-                Ok((candidate, ticket))
-            },
-            |(candidate, ticket), addr, started| async move {
-                let ticket = ticket.with_start(started);
-                let result = if let Some(uri) = direct_uri.filter(|_| addrs.len() == 1) {
-                    self.dial_tcp(uri, addr, local, ticket)
-                        .await
-                        .map_err(|error| AioductError::Io(error).with_remote_addr(addr))
-                } else {
-                    connect_local::<R, C>(&self.connector, addr, local, ticket)
-                        .await
-                        .map_err(AioductError::Io)
-                };
-                result.map(|stream| (stream, candidate))
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn dial_tcp(
-        &self,
-        _uri: &Uri,
-        addr: SocketAddr,
-        local: Option<std::net::IpAddr>,
-        ticket: DialTicket,
-    ) -> std::io::Result<C::Stream> {
-        #[cfg(feature = "tower")]
-        if local.is_none()
-            && let Some(slot) = &self.tower_connector
-        {
-            return slot
-                .get::<C>()
-                .connect(crate::connector::ConnectInfo::new(
-                    _uri.clone(),
-                    addr,
-                    ticket,
-                ))
-                .await;
-        }
-        connect_local::<R, C>(&self.connector, addr, local, ticket).await
     }
 
     async fn send_on_connection_with_first_byte_timeout(

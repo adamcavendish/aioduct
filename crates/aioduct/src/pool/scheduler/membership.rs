@@ -23,7 +23,13 @@ use balance::Slot;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::pool) struct TcpMember {
     pub(super) address: SocketAddr,
-    generation: u64,
+    pub(super) generation: u64,
+}
+
+impl From<TcpMember> for SocketAddr {
+    fn from(member: TcpMember) -> Self {
+        member.address
+    }
 }
 
 impl From<&Member> for TcpMember {

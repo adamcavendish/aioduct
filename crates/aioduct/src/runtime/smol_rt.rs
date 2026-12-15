@@ -181,6 +181,7 @@ async fn connect_tcp(
         async {
             use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+            let control = lifetime.defer_start();
             let std_stream = smol::unblock(move || {
                 let domain = if addr.is_ipv4() {
                     Domain::IPV4
@@ -189,7 +190,9 @@ async fn connect_tcp(
                 };
                 let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
                 socket.bind(&SockAddr::from(std::net::SocketAddr::new(local, 0)))?;
-                socket.connect(&SockAddr::from(addr))?;
+                control
+                    .begin_connect()?
+                    .observe_blocking(|| socket.connect(&SockAddr::from(addr)))?;
                 socket.set_tcp_nodelay(true)?;
                 Ok::<std::net::TcpStream, io::Error>(socket.into())
             })

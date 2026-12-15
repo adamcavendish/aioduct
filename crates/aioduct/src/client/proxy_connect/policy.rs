@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
-use crate::error::AioductError;
+use crate::error::{AioductError, is_retryable_endpoint_io_kind};
 use crate::pool::ProtocolHint;
 use crate::proxy::{
     ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan, ProxyScheme,
@@ -426,22 +426,6 @@ fn error_chain_has_retryable_endpoint_io(error: &AioductError) -> bool {
         source = current.source();
     }
     false
-}
-
-fn is_retryable_endpoint_io_kind(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::WriteZero
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

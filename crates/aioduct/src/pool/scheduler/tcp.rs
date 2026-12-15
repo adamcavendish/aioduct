@@ -1,8 +1,11 @@
 //! Native dial candidate admission and TCP sender handoff.
 
+mod race;
+
+pub(crate) use race::BalancedDial;
+
 #[cfg(feature = "rustls")]
 use std::collections::VecDeque;
-use std::future::Future;
 use std::io;
 use std::iter::once;
 use std::net::SocketAddr;
@@ -14,8 +17,9 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use super::Assignment;
 use super::{
-    Acquire, AcquireError, Candidate, CapacityKey, DialProtocol, Effects, IoDisposal, Lease,
-    NativeAdmission, Phase, PhysicalId, Reservation, Scheduler, State, TcpMember,
+    Acquire, AcquireError, Candidate, CapacityKey, DialObservation, DialProtocol, Effects,
+    IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, Reservation, Scheduler, State,
+    TcpMember,
 };
 use crate::AioductError;
 use crate::error::PoolLimitKind;
@@ -80,6 +84,7 @@ impl<T> Scheduler<T> {
         first: Option<Reservation<T>>,
     ) -> DialCandidates<T> {
         DialCandidates {
+            reuse_family: None,
             member: first.as_ref().and_then(|r| r.member),
             dial_protocol: DialProtocol::Negotiate,
             pool: self.clone(),
@@ -140,7 +145,9 @@ impl<B> State<PooledConnection<B>> {
                 self.offer_alias_streams(id, None, Instant::now(), effects);
             }
         }
-        effects.insert_changed(CapacityKey::from(key));
+        let capacity = CapacityKey::from(key);
+        effects.extend_notify(self.dial_capacity.remove(&capacity));
+        effects.insert_changed(capacity);
         self.schedule(Instant::now(), effects);
     }
 }
@@ -260,7 +267,7 @@ impl<T> State<T> {
         _id: Option<PhysicalId>,
         effects: &mut Effects<T>,
     ) {
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() && self.dial_capacity.is_empty() {
             return;
         }
         let now = Instant::now();
@@ -269,6 +276,7 @@ impl<T> State<T> {
             self.offer_alias_streams(id, None, now, effects);
         }
         let capacity = CapacityKey::from(key);
+        effects.extend_notify(self.dial_capacity.remove(&capacity));
         if self.waiting.contains_key(&capacity) {
             effects.insert_changed(capacity);
             self.schedule(now, effects);
@@ -373,6 +381,9 @@ impl<T> State<T> {
         if waiting || record.member.is_some() {
             prepare_handoff(&mut value);
         }
+        if record.member.is_some() {
+            effects.extend_notify(self.dial_capacity.remove(&record.capacity));
+        }
         if !waiting {
             return H1Offer::Idle(value);
         }
@@ -438,6 +449,7 @@ impl<T> Lease<T> {
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
     member: Option<TcpMember>,
+    pub(in crate::pool) reuse_family: Option<crate::AddressFamily>,
     dial_protocol: DialProtocol,
     pool: Scheduler<T>,
     key: PoolKey,
@@ -520,26 +532,16 @@ impl<T> DialCandidates<T> {
 
     pub(crate) async fn start<R: RuntimeCompletion>(
         &self,
-    ) -> io::Result<(
-        Candidate<T>,
-        DialTicket,
-        impl Future<Output = ()> + use<T, R>,
-    )> {
-        let (candidate, ticket, observe) =
-            self.reserve::<R>()
-                .await?
-                .start_with_ticket()
-                .map_err(|error| match error {
-                    AcquireError::Withdrawn | AcquireError::Stale => {
-                        io::Error::from(io::ErrorKind::AddrNotAvailable)
-                    }
-                    _ => io::Error::other("connection pool is closed"),
-                })?;
-        let completion = candidate.completion();
-        Ok((candidate, ticket, async move {
-            observe.await;
-            completion.tasks_disposed().await;
-        }))
+    ) -> io::Result<(Candidate<T>, DialTicket, DialObservation<T>)> {
+        self.reserve::<R>()
+            .await?
+            .begin()
+            .map_err(|error| match error {
+                AcquireError::Withdrawn | AcquireError::Stale => {
+                    io::Error::from(io::ErrorKind::AddrNotAvailable)
+                }
+                _ => io::Error::other("connection pool is closed"),
+            })
     }
 }
 

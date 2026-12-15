@@ -134,8 +134,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// Wrap the TCP connector with a tower `Layer`.
     ///
     /// The layer wraps the default runtime connector, which connects to a
-    /// resolved `SocketAddr`. Use this to add cross-cutting transport concerns
-    /// like metrics, tracing, or connection-level rate limiting.
+    /// resolved `SocketAddr`. It runs once per direct TCP candidate, including
+    /// Happy Eyeballs and locally bound dials. Proxy hops bypass this layer.
     pub fn connector_layer<L>(mut self, layer: L) -> Self
     where
         L: tower_layer::Layer<crate::connector::ConnectorServiceSend<C, R>>,

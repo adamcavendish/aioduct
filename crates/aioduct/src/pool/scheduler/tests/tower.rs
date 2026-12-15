@@ -44,6 +44,7 @@ async fn timeout_before_base_revokes_a_ticket_retained_by_middleware() {
     let wait = service.connect(ConnectInfo::new(
         http::Uri::from_static("http://example.test"),
         addr,
+        None,
         ticket,
     ));
     assert!(
@@ -149,6 +150,7 @@ async fn inner_timeout_after_base_start_keeps_slot_through_failed_dial_cleanup()
             .connect(ConnectInfo::new(
                 http::Uri::from_static("http://example.test"),
                 addr,
+                None,
                 ticket,
             ))
             .await;
