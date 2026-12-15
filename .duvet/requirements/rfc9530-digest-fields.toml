@@ -1,0 +1,50 @@
+# Curated RFC 9530 Digest Fields (`Content-Digest`) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+# Normative syntax and semantics of the Content-Digest Structured Fields Dictionary.
+[[spec]]
+target = "references/rfc/rfc9530.txt#section-2"
+quote = '''
+The Content-Digest HTTP field can be used in requests and responses
+to communicate digests that are calculated using a hashing algorithm
+applied to the actual message content (see Section 6.4 of [HTTP]).
+It is a Dictionary (see Section 3.2 of [STRUCTURED-FIELDS]), where
+each:
+
+*  key conveys the hashing algorithm (see Section 5) used to compute
+   the digest;
+
+*  value is a Byte Sequence (Section 3.3.5 of [STRUCTURED-FIELDS])
+   that conveys an encoded version of the byte output produced by the
+   digest calculation.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9530.txt#section-2"
+level = "MAY"
+quote = '''
+A recipient MAY ignore any or all digests.  Application-specific
+behavior or local policy MAY set additional constraints on the
+processing and validation practices of the conveyed digests.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9530.txt#section-5"
+level = "SHOULD"
+quote = '''
+Algorithms with a status value of "Active" are suitable for many
+purposes and it is RECOMMENDED that applications use these
+algorithms.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9530.txt#section-5"
+level = "MUST"
+quote = '''
+Algorithms with a status value of "Deprecated" either provide none of
+these properties or are known to be weak (see [NO-MD5] and [NO-SHA]).
+These algorithms MAY be used to preserve integrity against
+corruption, but MUST NOT be used in a potentially adversarial
+setting, for example, when signing Integrity fields' values for
+authenticity.
+'''

@@ -1,0 +1,110 @@
+# Curated RFC 7616 HTTP Digest Access Authentication client requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.3"
+level = "SHOULD"
+quote = '''
+A string of data, specified by the server, that SHOULD be returned
+by the client unchanged in the Authorization header field of
+subsequent requests with URIs in the same protection space.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.3"
+level = "SHOULD"
+quote = '''
+If this is not present, it is assumed to be
+"MD5".  If the algorithm is not understood, the challenge SHOULD
+be ignored (and a different one used, if there is more than one).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.3"
+level = "MUST"
+quote = '''
+It is a
+quoted string of one or more tokens indicating the "quality of
+protection" values supported by the server.  The value "auth"
+indicates authentication; the value "auth-int" indicates
+authentication with integrity protection.  See the descriptions
+below for calculating the response parameter value for the
+application of this choice.  Unrecognized options MUST be ignored.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4"
+level = "MUST"
+quote = '''
+If the username contains characters not allowed inside
+the ABNF quoted-string production, the username* parameter can be
+used.  Sending both username and username* in the same header
+option MUST be treated as an error.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4"
+level = "MUST"
+quote = '''
+Indicates what "quality of protection" the client has applied to
+the message.  Its value MUST be one of the alternatives the server
+indicated it supports in the WWW-Authenticate header field.  These
+values affect the computation of the response.  Note that this is
+a single token, not a quoted list of alternatives as in WWW-
+Authenticate.
+'''
+
+# Normative semantics of the hexadecimal nonce count (`nc`) tracked per server nonce.
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4"
+quote = '''
+The nc value is the
+hexadecimal count of the number of requests (including the current
+request) that the client has sent with the nonce value in this
+request.  For example, in the first request sent in response to a
+given nonce value, the client sends "nc=00000001".
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4"
+level = "MUST"
+quote = '''
+For historical reasons, a sender MUST only generate the quoted string
+syntax for the following parameters: username, realm, nonce, uri,
+response, cnonce, and opaque.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4"
+level = "MUST"
+quote = '''
+For historical reasons, a sender MUST NOT generate the quoted string
+syntax for the following parameters: algorithm, qop, and nc.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.4.4"
+level = "MUST"
+quote = '''
+If the client supports the userhash parameter, and the userhash
+parameter value in the WWW-Authentication header field is set to
+"true", then the client MUST calculate a hash of the username after
+any other hash calculation and include the userhash parameter with
+the value of "true" in the Authorization header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-3.7"
+level = "SHOULD"
+quote = '''
+When the client receives the first challenge, it SHOULD use the first
+challenge it supports, unless a local policy dictates otherwise.
+'''
+
+# Normative charset restriction for Digest challenges.
+[[spec]]
+target = "references/rfc/rfc7616.txt#section-4"
+quote = '''
+The only allowed value is "UTF-8", to be matched case-insensitively
+(see Section 2.3 in [RFC2978]).
+'''
