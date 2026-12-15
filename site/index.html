@@ -138,19 +138,19 @@ println!(<em>"{}"</em>, response.status());</code></pre>
                             <span class="feature-desc">TLS via rustls (recommended)</span>
                         </label>
                         <label class="feature-checkbox">
-                            <input type="checkbox" name="feature" value="rustls-ring">
+                            <input type="radio" name="rustls-provider" value="rustls-ring" checked>
                             <span class="feature-name">rustls-ring</span>
                             <span class="feature-desc">ring crypto backend</span>
                         </label>
                         <label class="feature-checkbox">
-                            <input type="checkbox" name="feature" value="rustls-aws-lc-rs">
+                            <input type="radio" name="rustls-provider" value="rustls-aws-lc-rs">
                             <span class="feature-name">rustls-aws-lc-rs</span>
                             <span class="feature-desc">AWS-LC crypto backend</span>
                         </label>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="http3">
                             <span class="feature-name">http3</span>
-                            <span class="feature-desc">HTTP/3 via QUIC (requires rustls)</span>
+                            <span class="feature-desc">HTTP/3 via QUIC (Tokio and rustls)</span>
                         </label>
                     </div>
 
@@ -159,7 +159,7 @@ println!(<em>"{}"</em>, response.status());</code></pre>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="hickory-dns">
                             <span class="feature-name">hickory-dns</span>
-                            <span class="feature-desc">Custom DNS resolver</span>
+                            <span class="feature-desc">Custom DNS resolver (requires Tokio)</span>
                         </label>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="doh">
@@ -234,8 +234,8 @@ println!(<em>"{}"</em>, response.status());</code></pre>
                         <button id="copy-btn" class="btn btn-small">Copy</button>
                     </div>
                     <pre><code id="cargo-output">[dependencies]
-aioduct = { version = "0.2.6", features = ["tokio", "rustls", "json"] }</code></pre>
-                    <div id="config-warnings"></div>
+aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "json"] }</code></pre>
+                    <div id="config-warnings" role="status"></div>
                 </div>
             </div>
         </div>

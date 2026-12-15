@@ -6,7 +6,6 @@
     --ink: #f7f8f8;
     --ink-muted: #d0d6e0;
     --ink-subtle: #8a8f98;
-    --ink-tertiary: #62666d;
     --canvas: #08090d;
     --surface-1: #0f1011;
     --surface-2: #141516;
@@ -415,13 +414,14 @@ body {
     background: var(--surface-1);
 }
 
-.feature-checkbox input[type="checkbox"] {
+.feature-checkbox input {
     accent-color: var(--primary);
+    flex-shrink: 0;
     width: 16px;
     height: 16px;
 }
 
-.feature-checkbox input[type="checkbox"]:disabled {
+.feature-checkbox input:disabled {
     opacity: 0.4;
 }
 
@@ -436,7 +436,7 @@ body {
 
 .feature-desc {
     font-size: 14px;
-    color: var(--ink-tertiary);
+    color: var(--ink-subtle);
 }
 
 .feature-checkbox.disabled .feature-name,
@@ -444,8 +444,8 @@ body {
     opacity: 0.4;
 }
 
-.feature-checkbox[title] {
-    position: relative;
+.feature-checkbox.disabled {
+    cursor: default;
 }
 
 .config-output {
@@ -481,16 +481,11 @@ body {
 #config-warnings {
     padding: 0 var(--lg) var(--md);
     font-size: 13px;
-}
-
-#config-warnings .warning {
     color: var(--warning);
-    margin-top: var(--xs);
 }
 
-#config-warnings .info {
-    color: var(--ink-tertiary);
-    margin-top: var(--xs);
+#config-warnings:empty {
+    display: none;
 }
 
 /* Footer */
