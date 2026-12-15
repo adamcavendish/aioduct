@@ -44,10 +44,18 @@ fn append_target_address(
     };
     if let Some(addr) = addr {
         match addr {
+            //= references/rfc/rfc1928.txt#section-5
+            //#        o  X'01'
+            //#
+            //# the address is a version-4 IP address, with a length of 4 octets
             IpAddr::V4(v4) => {
                 connect_msg.push(ATYP_IPV4);
                 connect_msg.extend_from_slice(&v4.octets());
             }
+            //= references/rfc/rfc1928.txt#section-5
+            //#        o  X'04'
+            //#
+            //# the address is a version-6 IP address, with a length of 16 octets.
             IpAddr::V6(v6) => {
                 connect_msg.push(ATYP_IPV6);
                 connect_msg.extend_from_slice(&v6.octets());
@@ -63,6 +71,12 @@ fn append_target_address(
             "SOCKS5: hostname too long",
         ));
     }
+    //= references/rfc/rfc1928.txt#section-5
+    //#        o  X'03'
+    //#
+    //# the address field contains a fully-qualified domain name.  The first
+    //# octet of the address field contains the number of octets of name that
+    //# follow, there is no terminating NUL octet.
     connect_msg.push(ATYP_DOMAIN);
     connect_msg.push(host_bytes.len() as u8);
     connect_msg.extend_from_slice(host_bytes);
@@ -312,6 +326,10 @@ where
     }
 
     // 1. Method negotiation
+    //= references/rfc/rfc1928.txt#section-3
+    //# The VER field is set to X'05' for this version of the protocol.  The
+    //# NMETHODS field contains the number of method identifier octets that
+    //# appear in the METHODS field.
     let methods: Vec<u8> = if auth.is_some() {
         vec![SOCKS5_VERSION, 2, AUTH_NONE, AUTH_USERNAME_PASSWORD]
     } else {
@@ -319,6 +337,9 @@ where
     };
     write_all(stream, &methods).await?;
 
+    //= references/rfc/rfc1928.txt#section-3
+    //# The server selects from one of the methods given in METHODS, and
+    //# sends a METHOD selection message:
     let mut resp = [0u8; 2];
     read_exact(stream, &mut resp).await?;
 
@@ -329,6 +350,15 @@ where
         )));
     }
 
+    //= references/rfc/rfc1928.txt#section-3
+    //# The values currently defined for METHOD are:
+    //#
+    //#        o  X'00' NO AUTHENTICATION REQUIRED
+    //#        o  X'01' GSSAPI
+    //#        o  X'02' USERNAME/PASSWORD
+    //#        o  X'03' to X'7F' IANA ASSIGNED
+    //#        o  X'80' to X'FE' RESERVED FOR PRIVATE METHODS
+    //#        o  X'FF' NO ACCEPTABLE METHODS
     match resp[1] {
         AUTH_NONE => {}
         AUTH_USERNAME_PASSWORD => {
@@ -367,6 +397,9 @@ where
                 )));
             }
         }
+        //= references/rfc/rfc1928.txt#section-3
+        //# If the selected METHOD is X'FF', none of the methods listed by the
+        //# client are acceptable, and the client MUST close the connection.
         AUTH_NO_ACCEPTABLE => {
             return Err(Socks5HandshakeError::Authentication(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -382,6 +415,20 @@ where
     }
 
     // 2. CONNECT request
+    //= references/rfc/rfc1928.txt#section-4
+    //#      o  VER    protocol version: X'05'
+    //#      o  CMD
+    //#         o  CONNECT X'01'
+    //#         o  BIND X'02'
+    //#         o  UDP ASSOCIATE X'03'
+    //#      o  RSV    RESERVED
+    //#      o  ATYP   address type of following address
+    //#         o  IP V4 address: X'01'
+    //#         o  DOMAINNAME: X'03'
+    //#         o  IP V6 address: X'04'
+    //#      o  DST.ADDR       desired destination address
+    //#      o  DST.PORT desired destination port in network octet
+    //#         order
     let mut connect_msg = Vec::with_capacity(32);
     connect_msg.push(SOCKS5_VERSION);
     connect_msg.push(CMD_CONNECT);
@@ -397,12 +444,27 @@ where
     let mut reply_header = [0u8; 4];
     read_exact(stream, &mut reply_header).await?;
 
+    //= references/rfc/rfc1928.txt#section-6
+    //#      o  VER    protocol version: X'05'
+    //#      o  REP    Reply field:
+    //#         o  X'00' succeeded
+    //#         o  X'01' general SOCKS server failure
+    //#         o  X'02' connection not allowed by ruleset
+    //#         o  X'03' Network unreachable
+    //#         o  X'04' Host unreachable
+    //#         o  X'05' Connection refused
+    //#         o  X'06' TTL expired
+    //#         o  X'07' Command not supported
+    //#         o  X'08' Address type not supported
+    //#         o  X'09' to X'FF' unassigned
     if reply_header[0] != SOCKS5_VERSION {
         return Err(Socks5HandshakeError::Protocol(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("SOCKS5: unexpected reply version {}", reply_header[0]),
         )));
     }
+    //= references/rfc/rfc1928.txt#section-6
+    //# Fields marked RESERVED (RSV) must be set to X'00'.
     if reply_header[2] != 0x00 {
         return Err(Socks5HandshakeError::Protocol(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -452,6 +514,10 @@ where
         }
     }
 
+    //= references/rfc/rfc1928.txt#section-6
+    //# If the reply code (REP value of X'00') indicates a success, and the
+    //# request was either a BIND or a CONNECT, the client may now start
+    //# passing data.
     Ok(())
 }
 
@@ -477,6 +543,16 @@ mod tests {
         v
     }
 
+    //= references/rfc/rfc1928.txt#section-5
+    //= type=test
+    //#        o  X'01'
+    //#
+    //# the address is a version-4 IP address, with a length of 4 octets
+    //= references/rfc/rfc1928.txt#section-5
+    //= type=test
+    //#        o  X'04'
+    //#
+    //# the address is a version-6 IP address, with a length of 16 octets.
     #[test]
     fn remote_dns_encodes_ip_literals_as_addresses() {
         let mut ipv4 = Vec::new();
@@ -495,6 +571,13 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc1928.txt#section-5
+    //= type=test
+    //#        o  X'03'
+    //#
+    //# the address field contains a fully-qualified domain name.  The first
+    //# octet of the address field contains the number of octets of name that
+    //# follow, there is no terminating NUL octet.
     #[test]
     fn remote_dns_keeps_hostnames_as_domains() {
         let mut target = Vec::new();
@@ -1220,5 +1303,296 @@ mod tests {
     fn resolve_host_unknown_fails() {
         let result = resolve_host("invalid.invalid.invalid.test", 80);
         assert!(result.is_err(), "invalid hostname should fail to resolve");
+    }
+
+    struct MockHyperStream {
+        read_buf: Vec<u8>,
+        read_pos: usize,
+        written: Vec<u8>,
+    }
+
+    impl MockHyperStream {
+        fn new(server_reply: impl Into<Vec<u8>>) -> Self {
+            Self {
+                read_buf: server_reply.into(),
+                read_pos: 0,
+                written: Vec::new(),
+            }
+        }
+
+        fn remaining(&self) -> &[u8] {
+            &self.read_buf[self.read_pos..]
+        }
+    }
+
+    impl hyper::rt::Read for MockHyperStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let remaining = &self.read_buf[self.read_pos..];
+            let count = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..count]);
+            self.read_pos += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for MockHyperStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_immediate<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("MockHyperStream future must not pend"),
+        }
+    }
+
+    //= references/rfc/rfc1928.txt#section-3
+    //= type=test
+    //# The VER field is set to X'05' for this version of the protocol.  The
+    //# NMETHODS field contains the number of method identifier octets that
+    //# appear in the METHODS field.
+    //= references/rfc/rfc1928.txt#section-3
+    //= type=test
+    //# The server selects from one of the methods given in METHODS, and
+    //# sends a METHOD selection message:
+    //= references/rfc/rfc1928.txt#section-3
+    //= type=test
+    //# The values currently defined for METHOD are:
+    //#
+    //#        o  X'00' NO AUTHENTICATION REQUIRED
+    //#        o  X'01' GSSAPI
+    //#        o  X'02' USERNAME/PASSWORD
+    //#        o  X'03' to X'7F' IANA ASSIGNED
+    //#        o  X'80' to X'FE' RESERVED FOR PRIVATE METHODS
+    //#        o  X'FF' NO ACCEPTABLE METHODS
+    //= references/rfc/rfc1928.txt#section-4
+    //= type=test
+    //#      o  VER    protocol version: X'05'
+    //#      o  CMD
+    //#         o  CONNECT X'01'
+    //#         o  BIND X'02'
+    //#         o  UDP ASSOCIATE X'03'
+    //#      o  RSV    RESERVED
+    //#      o  ATYP   address type of following address
+    //#         o  IP V4 address: X'01'
+    //#         o  DOMAINNAME: X'03'
+    //#         o  IP V6 address: X'04'
+    //#      o  DST.ADDR       desired destination address
+    //#      o  DST.PORT desired destination port in network octet
+    //#         order
+    //= references/rfc/rfc1928.txt#section-6
+    //= type=test
+    //# If the reply code (REP value of X'00') indicates a success, and the
+    //# request was either a BIND or a CONNECT, the client may now start
+    //# passing data.
+    #[test]
+    fn async_handshake_connect_framing_and_data_handoff() {
+        let mut server_bytes = vec![SOCKS5_VERSION, AUTH_NONE];
+        server_bytes.extend_from_slice(&ipv4_reply());
+        server_bytes.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+
+        let mut stream = MockHyperStream::new(server_bytes);
+        poll_immediate(socks5_handshake_async(
+            &mut stream,
+            "test.io",
+            8080,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            stream.written,
+            [
+                SOCKS5_VERSION,
+                1,
+                AUTH_NONE,
+                SOCKS5_VERSION,
+                CMD_CONNECT,
+                0x00,
+                ATYP_DOMAIN,
+                7,
+                b't',
+                b'e',
+                b's',
+                b't',
+                b'.',
+                b'i',
+                b'o',
+                0x1F,
+                0x90,
+            ]
+        );
+        assert_eq!(stream.remaining(), b"HTTP/1.1 200 OK\r\n");
+    }
+
+    //= references/rfc/rfc1928.txt#section-3
+    //= type=test
+    //# If the selected METHOD is X'FF', none of the methods listed by the
+    //# client are acceptable, and the client MUST close the connection.
+    #[test]
+    fn async_handshake_rejects_no_acceptable_method_and_bad_method_selection() {
+        let mut no_acceptable = MockHyperStream::new([SOCKS5_VERSION, AUTH_NO_ACCEPTABLE]);
+        let err = poll_immediate(socks5_handshake_async(
+            &mut no_acceptable,
+            "example.com",
+            80,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Socks5HandshakeError::Authentication(_)));
+        assert_eq!(no_acceptable.written, [SOCKS5_VERSION, 1, AUTH_NONE]);
+
+        let mut wrong_version = MockHyperStream::new([0x04, AUTH_NONE]);
+        let err = poll_immediate(socks5_handshake_async(
+            &mut wrong_version,
+            "example.com",
+            80,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+
+        let mut unoffered = MockHyperStream::new([SOCKS5_VERSION, 0x03]);
+        let err = poll_immediate(socks5_handshake_async(
+            &mut unoffered,
+            "example.com",
+            80,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+    }
+
+    //= references/rfc/rfc1928.txt#section-6
+    //= type=test
+    //#      o  VER    protocol version: X'05'
+    //#      o  REP    Reply field:
+    //#         o  X'00' succeeded
+    //#         o  X'01' general SOCKS server failure
+    //#         o  X'02' connection not allowed by ruleset
+    //#         o  X'03' Network unreachable
+    //#         o  X'04' Host unreachable
+    //#         o  X'05' Connection refused
+    //#         o  X'06' TTL expired
+    //#         o  X'07' Command not supported
+    //#         o  X'08' Address type not supported
+    //#         o  X'09' to X'FF' unassigned
+    //= references/rfc/rfc1928.txt#section-6
+    //= type=test
+    //# Fields marked RESERVED (RSV) must be set to X'00'.
+    #[test]
+    fn async_handshake_validates_reply_version_reserved_and_status_codes() {
+        let mut bad_ver = MockHyperStream::new([
+            SOCKS5_VERSION,
+            AUTH_NONE,
+            0x04,
+            REPLY_SUCCESS,
+            0x00,
+            ATYP_IPV4,
+        ]);
+        let err = poll_immediate(socks5_handshake_async(
+            &mut bad_ver,
+            "example.com",
+            80,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+
+        let mut bad_rsv = MockHyperStream::new([
+            SOCKS5_VERSION,
+            AUTH_NONE,
+            SOCKS5_VERSION,
+            REPLY_SUCCESS,
+            0x01,
+            ATYP_IPV4,
+        ]);
+        let err = poll_immediate(socks5_handshake_async(
+            &mut bad_rsv,
+            "example.com",
+            80,
+            None,
+            Socks5Dns::Remote,
+            None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+
+        for (code, expected) in [
+            (0x01, "general failure"),
+            (0x02, "connection not allowed by ruleset"),
+            (0x03, "network unreachable"),
+            (0x04, "host unreachable"),
+            (0x05, "connection refused"),
+            (0x06, "TTL expired"),
+            (0x07, "command not supported"),
+            (0x08, "address type not supported"),
+            (0x09, "unknown error"),
+        ] {
+            let mut rejected = MockHyperStream::new([
+                SOCKS5_VERSION,
+                AUTH_NONE,
+                SOCKS5_VERSION,
+                code,
+                0x00,
+                ATYP_IPV4,
+            ]);
+            let err = poll_immediate(socks5_handshake_async(
+                &mut rejected,
+                "example.com",
+                80,
+                None,
+                Socks5Dns::Remote,
+                None,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Socks5HandshakeError::ConnectRejected {
+                        code: got,
+                        message
+                    } if got == code && message == expected
+                ),
+                "unexpected error for REP 0x{code:02x}: {err:?}"
+            );
+        }
     }
 }

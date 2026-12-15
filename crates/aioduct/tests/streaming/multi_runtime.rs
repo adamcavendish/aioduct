@@ -351,7 +351,7 @@ fn failing_upload_body() -> StreamingBody {
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! streaming_contract {
-    ($name:ident, $runtime:ident, $client:ident, $chunk_download:ident) => {
+    ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
                 use std::time::Duration;
@@ -552,7 +552,7 @@ macro_rules! streaming_contract {
                     $runtime::block_on(async {
                         let client = Client::new();
                         let result = client
-                            .$chunk_download(&url)
+                            .chunk_download(&url)
                             .chunks(4)
                             .download()
                             .await
@@ -573,11 +573,11 @@ macro_rules! streaming_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    streaming_contract!(tokio, TokioRuntime, TokioClient, chunk_download);
+    streaming_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    streaming_contract!(smol, SmolRuntime, SmolClient, chunk_download);
+    streaming_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    streaming_contract!(compio, CompioRuntime, CompioClient, chunk_download);
+    streaming_contract!(compio, CompioRuntime, CompioClient);
 }
