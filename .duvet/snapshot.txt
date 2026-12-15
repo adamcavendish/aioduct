@@ -384,6 +384,34 @@ SPECIFICATION: references/rfc/rfc6891.txt
     TEXT[!MUST,implementation,test]:    unextended clients in the face of new protocol elements and fall back
     TEXT[!MUST,implementation,test]:    gracefully to unextended DNS when needed.
 
+SPECIFICATION: references/rfc/rfc7239.txt
+  SECTION: [Forwarded HTTP Header Field](#section-4)
+    TEXT[implementation,test]: The first
+    TEXT[implementation,test]:    element in this list holds information added by the first proxy that
+    TEXT[implementation,test]:    implements and uses this header field, and each subsequent element
+    TEXT[implementation,test]:    holds information added by each subsequent proxy.
+    TEXT[implementation,test]: Each field-value is a semicolon-separated
+    TEXT[implementation,test]:    list; this sublist consists of parameter-identifier pairs.
+    TEXT[implementation,test]:    Parameter-identifier pairs are grouped together by an equals sign.
+    TEXT[!MUST,implementation,test]:    Each parameter MUST NOT occur more than once per field-value.  The
+    TEXT[!MUST,implementation,test]:    parameter names are case-insensitive.
+
+  SECTION: [Node Identifiers](#section-6)
+    TEXT[!MUST,implementation,test]:    It is important to note that an IPv6 address and any nodename with
+    TEXT[!MUST,implementation,test]:    node-port specified MUST be quoted, since ":" is not an allowed
+    TEXT[!MUST,implementation,test]:    character in "token".
+
+  SECTION: [IPv4 and IPv6 Identifiers](#section-6.1)
+    TEXT[!SHOULD,implementation,test]: The "IPv6address" SHOULD comply with textual
+    TEXT[!SHOULD,implementation,test]:    representation recommendations [RFC5952] (for example, lowercase,
+    TEXT[!SHOULD,implementation,test]:    compression of zeros).
+    TEXT[implementation,test]: Also, note that an IPv6 address
+    TEXT[implementation,test]:    is always enclosed in square brackets.
+
+  SECTION: [HTTP Lists](#section-7.1)
+    TEXT[implementation,test]:    Note that an HTTP list allows white spaces to occur between the
+    TEXT[implementation,test]:    identifiers, and the list may be split over multiple header fields.
+
 SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [The WWW-Authenticate Response Header Field](#section-3.3)
     TEXT[!SHOULD,implementation,test]:       A string of data, specified by the server, that SHOULD be returned
@@ -485,6 +513,47 @@ SPECIFICATION: references/rfc/rfc7838.txt
     TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
     TEXT[implementation,test]:    that origin.
 
+SPECIFICATION: references/rfc/rfc8288.txt
+  SECTION: [Target Attributes](#section-2.2)
+    TEXT[!MUST,implementation,test]:    The names of target attributes SHOULD conform to the token rule, but
+    TEXT[!MUST,implementation,test]:    SHOULD NOT include any of the characters "%", "'", or "*", for
+    TEXT[!MUST,implementation,test]:    portability across serialisations and MUST be compared in a case-
+    TEXT[!MUST,implementation,test]:    insensitive fashion.
+
+  SECTION: [Link Serialisation in HTTP Headers](#section-3)
+    TEXT[!MUST,implementation,test]:    Note that any link-param can be generated with values using either
+    TEXT[!MUST,implementation,test]:    the token or the quoted-string syntax; therefore, recipients MUST be
+    TEXT[!MUST,implementation,test]:    able to parse both forms.
+    TEXT[implementation,test]:    Individual link-params specify their syntax in terms of the value
+    TEXT[implementation,test]:    after any necessary unquoting (as per [RFC7230], Section 3.2.6).
+
+  SECTION: [Relation Type](#section-3.3)
+    TEXT[!MUST,implementation,test]: The rel parameter MUST be
+    TEXT[!MUST,implementation,test]:    present but MUST NOT appear more than once in a given link-value;
+    TEXT[!MUST,implementation,test]:    occurrences after the first MUST be ignored by parsers.
+
+  SECTION: [Serialisation-Defined Attributes](#section-3.4.1)
+    TEXT[!MUST,implementation,test]: The title attribute MUST NOT
+    TEXT[!MUST,implementation,test]:    appear more than once in a given link; occurrences after the first
+    TEXT[!MUST,implementation,test]:    MUST be ignored by parsers.
+    TEXT[!MUST,implementation,test]: The title* link-param MUST NOT appear more than once in a
+    TEXT[!MUST,implementation,test]:    given link-value; occurrences after the first MUST be ignored by
+    TEXT[!MUST,implementation,test]:    parsers.
+    TEXT[!SHOULD,implementation,test]:    If both the title and title* link-params appear in a link,
+    TEXT[!SHOULD,implementation,test]:    applications SHOULD use the title* link-param's value for the title
+    TEXT[!SHOULD,implementation,test]:    attribute.
+    TEXT[!MUST,implementation,test]: The type attribute MUST NOT appear more than
+    TEXT[!MUST,implementation,test]:    once in a given link-value; occurrences after the first MUST be
+    TEXT[!MUST,implementation,test]:    ignored by parsers.
+
+  SECTION: [Link Header Field Examples](#section-3.5)
+    TEXT[implementation,test]:    Finally, this header field:
+    TEXT[implementation,test]:    Link: <https://example.org/>; rel="start",
+    TEXT[implementation,test]:          <https://example.org/index>; rel="index"
+    TEXT[implementation,test]:    is equivalent to these:
+    TEXT[implementation,test]:    Link: <https://example.org/>; rel="start"
+    TEXT[implementation,test]:    Link: <https://example.org/index>; rel="index"
+
 SPECIFICATION: references/rfc/rfc8767.txt
   SECTION: [Standards Action](#section-4)
     TEXT[!MAY,implementation,test]: If the data is
@@ -497,12 +566,41 @@ SPECIFICATION: references/rfc/rfc8767.txt
     TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
 
 SPECIFICATION: references/rfc/rfc9110.txt
+  SECTION: [Date/Time Formats](#section-5.6.7)
+    TEXT[!MUST,implementation,test]:    A recipient that parses a timestamp value in an HTTP field MUST
+    TEXT[!MUST,implementation,test]:    accept all three HTTP-date formats.
+    TEXT[!MUST,implementation,test]: When a sender generates a field
+    TEXT[!MUST,implementation,test]:    that contains one or more timestamps defined as HTTP-date, the sender
+    TEXT[!MUST,implementation,test]:    MUST generate those timestamps in the IMF-fixdate format.
+    TEXT[implementation,test]:    An HTTP-date value represents time as an instance of Coordinated
+    TEXT[implementation,test]:    Universal Time (UTC).  The first two formats indicate UTC by the
+    TEXT[implementation,test]:    three-letter abbreviation for Greenwich Mean Time, "GMT", a
+    TEXT[implementation,test]:    predecessor of the UTC name; values in the asctime format are assumed
+    TEXT[implementation,test]:    to be in UTC.
+    TEXT[implementation,test]:      time-of-day  = hour ":" minute ":" second
+    TEXT[implementation,test]:                   ; 00:00:00 - 23:59:60 (leap second)
+    TEXT[implementation,test]:    HTTP-date is case sensitive.
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT generate additional whitespace in an HTTP-date
+    TEXT[!MUST,implementation,test]:    beyond that specifically included as SP in the grammar.
+    TEXT[!MUST,implementation,test]:    Recipients of a timestamp value in rfc850-date format, which uses a
+    TEXT[!MUST,implementation,test]:    two-digit year, MUST interpret a timestamp that appears to be more
+    TEXT[!MUST,implementation,test]:    than 50 years in the future as representing the most recent year in
+    TEXT[!MUST,implementation,test]:    the past that had the same last two digits.
+
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
     TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
     TEXT[!MUST,implementation,test]:    redirection as if the value inherits the fragment component of the
     TEXT[!MUST,implementation,test]:    URI reference used to generate the target URI (i.e., the redirection
     TEXT[!MUST,implementation,test]:    inherits the original reference's fragment, if any).
+
+  SECTION: [Retry-After](#section-10.2.3)
+    TEXT[implementation,test]:    The Retry-After field value can be either an HTTP-date or a number of
+    TEXT[implementation,test]:    seconds to delay after receiving the response.
+    TEXT[implementation,test]:      Retry-After = HTTP-date / delay-seconds
+    TEXT[implementation,test]:    A delay-seconds value is a non-negative decimal integer, representing
+    TEXT[implementation,test]:    time in seconds.
+    TEXT[implementation,test]:      delay-seconds  = 1*DIGIT
 
   SECTION: [Content-Range](#section-14.4)
     TEXT[!MUST,implementation,test]:    If a 206 (Partial Content) response contains a Content-Range header
@@ -710,6 +808,44 @@ SPECIFICATION: references/rfc/rfc9421.txt
     TEXT[!MUST,implementation,test]:    By this process, a signature applied to a target message MUST have
     TEXT[!MUST,implementation,test]:    the same label, MUST include the same set of covered components, MUST
     TEXT[!MUST,implementation,test]:    process all requested parameters, and MAY have additional parameters.
+
+SPECIFICATION: references/rfc/rfc9457.txt
+  SECTION: [The Problem Details JSON Object](#section-3)
+    TEXT[implementation,test]:    The canonical model for problem details is a JSON [JSON] object.
+    TEXT[implementation,test]:    When serialized in a JSON document, that format is identified with
+    TEXT[implementation,test]:    the "application/problem+json" media type.
+
+  SECTION: [Members of a Problem Details Object](#section-3.1)
+    TEXT[!MUST,implementation,test]:    Problem detail objects can have the following members.  If a member's
+    TEXT[!MUST,implementation,test]:    value type does not match the specified type, the member MUST be
+    TEXT[!MUST,implementation,test]:    ignored -- i.e., processing will continue as if the member had not
+    TEXT[!MUST,implementation,test]:    been present.
+
+  SECTION: ["type"](#section-3.1.1)
+    TEXT[implementation,test]:    The "type" member is a JSON string containing a URI reference [URI]
+    TEXT[implementation,test]:    that identifies the problem type.
+
+  SECTION: ["status"](#section-3.1.2)
+    TEXT[implementation,test]:    The "status" member is a JSON number indicating the HTTP status code
+    TEXT[implementation,test]:    ([HTTP], Section 15) generated by the origin server for this
+    TEXT[implementation,test]:    occurrence of the problem.
+
+  SECTION: ["title"](#section-3.1.3)
+    TEXT[implementation,test]:    The "title" member is a JSON string containing a short, human-
+    TEXT[implementation,test]:    readable summary of the problem type.
+
+  SECTION: ["detail"](#section-3.1.4)
+    TEXT[implementation,test]:    The "detail" member is a JSON string containing a human-readable
+    TEXT[implementation,test]:    explanation specific to this occurrence of the problem.
+
+  SECTION: ["instance"](#section-3.1.5)
+    TEXT[implementation,test]:    The "instance" member is a JSON string containing a URI reference
+    TEXT[implementation,test]:    that identifies the specific occurrence of the problem.
+
+  SECTION: [Extension Members](#section-3.2)
+    TEXT[!MUST,implementation,test]:    Clients consuming problem details MUST ignore any such extensions
+    TEXT[!MUST,implementation,test]:    that they don't recognize; this allows problem types to evolve and
+    TEXT[!MUST,implementation,test]:    include additional information in the future.
 
 SPECIFICATION: references/rfc/rfc9530.txt
   SECTION: [The Content-Digest Field](#section-2)

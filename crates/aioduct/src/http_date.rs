@@ -112,6 +112,8 @@ fn parse_4digit(bytes: &[u8]) -> Option<i64> {
 }
 
 fn is_day_name(bytes: &[u8]) -> bool {
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //# HTTP-date is case sensitive.
     matches!(
         bytes,
         b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
@@ -150,6 +152,9 @@ fn parse_time_of_day(bytes: &[u8]) -> Option<(u8, u8, u8)> {
     let hour = parse_2digit(&bytes[0..2])?;
     let min = parse_2digit(&bytes[3..5])?;
     let sec = parse_2digit(&bytes[6..8])?;
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //# time-of-day  = hour ":" minute ":" second
+    //#              ; 00:00:00 - 23:59:60 (leap second)
     if hour > 23 || min > 59 || sec > 60 {
         return None;
     }
@@ -171,6 +176,13 @@ impl ParsedHttpDate {
     /// Format this date as an RFC 9110 §5.6.7 `IMF-fixdate` header value.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn format_imf_fixdate(self) -> Option<HeaderValue> {
+        //= references/rfc/rfc9110.txt#section-5.6.7
+        //# When a sender generates a field
+        //# that contains one or more timestamps defined as HTTP-date, the sender
+        //# MUST generate those timestamps in the IMF-fixdate format.
+        //= references/rfc/rfc9110.txt#section-5.6.7
+        //# A sender MUST NOT generate additional whitespace in an HTTP-date
+        //# beyond that specifically included as SP in the grammar.
         const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -225,6 +237,16 @@ pub(crate) fn assemble_http_date(
 /// no valid HTTP-date contains a `DQUOTE` in its first three characters.
 pub(crate) fn parse_strict_http_date_at(s: &str, now_secs: i64) -> Option<ParsedHttpDate> {
     let b = s.as_bytes();
+
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //# A recipient that parses a timestamp value in an HTTP field MUST
+    //# accept all three HTTP-date formats.
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //# An HTTP-date value represents time as an instance of Coordinated
+    //# Universal Time (UTC).  The first two formats indicate UTC by the
+    //# three-letter abbreviation for Greenwich Mean Time, "GMT", a
+    //# predecessor of the UTC name; values in the asctime format are assumed
+    //# to be in UTC.
 
     // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT` (29 bytes).
     if b.len() == 29
@@ -283,9 +305,11 @@ pub(crate) fn parse_strict_http_date_at(s: &str, now_secs: i64) -> Option<Parsed
     let yy = parse_2digit(&rest[7..9])?;
     let (hour, min, sec) = parse_time_of_day(&rest[10..18])?;
 
-    // RFC 9110 §5.6.7: interpret a two-digit year appearing more than 50 years
-    // in the future as the most recent year in the past with the same last two
-    // digits.
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //# Recipients of a timestamp value in rfc850-date format, which uses a
+    //# two-digit year, MUST interpret a timestamp that appears to be more
+    //# than 50 years in the future as representing the most recent year in
+    //# the past that had the same last two digits.
     let (now_year, now_month, now_day, now_hour, now_min, now_sec) = civil_from_unix_secs(now_secs);
     let cutoff = (
         now_year.checked_add(50)?,
@@ -312,6 +336,17 @@ pub(crate) fn parse_strict_http_date_at(s: &str, now_secs: i64) -> Option<Parsed
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# A recipient that parses a timestamp value in an HTTP field MUST
+    //# accept all three HTTP-date formats.
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# An HTTP-date value represents time as an instance of Coordinated
+    //# Universal Time (UTC).  The first two formats indicate UTC by the
+    //# three-letter abbreviation for Greenwich Mean Time, "GMT", a
+    //# predecessor of the UTC name; values in the asctime format are assumed
+    //# to be in UTC.
     #[test]
     fn parses_all_three_rfc9110_formats_to_identical_timestamp() {
         let now = assemble_http_date(2026, 6, 15, 0, 0, 0).unwrap().unix_secs;
@@ -340,6 +375,12 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# Recipients of a timestamp value in rfc850-date format, which uses a
+    //# two-digit year, MUST interpret a timestamp that appears to be more
+    //# than 50 years in the future as representing the most recent year in
+    //# the past that had the same last two digits.
     #[test]
     fn rfc850_fifty_year_sliding_window_exact_boundaries() {
         // Exactly 50 years in future stays in future; +1 second wraps 100 years back.
@@ -474,6 +515,10 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# time-of-day  = hour ":" minute ":" second
+    //#              ; 00:00:00 - 23:59:60 (leap second)
     #[test]
     fn time_of_day_bounds_and_rfc9110_leap_second() {
         let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
@@ -504,6 +549,9 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# HTTP-date is case sensitive.
     #[test]
     fn case_sensitivity_weekday_names_and_grammar_strictness() {
         let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
@@ -636,14 +684,25 @@ mod tests {
         assert!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT\r\n").is_none());
     }
 
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# When a sender generates a field
+    //# that contains one or more timestamps defined as HTTP-date, the sender
+    //# MUST generate those timestamps in the IMF-fixdate format.
+    //= references/rfc/rfc9110.txt#section-5.6.7
+    //= type=test
+    //# A sender MUST NOT generate additional whitespace in an HTTP-date
+    //# beyond that specifically included as SP in the grammar.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn format_imf_fixdate_computes_exact_weekday() {
         let d = assemble_http_date(1994, 11, 6, 8, 49, 37).unwrap();
+        let formatted = d.format_imf_fixdate().unwrap();
         assert_eq!(
-            d.format_imf_fixdate().unwrap(),
+            formatted,
             HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT")
         );
+        assert_eq!(formatted.as_bytes().len(), 29);
         let epoch = assemble_http_date(1970, 1, 1, 0, 0, 0).unwrap();
         assert_eq!(
             epoch.format_imf_fixdate().unwrap(),

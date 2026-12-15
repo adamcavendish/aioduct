@@ -1,0 +1,63 @@
+# Curated RFC 7239 Forwarded HTTP Extension requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+# Normative ordering of proxy hop elements in the Forwarded list.
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-4"
+quote = '''
+The first
+element in this list holds information added by the first proxy that
+implements and uses this header field, and each subsequent element
+holds information added by each subsequent proxy.
+'''
+
+# Normative element, pair, and value grammar for Forwarded.
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-4"
+quote = '''
+Each field-value is a semicolon-separated
+list; this sublist consists of parameter-identifier pairs.
+Parameter-identifier pairs are grouped together by an equals sign.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-4"
+level = "MUST"
+quote = '''
+Each parameter MUST NOT occur more than once per field-value.  The
+parameter names are case-insensitive.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-6"
+level = "MUST"
+quote = '''
+It is important to note that an IPv6 address and any nodename with
+node-port specified MUST be quoted, since ":" is not an allowed
+character in "token".
+'''
+
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-6.1"
+level = "SHOULD"
+quote = '''
+The "IPv6address" SHOULD comply with textual
+representation recommendations [RFC5952] (for example, lowercase,
+compression of zeros).
+'''
+
+# Normative bracketing requirement for IPv6 node identifiers.
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-6.1"
+quote = '''
+Also, note that an IPv6 address
+is always enclosed in square brackets.
+'''
+
+# HTTP list whitespace equivalence between elements.
+[[spec]]
+target = "references/rfc/rfc7239.txt#section-7.1"
+quote = '''
+Note that an HTTP list allows white spaces to occur between the
+identifiers, and the list may be split over multiple header fields.
+'''

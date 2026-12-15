@@ -66,6 +66,13 @@ impl ForwardedElement {
 fn format_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
+        //= references/rfc/rfc7239.txt#section-6.1
+        //# The "IPv6address" SHOULD comply with textual
+        //# representation recommendations [RFC5952] (for example, lowercase,
+        //# compression of zeros).
+        //= references/rfc/rfc7239.txt#section-6.1
+        //# Also, note that an IPv6 address
+        //# is always enclosed in square brackets.
         IpAddr::V6(v6) => format!("[{v6}]"),
     }
 }
@@ -88,11 +95,19 @@ fn write_param(
     value: &str,
     first: &mut bool,
 ) -> fmt::Result {
+    //= references/rfc/rfc7239.txt#section-4
+    //# Each field-value is a semicolon-separated
+    //# list; this sublist consists of parameter-identifier pairs.
+    //# Parameter-identifier pairs are grouped together by an equals sign.
     if !*first {
         f.write_str(";")?;
     }
     *first = false;
     write!(f, "{key}=")?;
+    //= references/rfc/rfc7239.txt#section-6
+    //# It is important to note that an IPv6 address and any nodename with
+    //# node-port specified MUST be quoted, since ":" is not an allowed
+    //# character in "token".
     if !needs_quoting(value) {
         f.write_str(value)
     } else {
@@ -131,6 +146,11 @@ impl fmt::Display for ForwardedElement {
 ///
 /// Elements are joined with `, ` per RFC 7239 §4.
 pub fn format_forwarded(elements: &[ForwardedElement]) -> String {
+    //= references/rfc/rfc7239.txt#section-4
+    //# The first
+    //# element in this list holds information added by the first proxy that
+    //# implements and uses this header field, and each subsequent element
+    //# holds information added by each subsequent proxy.
     elements
         .iter()
         .map(|e| e.to_string())
@@ -145,6 +165,14 @@ pub fn format_forwarded(elements: &[ForwardedElement]) -> String {
 /// Malformed elements (including elements with duplicate parameter names) are
 /// silently skipped.
 pub fn parse_forwarded(value: &str) -> Vec<ForwardedElement> {
+    //= references/rfc/rfc7239.txt#section-4
+    //# The first
+    //# element in this list holds information added by the first proxy that
+    //# implements and uses this header field, and each subsequent element
+    //# holds information added by each subsequent proxy.
+    //= references/rfc/rfc7239.txt#section-7.1
+    //# Note that an HTTP list allows white spaces to occur between the
+    //# identifiers, and the list may be split over multiple header fields.
     split_unquoted(value, ',')
         .filter_map(parse_forwarded_element)
         .collect()
@@ -175,6 +203,9 @@ fn parse_forwarded_element(segment: &str) -> Option<ForwardedElement> {
         if !is_token(raw_key) {
             return None;
         }
+        //= references/rfc/rfc7239.txt#section-4
+        //# Each parameter MUST NOT occur more than once per field-value.  The
+        //# parameter names are case-insensitive.
         let key_lower = raw_key.to_ascii_lowercase();
         if seen_keys.contains(&key_lower) {
             return None;
@@ -229,6 +260,11 @@ mod tests {
         assert_eq!(elem.to_header_value(), "for=192.0.2.60");
     }
 
+    //= references/rfc/rfc7239.txt#section-4
+    //= type=test
+    //# Each field-value is a semicolon-separated
+    //# list; this sublist consists of parameter-identifier pairs.
+    //# Parameter-identifier pairs are grouped together by an equals sign.
     #[test]
     fn full_element() {
         let elem = ForwardedElement::new()
@@ -242,11 +278,30 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc7239.txt#section-6
+    //= type=test
+    //# It is important to note that an IPv6 address and any nodename with
+    //# node-port specified MUST be quoted, since ":" is not an allowed
+    //# character in "token".
+    //= references/rfc/rfc7239.txt#section-6.1
+    //= type=test
+    //# The "IPv6address" SHOULD comply with textual
+    //# representation recommendations [RFC5952] (for example, lowercase,
+    //# compression of zeros).
+    //= references/rfc/rfc7239.txt#section-6.1
+    //= type=test
+    //# Also, note that an IPv6 address
+    //# is always enclosed in square brackets.
     #[test]
     fn ipv6_bracketed_and_quoted() {
         let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let elem = ForwardedElement::new().forwarded_for_ip(ip);
         assert_eq!(elem.to_header_value(), "for=\"[2001:db8::1]\"");
+
+        let upper_uncompressed =
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0, 0, 0, 0, 0x17));
+        let elem2 = ForwardedElement::new().by_ip(upper_uncompressed);
+        assert_eq!(elem2.to_header_value(), "by=\"[2001:db8:cafe::17]\"");
     }
 
     #[test]
@@ -256,6 +311,12 @@ mod tests {
         assert_eq!(elem.to_header_value(), "by=192.0.2.60");
     }
 
+    //= references/rfc/rfc7239.txt#section-4
+    //= type=test
+    //# The first
+    //# element in this list holds information added by the first proxy that
+    //# implements and uses this header field, and each subsequent element
+    //# holds information added by each subsequent proxy.
     #[test]
     fn multiple_elements() {
         let elems = vec![
@@ -276,6 +337,12 @@ mod tests {
         assert_eq!(elems[0].proto.as_deref(), Some("https"));
     }
 
+    //= references/rfc/rfc7239.txt#section-4
+    //= type=test
+    //# The first
+    //# element in this list holds information added by the first proxy that
+    //# implements and uses this header field, and each subsequent element
+    //# holds information added by each subsequent proxy.
     #[test]
     fn parse_multiple() {
         let elems = parse_forwarded("for=192.0.2.43, for=198.51.100.17");
@@ -325,6 +392,11 @@ mod tests {
         assert_eq!(elem.to_header_value(), r#"host="ex\\ample.com""#);
     }
 
+    //= references/rfc/rfc7239.txt#section-6
+    //= type=test
+    //# It is important to note that an IPv6 address and any nodename with
+    //# node-port specified MUST be quoted, since ":" is not an allowed
+    //# character in "token".
     #[test]
     fn colon_in_node_port_or_host_is_quoted() {
         let ipv4_port = ForwardedElement::new().forwarded_for("192.0.2.60:4711");
@@ -396,6 +468,10 @@ mod tests {
         assert_eq!(ex4[1].forwarded_for.as_deref(), Some("198.51.100.17"));
     }
 
+    //= references/rfc/rfc7239.txt#section-4
+    //= type=test
+    //# Each parameter MUST NOT occur more than once per field-value.  The
+    //# parameter names are case-insensitive.
     #[test]
     fn parse_rejects_duplicate_parameter_in_same_element() {
         let elems = parse_forwarded("for=192.0.2.43;FOR=198.51.100.17, for=203.0.113.43");
@@ -403,6 +479,10 @@ mod tests {
         assert_eq!(elems[0].forwarded_for.as_deref(), Some("203.0.113.43"));
     }
 
+    //= references/rfc/rfc7239.txt#section-4
+    //= type=test
+    //# Each parameter MUST NOT occur more than once per field-value.  The
+    //# parameter names are case-insensitive.
     #[test]
     fn parse_rejects_duplicate_extension_parameter() {
         let elems = parse_forwarded("ext=1;EXT=2;for=192.0.2.43, for=203.0.113.43");
@@ -430,5 +510,27 @@ mod tests {
         );
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].forwarded_for.as_deref(), Some("198.51.100.17"));
+    }
+
+    //= references/rfc/rfc7239.txt#section-7.1
+    //= type=test
+    //# Note that an HTTP list allows white spaces to occur between the
+    //# identifiers, and the list may be split over multiple header fields.
+    #[test]
+    fn parse_http_list_whitespace_equivalence() {
+        let compact = parse_forwarded(r#"for=192.0.2.43,for="[2001:db8:cafe::17]",for=unknown"#);
+        let spaced = parse_forwarded(r#"for=192.0.2.43, for="[2001:db8:cafe::17]", for=unknown"#);
+        assert_eq!(compact.len(), 3);
+        assert_eq!(spaced.len(), 3);
+        for (a, b) in compact.iter().zip(spaced.iter()) {
+            assert_eq!(a.forwarded_for, b.forwarded_for);
+            assert_eq!(a.to_header_value(), b.to_header_value());
+        }
+        assert_eq!(compact[0].forwarded_for.as_deref(), Some("192.0.2.43"));
+        assert_eq!(
+            compact[1].forwarded_for.as_deref(),
+            Some("[2001:db8:cafe::17]")
+        );
+        assert_eq!(compact[2].forwarded_for.as_deref(), Some("unknown"));
     }
 }

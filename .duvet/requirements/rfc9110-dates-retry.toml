@@ -1,0 +1,84 @@
+# Curated RFC 9110 HTTP-date (§5.6.7) and Retry-After (§10.2.3) requirements
+# tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+level = "MUST"
+quote = '''
+A recipient that parses a timestamp value in an HTTP field MUST
+accept all three HTTP-date formats.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+level = "MUST"
+quote = '''
+When a sender generates a field
+that contains one or more timestamps defined as HTTP-date, the sender
+MUST generate those timestamps in the IMF-fixdate format.
+'''
+
+# Normative UTC / GMT timezone semantics across HTTP-date formats.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+quote = '''
+An HTTP-date value represents time as an instance of Coordinated
+Universal Time (UTC).  The first two formats indicate UTC by the
+three-letter abbreviation for Greenwich Mean Time, "GMT", a
+predecessor of the UTC name; values in the asctime format are assumed
+to be in UTC.
+'''
+
+# Normative time-of-day bounds including leap second (60).
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+quote = '''
+time-of-day  = hour ":" minute ":" second
+             ; 00:00:00 - 23:59:60 (leap second)
+'''
+
+# Normative case sensitivity of HTTP-date tokens.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+quote = '''
+HTTP-date is case sensitive.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+level = "MUST"
+quote = '''
+A sender MUST NOT generate additional whitespace in an HTTP-date
+beyond that specifically included as SP in the grammar.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.7"
+level = "MUST"
+quote = '''
+Recipients of a timestamp value in rfc850-date format, which uses a
+two-digit year, MUST interpret a timestamp that appears to be more
+than 50 years in the future as representing the most recent year in
+the past that had the same last two digits.
+'''
+
+# Normative Retry-After value grammar (HTTP-date or delay-seconds).
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-10.2.3"
+quote = '''
+The Retry-After field value can be either an HTTP-date or a number of
+seconds to delay after receiving the response.
+
+  Retry-After = HTTP-date / delay-seconds
+'''
+
+# Normative delay-seconds syntax and semantics.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-10.2.3"
+quote = '''
+A delay-seconds value is a non-negative decimal integer, representing
+time in seconds.
+
+  delay-seconds  = 1*DIGIT
+'''
