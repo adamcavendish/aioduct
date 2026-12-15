@@ -1,51 +1,12 @@
-#![cfg(feature = "tokio")]
-
-use std::convert::Infallible;
-use std::future::Future;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
-
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::Response;
-
-use aioduct::HttpEngine;
-use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::runtime::{ConnectorSend, TokioRuntime};
-
-fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
-    HttpEngine::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap()
-}
-
-fn client_with_timeout(t: Duration) -> HttpEngine<TokioRuntime, TcpConnector> {
-    HttpEngine::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(t)
-        .build()
-        .unwrap()
-}
-
-fn valid_forward_request<B>(mut request: http::Request<B>) -> http::Request<B> {
-    if request.version() == http::Version::HTTP_11
-        && !request.headers().contains_key(http::header::HOST)
-    {
-        request.headers_mut().insert(
-            http::header::HOST,
-            http::HeaderValue::from_static("downstream.test"),
-        );
-    }
-    request
-}
-
+#[cfg(feature = "tokio")]
+mod common;
+#[cfg(feature = "tokio")]
 mod h1_reuse;
+#[cfg(feature = "tokio")]
 mod h2_reuse;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod multi_runtime;
+#[cfg(feature = "tokio")]
 mod pool_behavior;
+#[cfg(feature = "tokio")]
 mod pool_key;
-
-use pool_key::SlowFirstConnector;

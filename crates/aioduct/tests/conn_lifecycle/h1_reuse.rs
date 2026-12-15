@@ -1,7 +1,7 @@
-use super::{
-    Arc, Bytes, Duration, Full, HttpEngine, Infallible, Response, SlowFirstConnector, TcpConnector,
-    TokioRuntime,
+use super::common::{
+    Arc, Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime,
 };
+use super::pool_key::SlowFirstConnector;
 // Repeated body drops should not leak connections.
 #[tokio::test]
 async fn h1_repeated_body_drop_does_not_leak_connections() {
