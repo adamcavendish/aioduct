@@ -1,0 +1,97 @@
+# Curated RFC 9110 HTTP Upgrade and 101 Switching Protocols requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.6.1"
+level = "MUST"
+quote = '''
+Intermediaries MUST parse a received Connection header field before a
+message is forwarded and, for each connection-option in this field,
+remove any header or trailer field(s) from the message with the same
+name as the connection-option, and then remove the Connection header
+field itself (or replace it with the intermediary's own control
+options for the forwarded message).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+quote = '''
+The "Upgrade" header field is intended to provide a simple mechanism
+for transitioning from HTTP/1.1 to some other protocol on the same
+connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+quote = '''
+A client MAY send a list of protocol names in the Upgrade header
+field of a request to invite the server to switch to one or more of
+the named protocols, in order of descending preference, before
+sending the final response.  A server MAY ignore a received Upgrade
+header field if it wishes to continue using the current protocol on
+that connection.  Upgrade cannot be used to insist on a protocol
+change.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+quote = '''
+  Upgrade          = #protocol
+
+  protocol         = protocol-name ["/" protocol-version]
+  protocol-name    = token
+  protocol-version = token
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+level = "SHOULD"
+quote = '''
+Although protocol names are registered with a preferred case,
+recipients SHOULD use case-insensitive comparison when matching each
+protocol-name to supported protocols.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+level = "MUST"
+quote = '''
+A server that sends a 101 (Switching Protocols) response MUST send an
+Upgrade header field to indicate the new protocol(s) to which the
+connection is being switched; if multiple protocol layers are being
+switched, the sender MUST list the protocols in layer-ascending
+order.  A server MUST NOT switch to a protocol that was not indicated
+by the client in the corresponding request's Upgrade header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.8"
+level = "MUST"
+quote = '''
+A sender of Upgrade MUST also send an "Upgrade" connection option in
+the Connection header field (Section 7.6.1) to inform intermediaries
+not to forward this field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.2.2"
+level = "MUST"
+quote = '''
+The 101 (Switching Protocols) status code indicates that the server
+understands and is willing to comply with the client's request, via
+the Upgrade header field (Section 7.8), for a change in the
+application protocol being used on this connection.  The server MUST
+generate an Upgrade header field in the response that indicates which
+protocol(s) will be in effect after this response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.5.22"
+level = "MUST"
+quote = '''
+The 426 (Upgrade Required) status code indicates that the server
+refuses to perform the request using the current protocol but might
+be willing to do so after the client upgrades to a different
+protocol.  The server MUST send an Upgrade header field in a 426
+response to indicate the required protocol(s) (Section 7.8).
+'''

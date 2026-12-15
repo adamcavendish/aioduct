@@ -17,6 +17,14 @@ fn sanitize_trailer_frame<D>(frame: http_body::Frame<D>) -> http_body::Frame<D> 
         .unwrap_or_else(|| panic!("the default policy preserves non-empty safe trailers"))
 }
 
+//= references/rfc/rfc9110.txt#section-7.6.1
+//= type=test
+//# Intermediaries MUST parse a received Connection header field before a
+//# message is forwarded and, for each connection-option in this field,
+//# remove any header or trailer field(s) from the message with the same
+//# name as the connection-option, and then remove the Connection header
+//# field itself (or replace it with the intermediary's own control
+//# options for the forwarded message).
 #[test]
 fn strips_every_connection_value_and_named_field() {
     let mut headers = HeaderMap::new();
@@ -247,6 +255,11 @@ fn rejects_non_trailer_te_for_h2_and_h3() {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//# A sender of Upgrade MUST also send an "Upgrade" connection option in
+//# the Connection header field (Section 7.6.1) to inform intermediaries
+//# not to forward this field.
 #[test]
 fn valid_upgrade_preserves_only_required_fields() {
     let mut headers = HeaderMap::new();
@@ -326,6 +339,13 @@ fn h2c_upgrade_rejects_missing_duplicate_or_invalid_http2_settings() {
     assert!(sanitize_request(&mut unnamed, HeaderProtocol::Http11, true, false).is_err());
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//#   Upgrade          = #protocol
+//#
+//#   protocol         = protocol-name ["/" protocol-version]
+//#   protocol-name    = token
+//#   protocol-version = token
 #[test]
 fn orphan_and_malformed_upgrades_are_not_detected() {
     for upgrade in ["web socket", "websocket/", "websocket/1/2", ""] {
@@ -380,6 +400,23 @@ fn response_preserves_only_valid_successful_h1_upgrade() {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//# A server that sends a 101 (Switching Protocols) response MUST send an
+//# Upgrade header field to indicate the new protocol(s) to which the
+//# connection is being switched; if multiple protocol layers are being
+//# switched, the sender MUST list the protocols in layer-ascending
+//# order.  A server MUST NOT switch to a protocol that was not indicated
+//# by the client in the corresponding request's Upgrade header field.
+//
+//= references/rfc/rfc9110.txt#section-15.2.2
+//= type=test
+//# The 101 (Switching Protocols) status code indicates that the server
+//# understands and is willing to comply with the client's request, via
+//# the Upgrade header field (Section 7.8), for a change in the
+//# application protocol being used on this connection.  The server MUST
+//# generate an Upgrade header field in the response that indicates which
+//# protocol(s) will be in effect after this response.
 #[test]
 fn response_rejects_unsolicited_incomplete_and_mismatched_switches() {
     let mut offered_headers = HeaderMap::new();
@@ -471,6 +508,67 @@ fn response_preserves_multiple_offered_upgrade_layers_in_order() {
         response_headers.get(UPGRADE).unwrap(),
         "transport/1, application/2"
     );
+}
+
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//# Although protocol names are registered with a preferred case,
+//# recipients SHOULD use case-insensitive comparison when matching each
+//# protocol-name to supported protocols.
+#[test]
+fn response_matches_upgrade_protocol_names_case_insensitively() {
+    let mut offered_headers = HeaderMap::new();
+    offered_headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    offered_headers.insert(UPGRADE, HeaderValue::from_static("WebSocket, IRC/6.9"));
+    let policy = ResponseHeaderPolicy::new(
+        HeaderProtocol::Http11,
+        http::Method::GET,
+        false,
+        h1_upgrade_offer(&offered_headers),
+    );
+
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    response_headers.insert(UPGRADE, HeaderValue::from_static("irc/6.9"));
+    policy
+        .sanitize(
+            http::StatusCode::SWITCHING_PROTOCOLS,
+            &mut response_headers,
+            Some(http::Version::HTTP_11),
+        )
+        .unwrap();
+    assert_eq!(response_headers.get(UPGRADE).unwrap(), "irc/6.9");
+}
+
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//# The "Upgrade" header field is intended to provide a simple mechanism
+//# for transitioning from HTTP/1.1 to some other protocol on the same
+//# connection.
+#[test]
+fn response_rejects_http10_upstream_switching_protocols() {
+    let mut offered_headers = HeaderMap::new();
+    offered_headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    offered_headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    let policy = ResponseHeaderPolicy::new(
+        HeaderProtocol::Http11,
+        http::Method::GET,
+        false,
+        h1_upgrade_offer(&offered_headers),
+    );
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    response_headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+
+    let err = policy
+        .sanitize(
+            http::StatusCode::SWITCHING_PROTOCOLS,
+            &mut response_headers,
+            Some(http::Version::HTTP_10),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("HTTP/1.1 upstream"), "{err}");
 }
 
 #[test]
@@ -587,6 +685,19 @@ fn h2_and_h3_reject_connection_specific_fields_instead_of_repairing_them() {
     }
 }
 
+//= references/rfc/rfc9113.txt#section-8.2.2
+//= type=test
+//# An intermediary transforming an HTTP/1.x message to HTTP/2 MUST
+//# remove connection-specific header fields as discussed in
+//# Section 7.6.1 of [HTTP], or their messages will be treated by other
+//# HTTP/2 endpoints as malformed (Section 8.1.1).
+//
+//= references/rfc/rfc9114.txt#section-4.2
+//= type=test
+//# An intermediary transforming an HTTP/1.x message to HTTP/3 MUST
+//# remove connection-specific header fields as discussed in
+//# Section 7.6.1 of [HTTP], or their messages will be treated by other
+//# HTTP/3 endpoints as malformed.
 #[test]
 fn h1_hop_by_hop_response_fields_are_removed_before_h2_h3_validation() {
     for protocol in [HeaderProtocol::Http2, HeaderProtocol::Http3] {

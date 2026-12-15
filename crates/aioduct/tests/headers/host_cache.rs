@@ -61,7 +61,9 @@ async fn shared_cache_does_not_mix_automatic_host_variants() {
 
 #[tokio::test]
 async fn explicit_host_variants_still_hit_and_remain_separate() {
-    let (addr, cert, counter) = tls_server_with(&[b"h2"], |req| async move {
+    // HTTP/1.1 allows explicit Host overrides differing from the dialed target;
+    // verify Vary: Host caches separate entries per explicit Host value.
+    let (addr, cert, counter) = tls_server_with(&[b"http/1.1"], |req| async move {
         Ok::<_, Infallible>(
             http::Response::builder()
                 .header("cache-control", "max-age=3600")
@@ -73,10 +75,10 @@ async fn explicit_host_variants_still_hit_and_remain_separate() {
         )
     })
     .await;
+    let mut h1_tls = aioduct::tls::RustlsConnector::new(make_client_config(&cert));
+    h1_tls.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
     let client = TokioClient::builder()
-        .tls(aioduct::tls::RustlsConnector::new(make_client_config(
-            &cert,
-        )))
+        .tls(h1_tls)
         .cache(HttpCache::new())
         .timeout(Duration::from_secs(5))
         .build()
@@ -94,6 +96,42 @@ async fn explicit_host_variants_still_hit_and_remain_separate() {
         assert_eq!(response.text().await.unwrap(), host);
     }
     assert_eq!(counter.requests(), 2);
+
+    // Over HTTP/2, an explicit Host matching :authority still hits Vary: Host cache.
+    let (h2_addr, h2_cert, h2_counter) = tls_server_with(&[b"h2"], |req| async move {
+        Ok::<_, Infallible>(
+            http::Response::builder()
+                .header("cache-control", "max-age=3600")
+                .header("vary", "Host")
+                .body(Full::new(Bytes::copy_from_slice(
+                    req.headers()["host"].as_bytes(),
+                )))
+                .unwrap(),
+        )
+    })
+    .await;
+    let h2_client = TokioClient::builder()
+        .tls(aioduct::tls::RustlsConnector::new(make_client_config(
+            &h2_cert,
+        )))
+        .cache(HttpCache::new())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let authority = format!("localhost:{}", h2_addr.port());
+    let h2_url = format!("https://{authority}/");
+    for _ in 0..2 {
+        let response = h2_client
+            .get(&h2_url)
+            .unwrap()
+            .header_str("host", &authority)
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), authority);
+    }
+    assert_eq!(h2_counter.requests(), 1);
 }
 
 #[cfg(feature = "compio")]

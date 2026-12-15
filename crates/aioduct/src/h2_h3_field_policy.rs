@@ -133,6 +133,19 @@ impl H2H3FieldPolicy {
 
     pub(crate) fn validate_headers(self, headers: &HeaderMap) -> Result<(), AioductError> {
         self.validate_field_values(headers, "header")?;
+        //= references/rfc/rfc9113.txt#section-8.2.2
+        //# An endpoint MUST NOT generate an HTTP/2 message containing
+        //# connection-specific header fields.  This includes the Connection
+        //# header field and those listed as having connection-specific semantics
+        //# in Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
+        //# Transfer-Encoding, and Upgrade).  Any message containing connection-
+        //# specific header fields MUST be treated as malformed (Section 8.1.1).
+        //
+        //= references/rfc/rfc9114.txt#section-4.2
+        //# An endpoint MUST NOT generate
+        //# an HTTP/3 field section containing connection-specific fields; any
+        //# message containing connection-specific fields MUST be treated as
+        //# malformed.
         if let Some(name) = connection_specific_field(headers) {
             return Err(AioductError::InvalidHeader(format!(
                 "{} {} header contains connection-specific field `{name}`",
@@ -145,7 +158,18 @@ impl H2H3FieldPolicy {
         if te_values.is_empty() {
             return Ok(());
         }
-        if self.direction == FieldDirection::Request && has_only_te_trailers(&te_values) {
+        //= references/rfc/rfc9113.txt#section-8.2.2
+        //# The only exception to this is the TE header field, which MAY be
+        //# present in an HTTP/2 request; when it is, it MUST NOT contain any
+        //# value other than "trailers".
+        //
+        //= references/rfc/rfc9114.txt#section-4.2
+        //# The only exception to this is the TE header field, which MAY be
+        //# present in an HTTP/3 request header; when it is, it MUST NOT contain
+        //# any value other than "trailers".
+        if self.direction == FieldDirection::Request
+            && has_only_te_trailers(te_values.iter().copied())
+        {
             return Ok(());
         }
 
@@ -202,6 +226,23 @@ impl H2H3FieldPolicy {
         section: &str,
     ) -> Result<(), AioductError> {
         for (name, value) in headers {
+            if !is_valid_h2_h3_field_name(name.as_str().as_bytes()) {
+                return Err(AioductError::InvalidHeader(format!(
+                    "{} {} {section} field `{name}` has an invalid name",
+                    self.protocol.name(),
+                    self.direction.name(),
+                )));
+            }
+            if !is_valid_h2_h3_field_value(value.as_bytes()) {
+                return Err(AioductError::InvalidHeader(format!(
+                    "{} {} {section} field `{name}` contains prohibited characters",
+                    self.protocol.name(),
+                    self.direction.name(),
+                )));
+            }
+            //= references/rfc/rfc9113.txt#section-8.2.1
+            //# *  A field value MUST NOT start or end with an ASCII whitespace
+            //#    character (ASCII SP or HTAB, 0x20 or 0x09).
             if matches!(value.as_bytes().first(), Some(b' ' | b'\t'))
                 || matches!(value.as_bytes().last(), Some(b' ' | b'\t'))
             {
@@ -234,8 +275,39 @@ fn connection_specific_field(headers: &HeaderMap) -> Option<&HeaderName> {
     })
 }
 
-fn has_only_te_trailers(values: &[&http::HeaderValue]) -> bool {
-    values.iter().all(|value| {
+//= references/rfc/rfc9113.txt#section-8.2
+//# Field names MUST be converted to lowercase when constructing an
+//# HTTP/2 message.
+//
+//= references/rfc/rfc9113.txt#section-8.2.1
+//# *  A field name MUST NOT contain characters in the ranges 0x00-0x20,
+//#    0x41-0x5a, or 0x7f-0xff (all ranges inclusive).  This specifically
+//#    excludes all non-visible ASCII characters, ASCII SP (0x20), and
+//#    uppercase characters ('A' to 'Z', ASCII 0x41 to 0x5a).
+//
+//= references/rfc/rfc9113.txt#section-8.2.1
+//# *  With the exception of pseudo-header fields (Section 8.3), which
+//#    have a name that starts with a single colon, field names MUST NOT
+//#    include a colon (ASCII COLON, 0x3a).
+pub(crate) fn is_valid_h2_h3_field_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|byte| !matches!(byte, 0x00..=0x20 | 0x41..=0x5a | 0x7f..=0xff | b':'))
+}
+
+//= references/rfc/rfc9113.txt#section-8.2.1
+//# *  A field value MUST NOT contain the zero value (ASCII NUL, 0x00),
+//#    line feed (ASCII LF, 0x0a), or carriage return (ASCII CR, 0x0d) at
+//#    any position.
+pub(crate) fn is_valid_h2_h3_field_value(value: &[u8]) -> bool {
+    !value.iter().any(|byte| matches!(byte, 0x00 | 0x0a | 0x0d))
+}
+
+pub(crate) fn has_only_te_trailers<'a>(
+    values: impl IntoIterator<Item = &'a http::HeaderValue>,
+) -> bool {
+    values.into_iter().all(|value| {
         let mut tokens = value.as_bytes().split(|byte| *byte == b',').map(trim_ows);
         let Some(first) = tokens.next() else {
             return false;
@@ -377,6 +449,212 @@ mod tests {
                     .validate_headers(&headers)
                     .unwrap_err();
                 assert!(error.to_string().contains("connection-specific"), "{error}");
+            }
+        }
+    }
+
+    //= references/rfc/rfc9113.txt#section-8.2.2
+    //= type=test
+    //# An endpoint MUST NOT generate an HTTP/2 message containing
+    //# connection-specific header fields.  This includes the Connection
+    //# header field and those listed as having connection-specific semantics
+    //# in Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
+    //# Transfer-Encoding, and Upgrade).  Any message containing connection-
+    //# specific header fields MUST be treated as malformed (Section 8.1.1).
+    //
+    //= references/rfc/rfc9114.txt#section-4.2
+    //= type=test
+    //# An endpoint MUST NOT generate
+    //# an HTTP/3 field section containing connection-specific fields; any
+    //# message containing connection-specific fields MUST be treated as
+    //# malformed.
+    #[test]
+    fn connection_specific_fields_are_rejected_in_h2_and_h3_headers_and_trailers() {
+        for field in CONNECTION_SPECIFIC_FIELDS {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(field),
+                HeaderValue::from_static("value"),
+            );
+            for protocol in [FieldProtocol::Http2, FieldProtocol::Http3] {
+                for direction in [FieldDirection::Request, FieldDirection::Response] {
+                    let policy = H2H3FieldPolicy::new(protocol, direction);
+                    let header_err = policy.validate_headers(&headers).unwrap_err();
+                    assert!(
+                        header_err.to_string().contains("connection-specific"),
+                        "{protocol:?} {direction:?} header {field}: {header_err}"
+                    );
+                    let trailer_err = policy
+                        .validate_trailers(
+                            (direction == FieldDirection::Response).then_some(StatusCode::OK),
+                            &headers,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        trailer_err.to_string().contains("connection-specific"),
+                        "{protocol:?} {direction:?} trailer {field}: {trailer_err}"
+                    );
+                }
+            }
+        }
+    }
+
+    //= references/rfc/rfc9113.txt#section-8.2.2
+    //= type=test
+    //# The only exception to this is the TE header field, which MAY be
+    //# present in an HTTP/2 request; when it is, it MUST NOT contain any
+    //# value other than "trailers".
+    //
+    //= references/rfc/rfc9114.txt#section-4.2
+    //= type=test
+    //# The only exception to this is the TE header field, which MAY be
+    //# present in an HTTP/3 request header; when it is, it MUST NOT contain
+    //# any value other than "trailers".
+    #[test]
+    fn te_header_policy_enforces_trailers_only_in_requests_and_forbids_responses() {
+        for protocol in [FieldProtocol::Http2, FieldProtocol::Http3] {
+            let req_policy = H2H3FieldPolicy::new(protocol, FieldDirection::Request);
+            let resp_policy = H2H3FieldPolicy::new(protocol, FieldDirection::Response);
+
+            // Allowed in requests: exact "trailers", case-insensitive "Trailers", and repeated "trailers".
+            for valid_values in [
+                vec!["trailers"],
+                vec!["Trailers"],
+                vec!["trailers", "trailers"],
+                vec!["trailers, trailers"],
+            ] {
+                let mut headers = HeaderMap::new();
+                for value in &valid_values {
+                    headers.append(TE, HeaderValue::from_static(value));
+                }
+                req_policy.validate_headers(&headers).unwrap_or_else(|err| {
+                    panic!("{protocol:?} rejected valid request TE {valid_values:?}: {err}")
+                });
+                // Responses MUST NEVER contain TE, even with "trailers".
+                assert!(
+                    resp_policy.validate_headers(&headers).is_err(),
+                    "{protocol:?} accepted response TE {valid_values:?}"
+                );
+            }
+
+            // Rejected in requests: empty, non-trailers coding, mixed list, trailing/leading comma,
+            // weighted trailers, multiple TE headers where one is invalid, or surrounding OWS.
+            for invalid_values in [
+                vec![""],
+                vec!["gzip"],
+                vec!["deflate"],
+                vec!["trailers, deflate"],
+                vec!["deflate, trailers"],
+                vec!["trailers,"],
+                vec![",trailers"],
+                vec!["trailers;q=0.5"],
+                vec!["trailers", "deflate"],
+                vec!["trailers", ""],
+                vec![" trailers"],
+                vec!["trailers\t"],
+            ] {
+                let mut headers = HeaderMap::new();
+                for value in &invalid_values {
+                    headers.append(TE, HeaderValue::from_static(value));
+                }
+                assert!(
+                    req_policy.validate_headers(&headers).is_err(),
+                    "{protocol:?} accepted invalid request TE {invalid_values:?}"
+                );
+            }
+        }
+    }
+
+    //= references/rfc/rfc9113.txt#section-8.2
+    //= type=test
+    //# Field names MUST be converted to lowercase when constructing an
+    //# HTTP/2 message.
+    //
+    //= references/rfc/rfc9113.txt#section-8.2.1
+    //= type=test
+    //# *  A field name MUST NOT contain characters in the ranges 0x00-0x20,
+    //#    0x41-0x5a, or 0x7f-0xff (all ranges inclusive).  This specifically
+    //#    excludes all non-visible ASCII characters, ASCII SP (0x20), and
+    //#    uppercase characters ('A' to 'Z', ASCII 0x41 to 0x5a).
+    //
+    //= references/rfc/rfc9113.txt#section-8.2.1
+    //= type=test
+    //# *  With the exception of pseudo-header fields (Section 8.3), which
+    //#    have a name that starts with a single colon, field names MUST NOT
+    //#    include a colon (ASCII COLON, 0x3a).
+    #[test]
+    fn field_name_validation_rejects_uppercase_control_and_colon() {
+        // http::HeaderName converts uppercase ASCII to lowercase and rejects pseudo-headers.
+        let normalized = HeaderName::from_bytes(b"X-Custom-Header").unwrap();
+        assert_eq!(normalized.as_str(), "x-custom-header");
+        assert!(is_valid_h2_h3_field_name(normalized.as_str().as_bytes()));
+        assert!(HeaderName::from_bytes(b":path").is_err());
+
+        for invalid in [
+            b"".as_slice(),
+            b"X-Upper",
+            b"bad name",
+            b"bad\x00name",
+            b"bad\x1fname",
+            b"bad\x7fname",
+            b"bad\x80name",
+            b"bad\xffname",
+            b":authority",
+            b"foo:bar",
+        ] {
+            assert!(
+                !is_valid_h2_h3_field_name(invalid),
+                "accepted invalid field name {invalid:?}"
+            );
+        }
+    }
+
+    //= references/rfc/rfc9113.txt#section-8.2.1
+    //= type=test
+    //# *  A field value MUST NOT contain the zero value (ASCII NUL, 0x00),
+    //#    line feed (ASCII LF, 0x0a), or carriage return (ASCII CR, 0x0d) at
+    //#    any position.
+    //
+    //= references/rfc/rfc9113.txt#section-8.2.1
+    //= type=test
+    //# *  A field value MUST NOT start or end with an ASCII whitespace
+    //#    character (ASCII SP or HTAB, 0x20 or 0x09).
+    #[test]
+    fn field_value_validation_rejects_nul_cr_lf_and_surrounding_ows() {
+        for forbidden in [b"a\x00b".as_slice(), b"a\nb", b"a\rb", b"\x00", b"\r\n"] {
+            assert!(
+                !is_valid_h2_h3_field_value(forbidden),
+                "accepted forbidden field value {forbidden:?}"
+            );
+            assert!(HeaderValue::from_bytes(forbidden).is_err());
+        }
+        assert!(is_valid_h2_h3_field_value(b"valid value\twith inner ows"));
+
+        for protocol in [FieldProtocol::Http2, FieldProtocol::Http3] {
+            for direction in [FieldDirection::Request, FieldDirection::Response] {
+                let policy = H2H3FieldPolicy::new(protocol, direction);
+                for padded in [
+                    b" leading".as_slice(),
+                    b"\tleading",
+                    b"trailing ",
+                    b"trailing\t",
+                ] {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("x-test", HeaderValue::from_bytes(padded).unwrap());
+                    assert!(
+                        policy.validate_headers(&headers).is_err(),
+                        "{protocol:?} {direction:?} accepted padded header {padded:?}"
+                    );
+                    assert!(
+                        policy
+                            .validate_trailers(
+                                (direction == FieldDirection::Response).then_some(StatusCode::OK),
+                                &headers,
+                            )
+                            .is_err(),
+                        "{protocol:?} {direction:?} accepted padded trailer {padded:?}"
+                    );
+                }
             }
         }
     }

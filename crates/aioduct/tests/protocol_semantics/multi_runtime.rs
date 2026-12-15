@@ -684,6 +684,13 @@ macro_rules! protocol_semantics_contract {
                     RuntimeCompletion, hyper_shutdown,
                 };
 
+                //= references/rfc/rfc9110.txt#section-15.2.2
+                //# The 101 (Switching Protocols) status code indicates that the server
+                //# understands and is willing to comply with the client's request, via
+                //# the Upgrade header field (Section 7.8), for a change in the
+                //# application protocol being used on this connection.  The server MUST
+                //# generate an Upgrade header field in the response that indicates which
+                //# protocol(s) will be in effect after this response.
                 #[test]
                 fn h1_upgrade_101_bidirectional_payload_exchange() {
                     let payload = b"hello-upgrade-contract";
@@ -722,6 +729,21 @@ macro_rules! protocol_semantics_contract {
                     assert_eq!(server.counter.requests(), 1);
                 }
 
+                //= references/rfc/rfc9110.txt#section-7.8
+                //# A client MAY send a list of protocol names in the Upgrade header
+                //# field of a request to invite the server to switch to one or more of
+                //# the named protocols, in order of descending preference, before
+                //# sending the final response.  A server MAY ignore a received Upgrade
+                //# header field if it wishes to continue using the current protocol on
+                //# that connection.  Upgrade cannot be used to insist on a protocol
+                //# change.
+                //
+                //= references/rfc/rfc9110.txt#section-15.5.22
+                //# The 426 (Upgrade Required) status code indicates that the server
+                //# refuses to perform the request using the current protocol but might
+                //# be willing to do so after the client upgrades to a different
+                //# protocol.  The server MUST send an Upgrade header field in a 426
+                //# response to indicate the required protocol(s) (Section 7.8).
                 #[test]
                 fn h1_upgrade_non_101_response_preserves_client_health() {
                     let server = H1UpgradeServer::spawn(0);

@@ -537,6 +537,19 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// This sets `Connection: Upgrade`, `Upgrade: websocket`,
     /// `Sec-WebSocket-Version: 13`, a random `Sec-WebSocket-Key`, and forces HTTP/1.1.
     /// After calling `send()`, check for status 101 and call `response.upgrade()`.
+    //= references/rfc/rfc9110.txt#section-7.8
+    //# A client MAY send a list of protocol names in the Upgrade header
+    //# field of a request to invite the server to switch to one or more of
+    //# the named protocols, in order of descending preference, before
+    //# sending the final response.  A server MAY ignore a received Upgrade
+    //# header field if it wishes to continue using the current protocol on
+    //# that connection.  Upgrade cannot be used to insist on a protocol
+    //# change.
+    //
+    //= references/rfc/rfc9110.txt#section-7.8
+    //# A sender of Upgrade MUST also send an "Upgrade" connection option in
+    //# the Connection header field (Section 7.6.1) to inform intermediaries
+    //# not to forward this field.
     pub fn upgrade(mut self) -> Self {
         self.headers.insert(
             http::header::CONNECTION,

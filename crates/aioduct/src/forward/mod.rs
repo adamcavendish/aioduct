@@ -52,6 +52,13 @@ pub(crate) fn validate_final_forward_request_headers(
     hop_by_hop::validate_final_request_headers(version, headers)
 }
 
+pub(crate) fn validate_h2_authority_and_host(
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<(), AioductError> {
+    request_target::validate_h2_authority_and_host(uri, headers)
+}
+
 pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     hop_by_hop::restore_h1_te_trailers(headers);
 }

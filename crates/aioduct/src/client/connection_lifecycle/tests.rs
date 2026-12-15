@@ -415,10 +415,31 @@ fn empty_response(status: u16, headers: &[(&str, &str)]) -> Response {
     Response::new(inner, "http://example.com/".parse().unwrap())
 }
 
+//= references/rfc/rfc9110.txt#section-15.2.2
+//= type=test
+//# The 101 (Switching Protocols) status code indicates that the server
+//# understands and is willing to comply with the client's request, via
+//# the Upgrade header field (Section 7.8), for a change in the
+//# application protocol being used on this connection.  The server MUST
+//# generate an Upgrade header field in the response that indicates which
+//# protocol(s) will be in effect after this response.
 #[test]
 fn should_skip_checkin_switching_protocols() {
     let resp = empty_response(101, &[]);
     assert!(Core::should_skip_checkin(&resp, &http::Method::GET));
+}
+
+//= references/rfc/rfc9110.txt#section-15.5.22
+//= type=test
+//# The 426 (Upgrade Required) status code indicates that the server
+//# refuses to perform the request using the current protocol but might
+//# be willing to do so after the client upgrades to a different
+//# protocol.  The server MUST send an Upgrade header field in a 426
+//# response to indicate the required protocol(s) (Section 7.8).
+#[test]
+fn should_not_skip_checkin_upgrade_required_426() {
+    let resp = empty_response(426, &[("upgrade", "TLS/1.2"), ("connection", "Upgrade")]);
+    assert!(!Core::should_skip_checkin(&resp, &http::Method::GET));
 }
 
 #[test]
@@ -510,4 +531,83 @@ fn automatic_host_cleanup_preserves_a_replaced_field() {
         .insert("host", "explicit.test".parse().unwrap());
     strip_automatic_host(&mut request, &uri, automatic_host);
     assert_eq!(request.headers()["host"], "explicit.test");
+}
+
+//= references/rfc/rfc9113.txt#section-8.3.1
+//= type=test
+//# Clients MUST NOT generate a request with a Host header field that
+//# differs from the ":authority" pseudo-header field.
+#[test]
+fn h2_request_target_validates_authority_and_host_consistency() {
+    let full_uri: Uri = "https://example.com/resource".parse().unwrap();
+
+    // Absent Host is valid (authority conveyed via :authority).
+    let mut no_host = http::Request::builder().uri("/resource").body(()).unwrap();
+    prepare_h2_or_h3_request_target(&mut no_host, &full_uri, http::Version::HTTP_2).unwrap();
+
+    // Equivalent Host (case + default port) is accepted.
+    let mut matching_host = http::Request::builder()
+        .uri("/resource")
+        .header(http::header::HOST, "EXAMPLE.COM:443")
+        .body(())
+        .unwrap();
+    prepare_h2_or_h3_request_target(&mut matching_host, &full_uri, http::Version::HTTP_2).unwrap();
+
+    // Differing Host is rejected.
+    let mut mismatched = http::Request::builder()
+        .uri("/resource")
+        .header(http::header::HOST, "other.example")
+        .body(())
+        .unwrap();
+    let err = prepare_h2_or_h3_request_target(&mut mismatched, &full_uri, http::Version::HTTP_2)
+        .unwrap_err();
+    assert!(
+        matches!(err, AioductError::InvalidHeader(ref msg) if msg.contains("authority and Host")),
+        "{err:?}"
+    );
+
+    // Empty Host alongside :authority is rejected.
+    let mut empty_host = http::Request::builder()
+        .uri("/resource")
+        .header(http::header::HOST, "")
+        .body(())
+        .unwrap();
+    assert!(
+        prepare_h2_or_h3_request_target(&mut empty_host, &full_uri, http::Version::HTTP_2).is_err()
+    );
+
+    // Duplicate Host headers are rejected.
+    let mut dup_host = http::Request::builder()
+        .uri("/resource")
+        .header(http::header::HOST, "example.com")
+        .header(http::header::HOST, "example.com")
+        .body(())
+        .unwrap();
+    assert!(
+        prepare_h2_or_h3_request_target(&mut dup_host, &full_uri, http::Version::HTTP_2).is_err()
+    );
+}
+
+//= references/rfc/rfc9113.txt#section-8.3.1
+//= type=test
+//# ":authority" MUST NOT include the deprecated userinfo subcomponent
+//# for "http" or "https" schemed URIs.
+#[test]
+fn h2_request_target_rejects_userinfo_in_authority() {
+    for raw in [
+        "http://user:pass@example.com/resource",
+        "https://user@example.com/resource",
+    ] {
+        let full_uri: Uri = raw.parse().unwrap();
+        let mut req = http::Request::builder()
+            .uri(full_uri.clone())
+            .body(())
+            .unwrap();
+        let err = prepare_h2_or_h3_request_target(&mut req, &full_uri, http::Version::HTTP_2)
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains("userinfo")),
+            "{raw}: {err:?}"
+        );
+    }
 }
