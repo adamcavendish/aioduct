@@ -7,7 +7,9 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::cache::DEFAULT_MAX_ENTRIES;
 use super::hosts::HostsTable;
+use crate::AioductError;
 use crate::endpoint_discovery::types::EndpointView;
 
 /// Default DNS UDP/TCP port (RFC 1035 §4.2).
@@ -25,12 +27,21 @@ pub(crate) const DEFAULT_NDOTS: u8 = 1;
 pub(crate) const MAX_NDOTS: u8 = 15;
 /// Default per-attempt query timeout (`RES_TIMEOUT`).
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum clamped per-attempt query timeout (`1ms`) so zero-duration timeouts
+/// cannot silently fail before transmitting a query.
+const MIN_TIMEOUT: Duration = Duration::from_millis(1);
 /// Maximum clamped per-attempt query timeout in seconds (`RES_MAXRETRANS`).
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 30;
+/// Maximum clamped per-attempt query timeout duration (`30s`).
+const MAX_TIMEOUT: Duration = Duration::from_secs(MAX_TIMEOUT_SECS);
 /// Default query retry attempts per name server (`RES_DFLRETRY`).
 pub(crate) const DEFAULT_ATTEMPTS: u8 = 2;
 /// Maximum clamped query retry attempts (`RES_MAXRETRY`).
 pub(crate) const MAX_ATTEMPTS: u8 = 5;
+
+fn clamp_timeout(timeout: Duration) -> Duration {
+    timeout.clamp(MIN_TIMEOUT, MAX_TIMEOUT)
+}
 
 /// Maximum length of a single DNS label in octets (RFC 1035 §2.3.4).
 const MAX_DNS_LABEL_LEN: usize = 63;
@@ -63,8 +74,13 @@ pub(crate) enum NameServerProtocol {
 }
 
 /// Configuration for a single upstream DNS name server.
+///
+/// Construct a UDP or TCP endpoint with [`NameServer::udp`] or
+/// [`NameServer::tcp`], and optionally configure whether negative answers
+/// (`NXDOMAIN` / `NODATA`) from this server are trusted via
+/// [`NameServer::with_trust_negative_responses`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct NameServer {
+pub struct NameServer {
     /// Target socket address (IP + port) of the upstream server.
     pub(crate) addr: SocketAddr,
     /// Wire/transport protocol used to talk to this server.
@@ -84,13 +100,14 @@ impl NameServer {
         }
     }
 
-    /// Create a standard UDP name server entry.
-    pub(crate) fn udp(addr: SocketAddr) -> Self {
+    /// Create a standard UDP upstream name server entry (RFC 1035 §4.2.1),
+    /// with automatic TCP fallback on truncated responses (`TC=1`).
+    pub fn udp(addr: SocketAddr) -> Self {
         Self::new(addr, NameServerProtocol::Udp)
     }
 
-    /// Create a TCP name server entry.
-    pub(crate) fn tcp(addr: SocketAddr) -> Self {
+    /// Create a TCP upstream name server entry (RFC 1035 §4.2.2, RFC 7766).
+    pub fn tcp(addr: SocketAddr) -> Self {
         Self::new(addr, NameServerProtocol::Tcp)
     }
 
@@ -109,17 +126,44 @@ impl NameServer {
         Self::new(addr, NameServerProtocol::DoQ { tls_server_name })
     }
 
-    /// Override whether negative responses from this server are trusted.
-    pub(crate) fn with_trust_negative_responses(mut self, trust: bool) -> Self {
+    /// Override whether negative responses (`NXDOMAIN` / `NODATA`) from this
+    /// server are trusted.
+    ///
+    /// Defaults to `true`. When `false`, negative responses from this server
+    /// do not short-circuit querying subsequent upstream servers and cannot
+    /// withdraw endpoints during discovery.
+    #[must_use = "returns the modified NameServer without mutating in place"]
+    pub fn with_trust_negative_responses(mut self, trust: bool) -> Self {
         self.trust_negative_responses = trust;
         self
+    }
+
+    /// Return the target socket address of this upstream name server.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Return whether negative responses from this server are trusted.
+    pub fn trust_negative_responses(&self) -> bool {
+        self.trust_negative_responses
+    }
+
+    /// Return `true` if this server uses standard UDP transport (with TCP
+    /// fallback on truncation).
+    pub fn is_udp(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::Udp)
+    }
+
+    /// Return `true` if this server uses TCP transport directly.
+    pub fn is_tcp(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::Tcp)
     }
 }
 
 /// A split-DNS routing rule assigning a domain subtree to specific upstream
 /// name servers (for example macOS `/etc/resolver/<domain>` files).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DomainRoute {
+pub struct DomainRoute {
     /// Canonical lowercase domain suffix without a leading or trailing dot.
     pub(crate) domain: String,
     /// Upstream name servers serving this domain subtree in priority order.
@@ -132,6 +176,72 @@ pub(crate) struct DomainRoute {
 }
 
 impl DomainRoute {
+    /// Create a split-DNS routing rule matching `domain` and its subdomains.
+    ///
+    /// Canonicalizes `domain` under RFC 4343 §3 (ASCII lowercase, trimming an
+    /// optional trailing `.`) and enforces RFC 1035 §2.3.4 label/length limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `domain` is empty or not a
+    /// syntactically valid DNS domain name, or if `name_servers` is empty.
+    pub fn new(
+        domain: impl AsRef<str>,
+        name_servers: impl IntoIterator<Item = NameServer>,
+    ) -> Result<Self, AioductError> {
+        let raw = domain.as_ref();
+        let domain = canonicalize_domain(raw)
+            .ok_or_else(|| AioductError::InvalidUrl(format!("invalid DNS domain route `{raw}`")))?;
+        let name_servers: Vec<NameServer> = name_servers.into_iter().collect();
+        if name_servers.is_empty() {
+            return Err(AioductError::InvalidUrl(format!(
+                "DNS domain route `{domain}` requires at least one name server"
+            )));
+        }
+        Ok(Self {
+            domain,
+            name_servers,
+            search_order: None,
+            timeout: None,
+        })
+    }
+
+    /// Set the priority order for breaking ties between routes with equal
+    /// domain suffix length (lower values win).
+    #[must_use = "returns the modified DomainRoute without mutating in place"]
+    pub fn with_search_order(mut self, order: u32) -> Self {
+        self.search_order = Some(order);
+        self
+    }
+
+    /// Override the per-attempt query timeout for lookups matching this route
+    /// (clamped to `1ms..=30s`).
+    #[must_use = "returns the modified DomainRoute without mutating in place"]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(clamp_timeout(timeout));
+        self
+    }
+
+    /// Return the canonical lowercase domain suffix for this route.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Return the upstream name servers serving this route in priority order.
+    pub fn name_servers(&self) -> &[NameServer] {
+        &self.name_servers
+    }
+
+    /// Return the optional priority order for tie-breaking equal-length routes.
+    pub fn search_order(&self) -> Option<u32> {
+        self.search_order
+    }
+
+    /// Return the optional per-route query timeout override.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     /// Returns `true` if `host` equals `self.domain` or is a strict subdomain
     /// of `self.domain` under RFC 4343 §3 ASCII case-insensitive comparison.
     pub(crate) fn matches(&self, host: &str) -> bool {
@@ -144,7 +254,8 @@ impl DomainRoute {
 
 /// Resolution source consulted by the stub resolver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum LookupSource {
+#[non_exhaustive]
+pub enum LookupSource {
     /// Local static hosts table (`/etc/hosts` or Windows `hosts`).
     Files,
     /// Upstream DNS name servers.
@@ -254,10 +365,10 @@ impl TopologyFingerprint {
     }
 }
 
-/// DNS stub resolver configuration: upstream servers, search domains,
-/// split-DNS routes, and lookup options.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct DnsConfig {
+/// DNS stub resolver configuration: upstream name servers, search domains,
+/// split-DNS routes, lookup options, cache capacity, and optional static hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsConfig {
     /// Primary upstream name servers in priority order.
     pub(crate) name_servers: Vec<NameServer>,
     /// Search domain suffixes in evaluation order.
@@ -266,9 +377,245 @@ pub(crate) struct DnsConfig {
     pub(crate) domain_routes: Vec<DomainRoute>,
     /// Stub resolver lookup options.
     pub(crate) options: LookupOptions,
+    /// Maximum cached positive and negative DNS entries (`0` disables caching).
+    pub(crate) cache_max_entries: usize,
+    /// Optional static hosts entries attached to this configuration snapshot.
+    pub(crate) hosts: HostsTable,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            name_servers: Vec::new(),
+            search: Vec::new(),
+            domain_routes: Vec::new(),
+            options: LookupOptions::default(),
+            cache_max_entries: DEFAULT_MAX_ENTRIES,
+            hosts: HostsTable::default(),
+        }
+    }
 }
 
 impl DnsConfig {
+    /// Load a one-shot snapshot of the operating system's DNS configuration
+    /// and hosts table.
+    ///
+    /// Unlike [`DnsResolver::from_system`](super::DnsResolver::from_system),
+    /// passing a snapshot to [`DnsResolver::from_config`](super::DnsResolver::from_config)
+    /// does not automatically reload when OS network settings change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::Unsupported`] on operating systems without a
+    /// native configuration reader (such as Android and iOS), or
+    /// [`AioductError::Io`] if reading required OS configuration fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_system() -> Result<Self, AioductError> {
+        let mut snapshot = super::system_conf::load_system_conf()?;
+        snapshot.config.hosts = snapshot.hosts;
+        Ok(snapshot.config)
+    }
+
+    /// Create a configuration targeting the given upstream name servers with
+    /// default stub resolver options and cache sizing.
+    pub fn from_name_servers(servers: impl IntoIterator<Item = NameServer>) -> Self {
+        Self {
+            name_servers: servers.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the ordered list of search domain suffixes applied to unqualified
+    /// hostnames.
+    ///
+    /// Each entry is canonicalized under RFC 4343 §3 (ASCII lowercase without
+    /// a trailing dot); empty, root, or syntactically invalid entries are
+    /// dropped, and duplicates are removed while preserving first-seen order.
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_search(mut self, search: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut normalized = Vec::new();
+        for entry in search {
+            let raw = entry.into();
+            if let Some(canonical) = canonicalize_domain(&raw)
+                && !normalized.contains(&canonical)
+            {
+                normalized.push(canonical);
+            }
+        }
+        self.search = normalized;
+        self
+    }
+
+    /// Append a split-DNS routing rule for a domain subtree.
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_domain_route(mut self, route: DomainRoute) -> Self {
+        self.domain_routes.push(route);
+        self
+    }
+
+    /// Set the minimum number of dots required before attempting an absolute
+    /// query prior to applying search domains (`ndots`, default `1`, clamped
+    /// to `0..=15`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_ndots(mut self, ndots: u8) -> Self {
+        self.options.ndots = ndots.min(MAX_NDOTS);
+        self
+    }
+
+    /// Set the per-attempt upstream query timeout (default `5s`, clamped to
+    /// `1ms..=30s`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.options.timeout = clamp_timeout(timeout);
+        self
+    }
+
+    /// Set the number of query rounds attempted across configured name servers
+    /// (default `2`, clamped to `1..=5`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_attempts(mut self, attempts: u8) -> Self {
+        self.options.attempts = attempts.clamp(1, MAX_ATTEMPTS);
+        self
+    }
+
+    /// Enable or disable round-robin name server rotation across queries
+    /// (default `false`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_rotate(mut self, rotate: bool) -> Self {
+        self.options.rotate = rotate;
+        self
+    }
+
+    /// Enable or disable EDNS0 OPT records on outbound queries (default `true`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_edns0(mut self, edns0: bool) -> Self {
+        self.options.edns0 = edns0;
+        self
+    }
+
+    /// Force DNS over TCP (`use-vc`) for all UDP-configured name servers
+    /// (default `false`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_use_vc(mut self, use_vc: bool) -> Self {
+        self.options.use_vc = use_vc;
+        self
+    }
+
+    /// Enable or disable setting the Authenticated Data (`AD`) bit on outbound
+    /// queries (default `false`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_trust_ad(mut self, trust_ad: bool) -> Self {
+        self.options.trust_ad = trust_ad;
+        self
+    }
+
+    /// Suppress `AAAA` (IPv6) DNS queries (default `false`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_no_aaaa(mut self, no_aaaa: bool) -> Self {
+        self.options.no_aaaa = no_aaaa;
+        self
+    }
+
+    /// Set the ordered resolution sources consulted during lookups (default
+    /// `[LookupSource::Files, LookupSource::Dns]`).
+    ///
+    /// Duplicate entries are removed while preserving first-seen order. Passing
+    /// an empty order resolves only IP literals and `.localhost.` (RFC 6761
+    /// §6.3); all other hostnames fail without consulting files or DNS.
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_lookup_order(mut self, order: impl IntoIterator<Item = LookupSource>) -> Self {
+        let mut deduped = Vec::new();
+        for source in order {
+            if !deduped.contains(&source) {
+                deduped.push(source);
+            }
+        }
+        self.options.lookup_order = deduped;
+        self
+    }
+
+    /// Set the maximum number of positive and negative entries kept in the
+    /// resolver's in-memory cache (`0` disables caching; default `1024`).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_cache_max_entries(mut self, max_entries: usize) -> Self {
+        self.cache_max_entries = max_entries;
+        self
+    }
+
+    /// Parse static host entries in standard `hosts(5)` format into this
+    /// configuration, replacing any prior hosts table.
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_hosts_text(mut self, hosts: impl AsRef<str>) -> Self {
+        self.hosts = HostsTable::parse(hosts.as_ref());
+        self
+    }
+
+    /// Return the configured primary upstream name servers in priority order.
+    pub fn name_servers(&self) -> &[NameServer] {
+        &self.name_servers
+    }
+
+    /// Return the configured search domain suffixes in evaluation order.
+    pub fn search(&self) -> &[String] {
+        &self.search
+    }
+
+    /// Return the configured split-DNS domain routing rules.
+    pub fn domain_routes(&self) -> &[DomainRoute] {
+        &self.domain_routes
+    }
+
+    /// Return the configured `ndots` threshold.
+    pub fn ndots(&self) -> u8 {
+        self.options.ndots
+    }
+
+    /// Return the configured per-attempt upstream query timeout.
+    pub fn timeout(&self) -> Duration {
+        self.options.timeout
+    }
+
+    /// Return the configured number of query attempts per name server.
+    pub fn attempts(&self) -> u8 {
+        self.options.attempts
+    }
+
+    /// Return whether round-robin name server rotation is enabled.
+    pub fn rotate(&self) -> bool {
+        self.options.rotate
+    }
+
+    /// Return whether EDNS0 OPT records are enabled.
+    pub fn edns0(&self) -> bool {
+        self.options.edns0
+    }
+
+    /// Return whether TCP (`use-vc`) is forced for UDP-configured name servers.
+    pub fn use_vc(&self) -> bool {
+        self.options.use_vc
+    }
+
+    /// Return whether the Authenticated Data (`AD`) bit is requested.
+    pub fn trust_ad(&self) -> bool {
+        self.options.trust_ad
+    }
+
+    /// Return whether `AAAA` queries are suppressed.
+    pub fn no_aaaa(&self) -> bool {
+        self.options.no_aaaa
+    }
+
+    /// Return the ordered list of resolution sources.
+    pub fn lookup_order(&self) -> &[LookupSource] {
+        &self.options.lookup_order
+    }
+
+    /// Return the maximum number of cached positive and negative DNS entries
+    /// (`0` indicates caching is disabled).
+    pub fn cache_max_entries(&self) -> usize {
+        self.cache_max_entries
+    }
+
     /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,
     /// if any.
     ///
@@ -585,6 +932,8 @@ impl Fnv1a64 {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     fn ns_udp(addr: &str) -> NameServer {
@@ -824,5 +1173,136 @@ mod tests {
 
         policy.nss_unknown_modules.push("mdns4_minimal".to_owned());
         assert!(policy.has_unhandled_policy());
+    }
+
+    #[test]
+    fn public_config_builders_accessors_and_route_validation() {
+        let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53)))
+            .with_trust_negative_responses(false);
+        assert_eq!(
+            udp.addr(),
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))
+        );
+        assert!(!udp.trust_negative_responses());
+        assert!(udp.is_udp());
+        assert!(!udp.is_tcp());
+
+        let tcp = NameServer::tcp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353)));
+        assert_eq!(
+            tcp.addr(),
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353))
+        );
+        assert!(tcp.trust_negative_responses());
+        assert!(tcp.is_tcp());
+        assert!(!tcp.is_udp());
+
+        assert!(DomainRoute::new("", [tcp.clone()]).is_err());
+        assert!(DomainRoute::new("corp.internal", []).is_err());
+        let route = DomainRoute::new("Corp.Internal", [tcp.clone()])
+            .unwrap()
+            .with_search_order(10)
+            .with_timeout(Duration::from_secs(3));
+        assert_eq!(route.domain(), "corp.internal");
+        assert_eq!(route.name_servers(), std::slice::from_ref(&tcp));
+        assert_eq!(route.search_order(), Some(10));
+        assert_eq!(route.timeout(), Some(Duration::from_secs(3)));
+
+        // Route timeout clamps to `1ms..=30s`.
+        let zero_route = DomainRoute::new("zero.test", [tcp.clone()])
+            .unwrap()
+            .with_timeout(Duration::ZERO);
+        assert_eq!(zero_route.timeout(), Some(Duration::from_millis(1)));
+        let max_route = DomainRoute::new("max.test", [tcp])
+            .unwrap()
+            .with_timeout(Duration::MAX);
+        assert_eq!(max_route.timeout(), Some(Duration::from_secs(30)));
+
+        let config = DnsConfig::from_name_servers([udp.clone()])
+            .with_search(["", ".", "bad host", "SVC.LOCAL.", "svc.local", "corp.test."])
+            .with_domain_route(route.clone())
+            .with_ndots(2)
+            .with_timeout(Duration::from_secs(4))
+            .with_attempts(3)
+            .with_rotate(true)
+            .with_edns0(false)
+            .with_use_vc(true)
+            .with_trust_ad(true)
+            .with_no_aaaa(true)
+            .with_lookup_order([
+                LookupSource::Dns,
+                LookupSource::Dns,
+                LookupSource::Files,
+                LookupSource::Dns,
+            ])
+            .with_cache_max_entries(256)
+            .with_hosts_text("127.0.0.1 demo.local\n");
+
+        assert_eq!(config.name_servers(), &[udp]);
+        assert_eq!(
+            config.search(),
+            &["svc.local".to_owned(), "corp.test".to_owned()]
+        );
+        assert_eq!(config.domain_routes(), &[route]);
+        assert_eq!(config.ndots(), 2);
+        assert_eq!(config.timeout(), Duration::from_secs(4));
+        assert_eq!(config.attempts(), 3);
+        assert!(config.rotate());
+        assert!(!config.edns0());
+        assert!(config.use_vc());
+        assert!(config.trust_ad());
+        assert!(config.no_aaaa());
+        assert_eq!(
+            config.lookup_order(),
+            &[LookupSource::Dns, LookupSource::Files]
+        );
+        assert_eq!(config.cache_max_entries(), 256);
+
+        // Builder clamping parity with effective resolver bounds.
+        let clamped_low = DnsConfig::default()
+            .with_timeout(Duration::ZERO)
+            .with_attempts(0)
+            .with_lookup_order([]);
+        assert_eq!(clamped_low.timeout(), Duration::from_millis(1));
+        assert_eq!(clamped_low.attempts(), 1);
+        assert!(clamped_low.lookup_order().is_empty());
+
+        let clamped_high = DnsConfig::default()
+            .with_ndots(200)
+            .with_timeout(Duration::MAX)
+            .with_attempts(255);
+        assert_eq!(clamped_high.ndots(), MAX_NDOTS);
+        assert_eq!(clamped_high.timeout(), Duration::from_secs(30));
+        assert_eq!(clamped_high.attempts(), MAX_ATTEMPTS);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dns_config_from_system_smoke() {
+        let res = DnsConfig::from_system();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let config = res.expect("system DNS config should load on desktop/server OS");
+            let _ = config.name_servers();
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            assert!(matches!(res, Err(AioductError::Unsupported(_))));
+        }
     }
 }

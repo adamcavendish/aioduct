@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_download_too_large()`) and
   `AioductError::ValidatorMismatch { expected, actual }`
   (`is_validator_mismatch()`).
+- Add runtime-agnostic `dns` Cargo feature (without implying `tokio`),
+  exposing `aioduct::dns::{DnsResolver, DnsConfig, NameServer, DomainRoute, LookupSource}`
+  (plus crate-root `DnsResolver` / `DnsConfig` re-exports) and
+  `HttpEngineBuilder::{dns, dns_from_system}` backed by native UDP/TCP drivers
+  across `TokioRuntime`, `SmolRuntime`, `CompioRuntime`, and `blocking`
+  clients.
 
 ### Changed
 - **Breaking** Rename `body::RequestBodySend` to `body::StreamingBody` and

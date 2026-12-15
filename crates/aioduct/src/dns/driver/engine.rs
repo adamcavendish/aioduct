@@ -1,0 +1,1718 @@
+//! Unified generic Sans-IO DNS driver loop parameterized over [`DnsTransport`].
+//!
+//! Drives both ordinary lookups (`ResolveRequest`) and streaming endpoint
+//! discovery (`EndpointQuery`) through one inline, structured-concurrency loop
+//! with zero detached background tasks and zero internal `dyn Future` erasure.
+//! `rustc` automatically derives `Send` for poll-based transports (`tokio`,
+//! `smol`, `async-io`) and `!Send` for completion-based transports (`compio`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use futures_core::Stream;
+use parking_lot::Mutex;
+use pin_project_lite::pin_project;
+
+use super::GetrandomDnsRng;
+use super::transport::{DnsTransport, UDP_RECV_BUF_LEN};
+use crate::AioductError;
+use crate::dns::config::NameServer;
+use crate::dns::machine::exchange::{ExchangeTransportError, QueryTransport, QueryTransportKind};
+use crate::dns::machine::lookup::{
+    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult,
+};
+use crate::dns::resolver::DnsResolverState;
+use crate::dns::wire::encode_tcp_frame;
+use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
+
+/// Maximum number of consecutive immediate UDP continuation / retry cycles
+/// before cooperatively yielding back to the executor so a rapid burst of
+/// spoofed or oversized UDP datagrams cannot starve sibling tasks on
+/// single-threaded executors (`CompioRuntime`, `SmolRuntime`, `AsyncIoTransport`).
+const MAX_CONSECUTIVE_UDP_CYCLES: u8 = 16;
+
+/// Drive one ordinary hostname resolution lookup to completion on transport `T`.
+pub(super) async fn run_resolve<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    request: ResolveRequest,
+) -> Result<Vec<SocketAddr>, AioductError> {
+    match drive_lookup_machine::<T>(state, DriverMode::Resolve(request), None).await {
+        LookupResult::Addresses(result) => result,
+        LookupResult::Endpoints(Ok(())) => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "DNS lookup completed without address result",
+        )
+        .into()),
+        LookupResult::Endpoints(Err(err)) => Err(err),
+    }
+}
+
+/// Drive one streaming endpoint discovery lookup inline on transport `T`.
+///
+/// The returned stream is always `Unpin`, carries zero detached background
+/// tasks, drops all active UDP/TCP sockets immediately on drop, and
+/// automatically derives `Send` whenever `T`'s sockets and futures are `Send`.
+pub(super) fn drive_endpoints<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    query: EndpointQuery,
+) -> impl Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin {
+    let output = Arc::new(Mutex::new(VecDeque::new()));
+    let sink = InlineSink {
+        output: Arc::clone(&output),
+    };
+    let producer = async move {
+        let _ = drive_lookup_machine::<T>(state, DriverMode::Endpoints(query), Some(sink)).await;
+    };
+    InlineStream {
+        output,
+        producer: Some(Box::pin(producer)),
+    }
+}
+
+enum DriverMode {
+    Resolve(ResolveRequest),
+    Endpoints(EndpointQuery),
+}
+
+impl DriverMode {
+    const fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Resolve(req) => req.deadline,
+            Self::Endpoints(query) => query.deadline,
+        }
+    }
+
+    const fn is_endpoints(&self) -> bool {
+        matches!(self, Self::Endpoints(_))
+    }
+}
+
+// ── Inline single-task stream adapter (zero detached tasks, zero unsafe) ─────
+
+struct InlineSink<Item> {
+    output: Arc<Mutex<VecDeque<Item>>>,
+}
+
+impl<Item> InlineSink<Item> {
+    async fn emit(&mut self, item: Item) {
+        self.output.lock().push_back(item);
+        YieldToStream { yielded: false }.await;
+    }
+}
+
+/// Yields control back to [`InlineStream::poll_next`] immediately without
+/// scheduling an extraneous executor wakeup because `poll_next` pops the
+/// queued item and returns `Poll::Ready(Some(item))`.
+struct YieldToStream {
+    yielded: bool,
+}
+
+impl Future for YieldToStream {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            Poll::Pending
+        }
+    }
+}
+
+/// Cooperatively yields back to the async executor once, waking `cx.waker()`
+/// so single-threaded executors can schedule sibling tasks between bursts of
+/// ready UDP datagrams.
+struct YieldToExecutor {
+    yielded: bool,
+}
+
+impl YieldToExecutor {
+    const fn new() -> Self {
+        Self { yielded: false }
+    }
+}
+
+impl Future for YieldToExecutor {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+struct InlineStream<Fut, Item> {
+    output: Arc<Mutex<VecDeque<Item>>>,
+    producer: Option<Pin<Box<Fut>>>,
+}
+
+impl<Fut, Item> Stream for InlineStream<Fut, Item>
+where
+    Fut: Future<Output = ()>,
+{
+    type Item = Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(item) = self.output.lock().pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        let Some(producer) = self.producer.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match producer.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.producer = None;
+                Poll::Ready(self.output.lock().pop_front())
+            }
+            Poll::Pending => match self.output.lock().pop_front() {
+                Some(item) => Poll::Ready(Some(item)),
+                None => Poll::Pending,
+            },
+        }
+    }
+}
+
+// ── Deadline timers parameterized over `DnsTransport` ────────────────────────
+
+pin_project! {
+    /// Sleep until an absolute monotonic `end` on transport `T`, re-arming if
+    /// `T::sleep` wakes early.
+    struct SleepUntil<T: DnsTransport> {
+        end: Instant,
+        #[pin]
+        sleep: Option<T::Sleep>,
+    }
+}
+
+impl<T: DnsTransport> SleepUntil<T> {
+    const fn new(end: Instant) -> Self {
+        Self { end, sleep: None }
+    }
+}
+
+impl<T: DnsTransport> Future for SleepUntil<T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        let mut rearmed = false;
+        loop {
+            let now = Instant::now();
+            if now >= *this.end {
+                this.sleep.set(None);
+                return Poll::Ready(());
+            }
+            if this.sleep.is_none() {
+                this.sleep
+                    .set(Some(T::sleep(this.end.saturating_duration_since(now))));
+            }
+            if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
+                if sleep.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.sleep.set(None);
+                if Instant::now() >= *this.end {
+                    return Poll::Ready(());
+                }
+                if rearmed {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                rearmed = true;
+            }
+        }
+    }
+}
+
+pin_project! {
+    /// Race an operation future `F` against an absolute monotonic `deadline`
+    /// on transport `T`, returning `None` if `deadline` elapses first.
+    struct RaceDeadline<T: DnsTransport, F> {
+        #[pin]
+        fut: F,
+        #[pin]
+        timer: SleepUntil<T>,
+    }
+}
+
+impl<T: DnsTransport, F: Future> Future for RaceDeadline<T, F> {
+    type Output = Option<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if Instant::now() >= this.timer.end {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(output) = this.fut.poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if this.timer.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+
+fn race_until_deadline<T: DnsTransport, F: Future>(
+    deadline: Instant,
+    fut: F,
+) -> RaceDeadline<T, F> {
+    RaceDeadline {
+        fut,
+        timer: SleepUntil::new(deadline),
+    }
+}
+
+// ── Concrete-typed sub-exchange step execution ───────────────────────────────
+
+/// Returns `true` for Windows `WSAEMSGSIZE` (error code `10040`), which Windows
+/// returns when a received UDP datagram exceeds the receive buffer instead of
+/// truncating as Unix does.
+fn is_udp_msgsize_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(10040)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+enum ExchangeStep<T: DnsTransport> {
+    /// Initial execution for a [`LookupAction::SendQuery`].
+    Start {
+        id: ExchangeId,
+        server: NameServer,
+        transport: QueryTransport,
+        packet: Vec<u8>,
+        deadline: Instant,
+    },
+    /// Continue receiving on the same connected ephemeral UDP socket and owned
+    /// buffer after [`LookupMachine`] silently ignored a spoofed or malformed
+    /// UDP datagram (RFC 5452 §9.1).
+    ContinueUdp {
+        id: ExchangeId,
+        server_addr: SocketAddr,
+        sock: T::UdpSocket,
+        buf: Vec<u8>,
+        deadline: Instant,
+    },
+}
+
+enum ExchangeStepOutcome<T: DnsTransport> {
+    UdpPacket {
+        id: ExchangeId,
+        server_addr: SocketAddr,
+        sock: T::UdpSocket,
+        buf: Vec<u8>,
+        len: usize,
+        deadline: Instant,
+    },
+    TcpPacket {
+        id: ExchangeId,
+        from: SocketAddr,
+        packet: Vec<u8>,
+    },
+    Timeout {
+        id: ExchangeId,
+    },
+    TransportError {
+        id: ExchangeId,
+        server: SocketAddr,
+        transport: QueryTransportKind,
+        error: ExchangeTransportError,
+    },
+}
+
+struct InFlightExchange<F> {
+    id: ExchangeId,
+    fut: Pin<Box<F>>,
+}
+
+enum DriverWake<T: DnsTransport> {
+    Exchange(ExchangeStepOutcome<T>),
+    OverallDeadline,
+}
+
+async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeStepOutcome<T> {
+    match step {
+        ExchangeStep::Start {
+            id,
+            server,
+            transport,
+            packet,
+            deadline,
+        } => match transport {
+            QueryTransport::Udp => run_udp_start::<T>(id, server.addr, packet, deadline).await,
+            QueryTransport::Tcp => run_tcp_exchange::<T>(id, server.addr, packet, deadline).await,
+            QueryTransport::DoT { .. }
+            | QueryTransport::DoH { .. }
+            | QueryTransport::DoQ { .. }
+            | QueryTransport::Mdns => ExchangeStepOutcome::TransportError {
+                id,
+                server: server.addr,
+                transport: transport.kind(),
+                error: ExchangeTransportError::Unsupported,
+            },
+        },
+        ExchangeStep::ContinueUdp {
+            id,
+            server_addr,
+            sock,
+            buf,
+            deadline,
+        } => recv_udp_once::<T>(id, server_addr, sock, buf, deadline).await,
+    }
+}
+
+async fn send_udp_retrying_eintr<T: DnsTransport>(
+    sock: &T::UdpSocket,
+    mut packet: Vec<u8>,
+) -> io::Result<usize> {
+    let mut retries: u8 = 0;
+    loop {
+        let (res, returned) = T::udp_send(sock, packet).await;
+        packet = returned;
+        match res {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                retries = retries.saturating_add(1);
+                if retries >= MAX_CONSECUTIVE_UDP_CYCLES {
+                    retries = 0;
+                    YieldToExecutor::new().await;
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn recv_udp_resilient<T: DnsTransport>(
+    sock: &T::UdpSocket,
+    mut buf: Vec<u8>,
+) -> (io::Result<usize>, Vec<u8>) {
+    let mut retries: u8 = 0;
+    loop {
+        let (res, returned) = T::udp_recv(sock, buf).await;
+        buf = returned;
+        match res {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted || is_udp_msgsize_error(&err) => {
+                retries = retries.saturating_add(1);
+                if retries >= MAX_CONSECUTIVE_UDP_CYCLES {
+                    retries = 0;
+                    YieldToExecutor::new().await;
+                }
+            }
+            other => return (other, buf),
+        }
+    }
+}
+
+/// Validates that an upstream name server target has both a concrete
+/// (non-unspecified) IP address and a non-zero port before touching OS sockets,
+/// avoiding platform-specific divergence where Unix silently routes `0.0.0.0`
+/// to loopback while Windows returns `WSAEADDRNOTAVAIL`.
+fn validate_server_target(server_addr: SocketAddr) -> Result<(), ExchangeTransportError> {
+    if server_addr.port() == 0 || server_addr.ip().is_unspecified() {
+        return Err(ExchangeTransportError::Connect {
+            message: format!("invalid DNS name server target `{server_addr}`"),
+        });
+    }
+    Ok(())
+}
+
+async fn run_udp_start<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    packet: Vec<u8>,
+    deadline: Instant,
+) -> ExchangeStepOutcome<T> {
+    if Instant::now() >= deadline {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::Udp,
+            error,
+        };
+    }
+
+    let sock = match race_until_deadline::<T, _>(deadline, T::udp_connect(server_addr)).await {
+        Some(Ok(sock)) => sock,
+        Some(Err(err)) => {
+            return ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Udp,
+                error: ExchangeTransportError::Io {
+                    message: err.to_string(),
+                },
+            };
+        }
+        None => return ExchangeStepOutcome::Timeout { id },
+    };
+
+    let expected_len = packet.len();
+    match race_until_deadline::<T, _>(deadline, send_udp_retrying_eintr::<T>(&sock, packet)).await {
+        Some(Ok(sent)) if sent == expected_len => {}
+        Some(Ok(_)) => {
+            return ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Udp,
+                error: ExchangeTransportError::Io {
+                    message: "short UDP datagram send".to_owned(),
+                },
+            };
+        }
+        Some(Err(err)) => {
+            return ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Udp,
+                error: ExchangeTransportError::Io {
+                    message: err.to_string(),
+                },
+            };
+        }
+        None => return ExchangeStepOutcome::Timeout { id },
+    }
+
+    let buf = Vec::with_capacity(UDP_RECV_BUF_LEN);
+    recv_udp_once::<T>(id, server_addr, sock, buf, deadline).await
+}
+
+async fn recv_udp_once<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    sock: T::UdpSocket,
+    buf: Vec<u8>,
+    deadline: Instant,
+) -> ExchangeStepOutcome<T> {
+    if Instant::now() >= deadline {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+
+    match race_until_deadline::<T, _>(deadline, recv_udp_resilient::<T>(&sock, buf)).await {
+        Some((Ok(len), buf)) => ExchangeStepOutcome::UdpPacket {
+            id,
+            server_addr,
+            sock,
+            buf,
+            len,
+            deadline,
+        },
+        Some((Err(err), _)) => ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::Udp,
+            error: ExchangeTransportError::Io {
+                message: err.to_string(),
+            },
+        },
+        None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
+async fn run_tcp_exchange<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    packet: Vec<u8>,
+    deadline: Instant,
+) -> ExchangeStepOutcome<T> {
+    if Instant::now() >= deadline {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::Tcp,
+            error,
+        };
+    }
+
+    let framed = match encode_tcp_frame(&packet) {
+        Ok(framed) => framed,
+        Err(err) => {
+            return ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Tcp,
+                error: ExchangeTransportError::Framing {
+                    message: err.to_string(),
+                },
+            };
+        }
+    };
+
+    match race_until_deadline::<T, _>(deadline, T::tcp_exchange(server_addr, framed)).await {
+        Some(Ok(response)) => ExchangeStepOutcome::TcpPacket {
+            id,
+            from: server_addr,
+            packet: response,
+        },
+        Some(Err(error)) => ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::Tcp,
+            error,
+        },
+        None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
+// ── Unified driver loop ──────────────────────────────────────────────────────
+
+fn rng_failure_error(err: getrandom::Error) -> AioductError {
+    io::Error::other(format!("DNS cryptographic RNG failed: {err}")).into()
+}
+
+async fn finish_error(
+    is_endpoints: bool,
+    err: AioductError,
+    answer_sink: &mut Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
+) -> LookupResult {
+    if is_endpoints {
+        if let Some(sink) = answer_sink.as_mut() {
+            sink.emit(Err(err)).await;
+        }
+        LookupResult::Endpoints(Ok(()))
+    } else {
+        LookupResult::Addresses(Err(err))
+    }
+}
+
+async fn drive_lookup_machine<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    mode: DriverMode,
+    answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
+) -> LookupResult {
+    drive_lookup_machine_with_rng::<T>(state, mode, answer_sink, GetrandomDnsRng::new()).await
+}
+
+async fn drive_lookup_machine_with_rng<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    mode: DriverMode,
+    mut answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
+    mut rng: GetrandomDnsRng,
+) -> LookupResult {
+    let overall_deadline = mode.deadline();
+    let is_endpoints = mode.is_endpoints();
+
+    let now = Instant::now();
+    if overall_deadline.is_some_and(|end| now >= end) {
+        return finish_error(is_endpoints, AioductError::Timeout, &mut answer_sink).await;
+    }
+
+    let current = match overall_deadline {
+        Some(end) => {
+            match race_until_deadline::<T, _>(end, state.system_config.reload_if_needed(now)).await
+            {
+                Some(current) => current,
+                None => {
+                    return finish_error(is_endpoints, AioductError::Timeout, &mut answer_sink)
+                        .await;
+                }
+            }
+        }
+        None => state.system_config.reload_if_needed(now).await,
+    };
+
+    let mut machine = match mode {
+        DriverMode::Resolve(request) => {
+            LookupMachine::new_resolve(request, current, state.machine_config.clone())
+        }
+        DriverMode::Endpoints(query) => {
+            LookupMachine::new_endpoints(query, current, state.machine_config.clone())
+        }
+    };
+
+    let start_now = Instant::now();
+    state.with_shared_state(|cache, tracker| {
+        machine.start(cache, tracker, &mut rng, start_now);
+    });
+    if let Some(err) = rng.take_error() {
+        return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink).await;
+    }
+
+    let mut in_flight = Vec::new();
+    let mut overall_timer = overall_deadline.map(|end| Box::pin(SleepUntil::<T>::new(end)));
+    let mut poll_cursor: usize = 0;
+    let mut consecutive_udp_continues: u8 = 0;
+
+    loop {
+        while let Some(action) = machine.poll_action() {
+            match action {
+                LookupAction::SendQuery {
+                    id,
+                    server,
+                    transport,
+                    packet,
+                    deadline,
+                } => {
+                    in_flight.push(InFlightExchange {
+                        id,
+                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::Start {
+                            id,
+                            server,
+                            transport,
+                            packet,
+                            deadline,
+                        })),
+                    });
+                }
+                LookupAction::CancelExchange { id } => {
+                    in_flight.retain(|entry| entry.id != id);
+                }
+                LookupAction::EmitAnswer(answer) => {
+                    consecutive_udp_continues = 0;
+                    if let Some(sink) = answer_sink.as_mut() {
+                        sink.emit(Ok(answer)).await;
+                    }
+                }
+                LookupAction::Finish(result) => {
+                    in_flight.clear();
+                    if let LookupResult::Endpoints(Err(err)) = result {
+                        if let Some(sink) = answer_sink.as_mut() {
+                            sink.emit(Err(err)).await;
+                        }
+                        return LookupResult::Endpoints(Ok(()));
+                    }
+                    return result;
+                }
+            }
+        }
+
+        if machine.is_complete() {
+            in_flight.clear();
+            return if is_endpoints {
+                LookupResult::Endpoints(Ok(()))
+            } else {
+                LookupResult::Addresses(Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "DNS lookup finished without producing an outcome",
+                )
+                .into()))
+            };
+        }
+
+        if in_flight.is_empty() {
+            let err: AioductError = io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "DNS lookup stalled with no active exchanges",
+            )
+            .into();
+            return finish_error(is_endpoints, err, &mut answer_sink).await;
+        }
+
+        let wake = poll_fn(|cx| {
+            if overall_deadline.is_some_and(|end| Instant::now() >= end) {
+                return Poll::Ready(DriverWake::OverallDeadline);
+            }
+            let len = in_flight.len();
+            if len > 0 {
+                let start = poll_cursor % len;
+                poll_cursor = poll_cursor.wrapping_add(1);
+                for offset in 0..len {
+                    let idx = (start + offset) % len;
+                    if let Some(entry) = in_flight.get_mut(idx)
+                        && let Poll::Ready(outcome) = entry.fut.as_mut().poll(cx)
+                    {
+                        in_flight.swap_remove(idx);
+                        return Poll::Ready(DriverWake::Exchange(outcome));
+                    }
+                }
+            }
+            if let Some(timer) = overall_timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(DriverWake::OverallDeadline);
+            }
+            Poll::Pending
+        })
+        .await;
+
+        let event_now = Instant::now();
+        match wake {
+            DriverWake::OverallDeadline => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::DeadlineExpired { now: event_now },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+            DriverWake::Exchange(ExchangeStepOutcome::UdpPacket {
+                id,
+                server_addr,
+                sock,
+                buf,
+                len,
+                deadline,
+            }) => {
+                // `sock` is kernel-connected to `server_addr`, enforcing the
+                // full 4-tuple `(local_ip, local_port, server_ip, server_port)`
+                // before this point.
+                let packet_slice = buf.get(..len).unwrap_or(&buf);
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeResponse {
+                            id,
+                            from: server_addr,
+                            transport: QueryTransportKind::Udp,
+                            packet: packet_slice,
+                            now: event_now,
+                        },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+
+                if let Some(err) = rng.take_error() {
+                    in_flight.clear();
+                    return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink)
+                        .await;
+                }
+
+                //= references/rfc/rfc5452.txt#section-9.1
+                //# A mismatch and the response MUST be considered invalid.
+                // If `LookupMachine` silently ignored a spoofed/mismatched or
+                // malformed UDP datagram, `id` stays active: keep receiving on
+                // the same connected UDP socket and owned buffer until deadline.
+                if machine.is_exchange_active(id) {
+                    in_flight.push(InFlightExchange {
+                        id,
+                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueUdp {
+                            id,
+                            server_addr,
+                            sock,
+                            buf,
+                            deadline,
+                        })),
+                    });
+                    consecutive_udp_continues = consecutive_udp_continues.saturating_add(1);
+                    if consecutive_udp_continues >= MAX_CONSECUTIVE_UDP_CYCLES {
+                        consecutive_udp_continues = 0;
+                        YieldToExecutor::new().await;
+                    }
+                } else {
+                    consecutive_udp_continues = 0;
+                }
+                continue;
+            }
+            DriverWake::Exchange(ExchangeStepOutcome::TcpPacket { id, from, packet }) => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeResponse {
+                            id,
+                            from,
+                            transport: QueryTransportKind::Tcp,
+                            packet: &packet,
+                            now: event_now,
+                        },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+            DriverWake::Exchange(ExchangeStepOutcome::Timeout { id }) => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeTimeout { id, now: event_now },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+            DriverWake::Exchange(ExchangeStepOutcome::TransportError {
+                id,
+                server,
+                transport,
+                error,
+            }) => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeTransportError {
+                            id,
+                            server,
+                            transport,
+                            error,
+                            now: event_now,
+                        },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+        }
+
+        if let Some(err) = rng.take_error() {
+            in_flight.clear();
+            return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+
+    use super::*;
+    use crate::AddressFamily;
+    use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
+    use crate::dns::config::{DnsConfig, LookupSource, SystemConfigSnapshot, UnhandledOsPolicy};
+    use crate::dns::driver::transport::AsyncIoTransport;
+    use crate::dns::machine::lookup::LookupMachineConfig;
+    use crate::dns::servers::SharedServerTracker;
+    use crate::dns::system_conf::reloader::SystemConfig;
+    use crate::endpoint_discovery::types::EndpointSelection;
+
+    fn test_state(server_addr: SocketAddr) -> Arc<DnsResolverState> {
+        let config = DnsConfig::from_name_servers([NameServer::udp(server_addr)])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(2))
+            .with_attempts(1)
+            .with_cache_max_entries(0);
+        let snapshot = SystemConfigSnapshot {
+            config,
+            hosts: Default::default(),
+            unhandled_policy: UnhandledOsPolicy::default(),
+        };
+        Arc::new(DnsResolverState {
+            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+        })
+    }
+
+    #[test]
+    fn rng_failure_fails_closed_before_sending_any_query() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let state = test_state(server.local_addr().unwrap());
+
+        // Ordinary resolve fails closed with zero wire traffic.
+        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+            Arc::clone(&state),
+            DriverMode::Resolve(
+                ResolveRequest::new("rng-fail.test.", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            ),
+            None,
+            GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+        ));
+        match res {
+            LookupResult::Addresses(Err(AioductError::Io(err))) => {
+                assert!(err.to_string().contains("DNS cryptographic RNG failed"));
+            }
+            other => panic!("expected RNG Io failure, got {other:?}"),
+        }
+
+        // Endpoint discovery also emits the RNG error and sends zero wire traffic.
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let sink = InlineSink {
+            output: Arc::clone(&output),
+        };
+        let query = EndpointQuery {
+            host: "rng-fail.test.".to_owned(),
+            port: 443,
+            address_family: AddressFamily::Ipv4Only,
+            selection: EndpointSelection::Initial,
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+        };
+        let mut stream = InlineStream {
+            output,
+            producer: Some(Box::pin(async move {
+                let _ = drive_lookup_machine_with_rng::<AsyncIoTransport>(
+                    state,
+                    DriverMode::Endpoints(query),
+                    Some(sink),
+                    GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                )
+                .await;
+            })),
+        };
+        smol::block_on(async {
+            let item = stream.next().await.unwrap();
+            match item {
+                Err(AioductError::Io(err)) => {
+                    assert!(err.to_string().contains("DNS cryptographic RNG failed"));
+                }
+                other => panic!("expected RNG Io failure from stream, got {other:?}"),
+            }
+            assert!(stream.next().await.is_none());
+        });
+
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            server.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no DNS query bytes may be transmitted when OS RNG fails"
+        );
+    }
+
+    #[test]
+    fn invalid_server_targets_fail_deterministically_without_connecting() {
+        for server in [
+            NameServer::udp("0.0.0.0:53".parse().unwrap()),
+            NameServer::udp("127.0.0.1:0".parse().unwrap()),
+            NameServer::udp("[::]:53".parse().unwrap()),
+            NameServer::tcp("0.0.0.0:53".parse().unwrap()),
+            NameServer::tcp("127.0.0.1:0".parse().unwrap()),
+        ] {
+            let config = DnsConfig::from_name_servers([server])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(2))
+                .with_attempts(1)
+                .with_cache_max_entries(0);
+            let snapshot = SystemConfigSnapshot {
+                config,
+                hosts: Default::default(),
+                unhandled_policy: UnhandledOsPolicy::default(),
+            };
+            let state = Arc::new(DnsResolverState {
+                system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+                tracker: SharedServerTracker::new(),
+                machine_config: LookupMachineConfig::default(),
+            });
+
+            let res = smol::block_on(drive_lookup_machine::<AsyncIoTransport>(
+                state,
+                DriverMode::Resolve(
+                    ResolveRequest::new("invalid-target.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                ),
+                None,
+            ));
+            assert!(
+                matches!(
+                    res,
+                    LookupResult::Addresses(Err(ref err))
+                        if err.to_string().contains("invalid DNS name server target")
+                ),
+                "expected deterministic connect failure, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_lookup_rng_failure_fails_closed_before_failover_query() {
+        let primary = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let secondary = UdpSocket::bind("127.0.0.1:0").unwrap();
+        primary.set_nonblocking(true).unwrap();
+        secondary.set_nonblocking(true).unwrap();
+
+        let config = DnsConfig::from_name_servers([
+            NameServer::udp(primary.local_addr().unwrap()),
+            NameServer::udp(secondary.local_addr().unwrap()),
+        ])
+        .with_lookup_order([LookupSource::Dns])
+        .with_timeout(Duration::from_millis(200))
+        .with_attempts(1)
+        .with_cache_max_entries(0);
+        let snapshot = SystemConfigSnapshot {
+            config,
+            hosts: Default::default(),
+            unhandled_policy: UnhandledOsPolicy::default(),
+        };
+        let state = Arc::new(DnsResolverState {
+            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+        });
+
+        // First query draws 1x u16 TXID + 1x u64 0x20 word (2 calls), then
+        // `Timeout` failover to `secondary` hits `UNSUPPORTED` before sending.
+        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+            state,
+            DriverMode::Resolve(
+                ResolveRequest::new("mid-fail.test.", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            ),
+            None,
+            GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
+        ));
+        match res {
+            LookupResult::Addresses(Err(AioductError::Io(err))) => {
+                assert!(err.to_string().contains("DNS cryptographic RNG failed"));
+            }
+            other => panic!("expected mid-lookup RNG Io failure, got {other:?}"),
+        }
+
+        let mut buf = [0u8; 512];
+        assert!(
+            primary.recv_from(&mut buf).is_ok(),
+            "first query should have been transmitted before timeout"
+        );
+        assert_eq!(
+            secondary.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "secondary server must receive zero bytes after mid-lookup RNG failure"
+        );
+    }
+
+    #[test]
+    fn connected_udp_connection_refused_fails_over_fast_before_timeout() {
+        let closed_addr = {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.local_addr().unwrap()
+        };
+        let secondary = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let secondary_addr = secondary.local_addr().unwrap();
+        secondary
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let responder = std::thread::spawn(move || {
+            let mut req = [0u8; 512];
+            let (len, peer) = secondary.recv_from(&mut req).unwrap();
+            // Echo a minimal NOERROR A=192.0.2.99 answer copying TXID & question.
+            let mut reply = Vec::with_capacity(len + 16);
+            reply.extend_from_slice(&req[..2]); // TXID
+            reply.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, NOERROR
+            reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            reply.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+            reply.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+            reply.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+            // Walk question wire name + QTYPE + QCLASS.
+            let mut pos = 12;
+            while pos < len && req[pos] != 0 {
+                pos += 1 + usize::from(req[pos]);
+            }
+            let qend = pos + 1 + 4;
+            reply.extend_from_slice(&req[12..qend]);
+            // Compressed pointer to offset 12, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 192.0.2.99
+            reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 99]);
+            secondary.send_to(&reply, peer).unwrap();
+        });
+
+        let config = DnsConfig::from_name_servers([
+            NameServer::udp(closed_addr),
+            NameServer::udp(secondary_addr),
+        ])
+        .with_lookup_order([LookupSource::Dns])
+        .with_timeout(Duration::from_secs(5))
+        .with_attempts(1)
+        .with_cache_max_entries(0);
+        let snapshot = SystemConfigSnapshot {
+            config,
+            hosts: Default::default(),
+            unhandled_policy: UnhandledOsPolicy::default(),
+        };
+        let state = Arc::new(DnsResolverState {
+            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+        });
+
+        let started = Instant::now();
+        let res = smol::block_on(drive_lookup_machine::<AsyncIoTransport>(
+            state,
+            DriverMode::Resolve(
+                ResolveRequest::new("fast-failover.test.", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            ),
+            None,
+        ));
+        let elapsed = started.elapsed();
+        responder.join().unwrap();
+
+        match res {
+            LookupResult::Addresses(Ok(addrs)) => {
+                assert_eq!(addrs, vec!["192.0.2.99:443".parse::<SocketAddr>().unwrap()]);
+            }
+            other => panic!("expected failover A record, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "connected UDP ECONNREFUSED should fail over immediately instead of waiting 5s timeout (took {elapsed:?})"
+        );
+    }
+
+    // ── Single unified scripted transport for error/retry/timer paths ───────
+
+    #[derive(Clone, Copy)]
+    enum ScriptedSleepMode {
+        RealTimer,
+        ImmediateEarlyWake,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScriptedConnectMode {
+        Ok,
+        Error,
+        Hang,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScriptedSendMode {
+        ShortWrite,
+        Error,
+        Hang,
+        RetryEintr,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ScriptedConfig {
+        sleep: ScriptedSleepMode,
+        connect: ScriptedConnectMode,
+        send: ScriptedSendMode,
+    }
+
+    std::thread_local! {
+        static SCRIPTED_CFG: std::cell::Cell<ScriptedConfig> = const {
+            std::cell::Cell::new(ScriptedConfig {
+                sleep: ScriptedSleepMode::RealTimer,
+                connect: ScriptedConnectMode::Ok,
+                send: ScriptedSendMode::RetryEintr,
+            })
+        };
+    }
+
+    fn with_scripted_cfg<T>(cfg: ScriptedConfig, f: impl FnOnce() -> T) -> T {
+        let prev = SCRIPTED_CFG.with(|c| c.replace(cfg));
+        let out = f();
+        SCRIPTED_CFG.with(|c| c.set(prev));
+        out
+    }
+
+    enum ScriptedSleep {
+        Real(super::super::transport::TimerSleep),
+        Immediate,
+    }
+
+    impl Future for ScriptedSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match &mut *self {
+                Self::Real(timer) => Pin::new(timer).poll(cx),
+                Self::Immediate => Poll::Ready(()),
+            }
+        }
+    }
+
+    struct ScriptedUdpSocket {
+        send_mode: ScriptedSendMode,
+        send_eintr_remaining: std::sync::atomic::AtomicU8,
+        recv_eintr_remaining: std::sync::atomic::AtomicU8,
+    }
+
+    struct ScriptedTransport;
+
+    impl DnsTransport for ScriptedTransport {
+        type UdpSocket = ScriptedUdpSocket;
+        type Sleep = ScriptedSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            match SCRIPTED_CFG.with(std::cell::Cell::get).sleep {
+                ScriptedSleepMode::RealTimer => {
+                    ScriptedSleep::Real(super::super::transport::TimerSleep::after(duration))
+                }
+                ScriptedSleepMode::ImmediateEarlyWake => ScriptedSleep::Immediate,
+            }
+        }
+
+        async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+            let cfg = SCRIPTED_CFG.with(std::cell::Cell::get);
+            match cfg.connect {
+                ScriptedConnectMode::Ok => Ok(ScriptedUdpSocket {
+                    send_mode: cfg.send,
+                    send_eintr_remaining: std::sync::atomic::AtomicU8::new(
+                        MAX_CONSECUTIVE_UDP_CYCLES,
+                    ),
+                    recv_eintr_remaining: std::sync::atomic::AtomicU8::new(
+                        MAX_CONSECUTIVE_UDP_CYCLES,
+                    ),
+                }),
+                ScriptedConnectMode::Error => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "udp connect denied",
+                )),
+                ScriptedConnectMode::Hang => std::future::pending().await,
+            }
+        }
+
+        async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            match sock.send_mode {
+                ScriptedSendMode::ShortWrite => (Ok(packet.len().saturating_sub(1)), packet),
+                ScriptedSendMode::Error => (
+                    Err(io::Error::new(
+                        io::ErrorKind::NetworkUnreachable,
+                        "net unreachable",
+                    )),
+                    packet,
+                ),
+                ScriptedSendMode::Hang => std::future::pending().await,
+                ScriptedSendMode::RetryEintr => {
+                    if sock
+                        .send_eintr_remaining
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        > 0
+                    {
+                        sock.send_eintr_remaining
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        return (
+                            Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                            packet,
+                        );
+                    }
+                    let len = packet.len();
+                    (Ok(len), packet)
+                }
+            }
+        }
+
+        async fn udp_recv(
+            sock: &Self::UdpSocket,
+            mut buf: Vec<u8>,
+        ) -> (io::Result<usize>, Vec<u8>) {
+            if sock
+                .recv_eintr_remaining
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                sock.recv_eintr_remaining
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return (
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    buf,
+                );
+            }
+            buf.clear();
+            buf.extend_from_slice(b"ok");
+            (Ok(2), buf)
+        }
+
+        async fn tcp_exchange(
+            _server: SocketAddr,
+            _framed_packet: Vec<u8>,
+        ) -> Result<Vec<u8>, ExchangeTransportError> {
+            std::future::pending().await
+        }
+    }
+
+    fn sample_exchange_id() -> ExchangeId {
+        let state = test_state("127.0.0.1:5353".parse().unwrap());
+        let current = state.system_config.current();
+        let mut machine = LookupMachine::new_resolve(
+            ResolveRequest::new("id.test.", 443).with_address_family(AddressFamily::Ipv4Only),
+            current,
+            state.machine_config.clone(),
+        );
+        let mut rng = GetrandomDnsRng::new();
+        state.with_shared_state(|cache, tracker| {
+            machine.start(cache, tracker, &mut rng, Instant::now());
+        });
+        let Some(LookupAction::SendQuery { id, .. }) = machine.poll_action() else {
+            unreachable!("first action is SendQuery")
+        };
+        id
+    }
+
+    #[test]
+    fn sleep_until_handles_past_deadline_early_wake_rearm_and_race_timeout() {
+        with_scripted_cfg(
+            ScriptedConfig {
+                sleep: ScriptedSleepMode::ImmediateEarlyWake,
+                connect: ScriptedConnectMode::Ok,
+                send: ScriptedSendMode::RetryEintr,
+            },
+            || {
+                smol::block_on(async {
+                    // Already-elapsed deadline finishes immediately.
+                    SleepUntil::<ScriptedTransport>::new(Instant::now() - Duration::from_millis(5))
+                        .await;
+
+                    // Early-waking underlying timer re-arms and cooperatively yields
+                    // until monotonic clock passes `end`.
+                    let end = Instant::now() + Duration::from_millis(10);
+                    SleepUntil::<ScriptedTransport>::new(end).await;
+                    assert!(Instant::now() >= end);
+
+                    // `race_until_deadline` returns `None` when timer fires while fut is pending.
+                    let timed_out: Option<()> = race_until_deadline::<ScriptedTransport, _>(
+                        Instant::now() + Duration::from_millis(5),
+                        std::future::pending(),
+                    )
+                    .await;
+                    assert!(timed_out.is_none());
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn inline_stream_drains_buffered_items_and_returns_none_after_completion() {
+        let output = Arc::new(Mutex::new(VecDeque::from([1u32, 2u32])));
+        let mut stream = InlineStream {
+            output,
+            producer: Some(Box::pin(async {})),
+        };
+        smol::block_on(async {
+            assert_eq!(stream.next().await, Some(1));
+            assert_eq!(stream.next().await, Some(2));
+            assert_eq!(stream.next().await, None);
+            // Polling again after producer has completed stays `None`.
+            assert_eq!(stream.next().await, None);
+        });
+    }
+
+    #[test]
+    fn unsupported_transports_return_unsupported_transport_error() {
+        let id = sample_exchange_id();
+        let server = NameServer::udp("127.0.0.1:5353".parse().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let transports = [
+            QueryTransport::DoT {
+                tls_server_name: "dns.example".to_owned(),
+            },
+            QueryTransport::DoH {
+                endpoint_url: "https://dns.example/dns-query".to_owned(),
+            },
+            QueryTransport::DoQ {
+                tls_server_name: "dns.example".to_owned(),
+            },
+            QueryTransport::Mdns,
+        ];
+        smol::block_on(async {
+            for transport in transports {
+                let expected_kind = transport.kind();
+                let outcome = run_exchange_step::<AsyncIoTransport>(ExchangeStep::Start {
+                    id,
+                    server: server.clone(),
+                    transport,
+                    packet: vec![0u8; 12],
+                    deadline,
+                })
+                .await;
+                assert!(
+                    matches!(
+                        outcome,
+                        ExchangeStepOutcome::TransportError {
+                            transport: kind,
+                            error: ExchangeTransportError::Unsupported,
+                            ..
+                        } if kind == expected_kind
+                    ),
+                    "expected Unsupported for {expected_kind:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn udp_and_tcp_step_error_retry_and_timeout_branches() {
+        let id = sample_exchange_id();
+        let addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let past = Instant::now() - Duration::from_millis(5);
+        let future = Instant::now() + Duration::from_secs(2);
+
+        smol::block_on(async {
+            // 1. Past deadlines short-circuit immediately on UDP start, UDP continue, and TCP.
+            assert!(matches!(
+                run_udp_start::<AsyncIoTransport>(id, addr, vec![1, 2, 3], past).await,
+                ExchangeStepOutcome::Timeout { .. }
+            ));
+            let dummy_sock = ScriptedTransport::udp_connect(addr).await.unwrap();
+            assert!(matches!(
+                recv_udp_once::<ScriptedTransport>(id, addr, dummy_sock, Vec::new(), past).await,
+                ExchangeStepOutcome::Timeout { .. }
+            ));
+            assert!(matches!(
+                run_tcp_exchange::<AsyncIoTransport>(id, addr, vec![1, 2, 3], past).await,
+                ExchangeStepOutcome::Timeout { .. }
+            ));
+
+            // 2. UDP connect error and UDP connect timeout.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Error,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    assert!(matches!(
+                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                            id,
+                            addr,
+                            vec![1, 2, 3],
+                            future,
+                        )),
+                        ExchangeStepOutcome::TransportError {
+                            error: ExchangeTransportError::Io { .. },
+                            ..
+                        }
+                    ));
+                },
+            );
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Hang,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    assert!(matches!(
+                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                            id,
+                            addr,
+                            vec![1, 2, 3],
+                            Instant::now() + Duration::from_millis(15),
+                        )),
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                },
+            );
+
+            // 3. UDP short send, send error, and send timeout.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::ShortWrite,
+                },
+                || {
+                    assert!(matches!(
+                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                            id,
+                            addr,
+                            vec![1, 2, 3],
+                            future,
+                        )),
+                        ExchangeStepOutcome::TransportError {
+                            error: ExchangeTransportError::Io { ref message },
+                            ..
+                        } if message.contains("short UDP datagram send")
+                    ));
+                },
+            );
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::Error,
+                },
+                || {
+                    assert!(matches!(
+                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                            id,
+                            addr,
+                            vec![1, 2, 3],
+                            future,
+                        )),
+                        ExchangeStepOutcome::TransportError {
+                            error: ExchangeTransportError::Io { .. },
+                            ..
+                        }
+                    ));
+                },
+            );
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::Hang,
+                },
+                || {
+                    assert!(matches!(
+                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                            id,
+                            addr,
+                            vec![1, 2, 3],
+                            Instant::now() + Duration::from_millis(15),
+                        )),
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                },
+            );
+
+            // 4. UDP EINTR retry loop + cooperative yield on both send and recv.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::RealTimer,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    let eintr_outcome = smol::block_on(run_udp_start::<ScriptedTransport>(
+                        id,
+                        addr,
+                        vec![1, 2, 3, 4],
+                        future,
+                    ));
+                    assert!(matches!(
+                        eintr_outcome,
+                        ExchangeStepOutcome::UdpPacket { len: 2, .. }
+                    ));
+                },
+            );
+
+            // 5. TCP oversized frame (>65535 bytes) yields Framing error, and
+            //    pending TCP exchange hits deadline Timeout.
+            assert!(matches!(
+                run_tcp_exchange::<ScriptedTransport>(
+                    id,
+                    addr,
+                    vec![0u8; usize::from(u16::MAX) + 1],
+                    future,
+                )
+                .await,
+                ExchangeStepOutcome::TransportError {
+                    error: ExchangeTransportError::Framing { .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                run_tcp_exchange::<ScriptedTransport>(
+                    id,
+                    addr,
+                    vec![1, 2, 3, 4],
+                    Instant::now() + Duration::from_millis(15),
+                )
+                .await,
+                ExchangeStepOutcome::Timeout { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn expired_overall_deadline_and_udp_tc_mid_lookup_rng_failure() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let state = test_state(silent.local_addr().unwrap());
+
+        smol::block_on(async {
+            // 1. Already-expired overall deadline on both Resolve and Endpoints.
+            let past = Instant::now() - Duration::from_millis(5);
+            let expired_resolve = drive_lookup_machine::<AsyncIoTransport>(
+                Arc::clone(&state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("expired.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only)
+                        .with_deadline(Some(past)),
+                ),
+                None,
+            )
+            .await;
+            assert!(matches!(
+                expired_resolve,
+                LookupResult::Addresses(Err(AioductError::Timeout))
+            ));
+
+            let mut expired_stream = drive_endpoints::<AsyncIoTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "expired.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    deadline: Some(past),
+                },
+            );
+            assert!(matches!(
+                expired_stream.next().await,
+                Some(Err(AioductError::Timeout))
+            ));
+            assert!(expired_stream.next().await.is_none());
+
+            // 2. Overall deadline expiring while a silent server exchange is in flight
+            //    triggers `overall_timer` inside `poll_fn` on Endpoints mode.
+            let mut timed_out_stream = drive_endpoints::<AsyncIoTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "slow.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    deadline: Some(Instant::now() + Duration::from_millis(25)),
+                },
+            );
+            assert!(matches!(
+                timed_out_stream.next().await,
+                Some(Err(AioductError::Timeout))
+            ));
+            assert!(timed_out_stream.next().await.is_none());
+        });
+
+        // 3. UDP TC=1 response triggers TCP fallback inside the UdpPacket event
+        //    branch, where mid-lookup RNG failure must fail closed immediately
+        //    without opening any TCP connection.
+        let tc_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tc_addr = tc_udp.local_addr().unwrap();
+        tc_udp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut req = [0u8; 512];
+            let (len, peer) = tc_udp.recv_from(&mut req).unwrap();
+            let mut reply = Vec::with_capacity(len);
+            reply.extend_from_slice(&req[..2]); // TXID
+            reply.extend_from_slice(&0x8380u16.to_be_bytes()); // QR=1, TC=1, RD=1, RA=1
+            reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            reply.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+            reply.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+            reply.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+            let mut pos = 12;
+            while pos < len && req[pos] != 0 {
+                pos += 1 + usize::from(req[pos]);
+            }
+            reply.extend_from_slice(&req[12..pos + 1 + 4]);
+            tc_udp.send_to(&reply, peer).unwrap();
+        });
+
+        let tc_state = test_state(tc_addr);
+        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+            tc_state,
+            DriverMode::Resolve(
+                ResolveRequest::new("tc-rng-fail.test.", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            ),
+            None,
+            GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
+        ));
+        responder.join().unwrap();
+        assert!(
+            matches!(
+                res,
+                LookupResult::Addresses(Err(AioductError::Io(ref err)))
+                    if err.to_string().contains("DNS cryptographic RNG failed")
+            ),
+            "expected RNG failure on TC=1 TCP fallback, got {res:?}"
+        );
+    }
+}

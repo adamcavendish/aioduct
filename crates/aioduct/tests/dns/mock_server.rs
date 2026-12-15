@@ -1,0 +1,711 @@
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{oneshot, watch};
+
+pub(crate) const TYPE_A: u16 = 1;
+pub(crate) const TYPE_CNAME: u16 = 5;
+pub(crate) const TYPE_SOA: u16 = 6;
+pub(crate) const TYPE_AAAA: u16 = 28;
+pub(crate) const TYPE_OPT: u16 = 41;
+
+pub(crate) const RCODE_NOERROR: u16 = 0;
+pub(crate) const RCODE_FORMERR: u16 = 1;
+pub(crate) const RCODE_SERVFAIL: u16 = 2;
+pub(crate) const RCODE_NXDOMAIN: u16 = 3;
+pub(crate) const RCODE_BADVERS: u16 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+    Udp,
+    Tcp,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedQuery {
+    pub(crate) txid: u16,
+    pub(crate) qname_raw: String,
+    pub(crate) qname_lower: String,
+    pub(crate) qtype: u16,
+    pub(crate) qclass: u16,
+    pub(crate) has_edns0: bool,
+    pub(crate) transport: TransportKind,
+    pub(crate) peer: SocketAddr,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MockRecord {
+    A {
+        name: String,
+        ttl: u32,
+        ip: Ipv4Addr,
+    },
+    Aaaa {
+        name: String,
+        ttl: u32,
+        ip: Ipv6Addr,
+    },
+    Cname {
+        name: String,
+        ttl: u32,
+        target: String,
+    },
+    Soa {
+        zone: String,
+        ttl: u32,
+        minimum: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReplyGate {
+    tx: watch::Sender<bool>,
+}
+
+impl ReplyGate {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx }
+    }
+
+    pub(crate) fn open(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|open| *open).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TcpDelivery {
+    #[default]
+    SingleWrite,
+    SplitHeaderAndChunks,
+    TruncatedMidFrameEof,
+    ZeroLengthFrame,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MockReply {
+    pub(crate) rcode: u16,
+    pub(crate) tc: bool,
+    pub(crate) answers: Vec<MockRecord>,
+    pub(crate) authorities: Vec<MockRecord>,
+    pub(crate) gate: Option<ReplyGate>,
+    pub(crate) drop_silently: bool,
+    pub(crate) spoof_before_reply: Option<Ipv4Addr>,
+    pub(crate) tcp_delivery: TcpDelivery,
+}
+
+impl MockReply {
+    pub(crate) fn noerror(answers: Vec<MockRecord>) -> Self {
+        Self {
+            rcode: RCODE_NOERROR,
+            tc: false,
+            answers,
+            authorities: Vec::new(),
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn nodata_with_soa(zone: &str, ttl: u32) -> Self {
+        Self {
+            rcode: RCODE_NOERROR,
+            tc: false,
+            answers: Vec::new(),
+            authorities: vec![MockRecord::Soa {
+                zone: zone.to_owned(),
+                ttl,
+                minimum: ttl,
+            }],
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn nxdomain_with_soa(zone: &str, ttl: u32) -> Self {
+        Self {
+            rcode: RCODE_NXDOMAIN,
+            tc: false,
+            answers: Vec::new(),
+            authorities: vec![MockRecord::Soa {
+                zone: zone.to_owned(),
+                ttl,
+                minimum: ttl,
+            }],
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn nxdomain_without_soa() -> Self {
+        Self {
+            rcode: RCODE_NXDOMAIN,
+            tc: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn error(rcode: u16) -> Self {
+        Self {
+            rcode,
+            tc: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn truncated() -> Self {
+        Self {
+            rcode: RCODE_NOERROR,
+            tc: true,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            gate: None,
+            drop_silently: false,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn drop_silently() -> Self {
+        Self {
+            rcode: RCODE_NOERROR,
+            tc: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            gate: None,
+            drop_silently: true,
+            spoof_before_reply: None,
+            tcp_delivery: TcpDelivery::SingleWrite,
+        }
+    }
+
+    pub(crate) fn with_gate(mut self, gate: ReplyGate) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn with_spoof_before_reply(mut self, poison_ip: Ipv4Addr) -> Self {
+        self.spoof_before_reply = Some(poison_ip);
+        self
+    }
+
+    pub(crate) fn with_tcp_split_chunks(mut self) -> Self {
+        self.tcp_delivery = TcpDelivery::SplitHeaderAndChunks;
+        self
+    }
+
+    pub(crate) fn with_tcp_mid_frame_eof(mut self) -> Self {
+        self.tcp_delivery = TcpDelivery::TruncatedMidFrameEof;
+        self
+    }
+
+    pub(crate) fn with_tcp_zero_length_frame(mut self) -> Self {
+        self.tcp_delivery = TcpDelivery::ZeroLengthFrame;
+        self
+    }
+
+    fn encode(
+        &self,
+        query: &ParsedQuery,
+        txid_override: Option<u16>,
+        qname_override: Option<&str>,
+    ) -> Vec<u8> {
+        let txid = txid_override.unwrap_or(query.txid);
+        let qname = qname_override.unwrap_or(&query.qname_raw);
+        let low_rcode = self.rcode & 0x0F;
+        let ext_rcode = (self.rcode >> 4) as u8;
+        let include_opt = ext_rcode != 0;
+
+        let mut flags: u16 = 0x8000 | 0x0400 | 0x0100 | 0x0080 | low_rcode;
+        if self.tc {
+            flags |= 0x0200;
+        }
+
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(&txid.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        out.extend_from_slice(&(self.answers.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(self.authorities.len() as u16).to_be_bytes());
+        out.extend_from_slice(&u16::from(include_opt).to_be_bytes());
+
+        // Question section (preserving exact 0x20 case)
+        encode_wire_name(qname, &mut out);
+        out.extend_from_slice(&query.qtype.to_be_bytes());
+        out.extend_from_slice(&query.qclass.to_be_bytes());
+
+        for rr in &self.answers {
+            encode_record(rr, &mut out);
+        }
+        for rr in &self.authorities {
+            encode_record(rr, &mut out);
+        }
+        if include_opt {
+            // Root owner name (0), TYPE=OPT(41), CLASS=1232, TTL=[ext_rcode, 0, 0, 0], RDLEN=0
+            out.push(0);
+            out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            out.extend_from_slice(&1232u16.to_be_bytes());
+            out.extend_from_slice(&[ext_rcode, 0, 0, 0]);
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        out
+    }
+}
+
+struct QueryRecorder {
+    queries: Mutex<Vec<ParsedQuery>>,
+}
+
+impl QueryRecorder {
+    fn new() -> Self {
+        Self {
+            queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, query: ParsedQuery) {
+        self.queries.lock().unwrap().push(query);
+    }
+
+    fn snapshot(&self) -> Vec<ParsedQuery> {
+        self.queries.lock().unwrap().clone()
+    }
+
+    fn count(&self) -> usize {
+        self.queries.lock().unwrap().len()
+    }
+}
+
+/// Loopback UDP + TCP mock DNS server bound to the exact same `127.0.0.1:<port>`
+/// on an isolated Tokio thread so `smol` and `compio` client tests never share
+/// an executor with the test peer.
+pub(crate) struct MockDnsServer {
+    addr: SocketAddr,
+    recorder: Arc<QueryRecorder>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MockDnsServer {
+    pub(crate) fn spawn(
+        handler: impl Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
+    ) -> Self {
+        let recorder = Arc::new(QueryRecorder::new());
+        let server_recorder = Arc::clone(&recorder);
+        let handler = Arc::new(handler);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+        let thread = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (tcp_listener, udp_socket, addr) = bind_shared_loopback().await;
+                let udp_socket = Arc::new(udp_socket);
+                ready_tx.send(addr).unwrap();
+
+                // UDP server task
+                let udp_sock_task = Arc::clone(&udp_socket);
+                let udp_handler = Arc::clone(&handler);
+                let udp_recorder = Arc::clone(&server_recorder);
+                let udp_loop = tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok((len, peer)) = udp_sock_task.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        let Some(query) = parse_query(&buf[..len], TransportKind::Udp, peer) else {
+                            continue;
+                        };
+                        udp_recorder.record(query.clone());
+                        let reply = (udp_handler)(&query);
+                        if reply.drop_silently {
+                            continue;
+                        }
+                        let sock = Arc::clone(&udp_sock_task);
+                        tokio::spawn(async move {
+                            if let Some(gate) = &reply.gate {
+                                gate.wait().await;
+                            }
+                            if let Some(poison_ip) = reply.spoof_before_reply {
+                                send_spoofed_udp_sequence(&sock, &query, poison_ip).await;
+                            }
+                            let wire = reply.encode(&query, None, None);
+                            let _ = sock.send_to(&wire, query.peer).await;
+                        });
+                    }
+                });
+
+                // TCP server task (RFC 1035 §4.2.2 2-byte length framing)
+                let tcp_handler = Arc::clone(&handler);
+                let tcp_recorder = Arc::clone(&server_recorder);
+                let tcp_loop = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, peer)) = tcp_listener.accept().await else {
+                            break;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let handler = Arc::clone(&tcp_handler);
+                        let recorder = Arc::clone(&tcp_recorder);
+                        tokio::spawn(async move {
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).await.is_err() {
+                                return;
+                            }
+                            let frame_len = usize::from(u16::from_be_bytes(len_buf));
+                            if frame_len == 0 {
+                                return;
+                            }
+                            let mut body = vec![0u8; frame_len];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            let Some(query) = parse_query(&body, TransportKind::Tcp, peer) else {
+                                return;
+                            };
+                            recorder.record(query.clone());
+                            let reply = (handler)(&query);
+                            if reply.drop_silently {
+                                // Keep connection open until peer times out or closes.
+                                let mut sink = [0u8; 16];
+                                let _ = stream.read(&mut sink).await;
+                                return;
+                            }
+                            if let Some(gate) = &reply.gate {
+                                gate.wait().await;
+                            }
+                            let wire = reply.encode(&query, None, None);
+                            let prefix = (wire.len() as u16).to_be_bytes();
+                            match reply.tcp_delivery {
+                                TcpDelivery::SingleWrite => {
+                                    let mut framed = Vec::with_capacity(2 + wire.len());
+                                    framed.extend_from_slice(&prefix);
+                                    framed.extend_from_slice(&wire);
+                                    let _ = stream.write_all(&framed).await;
+                                    let _ = stream.flush().await;
+                                }
+                                TcpDelivery::SplitHeaderAndChunks => {
+                                    // Split the 2-byte length prefix across two TCP writes, then
+                                    // drip the payload in small chunks to force multi-read loops.
+                                    let _ = stream.write_all(&prefix[..1]).await;
+                                    let _ = stream.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                    let _ = stream.write_all(&prefix[1..]).await;
+                                    let _ = stream.flush().await;
+                                    for chunk in wire.chunks(7) {
+                                        tokio::time::sleep(Duration::from_millis(1)).await;
+                                        let _ = stream.write_all(chunk).await;
+                                        let _ = stream.flush().await;
+                                    }
+                                }
+                                TcpDelivery::TruncatedMidFrameEof => {
+                                    let half = (wire.len() / 2).max(1);
+                                    let mut partial = Vec::with_capacity(2 + half);
+                                    partial.extend_from_slice(&prefix);
+                                    partial.extend_from_slice(&wire[..half]);
+                                    let _ = stream.write_all(&partial).await;
+                                    let _ = stream.flush().await;
+                                }
+                                TcpDelivery::ZeroLengthFrame => {
+                                    let _ = stream.write_all(&[0u8, 0u8]).await;
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let _ = stop_rx.await;
+                udp_loop.abort();
+                tcp_loop.abort();
+            });
+        });
+
+        let addr = ready_rx.recv().unwrap();
+        Self {
+            addr,
+            recorder,
+            stop: Some(stop_tx),
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn queries(&self) -> Vec<ParsedQuery> {
+        self.recorder.snapshot()
+    }
+
+    pub(crate) fn query_count(&self) -> usize {
+        self.recorder.count()
+    }
+}
+
+impl Drop for MockDnsServer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn bind_shared_loopback() -> (TcpListener, UdpSocket, SocketAddr) {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        if let Ok(udp) = UdpSocket::bind(addr).await {
+            return (tcp, udp, addr);
+        }
+    }
+    panic!("failed to bind shared TCP+UDP loopback port for MockDnsServer");
+}
+
+async fn send_spoofed_udp_sequence(sock: &UdpSocket, query: &ParsedQuery, poison_ip: Ipv4Addr) {
+    let poison_reply = MockReply::noerror(vec![MockRecord::A {
+        name: query.qname_lower.clone(),
+        ttl: 60,
+        ip: poison_ip,
+    }]);
+
+    // 1. Wrong source port (sent from an unrelated ephemeral UDP socket).
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let wrong_src_wire = poison_reply.encode(query, None, None);
+    let _ = rogue.send_to(&wrong_src_wire, query.peer).await;
+
+    // 2. Burst of wrong-TXID packets from the genuine server address/port
+    //    (exceeds the 16-packet cooperative yield budget to verify single-threaded
+    //    executors yield cleanly without stalling or dropping the socket).
+    for offset in 1u16..=24 {
+        let wrong_txid_wire = poison_reply.encode(query, Some(query.txid ^ offset), None);
+        let _ = sock.send_to(&wrong_txid_wire, query.peer).await;
+    }
+
+    // 3. Flipped DNS 0x20 QNAME case from the genuine server address/port.
+    let flipped = flip_first_ascii_alpha(&query.qname_raw);
+    let wrong_case_wire = poison_reply.encode(query, None, Some(&flipped));
+    let _ = sock.send_to(&wrong_case_wire, query.peer).await;
+
+    // 4. Truncated / malformed garbage datagram from the genuine server socket.
+    let _ = sock.send_to(&[0xde, 0xad, 0xbe, 0xef], query.peer).await;
+
+    // Give the kernel loopback queue a brief moment so spoofed datagrams land
+    // before the genuine reply.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+fn flip_first_ascii_alpha(raw: &str) -> String {
+    let mut flipped = false;
+    raw.chars()
+        .map(|ch| {
+            if !flipped && ch.is_ascii_alphabetic() {
+                flipped = true;
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn parse_query(packet: &[u8], transport: TransportKind, peer: SocketAddr) -> Option<ParsedQuery> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let txid = u16::from_be_bytes([packet[0], packet[1]]);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    let nscount = u16::from_be_bytes([packet[8], packet[9]]);
+    let arcount = u16::from_be_bytes([packet[10], packet[11]]);
+    if qdcount == 0 {
+        return None;
+    }
+
+    let (qname_raw, mut offset) = decode_wire_name(packet, 12)?;
+    if offset + 4 > packet.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+    let qclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+    offset += 4;
+
+    // Skip any extra questions, answers, and authorities.
+    for _ in 1..qdcount {
+        let (_, next) = decode_wire_name(packet, offset)?;
+        offset = next + 4;
+    }
+    for _ in 0..(ancount + nscount) {
+        offset = skip_rr(packet, offset)?;
+    }
+
+    let mut has_edns0 = false;
+    for _ in 0..arcount {
+        let (_, next) = decode_wire_name(packet, offset)?;
+        if next + 10 > packet.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let rdlen = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+        if rtype == TYPE_OPT {
+            has_edns0 = true;
+        }
+        offset = next + 10 + rdlen;
+        if offset > packet.len() {
+            return None;
+        }
+    }
+
+    let qname_lower = qname_raw.to_ascii_lowercase();
+    Some(ParsedQuery {
+        txid,
+        qname_raw,
+        qname_lower,
+        qtype,
+        qclass,
+        has_edns0,
+        transport,
+        peer,
+    })
+}
+
+fn skip_rr(packet: &[u8], offset: usize) -> Option<usize> {
+    let (_, next) = decode_wire_name(packet, offset)?;
+    if next + 10 > packet.len() {
+        return None;
+    }
+    let rdlen = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+    let end = next + 10 + rdlen;
+    (end <= packet.len()).then_some(end)
+}
+
+fn decode_wire_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumps = 0usize;
+    let mut end_offset = None;
+
+    loop {
+        let &len = packet.get(offset)?;
+        if len == 0 {
+            if end_offset.is_none() {
+                end_offset = Some(offset + 1);
+            }
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            let &second = packet.get(offset + 1)?;
+            if end_offset.is_none() {
+                end_offset = Some(offset + 2);
+            }
+            offset = usize::from(u16::from_be_bytes([len & 0x3F, second]));
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            continue;
+        }
+        let label_len = usize::from(len);
+        let start = offset + 1;
+        let end = start + label_len;
+        let slice = packet.get(start..end)?;
+        labels.push(std::str::from_utf8(slice).ok()?.to_owned());
+        offset = end;
+    }
+
+    let fqdn = if labels.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("{}.", labels.join("."))
+    };
+    Some((fqdn, end_offset?))
+}
+
+fn encode_wire_name(name: &str, out: &mut Vec<u8>) {
+    let trimmed = name.trim_end_matches('.');
+    if !trimmed.is_empty() {
+        for label in trimmed.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+    }
+    out.push(0);
+}
+
+fn encode_record(rr: &MockRecord, out: &mut Vec<u8>) {
+    match rr {
+        MockRecord::A { name, ttl, ip } => {
+            encode_wire_name(name, out);
+            out.extend_from_slice(&TYPE_A.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+        }
+        MockRecord::Aaaa { name, ttl, ip } => {
+            encode_wire_name(name, out);
+            out.extend_from_slice(&TYPE_AAAA.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&16u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+        }
+        MockRecord::Cname { name, ttl, target } => {
+            encode_wire_name(name, out);
+            out.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            let mut rdata = Vec::new();
+            encode_wire_name(target, &mut rdata);
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        MockRecord::Soa { zone, ttl, minimum } => {
+            encode_wire_name(zone, out);
+            out.extend_from_slice(&TYPE_SOA.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            let mut rdata = Vec::new();
+            encode_wire_name(&format!("ns1.{zone}"), &mut rdata);
+            encode_wire_name(&format!("hostmaster.{zone}"), &mut rdata);
+            rdata.extend_from_slice(&1u32.to_be_bytes()); // serial
+            rdata.extend_from_slice(&60u32.to_be_bytes()); // refresh
+            rdata.extend_from_slice(&60u32.to_be_bytes()); // retry
+            rdata.extend_from_slice(&600u32.to_be_bytes()); // expire
+            rdata.extend_from_slice(&minimum.to_be_bytes()); // minimum
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+    }
+}

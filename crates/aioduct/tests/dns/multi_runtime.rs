@@ -1,0 +1,2008 @@
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use aioduct::dns::{DnsConfig, LookupSource, NameServer};
+use aioduct::{
+    AddressFamily, EndpointPlanStream, EndpointQuery, EndpointSelection, ResolvePlanFuture,
+};
+
+use super::mock_server::{
+    MockDnsServer, MockRecord, MockReply, ParsedQuery, RCODE_BADVERS, RCODE_FORMERR,
+    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TransportKind,
+};
+
+fn assert_spoof_oracle(addrs: &[SocketAddr], queries: &[ParsedQuery]) {
+    //= references/rfc/rfc5452.txt#section-9.1
+    //= type=test
+    //# A resolver implementation MUST match responses to all of the
+    //# following attributes of the query:
+    //#
+    //# o  Source address against query destination address
+    //#
+    //# o  Destination address against query source address
+    //#
+    //# o  Destination port against query source port
+    //#
+    //# o  Query ID
+    //#
+    //# o  Query name
+    //#
+    //# o  Query class and type
+    //#
+    //# before applying DNS trustworthiness rules (see Section 5.4.1 of
+    //# [RFC2181]).
+    //#
+    //# A mismatch and the response MUST be considered invalid.
+    assert_eq!(
+        addrs,
+        &["192.0.2.77:443".parse::<SocketAddr>().unwrap()],
+        "spoofed UDP packets with wrong source port, wrong TXID, or wrong 0x20 case must be ignored"
+    );
+    assert_eq!(
+        queries.len(),
+        1,
+        "genuine response must complete on the same live UDP socket without retransmission"
+    );
+    assert_eq!(queries[0].transport, TransportKind::Udp);
+}
+
+fn endpoint_query(host: &str) -> EndpointQuery {
+    EndpointQuery {
+        host: host.to_owned(),
+        port: 8443,
+        address_family: AddressFamily::Any,
+        selection: EndpointSelection::Initial,
+        deadline: Some(Instant::now() + Duration::from_secs(5)),
+    }
+}
+
+fn dns_config(server: SocketAddr) -> DnsConfig {
+    DnsConfig::from_name_servers([NameServer::udp(server)])
+        .with_lookup_order([LookupSource::Dns])
+        .with_timeout(Duration::from_secs(2))
+        .with_attempts(1)
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! dns_contract_suite {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod dns {
+                use std::fmt::Debug;
+                use std::io;
+                use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::time::{Duration, Instant};
+
+                use aioduct::dns::{
+                    DnsConfig, DnsResolver, DomainRoute, LookupSource, NameServer,
+                };
+                use aioduct::runtime::$runtime;
+                use aioduct::{
+                    $client as Client, AddressFamily, AioductError, ClientSideLoadBalancingConfig,
+                    EndpointFamilies, EndpointOutcome, EndpointPlanStream, EndpointSelection,
+                    EndpointView, FallbackResolver, NoEndpointsReason, Resolve, ResolvePlanFuture,
+                    ResolveRequest, RuntimeCompletion, StaticResolver, SystemResolver,
+                };
+                use aioduct_test_server::h1::{H1Server, hello};
+                use futures_util::StreamExt;
+                use http::StatusCode;
+
+                use super::super::super::{
+                    MockDnsServer, MockRecord, MockReply, RCODE_BADVERS, RCODE_FORMERR,
+                    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TransportKind,
+                    assert_spoof_oracle, dns_config, endpoint_query,
+                };
+
+                #[test]
+                fn ordinary_resolve_udp_families_hosts_split_dns_and_cache_hit() {
+                    let global = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("dual.example.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "dual.example.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 10),
+                        }]),
+                        ("dual.example.", TYPE_AAAA) => {
+                            MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "dual.example.".to_owned(),
+                                ttl: 60,
+                                ip: "2001:db8::10".parse::<Ipv6Addr>().unwrap(),
+                            }])
+                        }
+                        _ => MockReply::nxdomain_with_soa("example.", 30),
+                    });
+
+                    let corp = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("api.corp.internal.", TYPE_A) => {
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "api.corp.internal.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(10, 42, 0, 7),
+                            }])
+                        }
+                        ("api.corp.internal.", TYPE_AAAA) => {
+                            MockReply::nodata_with_soa("corp.internal.", 30)
+                        }
+                        _ => MockReply::nxdomain_with_soa("corp.internal.", 30),
+                    });
+
+                    let route = DomainRoute::new("corp.internal", [NameServer::udp(corp.addr())])
+                        .unwrap()
+                        .with_search_order(10)
+                        .with_timeout(Duration::from_secs(2));
+                    let config = DnsConfig::from_name_servers([NameServer::udp(global.addr())])
+                        .with_domain_route(route)
+                        .with_hosts_text("127.0.0.1 local-override.test\n")
+                        .with_timeout(Duration::from_secs(2))
+                        .with_attempts(1);
+
+                    let resolver = DnsResolver::from_config(config.clone());
+                    let uncached =
+                        DnsResolver::from_config(config.with_cache_max_entries(0));
+
+                    $runtime::block_on(async {
+                        // 1. Static hosts entry resolves with 0 wire packets.
+                        let hosts_addrs = resolver
+                            .resolve(ResolveRequest::new("local-override.test", 8080))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            hosts_addrs,
+                            vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+                        );
+                        assert_eq!(global.query_count(), 0);
+                        assert_eq!(corp.query_count(), 0);
+
+                        // 2. Dual-stack UDP resolve with AddressFamily preferences.
+                        let v4_preferred = resolver
+                            .resolve(
+                                ResolveRequest::new("dual.example.", 443)
+                                    .with_address_family(AddressFamily::PreferIpv4),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            v4_preferred,
+                            vec![
+                                "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                                "[2001:db8::10]:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+                        let after_first = global.query_count();
+                        assert_eq!(after_first, 2);
+
+                        // 3. Repeat queries hit cache (0 additional wire packets) and honor family filters.
+                        let v6_only = resolver
+                            .resolve(
+                                ResolveRequest::new("dual.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv6Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            v6_only,
+                            vec!["[2001:db8::10]:443".parse::<SocketAddr>().unwrap()]
+                        );
+                        let v4_only = resolver
+                            .resolve(
+                                ResolveRequest::new("dual.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            v4_only,
+                            vec!["192.0.2.10:443".parse::<SocketAddr>().unwrap()]
+                        );
+                        assert_eq!(
+                            global.query_count(),
+                            after_first,
+                            "cached lookups must send 0 wire packets"
+                        );
+
+                        // 4. Split-DNS DomainRoute hits `corp` server, not `global`.
+                        let corp_addrs = resolver
+                            .resolve(
+                                ResolveRequest::new("api.corp.internal.", 8443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            corp_addrs,
+                            vec!["10.42.0.7:8443".parse::<SocketAddr>().unwrap()]
+                        );
+                        assert_eq!(global.query_count(), after_first);
+                        assert_eq!(corp.query_count(), 1);
+
+                        // 5. `with_cache_max_entries(0)` queries upstream every time.
+                        let before_uncached = global.query_count();
+                        for _ in 0..2 {
+                            let addrs = uncached
+                                .resolve(
+                                    ResolveRequest::new("dual.example.", 80)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>()
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                addrs,
+                                vec!["192.0.2.10:80".parse::<SocketAddr>().unwrap()]
+                            );
+                        }
+                        assert_eq!(global.query_count(), before_uncached + 2);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn udp_truncation_falls_back_to_tcp_and_use_vc_uses_tcp_directly() {
+                    let server = MockDnsServer::spawn(|q| {
+                        if q.qname_lower == "big.example." && q.qtype == TYPE_A {
+                            if q.transport == TransportKind::Udp {
+                                MockReply::truncated()
+                            } else {
+                                MockReply::noerror(vec![
+                                    MockRecord::A {
+                                        name: "big.example.".to_owned(),
+                                        ttl: 30,
+                                        ip: Ipv4Addr::new(198, 51, 100, 1),
+                                    },
+                                    MockRecord::A {
+                                        name: "big.example.".to_owned(),
+                                        ttl: 30,
+                                        ip: Ipv4Addr::new(198, 51, 100, 2),
+                                    },
+                                ])
+                            }
+                        } else {
+                            MockReply::nodata_with_soa("example.", 30)
+                        }
+                    });
+
+                    let udp_resolver = DnsResolver::from_config(
+                        dns_config(server.addr()).with_cache_max_entries(0),
+                    );
+                    let vc_resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_use_vc(true)
+                            .with_cache_max_entries(0),
+                    );
+                    let tcp_ns_resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::tcp(server.addr())])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(2))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // 1. UDP TC=1 automatically falls back to 2-byte length-framed TCP.
+                        let addrs = udp_resolver
+                            .resolve(
+                                ResolveRequest::new("big.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            addrs,
+                            vec![
+                                "198.51.100.1:443".parse::<SocketAddr>().unwrap(),
+                                "198.51.100.2:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+                        let qs = server.queries();
+                        assert_eq!(qs.len(), 2);
+                        assert_eq!(qs[0].transport, TransportKind::Udp);
+                        assert_eq!(qs[1].transport, TransportKind::Tcp);
+
+                        // 2. `use_vc(true)` uses TCP directly (0 UDP queries).
+                        let before_vc = server.query_count();
+                        let addrs = vc_resolver
+                            .resolve(
+                                ResolveRequest::new("big.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(addrs.len(), 2);
+                        let after_vc = server.queries();
+                        assert_eq!(after_vc.len(), before_vc + 1);
+                        assert_eq!(after_vc[before_vc].transport, TransportKind::Tcp);
+
+                        // 3. `NameServer::tcp` uses TCP directly (0 UDP queries).
+                        let before_tcp = server.query_count();
+                        let addrs = tcp_ns_resolver
+                            .resolve(
+                                ResolveRequest::new("big.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(addrs.len(), 2);
+                        let after_tcp = server.queries();
+                        assert_eq!(after_tcp.len(), before_tcp + 1);
+                        assert_eq!(after_tcp[before_tcp].transport, TransportKind::Tcp);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn spoofed_udp_datagrams_are_ignored_while_genuine_reply_succeeds() {
+                    let server = MockDnsServer::spawn(|q| {
+                        if q.qname_lower == "spoof.example." && q.qtype == TYPE_A {
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "spoof.example.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 77),
+                            }])
+                            .with_spoof_before_reply(Ipv4Addr::new(203, 0, 113, 66))
+                        } else {
+                            MockReply::nodata_with_soa("example.", 30)
+                        }
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        dns_config(server.addr()).with_cache_max_entries(0),
+                    );
+
+                    let addrs = $runtime::block_on(async {
+                        resolver
+                            .resolve(
+                                ResolveRequest::new("spoof.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap()
+                    })
+                    .unwrap();
+
+                    assert_spoof_oracle(&addrs, &server.queries());
+                }
+
+                #[test]
+                fn edns0_formerr_and_badvers_retry_without_edns0_and_cache_downgrade() {
+                    for reject_rcode in [RCODE_FORMERR, RCODE_BADVERS] {
+                        let server = MockDnsServer::spawn(move |q| {
+                            if q.has_edns0 {
+                                return MockReply::error(reject_rcode);
+                            }
+                            if q.qtype == TYPE_A {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: q.qname_lower.clone(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 55),
+                                }])
+                            } else {
+                                MockReply::nodata_with_soa("example.", 30)
+                            }
+                        });
+
+                        let resolver = DnsResolver::from_config(
+                            dns_config(server.addr()).with_cache_max_entries(0),
+                        );
+
+                        $runtime::block_on(async {
+                            // First query probes EDNS0, gets FORMERR/BADVERS, retries without OPT.
+                            let first = resolver
+                                .resolve(
+                                    ResolveRequest::new("legacy1.example.", 80)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>()
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                first,
+                                vec!["192.0.2.55:80".parse::<SocketAddr>().unwrap()]
+                            );
+
+                            let qs = server.queries();
+                            assert_eq!(qs.len(), 2);
+                            assert!(qs[0].has_edns0);
+                            assert!(!qs[1].has_edns0);
+
+                            // Second query skips EDNS0 immediately due to cached server downgrade.
+                            let second = resolver
+                                .resolve(
+                                    ResolveRequest::new("legacy2.example.", 80)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>()
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                second,
+                                vec!["192.0.2.55:80".parse::<SocketAddr>().unwrap()]
+                            );
+                            let qs = server.queries();
+                            assert_eq!(qs.len(), 3);
+                            assert!(!qs[2].has_edns0);
+                        })
+                        .unwrap();
+                    }
+                }
+
+                #[test]
+                fn endpoint_discovery_streams_first_family_pins_search_name_and_refreshes() {
+                    let aaaa_gate = ReplyGate::new();
+                    let gate_for_server = aaaa_gate.clone();
+                    let refresh_phase = Arc::new(AtomicUsize::new(0));
+                    let phase_for_server = Arc::clone(&refresh_phase);
+
+                    let server = MockDnsServer::spawn(move |q| {
+                        let phase = phase_for_server.load(Ordering::SeqCst);
+                        match (q.qname_lower.as_str(), q.qtype, phase) {
+                            ("infer.first.test.", TYPE_A, 0) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "infer.first.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 80),
+                                }])
+                            }
+                            ("infer.first.test.", TYPE_AAAA, 0) => {
+                                MockReply::nodata_with_soa("first.test.", 30)
+                                    .with_gate(gate_for_server.clone())
+                            }
+                            ("infer.first.test.", TYPE_A, 1) => {
+                                MockReply::nxdomain_with_soa("first.test.", 30)
+                            }
+                            ("infer.first.test.", TYPE_A, 2) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "infer.first.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 81),
+                                }])
+                            }
+                            _ => MockReply::nxdomain_with_soa("test.", 30),
+                        }
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_search(["first.test.", "second.test."])
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        let mut answers = resolver
+                            .resolve_endpoints(endpoint_query("infer"))
+                            .drive::<$runtime>();
+
+                        // A settles immediately while AAAA is still blocked on `aaaa_gate`.
+                        let ipv4 = answers.next().await.unwrap().unwrap();
+                        assert_eq!(ipv4.families, EndpointFamilies::Ipv4);
+                        assert_eq!(ipv4.scope.families, EndpointFamilies::Both);
+                        assert_eq!(ipv4.scope.fqdn.as_deref(), Some("infer.first.test."));
+                        assert!(ipv4.valid_until.unwrap() > Instant::now());
+                        assert!(
+                            matches!(ipv4.outcome, EndpointOutcome::Addresses(ref a) if a == &["192.0.2.80:8443".parse::<SocketAddr>().unwrap()])
+                        );
+
+                        // Release AAAA and observe matching-scope NoData.
+                        aaaa_gate.open();
+                        let ipv6 = answers.next().await.unwrap().unwrap();
+                        assert_eq!(ipv6.scope, ipv4.scope);
+                        assert_eq!(ipv6.families, EndpointFamilies::Ipv6);
+                        assert!(matches!(ipv6.outcome, EndpointOutcome::NoData));
+                        assert!(answers.next().await.is_none());
+
+                        // Refresh selected scope for Ipv4Only -> NxDomain keeps exact scope.
+                        refresh_phase.store(1, Ordering::SeqCst);
+                        let mut refresh_q = endpoint_query("infer");
+                        refresh_q.selection = EndpointSelection::Refresh(ipv4.scope.clone());
+                        refresh_q.address_family = AddressFamily::Ipv4Only;
+                        let mut refresh = resolver.resolve_endpoints(refresh_q).drive::<$runtime>();
+                        let gone = refresh.next().await.unwrap().unwrap();
+                        assert_eq!(gone.scope, ipv4.scope);
+                        assert_eq!(gone.families, EndpointFamilies::Ipv4);
+                        assert!(matches!(gone.outcome, EndpointOutcome::NxDomain));
+                        assert!(refresh.next().await.is_none());
+
+                        // Pinned selection queries the pinned FQDN directly.
+                        refresh_phase.store(2, Ordering::SeqCst);
+                        let mut pinned_q = endpoint_query("infer");
+                        pinned_q.selection = EndpointSelection::Pinned(ipv4.scope.clone());
+                        pinned_q.address_family = AddressFamily::Ipv4Only;
+                        let mut pinned = resolver.resolve_endpoints(pinned_q).drive::<$runtime>();
+                        let recovered = pinned.next().await.unwrap().unwrap();
+                        assert_eq!(recovered.scope, ipv4.scope);
+                        assert!(
+                            matches!(recovered.outcome, EndpointOutcome::Addresses(ref a) if a == &["192.0.2.81:8443".parse::<SocketAddr>().unwrap()])
+                        );
+                        assert!(pinned.next().await.is_none());
+
+                        // Pinned foreign EndpointView fails immediately with 0 wire queries.
+                        let before_foreign = server.query_count();
+                        let mut foreign_scope = ipv4.scope.clone();
+                        foreign_scope.view = EndpointView::new();
+                        let mut foreign_q = endpoint_query("infer");
+                        foreign_q.selection = EndpointSelection::Pinned(foreign_scope);
+                        let err = resolver
+                            .resolve_endpoints(foreign_q)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, AioductError::Io(ref e) if e.kind() == io::ErrorKind::AddrNotAvailable),
+                            "expected AddrNotAvailable for foreign pinned view, got {err:?}"
+                        );
+                        assert_eq!(server.query_count(), before_foreign);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn endpoint_discovery_untrusted_and_soa_negative_verification() {
+                    let server = MockDnsServer::spawn(|q| match q.qname_lower.as_str() {
+                        "missing-soa.test." => MockReply::nxdomain_without_soa(),
+                        "wrong-soa.test." => MockReply::nxdomain_with_soa("other.invalid.", 30),
+                        "valid-neg.test." => MockReply::nxdomain_with_soa("test.", 30),
+                        _ => MockReply::nxdomain_with_soa("test.", 30),
+                    });
+
+                    let untrusted = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([
+                            NameServer::udp(server.addr()).with_trust_negative_responses(false),
+                        ])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(2))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    );
+                    let trusted = DnsResolver::from_config(
+                        dns_config(server.addr()).with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // Untrusted server negative cannot withdraw endpoints.
+                        let mut q = endpoint_query("valid-neg.test.");
+                        q.address_family = AddressFamily::Ipv4Only;
+                        let ans = untrusted
+                            .resolve_endpoints(q.clone())
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(matches!(ans.outcome, EndpointOutcome::Failed(_)));
+
+                        // Trusted server with missing SOA or non-enclosing SOA -> Failed.
+                        for host in ["missing-soa.test.", "wrong-soa.test."] {
+                            let mut q = endpoint_query(host);
+                            q.address_family = AddressFamily::Ipv4Only;
+                            let ans = trusted
+                                .resolve_endpoints(q)
+                                .drive::<$runtime>()
+                                .next()
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert!(
+                                matches!(ans.outcome, EndpointOutcome::Failed(_)),
+                                "{host} must yield Failed without enclosing SOA, got {ans:?}"
+                            );
+                        }
+
+                        // Trusted server with enclosing IN SOA -> verified NxDomain.
+                        let ans = trusted
+                            .resolve_endpoints(q)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(matches!(ans.outcome, EndpointOutcome::NxDomain));
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn endpoint_discovery_cname_chain_split_and_alias_ttl_clamping() {
+                    let server = MockDnsServer::spawn(|q| {
+                        // 1. Multi-hop CNAME with 5s alias TTL and 30s target A TTL.
+                        if q.qname_lower == "alias.test." && q.qtype == TYPE_A {
+                            return MockReply::noerror(vec![MockRecord::Cname {
+                                name: "alias.test.".to_owned(),
+                                ttl: 5,
+                                target: "mid.test.".to_owned(),
+                            }]);
+                        }
+                        if q.qname_lower == "mid.test." && q.qtype == TYPE_A {
+                            return MockReply::noerror(vec![
+                                MockRecord::Cname {
+                                    name: "mid.test.".to_owned(),
+                                    ttl: 15,
+                                    target: "target.other.".to_owned(),
+                                },
+                                MockRecord::A {
+                                    name: "target.other.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 99),
+                                },
+                            ]);
+                        }
+
+                        // 2. 8-hop split CNAME chain -> NxDomain with enclosing SOA (allowed).
+                        if let Some(rest) = q.qname_lower.strip_prefix("okhop")
+                            && let Some(idx_str) = rest.strip_suffix(".test.")
+                            && let Ok(idx) = idx_str.parse::<usize>()
+                        {
+                            if idx < 8 {
+                                let target = if idx == 7 {
+                                    "terminal.other.".to_owned()
+                                } else {
+                                    format!("okhop{}.test.", idx + 1)
+                                };
+                                return MockReply::noerror(vec![MockRecord::Cname {
+                                    name: q.qname_lower.clone(),
+                                    ttl: 5,
+                                    target,
+                                }]);
+                            }
+                        }
+                        if q.qname_lower == "terminal.other." {
+                            return MockReply::nxdomain_with_soa("other.", 30);
+                        }
+
+                        // 3. 9-hop split CNAME chain -> rejected as depth overflow.
+                        if let Some(rest) = q.qname_lower.strip_prefix("badhop")
+                            && let Some(idx_str) = rest.strip_suffix(".test.")
+                            && let Ok(idx) = idx_str.parse::<usize>()
+                        {
+                            if idx < 9 {
+                                let target = if idx == 8 {
+                                    "terminal.other.".to_owned()
+                                } else {
+                                    format!("badhop{}.test.", idx + 1)
+                                };
+                                return MockReply::noerror(vec![MockRecord::Cname {
+                                    name: q.qname_lower.clone(),
+                                    ttl: 5,
+                                    target,
+                                }]);
+                            }
+                        }
+
+                        let _ = TYPE_CNAME;
+                        MockReply::nxdomain_with_soa("test.", 30)
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        dns_config(server.addr()).with_cache_max_entries(64),
+                    );
+
+                    $runtime::block_on(async {
+                        // Positive multi-hop CNAME keeps original scope name & clamps TTL to 5s.
+                        let mut q = endpoint_query("alias.test.");
+                        q.address_family = AddressFamily::Ipv4Only;
+                        let ans = resolver
+                            .resolve_endpoints(q)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(ans.scope.fqdn.as_deref(), Some("alias.test."));
+                        assert_eq!(ans.families, EndpointFamilies::Ipv4);
+                        assert!(
+                            matches!(ans.outcome, EndpointOutcome::Addresses(ref a) if a == &["192.0.2.99:8443".parse::<SocketAddr>().unwrap()])
+                        );
+                        assert!(ans.valid_until.unwrap() <= Instant::now() + Duration::from_secs(5));
+
+                        // 8-hop split CNAME chain succeeds with verified NxDomain.
+                        let mut q8 = endpoint_query("okhop0.test.");
+                        q8.address_family = AddressFamily::Ipv4Only;
+                        let ans8 = resolver
+                            .resolve_endpoints(q8)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(ans8.scope.fqdn.as_deref(), Some("okhop0.test."));
+                        assert!(matches!(ans8.outcome, EndpointOutcome::NxDomain));
+
+                        // 9-hop split CNAME chain fails rather than accepting NxDomain.
+                        let mut q9 = endpoint_query("badhop0.test.");
+                        q9.address_family = AddressFamily::Ipv4Only;
+                        let ans9 = resolver
+                            .resolve_endpoints(q9)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(ans9.scope.fqdn.as_deref(), Some("badhop0.test."));
+                        assert!(matches!(ans9.outcome, EndpointOutcome::Failed(_)));
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn endpoint_discovery_no_aaaa_parallel_errors_and_search_error_isolation() {
+                    let server = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("v4only.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "v4only.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 11),
+                        }]),
+                        ("parallel.test.", TYPE_AAAA) => MockReply::error(RCODE_SERVFAIL),
+                        ("parallel.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "parallel.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 12),
+                        }]),
+                        ("svc.first.test.", _) => MockReply::error(RCODE_SERVFAIL),
+                        ("svc.second.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "svc.second.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 13),
+                        }]),
+                        ("svc.second.test.", TYPE_AAAA) => {
+                            MockReply::nodata_with_soa("second.test.", 30)
+                        }
+                        _ => MockReply::nxdomain_with_soa("test.", 30),
+                    });
+
+                    let no_aaaa_resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_no_aaaa(true)
+                            .with_cache_max_entries(0),
+                    );
+                    let dual_resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_search(["first.test.", "second.test."])
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // 1. `no_aaaa(true)` sends only A and sets single-stack Ipv4 scope.
+                        let ans = no_aaaa_resolver
+                            .resolve_endpoints(endpoint_query("v4only.test."))
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(ans.scope.families, EndpointFamilies::Ipv4);
+                        assert_eq!(ans.families, EndpointFamilies::Ipv4);
+                        assert!(
+                            server
+                                .queries()
+                                .iter()
+                                .all(|q| !(q.qname_lower == "v4only.test." && q.qtype == TYPE_AAAA))
+                        );
+
+                        // Incompatible Ipv6Only query under `no_aaaa(true)` fails immediately.
+                        let mut v6_q = endpoint_query("v4only.test.");
+                        v6_q.address_family = AddressFamily::Ipv6Only;
+                        let err = no_aaaa_resolver
+                            .resolve_endpoints(v6_q)
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, AioductError::Io(ref e) if e.kind() == io::ErrorKind::AddrNotAvailable)
+                        );
+
+                        // 2. Parallel AAAA SERVFAIL emits Failed(Ipv6) alongside Addresses(Ipv4).
+                        let items: Vec<_> = dual_resolver
+                            .resolve_endpoints(endpoint_query("parallel.test."))
+                            .drive::<$runtime>()
+                            .collect::<Vec<_>>()
+                            .await
+                            .into_iter()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(items.len(), 2);
+                        assert_eq!(items[0].scope, items[1].scope);
+                        assert!(items.iter().any(|a| {
+                            a.families == EndpointFamilies::Ipv6
+                                && matches!(a.outcome, EndpointOutcome::Failed(_))
+                        }));
+                        assert!(items.iter().any(|a| {
+                            a.families == EndpointFamilies::Ipv4
+                                && matches!(a.outcome, EndpointOutcome::Addresses(ref addrs) if addrs == &["192.0.2.12:8443".parse::<SocketAddr>().unwrap()])
+                        }));
+
+                        // 3. Search candidate 1 SERVFAIL does not leak into candidate 2's scope.
+                        let mut search_q = endpoint_query("svc");
+                        search_q.address_family = AddressFamily::Ipv4Only;
+                        let search_items: Vec<_> = dual_resolver
+                            .resolve_endpoints(search_q)
+                            .drive::<$runtime>()
+                            .collect::<Vec<_>>()
+                            .await
+                            .into_iter()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(search_items.len(), 1);
+                        assert_eq!(
+                            search_items[0].scope.fqdn.as_deref(),
+                            Some("svc.second.test.")
+                        );
+                        assert!(matches!(
+                            search_items[0].outcome,
+                            EndpointOutcome::Addresses(_)
+                        ));
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn endpoint_discovery_deadline_before_and_after_first_answer() {
+                    let server = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("stall.test.", _) => MockReply::drop_silently(),
+                        ("partial.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "partial.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 21),
+                        }]),
+                        ("partial.test.", TYPE_AAAA) => MockReply::drop_silently(),
+                        _ => MockReply::nxdomain_with_soa("test.", 30),
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_timeout(Duration::from_secs(5))
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // 1. Deadline expires before any answer -> Err(Timeout) then None.
+                        let mut q = endpoint_query("stall.test.");
+                        q.deadline = Some(Instant::now() + Duration::from_millis(80));
+                        let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
+                        let err = stream.next().await.unwrap().unwrap_err();
+                        assert!(matches!(err, AioductError::Timeout), "got {err:?}");
+                        assert!(stream.next().await.is_none());
+
+                        // 2. Deadline expires after A arrives -> clean EOF with no error.
+                        let mut q = endpoint_query("partial.test.");
+                        q.deadline = Some(Instant::now() + Duration::from_millis(400));
+                        let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
+                        let first = stream.next().await.unwrap().unwrap();
+                        assert_eq!(first.families, EndpointFamilies::Ipv4);
+                        assert!(matches!(first.outcome, EndpointOutcome::Addresses(_)));
+                        assert!(
+                            stream.next().await.is_none(),
+                            "expiry after delivering an answer must end cleanly without error"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn http_client_dns_and_client_side_load_balancing_end_to_end() {
+                    let origin = H1Server::spawn(hello);
+                    let origin_port = origin.addr.port();
+                    let lb_phase = Arc::new(AtomicUsize::new(0));
+                    let phase_for_dns = Arc::clone(&lb_phase);
+
+                    let dns = MockDnsServer::spawn(move |q| {
+                        let phase = phase_for_dns.load(Ordering::SeqCst);
+                        match (q.qname_lower.as_str(), q.qtype, phase) {
+                            ("app.dns.test.", TYPE_A, _) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "app.dns.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }])
+                            }
+                            ("lb.dns.test.", TYPE_A, 0) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "lb.dns.test.".to_owned(),
+                                    ttl: 0,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }])
+                            }
+                            ("lb.dns.test.", TYPE_AAAA, 0) => {
+                                MockReply::nodata_with_soa("dns.test.", 0)
+                            }
+                            ("lb.dns.test.", _, _) => MockReply::nxdomain_with_soa("dns.test.", 60),
+                            (_, TYPE_AAAA, _) => MockReply::nodata_with_soa("dns.test.", 60),
+                            _ => MockReply::nxdomain_with_soa("dns.test.", 60),
+                        }
+                    });
+
+                    let cfg = dns_config(dns.addr()).with_cache_max_entries(0);
+
+                    $runtime::block_on(async {
+                        // 1. Ordinary client via `builder().dns(cfg)`.
+                        let client = Client::builder()
+                            .dns(cfg.clone())
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let resp = client
+                            .get(&format!("http://app.dns.test:{origin_port}/hello"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+
+                        // 2. Client with `client_side_load_balancing` backed by `DnsResolver`:
+                        //    verify initial discovery, live refresh past `min_refresh_interval`,
+                        //    and corroborated `NXDOMAIN` withdrawal (`ConfirmedEmpty`).
+                        //    `max_stale` is set above the 2s conflicting-NXDOMAIN retry ceiling
+                        //    so stale expiry cannot mask corroborated withdrawal if a background
+                        //    refresh round happens to span the `lb_phase` transition.
+                        let lb_client = Client::builder()
+                            .dns(cfg)
+                            .client_side_load_balancing(
+                                ClientSideLoadBalancingConfig::default()
+                                    .min_refresh_interval(Duration::from_millis(50))
+                                    .refresh_interval(Duration::from_millis(50))
+                                    .max_stale(Duration::from_secs(5)),
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let resp = lb_client
+                            .get(&format!("http://lb.dns.test:{origin_port}/lb/1"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+
+                        let lb_queries_initial = dns
+                            .queries()
+                            .into_iter()
+                            .filter(|q| q.qname_lower == "lb.dns.test.")
+                            .count();
+                        assert!(
+                            lb_queries_initial >= 1,
+                            "expected live DNS queries for `lb.dns.test.`"
+                        );
+
+                        // Wait past `min_refresh_interval` so the TTL=0 entry triggers at least
+                        // one full live refresh round (A + AAAA) before flipping `lb_phase`.
+                        let mut lb_queries_after_refresh = lb_queries_initial;
+                        for attempt in 0..30 {
+                            $runtime::sleep(Duration::from_millis(40)).await;
+                            let resp = lb_client
+                                .get(&format!("http://lb.dns.test:{origin_port}/lb/refresh/{attempt}"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                            lb_queries_after_refresh = dns
+                                .queries()
+                                .into_iter()
+                                .filter(|q| q.qname_lower == "lb.dns.test.")
+                                .count();
+                            if lb_queries_after_refresh >= lb_queries_initial + 2 {
+                                break;
+                            }
+                        }
+                        assert!(
+                            lb_queries_after_refresh >= lb_queries_initial + 2,
+                            "expected live LB refresh round for `lb.dns.test.` ({lb_queries_after_refresh} < {})",
+                            lb_queries_initial + 2
+                        );
+
+                        // Flip DNS to corroborated NXDOMAIN on both families. If a background
+                        // 50ms refresh round is mid-flight across the flip, Membership treats
+                        // the split A/AAAA evidence as conflicting NXDOMAIN and schedules one
+                        // whole-scope retry in 1000..2000ms before the next unsplit round
+                        // confirms `ConfirmedEmpty`. Bound by a 4s monotonic deadline (< 5s
+                        // `max_stale`) and assert `NoEndpointsReason::ConfirmedEmpty`.
+                        lb_phase.store(1, Ordering::SeqCst);
+                        let withdraw_deadline = Instant::now() + Duration::from_secs(4);
+                        let mut attempt = 0usize;
+                        let mut withdrawn = false;
+                        while Instant::now() < withdraw_deadline {
+                            $runtime::sleep(Duration::from_millis(40)).await;
+                            let outcome = lb_client
+                                .get(&format!("http://lb.dns.test:{origin_port}/lb/withdraw/{attempt}"))
+                                .unwrap()
+                                .send()
+                                .await;
+                            attempt += 1;
+                            if let Err(err) = outcome {
+                                let root = err.inner().unwrap_or(&err);
+                                assert!(
+                                    matches!(
+                                        root,
+                                        AioductError::NoAvailableEndpoints {
+                                            reason: NoEndpointsReason::ConfirmedEmpty
+                                        }
+                                    ),
+                                    "expected ConfirmedEmpty withdrawal after corroborated NXDOMAIN, got {err:?}"
+                                );
+                                withdrawn = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            withdrawn,
+                            "corroborated NXDOMAIN refresh must withdraw LB endpoints within 4s"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn tcp_framing_split_chunks_zero_length_and_mid_frame_eof_failover() {
+                    let split_server =
+                        MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype, q.transport) {
+                            ("split-tc.test.", TYPE_A, TransportKind::Udp) => MockReply::truncated(),
+                            ("split-tc.test.", TYPE_A, TransportKind::Tcp) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "split-tc.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 161),
+                                }])
+                                .with_tcp_split_chunks()
+                            }
+                            ("split-direct.test.", TYPE_A, TransportKind::Tcp) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "split-direct.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 162),
+                                }])
+                                .with_tcp_split_chunks()
+                            }
+                            _ => MockReply::nxdomain_with_soa("test.", 30),
+                        });
+
+                    let faulty_primary =
+                        MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                            ("zero-frame.test.", TYPE_A) => {
+                                MockReply::noerror(vec![]).with_tcp_zero_length_frame()
+                            }
+                            ("mid-eof.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                                name: "mid-eof.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(198, 51, 100, 99),
+                            }])
+                            .with_tcp_mid_frame_eof(),
+                            _ => MockReply::nxdomain_with_soa("test.", 30),
+                        });
+
+                    let healthy_secondary =
+                        MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                            ("zero-frame.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "zero-frame.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 163),
+                                }])
+                                .with_tcp_split_chunks()
+                            }
+                            ("mid-eof.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "mid-eof.test.".to_owned(),
+                                    ttl: 30,
+                                    ip: Ipv4Addr::new(192, 0, 2, 164),
+                                }])
+                                .with_tcp_split_chunks()
+                            }
+                            _ => MockReply::nxdomain_with_soa("test.", 30),
+                        });
+
+                    let split_udp_resolver = DnsResolver::from_config(
+                        dns_config(split_server.addr()).with_cache_max_entries(0),
+                    );
+                    let split_tcp_resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::tcp(split_server.addr())])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(2))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                    );
+                    let failover_cfg = DnsConfig::from_name_servers([
+                        NameServer::tcp(faulty_primary.addr()),
+                        NameServer::tcp(healthy_secondary.addr()),
+                    ])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(2))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                    // Separate resolvers so `ServerTracker` backoff from `zero-frame.test.` does
+                    // not skip `faulty_primary` when exercising `mid-eof.test.`.
+                    let zero_failover_resolver = DnsResolver::from_config(failover_cfg.clone());
+                    let eof_failover_resolver = DnsResolver::from_config(failover_cfg);
+
+                    $runtime::block_on(async {
+                        // 1. Split 2-byte length prefix + chunked payload after TC=1 fallback.
+                        let via_tc = split_udp_resolver
+                            .resolve(
+                                ResolveRequest::new("split-tc.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(via_tc, vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]);
+
+                        // 2. Direct TCP split header + chunked payload.
+                        let direct = split_tcp_resolver
+                            .resolve(
+                                ResolveRequest::new("split-direct.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(direct, vec!["192.0.2.162:443".parse::<SocketAddr>().unwrap()]);
+
+                        // 3. Zero-length TCP frame `[0, 0]` fails over to healthy secondary.
+                        let zero_failover = zero_failover_resolver
+                            .resolve(
+                                ResolveRequest::new("zero-frame.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            zero_failover,
+                            vec!["192.0.2.163:443".parse::<SocketAddr>().unwrap()]
+                        );
+
+                        // 4. Mid-frame premature TCP EOF fails over to healthy secondary.
+                        let eof_failover = eof_failover_resolver
+                            .resolve(
+                                ResolveRequest::new("mid-eof.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            eof_failover,
+                            vec!["192.0.2.164:443".parse::<SocketAddr>().unwrap()]
+                        );
+                    })
+                    .unwrap();
+
+                    assert!(
+                        faulty_primary
+                            .queries()
+                            .iter()
+                            .any(|q| q.qname_lower == "zero-frame.test." && q.transport == TransportKind::Tcp)
+                    );
+                    assert!(
+                        faulty_primary
+                            .queries()
+                            .iter()
+                            .any(|q| q.qname_lower == "mid-eof.test." && q.transport == TransportKind::Tcp)
+                    );
+                }
+
+                #[test]
+                fn from_system_resolver_and_builder_resolve_localhost_end_to_end() {
+                    let origin = H1Server::spawn(hello);
+                    let origin_port = origin.addr.port();
+
+                    #[cfg(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "dragonfly"
+                    ))]
+                    {
+                        let resolver = DnsResolver::from_system()
+                            .expect("DnsResolver::from_system should load on desktop/server OS");
+
+                        $runtime::block_on(async {
+                            // 1. Live `resolve` for `.localhost.` (RFC 6761 §6.3, offline).
+                            let addrs = resolver
+                                .resolve(
+                                    ResolveRequest::new("localhost", origin_port)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>()
+                                .await
+                                .unwrap();
+                            assert!(
+                                !addrs.is_empty()
+                                    && addrs
+                                        .iter()
+                                        .all(|a| a.ip().is_loopback() && a.port() == origin_port)
+                            );
+
+                            // 2. Live `resolve_endpoints` for `.localhost.`.
+                            let mut q = endpoint_query("localhost");
+                            q.port = origin_port;
+                            q.address_family = AddressFamily::Ipv4Only;
+                            let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
+                            let first = stream.next().await.unwrap().unwrap();
+                            assert!(matches!(
+                                first.outcome,
+                                EndpointOutcome::Addresses(ref a)
+                                    if !a.is_empty() && a.iter().all(|addr| addr.ip().is_loopback())
+                            ));
+                            assert!(stream.next().await.is_none());
+
+                            // 3. End-to-end HTTP GET via `Client::builder().dns_from_system()?`.
+                            let client = Client::builder()
+                                .dns_from_system()
+                                .unwrap()
+                                .address_family(AddressFamily::Ipv4Only)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let resp = client
+                                .get(&format!("http://localhost:{origin_port}/hello"))
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                        })
+                        .unwrap();
+                    }
+
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "dragonfly"
+                    )))]
+                    {
+                        assert!(matches!(
+                            DnsResolver::from_system(),
+                            Err(AioductError::Unsupported(_))
+                        ));
+                        let _ = origin_port;
+                    }
+                }
+
+                #[test]
+                fn fallback_resolver_pairs_dns_resolver_with_system_resolver() {
+                    let dns = MockDnsServer::spawn(|q| {
+                        if q.qname_lower == "primary.dns.test." && q.qtype == TYPE_A {
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "primary.dns.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 44),
+                            }])
+                        } else {
+                            MockReply::nxdomain_with_soa("dns.test.", 30)
+                        }
+                    });
+                    let stall_dns = MockDnsServer::spawn(|_| MockReply::drop_silently());
+
+                    let primary = DnsResolver::from_config(dns_config(dns.addr()));
+                    let mut static_backup = StaticResolver::new(None);
+                    static_backup.add(
+                        "backup.dns.test.".to_owned(),
+                        vec!["198.51.100.44:80".parse::<SocketAddr>().unwrap()],
+                    );
+                    let with_static = FallbackResolver::new(primary.clone(), static_backup);
+
+                    // Primary with empty nameservers fails on non-localhost names,
+                    // triggering fallback to a counting wrapper backed by `SystemResolver`.
+                    struct CountingLocalhostSystemResolver {
+                        calls: Arc<AtomicUsize>,
+                    }
+                    impl Resolve for CountingLocalhostSystemResolver {
+                        fn resolve(&self, request: ResolveRequest) -> aioduct::ResolvePlan {
+                            self.calls.fetch_add(1, Ordering::SeqCst);
+                            let redirected = ResolveRequest::new("localhost", request.port)
+                                .with_address_family(request.address_family)
+                                .with_deadline(request.deadline);
+                            SystemResolver.resolve(redirected)
+                        }
+                    }
+
+                    let failing_primary = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([])
+                            .with_lookup_order([LookupSource::Dns]),
+                    );
+                    let system_calls = Arc::new(AtomicUsize::new(0));
+                    let with_system = FallbackResolver::new(
+                        failing_primary.clone(),
+                        CountingLocalhostSystemResolver {
+                            calls: Arc::clone(&system_calls),
+                        },
+                    );
+
+                    $runtime::block_on(async {
+                        // Primary succeeds on `primary.dns.test.`.
+                        let p = with_static
+                            .resolve(
+                                ResolveRequest::new("primary.dns.test.", 80)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(p, vec!["192.0.2.44:80".parse::<SocketAddr>().unwrap()]);
+
+                        // Primary misses -> fallback serves `backup.dns.test.`.
+                        let b = with_static
+                            .resolve(
+                                ResolveRequest::new("backup.dns.test.", 80)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(b, vec!["198.51.100.44:80".parse::<SocketAddr>().unwrap()]);
+
+                        // Verify `failing_primary` genuinely fails on non-localhost names.
+                        let primary_err = failing_primary
+                            .resolve(
+                                ResolveRequest::new("fallback-to-system.invalid.", 80)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await;
+                        assert!(primary_err.is_err());
+
+                        // Failing primary falls back to `SystemResolver` (verified by call count).
+                        let sys = with_system
+                            .resolve(
+                                ResolveRequest::new("fallback-to-system.invalid.", 80)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(system_calls.load(Ordering::SeqCst), 1);
+                        assert!(!sys.is_empty());
+                        assert!(sys.iter().all(|a| a.ip().is_loopback() && a.port() == 80));
+
+                        // Single-stack (`no_aaaa(true)`) primary parity in `FallbackResolver`:
+                        // scope advertises `Ipv4`, primary supplies IPv4 cleanly on `Any` queries,
+                        // and NXDOMAIN from the single-stack primary adopts fallback cleanly.
+                        let single_stack_primary = DnsResolver::from_config(
+                            dns_config(dns.addr())
+                                .with_no_aaaa(true)
+                                .with_cache_max_entries(0),
+                        );
+                        let mut single_stack_backup = StaticResolver::new(None);
+                        single_stack_backup.add(
+                            "primary.dns.test.".to_owned(),
+                            vec!["198.51.100.88:8443".parse::<SocketAddr>().unwrap()],
+                        );
+                        single_stack_backup.add(
+                            "missing.dns.test.".to_owned(),
+                            vec!["198.51.100.89:8443".parse::<SocketAddr>().unwrap()],
+                        );
+                        let single_stack_fb =
+                            FallbackResolver::new(single_stack_primary, single_stack_backup);
+
+                        let mut ss_stream = single_stack_fb
+                            .resolve_endpoints(endpoint_query("primary.dns.test."))
+                            .drive::<$runtime>();
+                        let ss_primary = ss_stream.next().await.unwrap().unwrap();
+                        assert_eq!(ss_primary.scope.families, EndpointFamilies::Ipv4);
+                        assert_eq!(ss_primary.families, EndpointFamilies::Ipv4);
+                        assert!(matches!(
+                            ss_primary.outcome,
+                            EndpointOutcome::Addresses(ref a)
+                                if a == &["192.0.2.44:8443".parse::<SocketAddr>().unwrap()]
+                        ));
+                        assert!(ss_stream.next().await.is_none());
+
+                        let mut ss_fb_stream = single_stack_fb
+                            .resolve_endpoints(endpoint_query("missing.dns.test."))
+                            .drive::<$runtime>();
+                        let ss_adopted = ss_fb_stream.next().await.unwrap().unwrap();
+                        assert!(matches!(
+                            ss_adopted.outcome,
+                            EndpointOutcome::Addresses(ref a)
+                                if a == &["198.51.100.89:8443".parse::<SocketAddr>().unwrap()]
+                        ));
+
+                        // Outer `.with_deadline(...)` propagates into `SansIo`, `StaticResolver`
+                        // (`Delegate`), and `FallbackResolver` (`Fallback`) even when
+                        // `query.deadline` is `None`.
+                        let stalling = DnsResolver::from_config(
+                            dns_config(stall_dns.addr())
+                                .with_timeout(Duration::from_secs(5))
+                                .with_cache_max_entries(0),
+                        );
+                        let mut unbounded_q = endpoint_query("outer-deadline.test.");
+                        unbounded_q.deadline = None;
+
+                        let direct_err = stalling
+                            .resolve_endpoints(unbounded_q.clone())
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(100)))
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap_err();
+                        assert!(matches!(direct_err, AioductError::Timeout));
+
+                        let delegated = StaticResolver::new(Some(Arc::new(stalling.clone())));
+                        let delegate_err = delegated
+                            .resolve_endpoints(unbounded_q.clone())
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(100)))
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap_err();
+                        assert!(matches!(delegate_err, AioductError::Timeout));
+
+                        let mut fallback_target = StaticResolver::new(None);
+                        fallback_target.add(
+                            "outer-deadline.test.".to_owned(),
+                            vec!["198.51.100.77:8443".parse::<SocketAddr>().unwrap()],
+                        );
+                        let fallback_plan = FallbackResolver::new(stalling, fallback_target);
+                        let started = Instant::now();
+                        let fb_ans = fallback_plan
+                            .resolve_endpoints(unbounded_q)
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(400)))
+                            .drive::<$runtime>()
+                            .next()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(
+                            matches!(fb_ans.outcome, EndpointOutcome::Addresses(ref a) if a == &["198.51.100.77:8443".parse::<SocketAddr>().unwrap()]),
+                            "outer `.with_deadline` must propagate half-deadline into FallbackStream"
+                        );
+                        assert!(
+                            started.elapsed() < Duration::from_secs(2),
+                            "FallbackResolver with outer deadline should switch at midpoint"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn concurrent_cancellation_drops_in_flight_sockets_cleanly() {
+                    let server = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("stall-cancel.test.", _) => MockReply::drop_silently(),
+                        ("healthy.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "healthy.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 123),
+                        }]),
+                        _ => MockReply::nodata_with_soa("test.", 30),
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_timeout(Duration::from_secs(10))
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // Start both a ResolvePlanFuture and an EndpointPlanStream, poll until
+                        // their UDP queries reach the server, then drop both immediately.
+                        let mut resolve_fut = Box::pin(
+                            resolver
+                                .resolve(
+                                    ResolveRequest::new("stall-cancel.test.", 443)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>(),
+                        );
+                        let mut endpoint_stream = resolver
+                            .resolve_endpoints(endpoint_query("stall-cancel.test."))
+                            .drive::<$runtime>();
+
+                        // Drive a few short polls with the real runtime waker until sockets send.
+                        let wait_until = Instant::now() + Duration::from_secs(2);
+                        while server.query_count() < 2 && Instant::now() < wait_until {
+                            futures_util::future::poll_fn(|cx| {
+                                let _ = std::future::Future::poll(resolve_fut.as_mut(), cx);
+                                let _ = futures_util::Stream::poll_next(
+                                    std::pin::Pin::new(&mut endpoint_stream),
+                                    cx,
+                                );
+                                std::task::Poll::Ready(())
+                            })
+                            .await;
+                            $runtime::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert!(
+                            server.query_count() >= 2,
+                            "expected in-flight UDP queries before cancellation"
+                        );
+
+                        drop(resolve_fut);
+                        drop(endpoint_stream);
+
+                        // A subsequent lookup on the same resolver must complete immediately.
+                        let healthy = resolver
+                            .resolve(
+                                ResolveRequest::new("healthy.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            healthy,
+                            vec!["192.0.2.123:443".parse::<SocketAddr>().unwrap()]
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn compile_time_send_sync_and_unpin_bounds() {
+                    fn assert_send<T: Send>() {}
+                    fn assert_sync<T: Sync>() {}
+                    fn assert_unpin<T: Unpin>() {}
+                    fn assert_future<T: std::future::Future>() {}
+                    fn assert_clone_debug<T: Clone + Debug>() {}
+
+                    assert_send::<DnsResolver>();
+                    assert_sync::<DnsResolver>();
+                    assert_unpin::<DnsResolver>();
+                    assert_clone_debug::<DnsResolver>();
+                    assert_clone_debug::<DnsConfig>();
+                    assert_clone_debug::<NameServer>();
+                    assert_clone_debug::<DomainRoute>();
+                    assert_clone_debug::<LookupSource>();
+
+                    assert_future::<ResolvePlanFuture<$runtime>>();
+                    assert_unpin::<EndpointPlanStream<$runtime>>();
+                }
+            }
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    dns_contract_suite!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    dns_contract_suite!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    dns_contract_suite!(compio, CompioRuntime, CompioClient);
+}
+
+#[test]
+fn send_runtimes_preserve_send_on_resolve_and_endpoint_carriers() {
+    fn assert_send<T: Send>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_future<T: std::future::Future>() {}
+
+    assert_send::<aioduct::dns::DnsResolver>();
+    assert_unpin::<aioduct::dns::DnsResolver>();
+
+    #[cfg(feature = "tokio")]
+    {
+        assert_send::<ResolvePlanFuture<aioduct::runtime::TokioRuntime>>();
+        assert_future::<ResolvePlanFuture<aioduct::runtime::TokioRuntime>>();
+        assert_send::<EndpointPlanStream<aioduct::runtime::TokioRuntime>>();
+        assert_unpin::<EndpointPlanStream<aioduct::runtime::TokioRuntime>>();
+    }
+    #[cfg(feature = "smol")]
+    {
+        assert_send::<ResolvePlanFuture<aioduct::runtime::SmolRuntime>>();
+        assert_future::<ResolvePlanFuture<aioduct::runtime::SmolRuntime>>();
+        assert_send::<EndpointPlanStream<aioduct::runtime::SmolRuntime>>();
+        assert_unpin::<EndpointPlanStream<aioduct::runtime::SmolRuntime>>();
+    }
+    #[cfg(feature = "compio")]
+    {
+        assert_future::<ResolvePlanFuture<aioduct::runtime::CompioRuntime>>();
+        assert_unpin::<EndpointPlanStream<aioduct::runtime::CompioRuntime>>();
+    }
+}
+
+#[cfg(feature = "blocking")]
+mod blocking_dns {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use aioduct::ClientSideLoadBalancingConfig;
+    use aioduct_test_server::h1::{H1Server, hello};
+    use http::StatusCode;
+
+    use super::{MockDnsServer, MockRecord, MockReply, TYPE_A, TYPE_AAAA, dns_config};
+
+    macro_rules! blocking_dns_test {
+        ($fn_name:ident, $client:ident, $blocking:ident) => {
+            #[test]
+            fn $fn_name() {
+                let origin = H1Server::spawn(hello);
+                let origin_port = origin.addr.port();
+
+                let dns = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                    ("timeout.blocking.test.", _) => MockReply::drop_silently(),
+                    (_, TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                        name: q.qname_lower.clone(),
+                        ttl: 60,
+                        ip: Ipv4Addr::LOCALHOST,
+                    }]),
+                    (_, TYPE_AAAA) => MockReply::nodata_with_soa("blocking.test.", 60),
+                    _ => MockReply::nxdomain_with_soa("blocking.test.", 60),
+                });
+
+                // Share ONE `DnsResolver` across two separate blocking sessions (dropping
+                // session 1 before session 2 starts) to verify zero cross-session executor
+                // coupling, and keep DNS attempt timeout (5s) far above HTTP request timeout
+                // (200ms) so cancellation cleanly interrupts the in-flight lookup.
+                let shared_resolver = aioduct::dns::DnsResolver::from_config(
+                    dns_config(dns.addr()).with_timeout(Duration::from_secs(5)),
+                );
+
+                // 1. Session 1: sequential cached + uncached + mid-flight request-timeout
+                //    cancellation + recovery, then drop session 1 completely.
+                let inner = aioduct::$client::builder()
+                    .resolver(shared_resolver.clone())
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap();
+                let client = aioduct::$blocking::new(inner).unwrap();
+
+                for i in 0..3 {
+                    let resp = client
+                        .get(&format!("http://seq.blocking.test:{origin_port}/{i}"))
+                        .unwrap()
+                        .send()
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().unwrap(), "hello aioduct");
+                }
+
+                let err = client
+                    .get(&format!("http://timeout.blocking.test:{origin_port}/fail"))
+                    .unwrap()
+                    .timeout(Duration::from_millis(200))
+                    .send()
+                    .unwrap_err();
+                assert!(
+                    err.is_timeout(),
+                    "request timeout must cancel in-flight DNS cleanly, got {err:?}"
+                );
+
+                let recovered = client
+                    .get(&format!("http://fresh.blocking.test:{origin_port}/ok"))
+                    .unwrap()
+                    .send()
+                    .unwrap();
+                assert_eq!(recovered.status(), StatusCode::OK);
+                assert_eq!(recovered.text().unwrap(), "hello aioduct");
+
+                drop(client);
+
+                // 2. Session 2: reuse the SAME `DnsResolver` after session 1 has been
+                //    dropped, resolving both cached (`seq.blocking.test`) and fresh
+                //    (`lb.blocking.test`) hosts with `client_side_load_balancing`.
+                let lb_inner = aioduct::$client::builder()
+                    .resolver(shared_resolver)
+                    .client_side_load_balancing(
+                        ClientSideLoadBalancingConfig::default()
+                            .min_refresh_interval(Duration::from_secs(1))
+                            .refresh_interval(Duration::from_secs(30)),
+                    )
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap();
+                let lb_client = aioduct::$blocking::new(lb_inner).unwrap();
+
+                let cached_resp = lb_client
+                    .get(&format!("http://seq.blocking.test:{origin_port}/reused"))
+                    .unwrap()
+                    .send()
+                    .unwrap();
+                assert_eq!(cached_resp.status(), StatusCode::OK);
+                assert_eq!(cached_resp.text().unwrap(), "hello aioduct");
+
+                for i in 0..2 {
+                    let resp = lb_client
+                        .get(&format!("http://lb.blocking.test:{origin_port}/{i}"))
+                        .unwrap()
+                        .send()
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().unwrap(), "hello aioduct");
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    blocking_dns_test!(
+        tokio_blocking_dns_sequential_and_discovery_sessions,
+        TokioClient,
+        BlockingTokioClient
+    );
+
+    #[cfg(feature = "smol")]
+    blocking_dns_test!(
+        smol_blocking_dns_sequential_and_discovery_sessions,
+        SmolClient,
+        BlockingSmolClient
+    );
+
+    #[cfg(feature = "compio")]
+    blocking_dns_test!(
+        compio_blocking_dns_sequential_and_discovery_sessions,
+        CompioClient,
+        BlockingCompioClient
+    );
+}
+
+mod custom_runtime_async_io {
+    use std::future::Future;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use aioduct::dns::DnsResolver;
+    use aioduct::{
+        AddressFamily, AioductError, EndpointOutcome, LocalMode, Resolve, ResolveRequest,
+        RuntimeCompletion, SendMode,
+    };
+    use futures_util::StreamExt;
+
+    use super::{
+        MockDnsServer, MockRecord, MockReply, TYPE_A, TYPE_AAAA, TransportKind, dns_config,
+        endpoint_query,
+    };
+
+    struct BoxSleep(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+    impl Future for BoxSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.0.as_mut().poll(cx)
+        }
+    }
+
+    struct CustomSendRuntime;
+
+    impl RuntimeCompletion for CustomSendRuntime {
+        type Mode = SendMode;
+        type Sleep = BoxSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    struct CustomLocalRuntime;
+
+    impl RuntimeCompletion for CustomLocalRuntime {
+        type Mode = LocalMode;
+        type Sleep = BoxSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    #[test]
+    fn custom_send_and_local_runtimes_drive_async_io_udp_tcp_and_endpoints() {
+        let server =
+            MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype, q.transport) {
+                ("udp.custom.test.", TYPE_A, TransportKind::Udp) => {
+                    MockReply::noerror(vec![MockRecord::A {
+                        name: "udp.custom.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 150),
+                    }])
+                }
+                ("udp.custom.test.", TYPE_AAAA, _) => {
+                    MockReply::nodata_with_soa("custom.test.", 30)
+                }
+                ("tcp.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::truncated(),
+                ("tcp.custom.test.", TYPE_A, TransportKind::Tcp) => {
+                    MockReply::noerror(vec![MockRecord::A {
+                        name: "tcp.custom.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 151),
+                    }])
+                    .with_tcp_split_chunks()
+                }
+                _ => MockReply::nxdomain_with_soa("custom.test.", 30),
+            });
+
+        let faulty_tcp = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+            ("zero.custom.test.", TYPE_A) => {
+                MockReply::noerror(vec![]).with_tcp_zero_length_frame()
+            }
+            ("eof.custom.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                name: "eof.custom.test.".to_owned(),
+                ttl: 30,
+                ip: Ipv4Addr::new(198, 51, 100, 99),
+            }])
+            .with_tcp_mid_frame_eof(),
+            _ => MockReply::nxdomain_with_soa("custom.test.", 30),
+        });
+
+        let healthy_tcp = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+            ("zero.custom.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                name: "zero.custom.test.".to_owned(),
+                ttl: 30,
+                ip: Ipv4Addr::new(192, 0, 2, 152),
+            }])
+            .with_tcp_split_chunks(),
+            ("eof.custom.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                name: "eof.custom.test.".to_owned(),
+                ttl: 30,
+                ip: Ipv4Addr::new(192, 0, 2, 153),
+            }])
+            .with_tcp_split_chunks(),
+            _ => MockReply::nxdomain_with_soa("custom.test.", 30),
+        });
+
+        let resolver =
+            DnsResolver::from_config(dns_config(server.addr()).with_cache_max_entries(0));
+        let tcp_failover_cfg = aioduct::dns::DnsConfig::from_name_servers([
+            aioduct::dns::NameServer::tcp(faulty_tcp.addr()),
+            aioduct::dns::NameServer::tcp(healthy_tcp.addr()),
+        ])
+        .with_lookup_order([aioduct::dns::LookupSource::Dns])
+        .with_timeout(Duration::from_secs(2))
+        .with_attempts(1)
+        .with_cache_max_entries(0);
+
+        // SendMode custom runtime uses AsyncIoTransport (Send carrier).
+        CustomSendRuntime::block_on(async {
+            let addrs = resolver
+                .resolve(
+                    ResolveRequest::new("tcp.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                addrs,
+                vec!["192.0.2.151:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let zero = DnsResolver::from_config(tcp_failover_cfg.clone())
+                .resolve(
+                    ResolveRequest::new("zero.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(zero, vec!["192.0.2.152:443".parse::<SocketAddr>().unwrap()]);
+
+            let eof = DnsResolver::from_config(tcp_failover_cfg.clone())
+                .resolve(
+                    ResolveRequest::new("eof.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(eof, vec!["192.0.2.153:443".parse::<SocketAddr>().unwrap()]);
+
+            let mut answers = resolver
+                .resolve_endpoints(endpoint_query("udp.custom.test."))
+                .drive::<CustomSendRuntime>();
+            let mut saw_addr = false;
+            while let Some(item) = answers.next().await {
+                if let EndpointOutcome::Addresses(addrs) = item.unwrap().outcome {
+                    assert_eq!(
+                        addrs,
+                        vec!["192.0.2.150:8443".parse::<SocketAddr>().unwrap()]
+                    );
+                    saw_addr = true;
+                }
+            }
+            assert!(saw_addr);
+        })
+        .unwrap();
+
+        // LocalMode custom runtime uses AsyncIoTransport lifted into LocalMode.
+        CustomLocalRuntime::block_on(async {
+            let addrs = resolver
+                .resolve(
+                    ResolveRequest::new("tcp.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                addrs,
+                vec!["192.0.2.151:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let zero = DnsResolver::from_config(tcp_failover_cfg.clone())
+                .resolve(
+                    ResolveRequest::new("zero.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(zero, vec!["192.0.2.152:443".parse::<SocketAddr>().unwrap()]);
+
+            let eof = DnsResolver::from_config(tcp_failover_cfg)
+                .resolve(
+                    ResolveRequest::new("eof.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(eof, vec!["192.0.2.153:443".parse::<SocketAddr>().unwrap()]);
+
+            let mut answers = resolver
+                .resolve_endpoints(endpoint_query("udp.custom.test."))
+                .drive::<CustomLocalRuntime>();
+            let mut saw_addr = false;
+            while let Some(item) = answers.next().await {
+                if let EndpointOutcome::Addresses(addrs) = item.unwrap().outcome {
+                    assert_eq!(
+                        addrs,
+                        vec!["192.0.2.150:8443".parse::<SocketAddr>().unwrap()]
+                    );
+                    saw_addr = true;
+                }
+            }
+            assert!(saw_addr);
+        })
+        .unwrap();
+
+        let faulty_queries = faulty_tcp.queries();
+        assert_eq!(
+            faulty_queries
+                .iter()
+                .filter(
+                    |q| q.qname_lower == "zero.custom.test." && q.transport == TransportKind::Tcp
+                )
+                .count(),
+            2,
+            "expected both SendMode and LocalMode custom runtimes to hit faulty TCP server for zero.custom.test."
+        );
+        assert_eq!(
+            faulty_queries
+                .iter()
+                .filter(|q| q.qname_lower == "eof.custom.test." && q.transport == TransportKind::Tcp)
+                .count(),
+            2,
+            "expected both SendMode and LocalMode custom runtimes to hit faulty TCP server for eof.custom.test."
+        );
+    }
+}

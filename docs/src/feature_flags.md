@@ -22,6 +22,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
+| `dns`                 | getrandom                                   | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
 | `hickory-dns`         | hickory-resolver, tokio                     | Stable       | DNS resolution via hickory                                                                                         |
 | `doh`                 | hickory-resolver (https)                    | Stable       | DNS-over-HTTPS (implies `hickory-dns`)                                                                             |
 | `dot`                 | hickory-resolver (tls)                      | Stable       | DNS-over-TLS (implies `hickory-dns`)                                                                               |
@@ -37,7 +38,9 @@ separate `blocking` feature to use a synchronous client.
 Native builds use `async-io` for [endpoint discovery deadlines](runtime.md#primary-and-fallback-timing).
 [System discovery](runtime.md#system-lookups-during-discovery) uses dedicated
 workers and `scoped-tls` to track the client's limit across resolver calls.
-The timer and system discovery work on any native executor. Hickory and
+The timer and system discovery work on any native executor. The built-in
+[`dns` resolver](runtime.md#built-in-sans-io-dns-resolver) runs natively on
+Tokio, smol, compio, and blocking clients without pulling in Tokio. Hickory and
 ordinary lookups through Tokio's default resolver require a Tokio context.
 WASI guests use host-managed resolution.
 
@@ -92,6 +95,9 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "tr
 
 # With tower integration
 aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "tower"] }
+
+# Built-in Sans-IO DNS resolver (works with tokio, smol, or compio; smol shown)
+aioduct = { version = "0.2.6", features = ["smol", "dns"] }
 
 # Hickory DNS resolver
 aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "hickory-dns"] }

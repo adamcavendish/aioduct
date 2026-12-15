@@ -39,6 +39,7 @@ futures-channel = "0.3"
 futures-core = "0.3"
 futures-io = "0.3"
 futures-util = "0.3"
+getrandom = "0.4"
 h2 = "0.4.21"
 h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.10"

@@ -106,6 +106,7 @@ pin_project! {
             primary: Option<Arc<dyn Resolve>>,
             fallback: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
+            outer_deadline: Option<Instant>,
             clock: Cl,
         },
         Active {
@@ -120,12 +121,14 @@ impl<Cl: Clock> FallbackStream<Cl> {
         primary: Arc<dyn Resolve>,
         fallback: Arc<dyn Resolve>,
         query: EndpointQuery,
+        outer_deadline: Option<Instant>,
         clock: Cl,
     ) -> Self {
         Self::Lazy {
             primary: Some(primary),
             fallback: Some(fallback),
             query: Some(query),
+            outer_deadline,
             clock,
         }
     }
@@ -139,6 +142,7 @@ impl<Cl: Clock> Stream for FallbackStream<Cl> {
             primary,
             fallback,
             query,
+            outer_deadline,
             clock,
         } = self.as_mut().project()
         {
@@ -147,7 +151,7 @@ impl<Cl: Clock> Stream for FallbackStream<Cl> {
             else {
                 return Poll::Ready(None);
             };
-            let select = build_select(primary, fallback, query, *clock);
+            let select = build_select(primary, fallback, query, *outer_deadline, *clock);
             self.set(Self::Active { select });
         }
         match self.project() {
@@ -161,6 +165,7 @@ fn build_select<Cl: Clock>(
     primary: Arc<dyn Resolve>,
     fallback: Arc<dyn Resolve>,
     query: EndpointQuery,
+    outer_deadline: Option<Instant>,
     clock: Cl,
 ) -> SelectAnswers<Cl> {
     let deadline = query.deadline;
@@ -207,9 +212,24 @@ fn build_select<Cl: Clock>(
             fallback,
         ),
     };
-    let candidate_probe =
-        (!pinned).then(|| BranchProbe::new(other, query.clone(), other_branch, policy, clock));
-    let current_probe = BranchProbe::new(current, query, current_branch, policy, clock);
+    let candidate_probe = (!pinned).then(|| {
+        BranchProbe::new(
+            other,
+            query.clone(),
+            other_branch,
+            policy,
+            outer_deadline,
+            clock,
+        )
+    });
+    let current_probe = BranchProbe::new(
+        current,
+        query,
+        current_branch,
+        policy,
+        outer_deadline,
+        clock,
+    );
     // Only delay starting the backup. Both branches keep the same deadline.
     let delay_end = if source == CurrentSource::AdoptedFallback || pinned {
         None
@@ -304,6 +324,7 @@ enum BranchProbe<Cl: Clock> {
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
+        outer_deadline: Option<Instant>,
         clock: Cl,
     },
     Polling {
@@ -320,6 +341,7 @@ impl<Cl: Clock> BranchProbe<Cl> {
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
+        outer_deadline: Option<Instant>,
         clock: Cl,
     ) -> Self {
         Self::Pending {
@@ -327,6 +349,7 @@ impl<Cl: Clock> BranchProbe<Cl> {
             query,
             branch,
             policy,
+            outer_deadline,
             clock,
         }
     }
@@ -342,6 +365,7 @@ impl<Cl: Clock> Future for BranchProbe<Cl> {
                 mut query,
                 branch,
                 policy,
+                outer_deadline,
                 clock,
             } = mem::replace(&mut *self, Self::Done)
             else {
@@ -389,9 +413,10 @@ impl<Cl: Clock> Future for BranchProbe<Cl> {
                 current,
                 scopes,
                 ready: IntoIter::default(),
-                source: Some(EndpointStream::new(
+                source: Some(EndpointStream::new_with_deadline(
                     resolver.resolve_endpoints(query).kind,
                     clock,
+                    outer_deadline,
                 )),
             };
             *self = Self::Polling {

@@ -56,6 +56,10 @@ pub mod cookie;
 mod decompress;
 mod digest_auth;
 mod digest_fields;
+/// Runtime-agnostic Sans-IO DNS resolver and configuration types.
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub mod dns;
+#[cfg(not(all(feature = "dns", not(target_arch = "wasm32"))))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod dns;
 mod endpoint_discovery;
@@ -242,6 +246,8 @@ pub use chunk_download::{ChunkDownload, ChunkDownloadResult, Probe, Validator};
 pub use client::{HttpEngine, HttpEngineBuilder};
 #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
 pub use connector::{ConnectInfo, ConnectorService};
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub use dns::{DnsConfig, DnsResolver};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilder;

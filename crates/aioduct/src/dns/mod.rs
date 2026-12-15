@@ -1,11 +1,29 @@
-//! Internal DNS wire codec, positive/negative cache, configuration, hosts
-//! table, server health tracker, Sans-IO exchange state machine, and
-//! cross-platform system DNS configuration readers.
+//! Runtime-agnostic Sans-IO DNS resolver and configuration types.
+//!
+//! Available on native targets when the `dns` Cargo feature is enabled. The
+//! resolver executes UDP and TCP queries natively on `tokio`, `smol`,
+//! `compio`, and blocking clients without pulling in Tokio when another
+//! runtime is selected.
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod cache;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod config;
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub(crate) mod driver;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod hosts;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod machine;
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub(crate) mod resolver;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod servers;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod system_conf;
 pub(crate) mod wire;
+
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub use config::{DnsConfig, DomainRoute, LookupSource, NameServer};
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub use resolver::DnsResolver;

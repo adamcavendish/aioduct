@@ -141,6 +141,7 @@ pub(crate) struct SystemConfig {
     state: Arc<Mutex<SystemConfigState>>,
     loader: Arc<dyn SystemConfLoader>,
     reload_interval: Duration,
+    reloads_enabled: bool,
 }
 
 impl fmt::Debug for SystemConfig {
@@ -175,6 +176,7 @@ impl SystemConfig {
             })),
             loader: Arc::new(StaticSystemConfLoader),
             reload_interval: DEFAULT_RELOAD_INTERVAL,
+            reloads_enabled: false,
         }
     }
 
@@ -194,6 +196,7 @@ impl SystemConfig {
             })),
             loader,
             reload_interval: DEFAULT_RELOAD_INTERVAL,
+            reloads_enabled: true,
         })
     }
 
@@ -232,31 +235,49 @@ impl SystemConfig {
         }
     }
 
-    /// Asynchronously reloads OS DNS configuration off-executor via
-    /// `blocking::unblock` if `options.no_reload` is false, at least
+    /// Asynchronously reloads OS DNS configuration off-executor if
+    /// `options.no_reload` is false, reloading is enabled, at least
     /// `reload_interval` has elapsed, and no other reload is already in flight.
     ///
-    /// The internal `parking_lot::Mutex` is never held across `.await` or I/O,
-    /// and dropping the returned future before completion safely clears the
-    /// in-flight flag.
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    /// Uses `blocking::unblock` when a built-in native runtime feature is
+    /// enabled, and a dedicated worker thread fallback otherwise. The internal
+    /// `parking_lot::Mutex` is never held across `.await` or I/O, and dropping
+    /// the returned future before completion safely clears the in-flight flag.
     pub(crate) async fn reload_if_needed(&self, now: Instant) -> CurrentSystemConfig {
         match self.begin_reload(now) {
             ReloadAction::UseCurrent(current) => current,
             ReloadAction::RunReload { prev_stamp, guard } => {
                 let loader = Arc::clone(&self.loader);
-                blocking::unblock(move || {
-                    let outcome = loader.reload_if_changed(prev_stamp.as_ref());
-                    guard.finish(now, outcome)
-                })
-                .await
+                #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+                {
+                    blocking::unblock(move || {
+                        let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                        guard.finish(now, outcome)
+                    })
+                    .await
+                }
+                #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+                {
+                    let (tx, rx) = futures_channel::oneshot::channel();
+                    let spawn = std::thread::Builder::new()
+                        .name("aioduct-dns-reload".to_owned())
+                        .spawn(move || {
+                            let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                            let _ = tx.send(guard.finish(now, outcome));
+                        });
+                    if spawn.is_err() {
+                        return self.current();
+                    }
+                    rx.await.unwrap_or_else(|_| self.current())
+                }
             }
         }
     }
 
     fn begin_reload(&self, now: Instant) -> ReloadAction {
         let mut guard = self.state.lock();
-        if guard.snapshot.config.options.no_reload
+        if !self.reloads_enabled
+            || guard.snapshot.config.options.no_reload
             || guard.reload_in_flight
             || now.saturating_duration_since(guard.last_checked) < self.reload_interval
         {

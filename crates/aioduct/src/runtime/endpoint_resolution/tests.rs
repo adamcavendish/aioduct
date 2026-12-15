@@ -1919,3 +1919,8 @@ fn buffered_incomplete_scope_does_not_drop_subsequent_valid_replacement_scope() 
     assert!(matches!(&answers[0].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[addr]));
     assert!(matches!(answers[1].outcome, EndpointOutcome::NoData));
 }
+
+#[test]
+fn default_clock_runtime_type_id_matches_clock_type() {
+    assert_eq!(PausedClock.runtime_type_id(), TypeId::of::<PausedClock>());
+}

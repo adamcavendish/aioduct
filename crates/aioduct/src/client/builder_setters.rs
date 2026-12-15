@@ -404,6 +404,68 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
+    /// Use the built-in runtime-agnostic Sans-IO [`DnsResolver`](crate::DnsResolver)
+    /// configured with `config`.
+    ///
+    /// Requires the `dns` feature. Works across `TokioClient`, `SmolClient`,
+    /// `CompioClient`, and blocking clients without requiring Tokio. Supports
+    /// ordinary lookups, [`client_side_load_balancing`](Self::client_side_load_balancing),
+    /// split-DNS routes, and positive/negative caching.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "dns"))]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// use aioduct::dns::{DnsConfig, NameServer};
+    /// use aioduct::TokioClient;
+    ///
+    /// let dns = DnsConfig::from_name_servers([NameServer::udp("1.1.1.1:53".parse().unwrap())]);
+    /// let client = TokioClient::builder().dns(dns).build()?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "dns")))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "dns")]
+    pub fn dns(self, config: crate::dns::DnsConfig) -> Self {
+        self.resolver(crate::dns::DnsResolver::from_config(config))
+    }
+
+    /// Use the built-in runtime-agnostic Sans-IO [`DnsResolver`](crate::DnsResolver)
+    /// loaded from the operating system's DNS configuration with automatic lazy
+    /// reloading.
+    ///
+    /// Requires the `dns` feature. Works across `TokioClient`, `SmolClient`,
+    /// `CompioClient`, and blocking clients without requiring Tokio.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::Unsupported`](crate::AioductError::Unsupported)
+    /// on operating systems without a native DNS configuration reader (such as
+    /// Android and iOS), or [`AioductError::Io`](crate::AioductError::Io) if
+    /// reading required OS configuration fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "dns"))]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// use aioduct::TokioClient;
+    ///
+    /// let client = TokioClient::builder().dns_from_system()?.build()?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "dns")))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "dns")]
+    pub fn dns_from_system(self) -> Result<Self, crate::error::AioductError> {
+        Ok(self.resolver(crate::dns::DnsResolver::from_system()?))
+    }
+
     /// Override DNS resolution for a specific hostname.
     ///
     /// All requests to `domain` will connect to the given `addr` instead of
