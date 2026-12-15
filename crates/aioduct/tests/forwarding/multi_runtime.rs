@@ -1,0 +1,923 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use aioduct::RuntimeCompletion;
+use aioduct::forwarded::{ForwardedElement, format_forwarded, parse_forwarded};
+use aioduct_test_server::h1::H1Server;
+use aioduct_test_support::random_password;
+use bytes::Bytes;
+use futures_util::stream;
+use http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, FORWARDED, HOST, HeaderName,
+    HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE, TE, TRAILER, VIA,
+};
+use http::{Method, Request, Response, StatusCode, Uri};
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::common::valid_forward_request;
+
+const STALLED_UPLOAD_LENGTH: u64 = 65_536;
+const FIRST_CHUNK: &[u8] = b"first-chunk";
+
+struct LoopbackThread {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LoopbackThread {
+    fn spawn<T: Send + 'static>(
+        server: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> (Self, T) {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    ready.send(server.await).unwrap();
+                    let _ = stopped.await;
+                });
+        });
+        let info = started.recv().unwrap();
+        (
+            Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            info,
+        )
+    }
+}
+
+impl Drop for LoopbackThread {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 512];
+    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() > 16_384 {
+            return None;
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+type HeaderPairs = Vec<(String, String)>;
+
+fn parse_raw_headers(head: &str) -> HeaderPairs {
+    head.lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Raw HTTP/1.1 peer that records inbound request headers and responds with a
+/// canned HTTP/1.1 wire payload.
+struct RawHttpPeer {
+    addr: SocketAddr,
+    recorded_headers: Arc<Mutex<Vec<HeaderPairs>>>,
+    _thread: LoopbackThread,
+}
+
+impl RawHttpPeer {
+    fn spawn(raw_response: &'static [u8]) -> Self {
+        let recorded_headers = Arc::new(Mutex::new(Vec::new()));
+        let server_recorded = Arc::clone(&recorded_headers);
+
+        let (thread, addr) = LoopbackThread::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    stream.set_nodelay(true).unwrap();
+                    let recorded = Arc::clone(&server_recorded);
+                    tokio::spawn(async move {
+                        let Some(head) = read_http_head(&mut stream).await else {
+                            return;
+                        };
+                        recorded.lock().unwrap().push(parse_raw_headers(&head));
+                        if stream.write_all(raw_response).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            addr
+        });
+
+        Self {
+            addr,
+            recorded_headers,
+            _thread: thread,
+        }
+    }
+
+    fn upstream_uri(&self) -> Uri {
+        format!("http://{}", self.addr).parse().unwrap()
+    }
+
+    fn take_first_request_headers(&self) -> HeaderPairs {
+        let recorded = self.recorded_headers.lock().unwrap();
+        assert!(
+            !recorded.is_empty(),
+            "raw peer did not observe any forwarded request"
+        );
+        recorded[0].clone()
+    }
+}
+
+struct StalledUploadBody {
+    first: Option<Bytes>,
+}
+
+impl http_body::Body for StalledUploadBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut().first.take() {
+            Some(first) => Poll::Ready(Some(Ok(Frame::data(first)))),
+            None => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        false
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(STALLED_UPLOAD_LENGTH)
+    }
+}
+
+fn spawn_echo_upstream() -> H1Server {
+    H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+        let method = req.method().as_str().to_owned();
+        let target = req
+            .uri()
+            .path_and_query()
+            .map(http::uri::PathAndQuery::as_str)
+            .unwrap_or("/")
+            .to_owned();
+        let custom = req
+            .headers()
+            .get("x-custom-req")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let body_text = String::from_utf8(body.to_vec()).unwrap();
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("x-custom-resp", "echoed-back")
+            .body(Full::new(Bytes::from(format!(
+                "{method}|{target}|{custom}|{body_text}"
+            ))))
+            .unwrap())
+    })
+}
+
+fn spawn_forwarded_via_upstream() -> H1Server {
+    H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+        let forwarded = req
+            .headers()
+            .get_all(FORWARDED)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let via = req
+            .headers()
+            .get_all(VIA)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let gateway_hop = req
+            .headers()
+            .get("x-gateway-hop")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(VIA, "1.1 upstream-origin")
+            .body(Full::new(Bytes::from(format!(
+                "forwarded={forwarded}\nvia={via}\nhop={gateway_hop}"
+            ))))
+            .unwrap())
+    })
+}
+
+fn spawn_status_passthrough_upstream() -> H1Server {
+    H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+        match req.uri().path() {
+            "/missing" => Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("x-upstream-error", "not-found")
+                .body(Full::new(Bytes::from_static(b"resource missing")))
+                .unwrap()),
+            "/unavailable" => Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "30")
+                .body(Full::new(Bytes::from_static(b"backend overloaded")))
+                .unwrap()),
+            "/redirect" => Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "http://elsewhere.test/next")
+                .body(Full::new(Bytes::from_static(b"redirect body")))
+                .unwrap()),
+            other => Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(format!("unexpected:{other}"))))
+                .unwrap()),
+        }
+    })
+}
+
+fn spawn_routing_upstream() -> H1Server {
+    H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+        let host = req
+            .headers()
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let target = req
+            .uri()
+            .path_and_query()
+            .map(http::uri::PathAndQuery::as_str)
+            .unwrap_or("/")
+            .to_owned();
+        let has_auth = req.headers().contains_key(AUTHORIZATION);
+        let keep = req
+            .headers()
+            .get("x-keep")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from(format!(
+                "host={host}|target={target}|auth={has_auth}|keep={keep}"
+            ))))
+            .unwrap())
+    })
+}
+
+fn spawn_streaming_and_early_reject_upstream() -> H1Server {
+    H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+        match req.uri().path() {
+            "/upload-stream" => {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let text = String::from_utf8(body.to_vec()).unwrap();
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from(format!(
+                        "streamed:{}:{}",
+                        text.len(),
+                        text
+                    ))))
+                    .unwrap())
+            }
+            "/early-reject" => {
+                let mut body = req.into_body();
+                let mut received = Vec::new();
+                while !received
+                    .windows(FIRST_CHUNK.len())
+                    .any(|window| window == FIRST_CHUNK)
+                {
+                    let frame = body
+                        .frame()
+                        .await
+                        .expect("forwarded upload ended before initial chunk")
+                        .expect("forwarded upload failed before initial chunk");
+                    let data = frame
+                        .into_data()
+                        .expect("expected data frame for initial upload chunk");
+                    received.extend_from_slice(&data);
+                }
+
+                tokio::spawn(async move {
+                    while let Some(frame) = body.frame().await {
+                        if frame.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                Ok(Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Full::new(Bytes::from_static(b"too large")))
+                    .unwrap())
+            }
+            other => Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from(format!("unknown:{other}"))))
+                .unwrap()),
+        }
+    })
+}
+
+fn append_comma_header(headers: &mut http::HeaderMap, name: HeaderName, appended: &str) {
+    let mut parts: Vec<String> = headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .collect();
+    parts.push(appended.to_owned());
+    headers.insert(name, HeaderValue::from_str(&parts.join(", ")).unwrap());
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! forwarding_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod core {
+                use aioduct::$client as Client;
+                use aioduct::runtime::$runtime;
+
+                use super::super::super::{
+                    AUTHORIZATION, BodyExt, Bytes, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE,
+                    Duration, FIRST_CHUNK, FORWARDED, ForwardedElement, Frame, Full, HOST,
+                    HeaderName, HeaderValue, Infallible, LOCATION, Method, RawHttpPeer, Request,
+                    RETRY_AFTER, RuntimeCompletion, SET_COOKIE, STALLED_UPLOAD_LENGTH,
+                    StalledUploadBody, StatusCode, StreamBody, TE, TRAILER, Uri, VIA,
+                    append_comma_header, format_forwarded, parse_forwarded, random_password,
+                    spawn_echo_upstream, spawn_forwarded_via_upstream, spawn_routing_upstream,
+                    spawn_status_passthrough_upstream, spawn_streaming_and_early_reject_upstream,
+                    stream, valid_forward_request,
+                };
+
+                #[test]
+                fn basic_get_and_post_echo_method_target_headers_and_bodies() {
+                    let server = spawn_echo_upstream();
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let get_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/items/42?sort=asc&limit=10")
+                            .header("x-custom-req", "alpha")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let get_resp = client
+                            .forward(valid_forward_request(get_req))
+                            .upstream(upstream.clone())
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(get_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            get_resp.headers().get("x-custom-resp").unwrap(),
+                            "echoed-back"
+                        );
+                        assert_eq!(
+                            get_resp.text().await.unwrap(),
+                            "GET|/items/42?sort=asc&limit=10|alpha|"
+                        );
+
+                        let post_req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/submit?mode=fast")
+                            .header(CONTENT_TYPE, "text/plain")
+                            .header("x-custom-req", "beta")
+                            .body(Full::new(Bytes::from_static(b"payload-12345")))
+                            .unwrap();
+
+                        let post_resp = client
+                            .forward(valid_forward_request(post_req))
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(post_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            post_resp.headers().get("x-custom-resp").unwrap(),
+                            "echoed-back"
+                        );
+                        assert_eq!(
+                            post_resp.text().await.unwrap(),
+                            "POST|/submit?mode=fast|beta|payload-12345"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn hop_by_hop_headers_stripped_on_request_and_response() {
+                    const RAW_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                        Connection: keep-alive, x-resp-hop\r\n\
+                        Keep-Alive: timeout=5, max=100\r\n\
+                        Proxy-Connection: keep-alive\r\n\
+                        X-Resp-Hop: upstream-hop-secret\r\n\
+                        X-End-To-End-Resp: kept-response-value\r\n\
+                        Content-Length: 2\r\n\
+                        \r\n\
+                        ok";
+
+                    let peer = RawHttpPeer::spawn(RAW_RESPONSE);
+                    let upstream = peer.upstream_uri();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/hop-test")
+                            .header(CONNECTION, "keep-alive, x-req-hop")
+                            .header("x-req-hop", "downstream-hop-secret")
+                            .header("keep-alive", "timeout=5")
+                            .header("proxy-connection", "keep-alive")
+                            .header(TE, "trailers")
+                            .header("x-end-to-end-req", "kept-request-value")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let resp = client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert!(
+                            !resp.headers().contains_key(CONNECTION),
+                            "Connection must be stripped from forwarded response"
+                        );
+                        assert!(
+                            !resp.headers().contains_key("x-resp-hop"),
+                            "Connection-nominated response header must be stripped"
+                        );
+                        assert!(
+                            !resp.headers().contains_key("keep-alive"),
+                            "Keep-Alive must be stripped from forwarded response"
+                        );
+                        assert!(
+                            !resp.headers().contains_key("proxy-connection"),
+                            "Proxy-Connection must be stripped from forwarded response"
+                        );
+                        assert_eq!(
+                            resp.headers().get("x-end-to-end-resp").unwrap(),
+                            "kept-response-value"
+                        );
+                        assert_eq!(resp.text().await.unwrap(), "ok");
+                    })
+                    .unwrap();
+
+                    let req_headers = peer.take_first_request_headers();
+                    let has_header = |target: &str| {
+                        req_headers.iter().any(|(name, _)| name == target)
+                    };
+                    let header_value = |target: &str| {
+                        req_headers
+                            .iter()
+                            .find(|(name, _)| name == target)
+                            .map(|(_, value)| value.as_str())
+                    };
+
+                    assert!(
+                        !has_header("connection"),
+                        "Connection must be stripped from forwarded request: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("x-req-hop"),
+                        "Connection-nominated request header must be stripped: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("keep-alive"),
+                        "Keep-Alive must be stripped from forwarded request: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("proxy-connection"),
+                        "Proxy-Connection must be stripped from forwarded request: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("te"),
+                        "TE must be stripped on H1 forward when not nominated in Connection: {req_headers:?}"
+                    );
+                    assert_eq!(header_value("x-end-to-end-req"), Some("kept-request-value"));
+                }
+
+                #[test]
+                fn forwarded_and_via_headers_appended_and_injected_consistently() {
+                    let server = spawn_forwarded_via_upstream();
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/trace")
+                            .header(FORWARDED, "for=192.0.2.43;proto=https")
+                            .header(VIA, "1.1 edge-ingress")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let resp = client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream)
+                            .header(
+                                HeaderName::from_static("x-gateway-hop"),
+                                HeaderValue::from_static("hop-2"),
+                            )
+                            .on_request(|parts| {
+                                let existing = parts
+                                    .headers
+                                    .get_all(FORWARDED)
+                                    .iter()
+                                    .filter_map(|v| v.to_str().ok())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let mut elements = parse_forwarded(&existing);
+                                elements.push(
+                                    ForwardedElement::new()
+                                        .by("proxy.internal")
+                                        .forwarded_for("198.51.100.17")
+                                        .host("public.example.test")
+                                        .proto("http"),
+                                );
+                                parts.headers.insert(
+                                    FORWARDED,
+                                    HeaderValue::from_str(&format_forwarded(&elements)).unwrap(),
+                                );
+                                append_comma_header(&mut parts.headers, VIA, "1.1 aioduct-gateway");
+                            })
+                            .on_response(|resp| {
+                                append_comma_header(
+                                    resp.headers_mut(),
+                                    VIA,
+                                    "1.1 aioduct-gateway",
+                                );
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            resp.headers().get(VIA).unwrap(),
+                            "1.1 upstream-origin, 1.1 aioduct-gateway"
+                        );
+
+                        let body = resp.text().await.unwrap();
+                        let expected_forwarded =
+                            "for=192.0.2.43;proto=https, by=proxy.internal;for=198.51.100.17;host=public.example.test;proto=http";
+                        assert_eq!(
+                            body,
+                            format!(
+                                "forwarded={expected_forwarded}\nvia=1.1 edge-ingress, 1.1 aioduct-gateway\nhop=hop-2"
+                            )
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn upstream_4xx_and_5xx_responses_forwarded_transparently() {
+                    let server = spawn_status_passthrough_upstream();
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let req_404 = Request::builder()
+                            .method(Method::GET)
+                            .uri("/missing")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp_404 = client
+                            .forward(valid_forward_request(req_404))
+                            .upstream(upstream.clone())
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+                        assert_eq!(
+                            resp_404.headers().get("x-upstream-error").unwrap(),
+                            "not-found"
+                        );
+                        assert_eq!(resp_404.text().await.unwrap(), "resource missing");
+
+                        let req_503 = Request::builder()
+                            .method(Method::GET)
+                            .uri("/unavailable")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp_503 = client
+                            .forward(valid_forward_request(req_503))
+                            .upstream(upstream.clone())
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        assert_eq!(resp_503.headers().get(RETRY_AFTER).unwrap(), "30");
+                        assert_eq!(resp_503.text().await.unwrap(), "backend overloaded");
+
+                        let req_302 = Request::builder()
+                            .method(Method::GET)
+                            .uri("/redirect")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp_302 = client
+                            .forward(valid_forward_request(req_302))
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp_302.status(), StatusCode::FOUND);
+                        assert_eq!(
+                            resp_302.headers().get(LOCATION).unwrap(),
+                            "http://elsewhere.test/next"
+                        );
+                        assert_eq!(resp_302.text().await.unwrap(), "redirect body");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn chunked_response_trailers_preserved_and_sanitized() {
+                    const CHUNKED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+                        Transfer-Encoding: chunked\r\n\
+                        Connection: x-hop-secret\r\n\
+                        X-Hop-Secret: header-secret\r\n\
+                        Trailer: X-Result-Checksum, X-Hop-Secret, Set-Cookie, Content-Type\r\n\
+                        \r\n\
+                        d\r\n\
+                        upstream-body\r\n\
+                        0\r\n\
+                        X-Hop-Secret: must-not-forward\r\n\
+                        Set-Cookie: must-not-forward=true\r\n\
+                        Content-Type: application/must-not-forward\r\n\
+                        X-Result-Checksum: sha256:response\r\n\
+                        \r\n";
+
+                    let peer = RawHttpPeer::spawn(CHUNKED_RESPONSE);
+                    let upstream = peer.upstream_uri();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/result")
+                            .header(CONNECTION, "te")
+                            .header(TE, "trailers")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let resp = client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert!(
+                            resp.headers()
+                                .get(TRAILER)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .eq_ignore_ascii_case("x-result-checksum")
+                        );
+                        assert!(!resp.headers().contains_key("x-hop-secret"));
+
+                        let collected = resp.into_body().collect().await.unwrap();
+                        let trailers = collected
+                            .trailers()
+                            .expect("chunked upstream trailers must be preserved");
+                        assert!(!trailers.contains_key(CONNECTION));
+                        assert!(!trailers.contains_key("x-hop-secret"));
+                        assert!(!trailers.contains_key(SET_COOKIE));
+                        assert!(!trailers.contains_key(CONTENT_TYPE));
+                        assert_eq!(
+                            trailers.get("x-result-checksum").unwrap(),
+                            "sha256:response"
+                        );
+                        assert_eq!(collected.to_bytes(), Bytes::from_static(b"upstream-body"));
+                    })
+                    .unwrap();
+
+                    let req_headers = peer.take_first_request_headers();
+                    assert!(
+                        req_headers.iter().any(|(name, value)| {
+                            name == "connection" && value.eq_ignore_ascii_case("te")
+                        }),
+                        "outbound H1 forward must advertise Connection: TE when downstream accepts trailers: {req_headers:?}"
+                    );
+                    assert!(
+                        req_headers.iter().any(|(name, value)| {
+                            name == "te" && value.eq_ignore_ascii_case("trailers")
+                        }),
+                        "outbound H1 forward must advertise TE: trailers when downstream accepts trailers: {req_headers:?}"
+                    );
+                }
+
+                #[test]
+                fn host_rewriting_preserve_host_and_prefix_path_composition() {
+                    let server = spawn_routing_upstream();
+                    let upstream_host = server.addr.to_string();
+                    let upstream_base: Uri =
+                        format!("http://{upstream_host}/v2").parse().unwrap();
+                    let upstream_root: Uri = format!("http://{upstream_host}").parse().unwrap();
+                    let bearer_header = format!("Bearer {}", random_password());
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        // Default behavior rewrites Host to upstream authority, strips prefix,
+                        // prepends upstream base path, and honors remove_header().
+                        let rewrite_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/api/users?active=true")
+                            .header(HOST, "downstream.example.test")
+                            .header(AUTHORIZATION, &bearer_header)
+                            .header("x-keep", "yes")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let rewrite_resp = client
+                            .forward(valid_forward_request(rewrite_req))
+                            .upstream(upstream_base)
+                            .strip_prefix("/api")
+                            .remove_header(AUTHORIZATION)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(rewrite_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            rewrite_resp.text().await.unwrap(),
+                            format!(
+                                "host={upstream_host}|target=/v2/users?active=true|auth=false|keep=yes"
+                            )
+                        );
+
+                        // preserve_host() keeps the original Host header intact.
+                        let preserve_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/status")
+                            .header(HOST, "downstream.example.test")
+                            .header("x-keep", "still-yes")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let preserve_resp = client
+                            .forward(valid_forward_request(preserve_req))
+                            .upstream(upstream_root)
+                            .preserve_host()
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(preserve_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            preserve_resp.text().await.unwrap(),
+                            "host=downstream.example.test|target=/status|auth=false|keep=still-yes"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn streaming_request_body_and_early_error_response() {
+                    let server = spawn_streaming_and_early_reject_upstream();
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        // Multi-chunk streaming request body forwards without buffering.
+                        let stream_body = StreamBody::new(stream::iter([
+                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"chunk-one-"))),
+                            Ok(Frame::data(Bytes::from_static(b"chunk-two-"))),
+                            Ok(Frame::data(Bytes::from_static(b"chunk-three"))),
+                        ]));
+                        let stream_req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/upload-stream")
+                            .body(stream_body)
+                            .unwrap();
+
+                        let stream_resp = client
+                            .forward(valid_forward_request(stream_req))
+                            .upstream(upstream.clone())
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(stream_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            stream_resp.text().await.unwrap(),
+                            "streamed:31:chunk-one-chunk-two-chunk-three"
+                        );
+
+                        // Upstream early 413 response returns promptly even while upload stalls.
+                        let early_req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/early-reject")
+                            .header(CONTENT_LENGTH, STALLED_UPLOAD_LENGTH)
+                            .body(StalledUploadBody {
+                                first: Some(Bytes::from_static(FIRST_CHUNK)),
+                            })
+                            .unwrap();
+
+                        let early_resp = client
+                            .forward(valid_forward_request(early_req))
+                            .upstream(upstream)
+                            .write_timeout(Duration::from_secs(2))
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(early_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                        assert_eq!(early_resp.text().await.unwrap(), "too large");
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    forwarding_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    forwarding_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    forwarding_contract!(compio, CompioRuntime, CompioClient);
+}
