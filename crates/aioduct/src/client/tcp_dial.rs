@@ -13,8 +13,8 @@ use crate::AioductError;
 use crate::connector::ConnectInfo;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    ConnectAttemptObserver, ConnectionObservationOwner, LocalConnectionObservationOwner,
-    TransportKind,
+    ConnectAttemptObserver, ConnectionObservationOwner, EstablishmentReceiver,
+    LocalConnectionObservationOwner, TransportKind,
 };
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, DialObservation, PooledConnection,
@@ -23,8 +23,8 @@ use crate::runtime::transport::{DialTicket, connect_local, connect_send};
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 pub(crate) trait TcpMode<R, C>: ExecutionMode {
-    type Stream;
-    type Observation: ConnectAttemptObserver;
+    type Stream: crate::runtime::SocketConfig;
+    type Observation: ConnectAttemptObserver + EstablishmentReceiver;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::PoolBody>>);
 
@@ -138,7 +138,6 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         .await
     }
 
-    #[allow(dead_code, reason = "used by endpoint-aware TCP dispatch")]
     pub(crate) async fn dial_balanced(
         &self,
         dials: &mut DialCandidates<PooledConnection<M::PoolBody>>,

@@ -62,6 +62,30 @@ For example, a request to `[0:0:0:0:0:0:0:1]` can use the connection
 opened for `[::1]` at the same port. Its HTTP authority retains the spelling
 from the request.
 
+### Endpoint selection
+
+With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+enabled, the native TCP pool considers reusable connections and new dials
+together for each direct request to a named origin. It counts assigned dials,
+exclusive HTTP/1.1 requests and active HTTP/2 exchanges. Equal loads rotate
+among eligible addresses, with a different starting point per client.
+
+- The default allows one reusable HTTP/2 connection per address.
+  `pool_http2_expand_to(n)` applies separately to each address.
+  `pool_max_connections_per_key(n)` still caps the whole route, including
+  addresses that are draining. With two backends, expansion to two and a
+  physical cap of three, at most three connections can coexist.
+- The idle limit is shared within a pool key. When enough warm addresses
+  fill it, an idle one wins a tie with a cold address. Busy backends can
+  still cause new dials. For low-rate traffic across all backends, set
+  `pool_max_idle_connections_per_key` at least as high as the address count.
+  Zero disables idle retention and keeps all addresses in rotation.
+- A DNS withdrawal stops new claims. A previously claimed request may still
+  reach that peer and an open response can finish there. Re-adding the same
+  address starts a new generation with its own connections and h2c probe
+  results. Managed connections cannot serve another origin or borrow its
+  connections.
+
 ### Lifecycle
 
 1. **Checkout**: When a request is made, the pool checks for an existing idle connection to the target pool key. It uses LIFO ordering (most recently returned first) to prefer the freshest connections. Each candidate is checked for readiness and maximum lifetime — if a connection is stale, closed, too old, or saturated by the active stream cap, it's skipped or discarded and the next one is tried.
@@ -111,7 +135,8 @@ Dropping the last pool owner wakes a parked reaper on both Send and Local runtim
 ### Limits
 
 `pool_http2_expand_to(n)` sets the total number of HTTP/2 connections accepting
-new requests on a route. The default is one. If the final value is zero,
+new requests on an ordinary route or on each [managed address](#endpoint-selection).
+The default is one. If the final value is zero,
 `build()` returns
 `AioductError::ZeroLimit { field: "pool_http2_expand_to" }`.
 Concurrent requests share the first negotiation. The initiating request takes
@@ -193,7 +218,7 @@ the client. Its default is 256. A full queue, including a configured bound
 of zero, returns `PoolLimitKind::MaxWaiters` with the configured limit.
 Immediately available resources can be claimed without a ticket.
 
-The [internal discovery driver](runtime.md#shared-refresh-lifecycle) uses
+The [discovery driver](runtime.md#shared-refresh-lifecycle) uses
 the same limit. A request starting a shared lookup needs no ticket. Each
 follower waiting for an initial lookup or a required refresh counts in
 `pool_stats().waiters` and in the row for its origin. The ticket expires at
@@ -318,7 +343,7 @@ for DNS and transport setup.
 | `pool_max_lifetime`                       | none      | Maximum connection age before it stops being reused   |
 | `pool_max_idle_connections_per_key`                  | 10        | Maximum idle connections per full pool key            |
 | `pool_max_connections_per_key`                | unlimited | Maximum live native TCP or direct QUIC candidates and transports per capacity key (0 disables the cap) |
-| `pool_http2_expand_to` | 1 | Total eligible HTTP/2 connections per route, including the first |
+| `pool_http2_expand_to` | 1 | Total eligible HTTP/2 connections per route or per managed address, including the first |
 | `pool_connection_wait_timeout` | Unset | H2 waits without a separate deadline. H1 and H3 fail fast by default. |
 | `pool_max_waiters`                        | 256       | Maximum queued and assigned, unclaimed waiters across the pool |
 | `pool_max_in_flight_requests_per_connection`  | H2 256, H3 1,024 | Charged local exchanges per connection. An explicit value applies to both protocols. |

@@ -9,6 +9,8 @@ use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use futures_util::future::{Either, select};
+
 use super::{DialCandidates, DialProtocol};
 use crate::AioductError;
 use crate::client::ConnectionDeadline;
@@ -16,14 +18,13 @@ use crate::happy_eyeballs::{self, Attempt, AttemptStart, HAPPY_EYEBALLS_DELAY, P
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
     AcquireError, Acquired, Assignment, Candidate, Candidates, CapacityKey, DialObservation,
-    Effects, PhysicalId, State, TcpMember,
+    Effects, IoDisposal, PhysicalId, State, TcpMember,
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::transport::DialTicket;
 use crate::timeout::race_deadline;
 
-#[allow(dead_code, reason = "consumed by endpoint-aware TCP dispatch")]
 pub(crate) enum BalancedDial<B, S> {
     Connected(S, Candidate<PooledConnection<B>>, SocketAddr),
     Reuse(Box<PooledConnection<B>>),
@@ -178,6 +179,60 @@ impl<T> DialCandidates<T> {
             };
             change.wait::<R>().await;
         }
+    }
+
+    /// A withdrawn dial may still occupy the last physical slot while its
+    /// supervisor disposes of the socket. Wait only for our own candidate,
+    /// never for capacity held by another request. Re-entry must still pass
+    /// through the normal FIFO. The caller owns the acquisition deadline.
+    pub(crate) async fn release_withdrawn(&self, id: PhysicalId) {
+        loop {
+            let listener = {
+                let mut state = self.pool.lock_state();
+                let Some(record) = state.physical.get(&id) else {
+                    return;
+                };
+                if state.closed
+                    || record.io == IoDisposal::Unconfirmed
+                    || state.limits.connections == 0
+                    || state
+                        .counts
+                        .get(&record.capacity)
+                        .is_none_or(|usage| usage.total < state.limits.connections)
+                {
+                    return;
+                }
+                let capacity = record.capacity.clone();
+                state.dial_capacity.entry(capacity).or_default().listen()
+            };
+            listener.await;
+        }
+    }
+
+    pub(crate) fn member_generation(&self) -> Option<u64> {
+        self.member.map(|member| member.generation)
+    }
+
+    /// The TCP race is over, but setup still belongs to the selected generation.
+    /// A stalled TLS or h2c handshake must wake on withdrawal or stale expiry.
+    pub(crate) async fn while_current<R: RuntimeCompletion, F: Future>(
+        &self,
+        setup: F,
+    ) -> Option<F::Output> {
+        let Some(member) = self.member else {
+            return Some(setup.await);
+        };
+        // If both wake together, stop before polling a withdrawn transport.
+        // Once setup reports an error, preserve it (including TLS failures).
+        // A success is still subject to the atomic first claim in attach().
+        match select(pin!(self.withdrawn::<R>(member)), pin!(setup)).await {
+            Either::Left(_) => None,
+            Either::Right((result, _)) => Some(result),
+        }
+    }
+
+    pub(crate) fn member_withdrawn(&self) -> bool {
+        self.member.is_some_and(|member| !self.current(member))
     }
 
     fn current(&self, member: TcpMember) -> bool {
@@ -398,6 +453,9 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 };
                 spawn(observe);
                 if !dials.current(member) {
+                    drop(ticket);
+                    drop(candidate);
+                    dials.release_withdrawn(id).await;
                     return dials.withdrawn_outcome();
                 }
                 let addr = member.address;
@@ -412,18 +470,23 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     fallback_start.zip(running.tcp.as_ref()),
                     tcp,
                 );
-                let result = race_deadline(attempt, dials.withdrawn::<R>(member)).await;
+                // A warm sender has already been claimed under the scheduler
+                // lock. A later withdrawal of the cold member is irrelevant.
+                let result = race_deadline(attempt, dials.withdrawn::<R>(member))
+                    .await
+                    .filter(|result| result.is_break() || dials.current(member));
                 let winner = match result {
-                    // The warm sender was already claimed under the scheduler
-                    // lock. A later withdrawal of the cold member is irrelevant.
                     Some(ControlFlow::Break(sender)) => {
                         if dials.current(member) {
                             report(addr, member.generation, io::ErrorKind::TimedOut);
                         }
                         Winner::Warm(sender)
                     }
-                    None => return dials.withdrawn_outcome(),
-                    Some(_) if !dials.current(member) => return dials.withdrawn_outcome(),
+                    None => {
+                        drop(candidate);
+                        dials.release_withdrawn(id).await;
+                        return dials.withdrawn_outcome();
+                    }
                     Some(ControlFlow::Continue(Ok(stream))) => {
                         Winner::Fresh(stream, candidate, running.negotiation.take())
                     }

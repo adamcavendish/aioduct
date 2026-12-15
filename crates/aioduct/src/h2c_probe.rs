@@ -64,6 +64,7 @@ impl H2cProbeKey {
     pub(crate) fn endpoint(&self, remote_addr: SocketAddr) -> H2cEndpointKey {
         H2cEndpointKey {
             route: self.clone(),
+            member_generation: None,
             remote_addr,
             proxy_targets: None,
         }
@@ -77,6 +78,7 @@ impl H2cProbeKey {
     ) -> H2cEndpointKey {
         H2cEndpointKey {
             route: self.clone(),
+            member_generation: None,
             remote_addr,
             proxy_targets: Some(H2cProxyTargets {
                 first_target_addr,
@@ -94,8 +96,16 @@ impl H2cProbeKey {
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) struct H2cEndpointKey {
     route: H2cProbeKey,
+    member_generation: Option<u64>,
     remote_addr: SocketAddr,
     proxy_targets: Option<H2cProxyTargets>,
+}
+
+impl H2cEndpointKey {
+    pub(crate) fn for_generation(mut self, generation: Option<u64>) -> Self {
+        self.member_generation = generation;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -194,12 +204,11 @@ impl H2cProbeCache {
     /// A queued follower may share a rejection only while the fallback is
     /// in flight or confirmed. A failed redial, newer probe or H2 success
     /// invalidates the shortcut, even when DNS returns the same address.
-    pub(crate) fn can_follow_h1(&self, route: &H2cProbeKey, peer: SocketAddr) -> bool {
-        let endpoint = route.endpoint(peer);
+    pub(crate) fn can_follow_h1(&self, endpoint: &H2cEndpointKey) -> bool {
         let Ok(state) = self.inner.lock() else {
             return false;
         };
-        state.endpoints.get(&endpoint).is_some_and(|entry| {
+        state.endpoints.get(endpoint).is_some_and(|entry| {
             entry.observed_at.elapsed() < self.ttl
                 && entry.generation == entry.active_generation
                 && match entry.capability {
@@ -375,7 +384,7 @@ mod tests {
     fn queued_h1_fallback_requires_a_live_rejection_without_concurrent_h2() {
         let cache = H2cProbeCache::new();
         let key = direct_endpoint("origin.test", "127.0.0.1:80");
-        let eligible = || cache.can_follow_h1(&key.route, key.remote_addr);
+        let eligible = || cache.can_follow_h1(&key);
         let mut probe = begin_probe(&cache, key.clone());
         assert!(!eligible());
         cache.reject_h2c_endpoint(&mut probe);
@@ -395,7 +404,7 @@ mod tests {
         assert!(!eligible());
         let expired = H2cProbeCache::with_ttl(Duration::ZERO);
         record_h1(&expired, key.clone());
-        assert!(!expired.can_follow_h1(&key.route, key.remote_addr));
+        assert!(!expired.can_follow_h1(&key));
     }
 
     #[test]

@@ -17,10 +17,11 @@ pub async fn h2_server() -> (SocketAddr, ConnectionCounter) {
     h2_server_with(crate::h1::hello).await
 }
 
-pub async fn h2_server_with<F, Fut>(handler: F) -> (SocketAddr, ConnectionCounter)
+pub async fn h2_server_with<F, Fut, B>(handler: F) -> (SocketAddr, ConnectionCounter)
 where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
-    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
+    Fut: Future<Output = Result<Response<B>, Infallible>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes, Error = Infallible> + Send + 'static,
 {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();

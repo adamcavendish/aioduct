@@ -14,22 +14,16 @@ impl<B> HttpEngineCore<B> {
         self.client_side_load_balancing && parse_ip_literal(authority.host()).is_none()
     }
 
-    pub(super) fn check_load_balancing_route(
+    pub(super) fn balanced_route(
         &self,
         route: &ProxyDispatchRoute,
         force_addr: Option<SocketAddr>,
-    ) -> Result<(), AioductError> {
+    ) -> Result<bool, AioductError> {
         if !self.load_balancing_applies(route.destination().authority()) {
-            return Ok(());
+            return Ok(false);
         }
         check_direct(route)?;
-        if force_addr.is_some() {
-            return Ok(());
-        }
-        // Ordinary pool reuse would silently bypass endpoint selection.
-        Err(AioductError::Unsupported(
-            "client-side load balancing is not yet available".into(),
-        ))
+        Ok(force_addr.is_none())
     }
 
     #[allow(dead_code, reason = "used by later request dispatch integration")]

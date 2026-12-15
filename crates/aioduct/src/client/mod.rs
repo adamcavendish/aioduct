@@ -8,6 +8,7 @@ mod connect_protocol_local;
 mod connect_protocol_send;
 mod connection_deadline;
 mod connection_lifecycle;
+mod direct;
 mod discovery;
 mod dispatch_local;
 mod dispatch_machine;

@@ -74,7 +74,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `tcp_keepalive(Duration)` | None     | Enable TCP keepalive with given interval |
 | `local_address(IpAddr)`   | None     | Bind outgoing connections to a local IP  |
 | `address_family(AddressFamily)` | Any | Restrict/prefer IP family (Ipv4Only, Ipv6Only, PreferIpv4, PreferIpv6) for resolved connections |
-| `client_side_load_balancing(config)` | Disabled | [Set a `ClientSideLoadBalancingConfig` for all named origins](runtime.md#endpoint-discovery-and-client-side-load-balancing). Endpoint selection is not yet available. |
+| `client_side_load_balancing(config)` | Disabled | [Balance direct HTTP/1.1 and HTTP/2 requests across discovered addresses](runtime.md#endpoint-discovery-and-client-side-load-balancing). Pass `ClientSideLoadBalancingConfig::default()` to opt in. |
 | `max_redirects(usize)`  | 10          | Maximum redirect hops (0 = disabled) |
 | `referer(bool)`         | false       | Set `Referer` header on redirects    |
 | `https_only(bool)`      | false       | Reject non-HTTPS URLs                |
@@ -83,7 +83,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `pool_max_idle_connections_per_key(usize)` | 10 | Idle connections per lookup key (0 disables idle retention)      |
 | `pool_max_connections_per_key(usize)` | Unlimited | Physical dial candidates and transports per capacity key, including disposal (0 is unlimited) |
 | `pool_max_in_flight_requests_per_connection(usize)` | H2 256, H3 1,024 | Positive local exchange budget per connection for both protocols. Zero fails at build time. |
-| `pool_http2_expand_to(usize)` | 1 | Maximum eligible HTTP/2 connections per route, including the first. Zero returns `AioductError::ZeroLimit` at build time. |
+| `pool_http2_expand_to(usize)` | 1 | Maximum eligible HTTP/2 connections per route or per managed address, including the first. Zero returns `AioductError::ZeroLimit` at build time. |
 | `pool_connection_wait_timeout(Duration)` | Unset | H2 waits without a separate deadline. Zero fails fast. HTTP/1 and HTTP/3 queue only with a positive wait and a physical cap. |
 | `pool_max_waiters(usize)` | 256 | Global bound on queued and assigned tickets awaiting claim |
 | `default_headers(HeaderMap)` | User-Agent | Headers applied to every request |

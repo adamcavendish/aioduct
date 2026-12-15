@@ -7,8 +7,10 @@ use crate::AioductError;
 ///
 /// Omit the builder option to keep ordinary connection selection. Passing
 /// `ClientSideLoadBalancingConfig::default()` opts in with the defaults below.
-/// Native clients currently validate the policy but return
-/// [`crate::AioductError::Unsupported`] for requests that need endpoint selection.
+/// Native HTTP/1.1 and HTTP/2 clients discover addresses on demand and balance
+/// requests across direct connections. The physical pool limit still applies
+/// to the entire route. Failed refreshes retain previously confirmed addresses
+/// subject to [`max_stale`](Self::max_stale).
 #[derive(Debug, Clone)]
 #[must_use = "pass the config to .client_side_load_balancing() to apply it"]
 pub struct ClientSideLoadBalancingConfig {

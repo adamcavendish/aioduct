@@ -34,6 +34,11 @@ The supported built-in HTTP/3 setup currently uses Tokio. Enabling `smol` or
 `compio` alone does not configure a Quinn runtime for HTTP/3. Their native
 HTTP/1.1 and HTTP/2 support is validated separately.
 
+[Client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+currently supports direct HTTP/1.1 and HTTP/2. For managed origins, the client
+skips Alt-Svc upgrades and returns `Unsupported` for explicit HTTP/3 or
+automatic HTTPS with `http3(true)`.
+
 ## Quinn revision for the 0.3 source tree
 
 The HTTP/3 client depends directly on official Quinn 0.11.x at

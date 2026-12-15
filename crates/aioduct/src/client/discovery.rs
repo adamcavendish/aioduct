@@ -326,7 +326,6 @@ impl<B: 'static> HttpEngineCore<B> {
 }
 
 impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
-    #[allow(dead_code, reason = "endpoint selection precedes transport admission")]
     pub(crate) async fn discover(
         &self,
         uri: &Uri,
@@ -341,7 +340,6 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
 }
 
 impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
-    #[allow(dead_code, reason = "endpoint selection precedes transport admission")]
     pub(crate) async fn discover(
         &self,
         uri: &Uri,

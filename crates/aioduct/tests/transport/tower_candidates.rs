@@ -129,6 +129,41 @@ macro_rules! candidates {
                 }
 
                 #[test]
+                fn balanced_dials_visit_the_layer_and_never_redial_a_warm_sender() {
+                    let server = H1Server::spawn(hello);
+                    $runtime::block_on(async {
+                        let failed = SocketAddr::from(([127, 0, 0, 2], server.addr.port()));
+                        let seen = Seen::default();
+                        let client = Client::builder_with_connector(CheckBind(None))
+                            .timeout(Duration::from_secs(4))
+                            .resolve_to_addrs("race.test", &[failed, server.addr])
+                            .client_side_load_balancing(Default::default())
+                            .connector_layer(seen.clone())
+                            .build()
+                            .unwrap();
+                        for _ in 0..2 {
+                            let response = client
+                                .get("http://race.test/")
+                                .unwrap()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        }
+                        // The initial cursor can choose either address. By the
+                        // second request the cold member must have been tried.
+                        let attempts = seen.0.lock().unwrap();
+                        assert!(attempts.contains(&failed));
+                        assert_eq!(
+                            attempts.iter().filter(|&&addr| addr == server.addr).count(),
+                            1
+                        );
+                        assert_eq!(server.counter.requests(), 2);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
                 fn a_proxy_hop_bypasses_the_direct_connector_layer() {
                     let server = H1Server::spawn(hello);
                     let (proxy, config) = proxy_for(server.addr);

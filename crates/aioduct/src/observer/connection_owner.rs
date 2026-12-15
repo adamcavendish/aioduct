@@ -21,7 +21,10 @@ fn admit_establishment(state: &AtomicU8, event: &ConnectionObservationEvent<'_>)
         .is_ok()
 }
 
-pub(crate) trait EstablishmentReceiver {
+pub(crate) trait EstablishmentReceiver: Sized {
+    fn establishment_scope(&self) -> Option<EstablishmentScope<Self>>;
+    fn emit_establishment_phase_started(&self, phase: super::ConnectionEstablishmentPhase);
+    fn emit_establishment_phase_completed(&self, phase: super::ConnectionEstablishmentPhase);
     fn fail(&self, error: &AioductError);
     fn cancel(&self);
 }
@@ -64,19 +67,14 @@ macro_rules! establishment_receiver {
                     });
                 }
             }
-        }
 
-        impl $ty {
-            pub(crate) fn establishment_scope(&self) -> Option<EstablishmentScope<Self>> {
+            fn establishment_scope(&self) -> Option<EstablishmentScope<Self>> {
                 self.interest()
                     .contains(Interest::CONNECTION_ESTABLISHMENT)
                     .then(|| EstablishmentScope(self.clone()))
             }
 
-            pub(crate) fn emit_establishment_phase_started(
-                &self,
-                phase: super::ConnectionEstablishmentPhase,
-            ) {
+            fn emit_establishment_phase_started(&self, phase: super::ConnectionEstablishmentPhase) {
                 if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
                     self.emit(&ConnectionObservationEvent::PhaseStarted {
                         phase,
@@ -85,7 +83,7 @@ macro_rules! establishment_receiver {
                 }
             }
 
-            pub(crate) fn emit_establishment_phase_completed(
+            fn emit_establishment_phase_completed(
                 &self,
                 phase: super::ConnectionEstablishmentPhase,
             ) {
