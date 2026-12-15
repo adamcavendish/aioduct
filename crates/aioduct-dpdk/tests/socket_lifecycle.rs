@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 
 use aioduct::H3UdpSocketFactory;
 use aioduct_dpdk::{
-    DpdkError, DpdkUdpWorker, FlowHook, HybridH3SocketFactory, HybridUdpSocket, NoopFlowHook,
-    PollMode,
+    DpdkError, DpdkWorker, FlowHook, HybridH3SocketFactory, HybridUdpSocket, NoopFlowHook, PollMode,
 };
 use aioduct_dpdk_net::{
     DpdkUdpSocket, LinkProfile, MacAddr, NetConfig, NetStack, OffloadCaps, PacketDevice, RxPacket,
@@ -164,7 +163,7 @@ impl PacketDevice for PauseRx {
 #[test]
 fn rebind_releases_the_previous_flow_before_installing_the_next() {
     let hook = Arc::new(Recorder::default());
-    let worker = DpdkUdpWorker::spawn(
+    let worker = DpdkWorker::spawn(
         "test-rebind".to_owned(),
         PauseRx(hook.clone()),
         NetConfig::new(A, 24, A),
@@ -173,16 +172,16 @@ fn rebind_releases_the_previous_flow_before_installing_the_next() {
         None,
     )
     .unwrap();
-    let binder = worker.binder();
-    let first = binder.bind_udp(Some(42001)).unwrap();
+    let handle = worker.handle();
+    let first = handle.bind_udp(Some(42001)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while hook.stage.load(SeqCst) < 2 {
         assert!(Instant::now() < deadline);
         std::thread::yield_now()
     }
     drop(first);
-    let _second = binder.bind_udp(Some(42001)).unwrap();
-    let _marker = binder.bind_udp(Some(42002)).unwrap();
+    let _second = handle.bind_udp(Some(42001)).unwrap();
+    let _marker = handle.bind_udp(Some(42002)).unwrap();
     let events = hook.events.lock().unwrap().clone();
     worker.shutdown();
     assert_eq!(
@@ -196,9 +195,9 @@ fn rebind_releases_the_previous_flow_before_installing_the_next() {
     );
 }
 
-fn sim_worker() -> DpdkUdpWorker {
+fn sim_worker() -> DpdkWorker {
     let sim = SimNetwork::new(LinkProfile::default());
-    DpdkUdpWorker::spawn(
+    DpdkWorker::spawn(
         "sim".into(),
         sim.attach_port(MA, Arc::new(AtomicWaker::new())),
         NetConfig::new(A, 24, A),
@@ -212,7 +211,7 @@ fn sim_worker() -> DpdkUdpWorker {
 #[test]
 fn worker_shutdown_stops_accepting_transmits() {
     let worker = sim_worker();
-    let socket = worker.binder().bind_udp(None).unwrap();
+    let socket = worker.handle().bind_udp(None).unwrap();
     worker.shutdown();
     let sent = socket.try_send(&pkt(B));
     assert!(
@@ -224,7 +223,7 @@ fn worker_shutdown_stops_accepting_transmits() {
 #[tokio::test]
 async fn explicit_local_address_is_respected_or_rejected() {
     let worker = sim_worker();
-    let factory = HybridH3SocketFactory::new(worker.binder(), vec!["10.0.0.0/24".parse().unwrap()]);
+    let factory = HybridH3SocketFactory::new(worker.handle(), vec!["10.0.0.0/24".parse().unwrap()]);
     let requested = Ipv4Addr::LOCALHOST;
     for result in [
         factory.bind_exclusive(requested.into(), (B, 443).into()),
@@ -261,7 +260,7 @@ fn simulated_tx_checksum_offload_delivers_the_same_udp_payload() {
 #[test]
 fn kernel_fallback_uses_the_available_quinn_runtime_or_returns_an_error() {
     let worker = sim_worker();
-    let factory = HybridH3SocketFactory::new(worker.binder(), vec![]);
+    let factory = HybridH3SocketFactory::new(worker.handle(), vec![]);
     let fallback = factory.bind_exclusive(
         Ipv4Addr::UNSPECIFIED.into(),
         (Ipv4Addr::LOCALHOST, 443).into(),

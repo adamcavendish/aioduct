@@ -15,9 +15,9 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::config::Ipv4Cidr;
-use crate::worker::UdpBinder;
+use crate::worker::WorkerHandle;
 
-fn matches_dpdk_target(dest: SocketAddr, cidrs: &[Ipv4Cidr]) -> bool {
+pub(crate) fn matches_dpdk_target(dest: SocketAddr, cidrs: &[Ipv4Cidr]) -> bool {
     let ip4 = match dest {
         SocketAddr::V4(v4) => *v4.ip(),
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
@@ -249,7 +249,7 @@ impl AsyncUdpSocket for HybridUdpSocket {
 ///   `remote` and returns either a uniquely owned `Arc<DpdkUdpSocket>` or a uniquely
 ///   owned kernel `AsyncUdpSocket` (`Arc::strong_count == 1`).
 pub struct HybridH3SocketFactory {
-    binder: UdpBinder,
+    worker: WorkerHandle,
     dpdk_cidrs: Arc<[Ipv4Cidr]>,
     kernel_local_v4: Option<Ipv4Addr>,
     dpdk_shared_binds: AtomicUsize,
@@ -258,11 +258,11 @@ pub struct HybridH3SocketFactory {
 }
 
 impl HybridH3SocketFactory {
-    /// Create a hybrid H3 UDP socket factory targeting `binder` for `dpdk_cidrs`.
+    /// Create a hybrid H3 UDP socket factory targeting `worker` for `dpdk_cidrs`.
     #[must_use]
-    pub fn new(binder: UdpBinder, dpdk_cidrs: Vec<Ipv4Cidr>) -> Self {
+    pub fn new(worker: WorkerHandle, dpdk_cidrs: Vec<Ipv4Cidr>) -> Self {
         Self {
-            binder,
+            worker,
             dpdk_cidrs: Arc::from(dpdk_cidrs),
             kernel_local_v4: None,
             dpdk_shared_binds: AtomicUsize::new(0),
@@ -272,7 +272,7 @@ impl HybridH3SocketFactory {
     }
 
     fn check_local(&self, local: IpAddr) -> io::Result<()> {
-        if !local.is_unspecified() && local.to_canonical() != IpAddr::V4(self.binder.local_ip()) {
+        if !local.is_unspecified() && local.to_canonical() != IpAddr::V4(self.worker.local_ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "requested local address differs from the DPDK worker address",
@@ -313,7 +313,7 @@ impl H3UdpSocketFactory for HybridH3SocketFactory {
             return bind_kernel_udp(local);
         }
         self.check_local(local)?;
-        let dpdk = Arc::new(self.binder.bind_udp(None)?);
+        let dpdk = Arc::new(self.worker.bind_udp(None)?);
         let kernel_ip = resolve_kernel_bind_ip(local, self.kernel_local_v4);
         let kernel = bind_kernel_udp(kernel_ip)?;
         self.dpdk_shared_binds.fetch_add(1, Ordering::Relaxed);
@@ -331,7 +331,7 @@ impl H3UdpSocketFactory for HybridH3SocketFactory {
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         if matches_dpdk_target(remote, &self.dpdk_cidrs) {
             self.check_local(local)?;
-            let dpdk = self.binder.bind_exclusive()?;
+            let dpdk = self.worker.bind_udp_exclusive()?;
             self.dpdk_exclusive_binds.fetch_add(1, Ordering::Relaxed);
             Ok(Arc::new(dpdk))
         } else {

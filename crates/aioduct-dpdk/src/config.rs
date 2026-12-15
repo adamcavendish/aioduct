@@ -19,7 +19,7 @@ pub enum PortOwnershipMode {
     /// Shared bifurcated PF ownership (e.g. NVIDIA `mlx5` with `rte_flow_isolate(1)`).
     ///
     /// Never modifies host `/proc/sys/net/ipv4/ip_local_port_range`; isolates
-    /// ingress traffic strictly via exact UDP `rte_flow` rules.
+    /// ingress traffic strictly via exact UDP and TCP `rte_flow` rules.
     SharedBifurcated,
 }
 
@@ -54,10 +54,12 @@ impl Default for MemoryMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OffloadOverrides {
-    /// Force software RX IPv4/UDP checksum verification.
+    /// Force software RX IPv4/UDP/TCP checksum verification.
     pub disable_hw_rx_cksum: bool,
-    /// Force software TX IPv4/UDP checksum computation.
+    /// Force software TX IPv4/UDP/TCP checksum computation.
     pub disable_hw_tx_cksum: bool,
+    /// Force software MSS segmentation instead of hardware TCP TSO.
+    pub disable_hw_tso: bool,
     /// Force single-segment linear TX submission.
     pub disable_hw_multi_segs: bool,
 }

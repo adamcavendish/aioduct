@@ -187,6 +187,7 @@ pub struct TcpTable {
     expired_scratch: Vec<WheelKey>,
     worker_ooo_bytes: usize,
     events: VecDeque<TcpPortEvent>,
+    pending_reincarnated_tw: Vec<(TcpTuple, TimeWaitEntry)>,
     isn_counter: u64,
     shutdown: bool,
 }
@@ -224,6 +225,7 @@ impl TcpTable {
             expired_scratch: Vec::with_capacity(64),
             worker_ooo_bytes: 0,
             events: VecDeque::new(),
+            pending_reincarnated_tw: Vec::new(),
             isn_counter: 1,
             shutdown: false,
         }
@@ -376,6 +378,71 @@ impl TcpTable {
         Ok(DpdkTcpConnect::new(shared))
     }
 
+    fn abort_conn_tcb(&mut self, tuple: TcpTuple) {
+        if let Some(tcb) = self.conns.remove(&tuple) {
+            self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
+            self.wheel.cancel(WheelKey::Conn(tuple));
+            self.ready_tx_set.remove(&tuple);
+            self.deferred_syn_timers.retain(|&t| t != tuple);
+            tcb.shared.fail_and_close(io::ErrorKind::ConnectionAborted);
+        }
+    }
+
+    /// Abort a newly created TCB before its initial `SYN` or `SYN-ACK` leaves the wire
+    /// (for example when a hardware `rte_flow` installation hook fails), removing its
+    /// pending [`TcpPortEvent::ConnectionBound`] event so no orphaned rule is tracked.
+    pub(crate) fn abort_untransmitted(&mut self, tuple: TcpTuple) {
+        self.abort_conn_tcb(tuple);
+        if let Some(pos) = self.events.iter().rposition(|ev| {
+            matches!(
+                *ev,
+                TcpPortEvent::ConnectionBound { local_port, remote }
+                    if local_port == tuple.local_port && remote == tuple.remote
+            )
+        }) {
+            let _ = self.events.remove(pos);
+        }
+    }
+
+    /// Drain pending RX-phase [`TcpPortEvent`]s emitted by a single packet in exact FIFO order
+    /// and invoke `on_event` before any `SYN-ACK` from that packet leaves the wire.
+    ///
+    /// Returns `true` if a [`TcpPortEvent::ConnectionBound`] event was rejected by `on_event`
+    /// (in which case its TCB has been aborted, any reincarnated `TIME_WAIT` entry has been
+    /// restored per RFC 9293 §3.10.7.4, and the caller must discard segments emitted by that
+    /// packet).
+    pub(crate) fn process_rx_events(
+        &mut self,
+        mut on_event: impl FnMut(TcpPortEvent) -> bool,
+    ) -> bool {
+        let mut rejected = false;
+        while let Some(ev) = self.events.pop_front() {
+            let keep = on_event(ev);
+            if !keep && let TcpPortEvent::ConnectionBound { local_port, remote } = ev {
+                let tuple = TcpTuple { local_port, remote };
+                self.abort_conn_tcb(tuple);
+                if let Some(pos) = self
+                    .pending_reincarnated_tw
+                    .iter()
+                    .rposition(|(t, _)| *t == tuple)
+                {
+                    let (_, tw) = self.pending_reincarnated_tw.swap_remove(pos);
+                    self.time_wait.insert(tuple, tw);
+                    self.wheel
+                        .schedule(WheelKey::TimeWait(tuple), tw.expires_ns);
+                }
+                rejected = true;
+            }
+        }
+        self.pending_reincarnated_tw.clear();
+        rejected
+    }
+
+    /// Clear stashed `TIME_WAIT` reincarnation rollback entries when no event hook runs.
+    pub(crate) fn clear_pending_reincarnations(&mut self) {
+        self.pending_reincarnated_tw.clear();
+    }
+
     /// Process an incoming IPv4 TCP segment addressed to `self.local_ip`.
     pub(crate) fn on_rx(
         &mut self,
@@ -426,7 +493,9 @@ impl TcpTable {
                 SeqNum(seg.seq).gt(tw.rcv_nxt)
             };
             if is_pure_syn && self.listeners.contains_key(&seg.dst_port) && syn_fresh {
-                self.time_wait.remove(&tuple);
+                if let Some(removed) = self.time_wait.remove(&tuple) {
+                    self.pending_reincarnated_tw.push((tuple, removed));
+                }
                 self.wheel.cancel(WheelKey::TimeWait(tuple));
                 reincarnate_min_iss = Some(tw.snd_nxt);
             } else {
@@ -709,6 +778,7 @@ impl TcpTable {
         self.ready_tx.clear();
         self.ready_tx_set.clear();
         self.deferred_syn_timers.clear();
+        self.pending_reincarnated_tw.clear();
         self.worker_ooo_bytes = 0;
     }
 

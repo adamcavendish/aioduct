@@ -598,11 +598,11 @@ target installation's `libdpdk.pc` and rebuild the adapter when switching
 DPDK ABI versions. Builds without this feature do not require DPDK.
 
 Give each worker its queue and the matching
-`port.udp_flow_hook(queue_id, local_ip)`. Dedicated multi-queue ports use
+`port.flow_hook(queue_id, local_ip)`. Dedicated multi-queue ports use
 bounded software forwarding for packets delivered to a different queue by
 RSS. Shared ports require exact hardware rules and keep ARP on the kernel
 side. Seed each next-hop MAC in `NetConfig::static_neighbors` or through
-`UdpBinder::insert_static_neighbor` before binding. For off-subnet peers,
+`WorkerHandle::insert_static_neighbor` before binding. For off-subnet peers,
 seed the gateway. Missing entries return `HostUnreachable`. The probe reads
 the kernel neighbor cache at startup and accepts an explicit next-hop
 `--peer-mac` with `--peer-ip`.

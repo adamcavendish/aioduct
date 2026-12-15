@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use aioduct::{Http3Config, TokioClient};
 use aioduct_dpdk::{
     DpdkEalConfig, DpdkError, DpdkH3ServerEndpoint, DpdkPort, DpdkPortConfig, DpdkRuntime,
-    DpdkUdpWorker, HybridH3SocketFactory, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
+    DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
     PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{ArpTable, MacAddr, NetConfig};
@@ -659,10 +659,10 @@ fn run_server(args: Args) -> Result<(), String> {
         net_cfg.tx_ring_capacity = 8192;
         net_cfg.max_transmit_segments = 64;
         net_cfg.max_receive_segments = 16;
-        let flow_hook = port.udp_flow_hook(q, args.local_ip);
+        let flow_hook = port.flow_hook(q, args.local_ip);
         let pmd_core = args.worker_cores.get(w * 2).copied();
         let app_core = args.worker_cores.get(w * 2 + 1).copied();
-        let worker = DpdkUdpWorker::spawn(
+        let worker = DpdkWorker::spawn(
             format!("dpdk-srv-pmd-{w}"),
             q_dev,
             net_cfg,
@@ -674,7 +674,7 @@ fn run_server(args: Args) -> Result<(), String> {
 
         let listen_port = args.base_port + q;
         let sock = worker
-            .binder()
+            .handle()
             .bind_udp(Some(listen_port))
             .map_err(|e| format!("bind server port {listen_port}: {e}"))?;
 
@@ -924,10 +924,10 @@ fn run_client(args: Args) -> Result<(), String> {
         net_cfg.tx_ring_capacity = 8192;
         net_cfg.max_transmit_segments = 64;
         net_cfg.max_receive_segments = 16;
-        let flow_hook = port.udp_flow_hook(q, args.local_ip);
+        let flow_hook = port.flow_hook(q, args.local_ip);
         let pmd_core = args.worker_cores.get(w * 2).copied();
         let app_core = args.worker_cores.get(w * 2 + 1).copied();
-        let worker = DpdkUdpWorker::spawn(
+        let worker = DpdkWorker::spawn(
             format!("dpdk-cli-pmd-{w}"),
             q_dev,
             net_cfg,
@@ -937,7 +937,7 @@ fn run_client(args: Args) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-        let binder = worker.binder();
+        let binder = worker.handle();
         let tls_clone = Arc::clone(&client_tls);
         let arrived = ready.clone();
         let target_port = args.base_port + q;
