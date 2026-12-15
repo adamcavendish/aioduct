@@ -12,6 +12,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "cache",
     "conn_lifecycle",
     "decompression",
+    "forwarding",
     "headers",
     "proxy",
     "redirects",

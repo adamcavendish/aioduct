@@ -222,7 +222,7 @@ async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() 
         .body(Full::new(Bytes::new()))
         .unwrap();
     let error = client
-        .forward(crate::valid_forward_request(missing_upgrade))
+        .forward(crate::common::valid_forward_request(missing_upgrade))
         .upstream(upstream.clone())
         .upgrade()
         .send()
@@ -237,7 +237,7 @@ async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() 
         .body(Full::new(Bytes::new()))
         .unwrap();
     let error = client
-        .forward(crate::valid_forward_request(missing_connection))
+        .forward(crate::common::valid_forward_request(missing_connection))
         .upstream(upstream)
         .upgrade()
         .send()
@@ -278,7 +278,7 @@ async fn forward_h1_upgrade_rejects_hook_created_or_disjoint_offers_before_io() 
         let request = request.body(Full::new(Bytes::new())).unwrap();
 
         let error = client
-            .forward(crate::valid_forward_request(request))
+            .forward(crate::common::valid_forward_request(request))
             .upstream(upstream.clone())
             .on_request(move |parts| {
                 parts.headers.insert(
@@ -422,7 +422,7 @@ async fn forward_h1_upgrade_constrains_an_expanded_hook_offer() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
                 .parse::<http::Uri>()
@@ -496,7 +496,7 @@ async fn forward_h1_upgrade_survives_response_hook_extension_clear() {
         .unwrap();
 
     let resp = client
-        .forward(crate::valid_forward_request(incoming_req))
+        .forward(crate::common::valid_forward_request(incoming_req))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -537,7 +537,7 @@ async fn forward_h1_upgrade_accepts_and_preserves_multiple_protocol_layers() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -574,7 +574,7 @@ async fn forward_h1_upgrade_rejects_an_unoffered_protocol_layer() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -609,7 +609,7 @@ async fn forward_rejects_unsolicited_incomplete_and_mismatched_h1_switches() {
         let request = request.body(Full::new(Bytes::new())).unwrap();
 
         let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(crate::valid_forward_request(request))
+            .forward(crate::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
             .await
@@ -638,7 +638,7 @@ async fn forward_validates_switch_against_the_constrained_upstream_offer() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| {
             parts.headers.insert(
@@ -670,7 +670,7 @@ async fn forward_response_hook_cannot_change_selected_upgrade_protocol() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_response(|response| {
             response.headers_mut().insert(
@@ -728,7 +728,7 @@ async fn forward_h1_upgrade_preserves_headers() {
         .unwrap();
 
     let resp = client
-        .forward(crate::valid_forward_request(incoming_req))
+        .forward(crate::common::valid_forward_request(incoming_req))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -772,7 +772,7 @@ async fn forward_h2c_upgrade_preserves_http2_settings_handshake() {
         .unwrap();
 
     let response = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -822,7 +822,7 @@ async fn forward_upgrade_field_without_connection_upgrade_token_strips_upgrade_f
         .unwrap();
 
     let resp = client
-        .forward(crate::valid_forward_request(incoming_req))
+        .forward(crate::common::valid_forward_request(incoming_req))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -867,7 +867,7 @@ async fn forward_non_upgrade_still_strips_connection() {
         .unwrap();
 
     let resp = client
-        .forward(crate::valid_forward_request(incoming_req))
+        .forward(crate::common::valid_forward_request(incoming_req))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -1003,7 +1003,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
         .insert(aioduct::Protocol::from_static("websocket"));
 
     let resp = client
-        .forward(crate::valid_forward_request(incoming_req))
+        .forward(crate::common::valid_forward_request(incoming_req))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()

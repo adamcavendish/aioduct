@@ -192,7 +192,7 @@ async fn forward_h1_request_preserves_trailer_declaration_and_frames() {
         .unwrap();
 
     let response = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -226,7 +226,7 @@ async fn forward_h1_request_drops_undeclared_trailer_frames() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -273,7 +273,7 @@ async fn forward_h1_response_preserves_trailer_declaration_and_frames() {
         .body(http_body_util::Full::new(Bytes::new()))
         .unwrap();
     let response = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -481,7 +481,7 @@ async fn forward_h1_request_to_h2_strips_forbidden_trailer_fields() {
         .unwrap();
 
     let response = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -518,7 +518,7 @@ async fn forward_h1_request_to_h2_uses_directional_trailer_policy() {
             .unwrap();
 
         let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(crate::valid_forward_request(request))
+            .forward(crate::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
             .send()
@@ -743,7 +743,7 @@ async fn forward_h2_request_preserves_safe_undeclared_trailers() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -780,7 +780,7 @@ async fn forward_request_trailers_to_h3_fail_closed() {
         .unwrap();
 
     let error = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -836,7 +836,7 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
         .unwrap();
 
     let error = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -874,7 +874,7 @@ async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_saniti
         .unwrap();
 
     let error = client
-        .forward(crate::valid_forward_request(request))
+        .forward(crate::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
