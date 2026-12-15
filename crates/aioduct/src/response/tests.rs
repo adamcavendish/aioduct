@@ -63,14 +63,31 @@ fn error_for_status_ref_err_on_4xx() {
     assert!(resp.error_for_status_ref().is_err());
 }
 
+fn make_response_with_headers(headers: &[(&str, &str)]) -> Response {
+    let mut builder = http::Response::builder();
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    Response::new(
+        builder.body(empty_body()).unwrap(),
+        "http://example.com".parse().unwrap(),
+    )
+}
+
 #[test]
 fn content_length_present() {
-    let inner = http::Response::builder()
-        .header("Content-Length", "42")
-        .body(empty_body())
-        .unwrap();
-    let resp = Response::new(inner, "http://example.com".parse().unwrap());
-    assert_eq!(resp.content_length(), Some(42));
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42")]).content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "0")]).content_length(),
+        Some(0)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "18446744073709551615")]).content_length(),
+        Some(u64::MAX)
+    );
 }
 
 #[test]
@@ -81,12 +98,100 @@ fn content_length_missing() {
 
 #[test]
 fn content_length_non_numeric() {
-    let inner = http::Response::builder()
-        .header("Content-Length", "abc")
-        .body(empty_body())
-        .unwrap();
+    for value in [
+        "abc", "42abc", "42 42", "", "   ", "42,", ",42", "42,,42", "42, , 42",
+    ] {
+        assert_eq!(
+            make_response_with_headers(&[("Content-Length", value)]).content_length(),
+            None,
+            "accepted invalid Content-Length `{value}`"
+        );
+    }
+
+    let mut inner = http::Response::builder().body(empty_body()).unwrap();
+    inner.headers_mut().insert(
+        http::header::CONTENT_LENGTH,
+        http::header::HeaderValue::from_bytes(b"\xff").unwrap(),
+    );
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     assert_eq!(resp.content_length(), None);
+}
+
+#[test]
+fn content_length_rejects_signed_and_overflowing_values() {
+    for value in ["+42", "-42", "+0", "18446744073709551616"] {
+        assert_eq!(
+            make_response_with_headers(&[("Content-Length", value)]).content_length(),
+            None,
+            "accepted non-1*DIGIT or overflowing Content-Length `{value}`"
+        );
+    }
+}
+
+#[test]
+fn content_length_trims_ows_and_accepts_identical_duplicates() {
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", " 42 ")]).content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "\t42\t")]).content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42"), ("Content-Length", "42")])
+            .content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "042"), ("Content-Length", "42")])
+            .content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42, 42")]).content_length(),
+        Some(42)
+    );
+    assert_eq!(
+        make_response_with_headers(&[
+            ("Content-Length", " 42 , \t42\t "),
+            ("Content-Length", "042"),
+        ])
+        .content_length(),
+        Some(42)
+    );
+}
+
+#[test]
+fn content_length_rejects_conflicting_duplicates() {
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42"), ("Content-Length", "43")])
+            .content_length(),
+        None
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42, 43")]).content_length(),
+        None
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Content-Length", "42"), ("Content-Length", "abc")])
+            .content_length(),
+        None
+    );
+}
+
+#[test]
+fn content_length_is_ignored_when_transfer_encoding_is_present() {
+    assert_eq!(
+        make_response_with_headers(&[("Transfer-Encoding", "chunked"), ("Content-Length", "42"),])
+            .content_length(),
+        None
+    );
+    assert_eq!(
+        make_response_with_headers(&[("Transfer-Encoding", "gzip"), ("Content-Length", "42")])
+            .content_length(),
+        None
+    );
 }
 
 //= references/rfc/rfc9110.txt#section-14.4

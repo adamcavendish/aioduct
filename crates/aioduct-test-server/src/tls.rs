@@ -165,6 +165,19 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tls_server_on_listener(listener, alpn, handler).await
+}
+
+pub async fn tls_server_on_listener<F, Fut>(
+    listener: TcpListener,
+    alpn: &[&[u8]],
+    handler: F,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
+{
     let cert = generate_self_signed(&["localhost"]);
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
@@ -172,7 +185,6 @@ where
     let config = make_server_config(&cert, alpn);
     let acceptor = TlsAcceptor::from(config);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {

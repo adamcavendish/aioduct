@@ -264,15 +264,14 @@ impl<Resp: ResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
         self.inner.headers()
     }
 
-    /// Returns the Content-Length header value, if present.
+    /// Returns the parsed `Content-Length` header value, if present and unambiguous.
+    ///
+    /// Follows RFC 9110 §8.6 (`1*DIGIT`) and RFC 9112 §6.3: trims optional
+    /// whitespace (SP/HTAB), accepts identical duplicate or comma-separated
+    /// values, and returns `None` when `Transfer-Encoding` is present or when
+    /// `Content-Length` is missing, malformed, overflowing, or conflicting.
     pub fn content_length(&self) -> Option<u64> {
-        self.inner
-            .headers()
-            .get(http::header::CONTENT_LENGTH)?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
+        crate::message_framing::response_content_length(self.inner.headers())
     }
 
     /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
@@ -899,6 +898,46 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.content_length(), Some(7));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn blocking_response_content_length_enforces_rfc_framing_rules() {
+        use crate::runtime::tokio_rt::TcpConnector;
+        use http::header::{CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
+
+        let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
+            Ok(hyper::Response::builder()
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap())
+        });
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
+        let mut resp = client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .unwrap();
+
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("+7"));
+        assert_eq!(resp.content_length(), None);
+
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static(" 7 , \t7\t "));
+        resp.headers_mut()
+            .append(CONTENT_LENGTH, HeaderValue::from_static("07"));
+        assert_eq!(resp.content_length(), Some(7));
+
+        resp.headers_mut()
+            .append(CONTENT_LENGTH, HeaderValue::from_static("8"));
+        assert_eq!(resp.content_length(), None);
+
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("7"));
+        resp.headers_mut()
+            .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(resp.content_length(), None);
     }
 
     #[cfg(feature = "tokio")]

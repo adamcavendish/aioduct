@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, HeaderMap, SET_COOKIE};
+use http::header::{HeaderMap, SET_COOKIE};
 use http::{StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
@@ -475,15 +475,14 @@ impl<B> Response<B> {
         }
     }
 
-    /// Returns the Content-Length header value, if present.
+    /// Returns the parsed `Content-Length` header value, if present and unambiguous.
+    ///
+    /// Follows RFC 9110 §8.6 (`1*DIGIT`) and RFC 9112 §6.3: trims optional
+    /// whitespace (SP/HTAB), accepts identical duplicate or comma-separated
+    /// values, and returns `None` when `Transfer-Encoding` is present or when
+    /// `Content-Length` is missing, malformed, overflowing, or conflicting.
     pub fn content_length(&self) -> Option<u64> {
-        self.inner
-            .headers()
-            .get(CONTENT_LENGTH)?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
+        crate::message_framing::response_content_length(self.inner.headers())
     }
 
     /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
