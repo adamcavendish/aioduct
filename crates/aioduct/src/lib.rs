@@ -59,6 +59,8 @@ pub mod cookie;
 mod decompress;
 mod digest_auth;
 mod digest_fields;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod dns;
 mod endpoint_discovery;
 /// Error types for HTTP operations.
 pub mod error;

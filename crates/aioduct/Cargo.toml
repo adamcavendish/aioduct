@@ -29,7 +29,7 @@ blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:smol", "dep:futures-io"]
 compio = ["dep:blocking", "dep:scoped-tls", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
-http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru", "dep:windows-sys"]
+http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -122,8 +122,17 @@ wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
 compio-buf = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+] }
 
 [dev-dependencies]
 http.workspace = true

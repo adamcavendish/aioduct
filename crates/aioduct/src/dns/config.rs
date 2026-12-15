@@ -1,0 +1,812 @@
+//! Core Sans-IO DNS resolver configuration types and topology fingerprinting.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::time::Duration;
+
+use super::hosts::HostsTable;
+
+/// Default DNS UDP/TCP port (RFC 1035 §4.2).
+pub(crate) const DEFAULT_DNS_PORT: u16 = 53;
+/// Default DNS-over-TLS port (RFC 7858 §3.1).
+pub(crate) const DEFAULT_DOT_PORT: u16 = 853;
+/// Default DNS-over-HTTPS port (RFC 8484 §3).
+pub(crate) const DEFAULT_DOH_PORT: u16 = 443;
+/// Default DNS-over-QUIC port (RFC 9250 §4.1.1).
+pub(crate) const DEFAULT_DOQ_PORT: u16 = 853;
+
+/// Default `resolv.conf(5)` `ndots` threshold.
+pub(crate) const DEFAULT_NDOTS: u8 = 1;
+/// Maximum clamped `ndots` value (`RES_MAXNDOTS`).
+pub(crate) const MAX_NDOTS: u8 = 15;
+/// Default per-attempt query timeout (`RES_TIMEOUT`).
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum clamped per-attempt query timeout in seconds (`RES_MAXRETRANS`).
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 30;
+/// Default query retry attempts per name server (`RES_DFLRETRY`).
+pub(crate) const DEFAULT_ATTEMPTS: u8 = 2;
+/// Maximum clamped query retry attempts (`RES_MAXRETRY`).
+pub(crate) const MAX_ATTEMPTS: u8 = 5;
+
+/// Maximum length of a single DNS label in octets (RFC 1035 §2.3.4).
+const MAX_DNS_LABEL_LEN: usize = 63;
+/// Maximum dotted presentation length of a DNS domain name without a trailing
+/// dot, corresponding to the 255-octet wire limit (RFC 1035 §2.3.4).
+const MAX_DNS_DOMAIN_LEN: usize = 253;
+
+/// Transport protocol for an upstream DNS name server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NameServerProtocol {
+    /// Standard DNS over UDP (RFC 1035 §4.2.1), with TCP fallback on truncation.
+    Udp,
+    /// DNS over TCP (RFC 7766).
+    Tcp,
+    /// DNS over TLS (RFC 7858).
+    DoT {
+        /// TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: String,
+    },
+    /// DNS over HTTPS (RFC 8484).
+    DoH {
+        /// Target HTTPS endpoint URL (for example `https://dns.example/dns-query`).
+        endpoint_url: String,
+    },
+    /// DNS over QUIC (RFC 9250).
+    DoQ {
+        /// TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: String,
+    },
+}
+
+/// Configuration for a single upstream DNS name server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NameServer {
+    /// Target socket address (IP + port) of the upstream server.
+    pub(crate) addr: SocketAddr,
+    /// Wire/transport protocol used to talk to this server.
+    pub(crate) protocol: NameServerProtocol,
+    /// Whether authoritative negative responses (`NXDOMAIN` / `NODATA`) from
+    /// this server short-circuit querying subsequent servers.
+    pub(crate) trust_negative_responses: bool,
+}
+
+impl NameServer {
+    /// Create a name server entry with the given address and protocol.
+    pub(crate) fn new(addr: SocketAddr, protocol: NameServerProtocol) -> Self {
+        Self {
+            addr,
+            protocol,
+            trust_negative_responses: true,
+        }
+    }
+
+    /// Create a standard UDP name server entry.
+    pub(crate) fn udp(addr: SocketAddr) -> Self {
+        Self::new(addr, NameServerProtocol::Udp)
+    }
+
+    /// Create a TCP name server entry.
+    pub(crate) fn tcp(addr: SocketAddr) -> Self {
+        Self::new(addr, NameServerProtocol::Tcp)
+    }
+
+    /// Create a DNS-over-TLS name server entry.
+    pub(crate) fn dot(addr: SocketAddr, tls_server_name: String) -> Self {
+        Self::new(addr, NameServerProtocol::DoT { tls_server_name })
+    }
+
+    /// Create a DNS-over-HTTPS name server entry.
+    pub(crate) fn doh(addr: SocketAddr, endpoint_url: String) -> Self {
+        Self::new(addr, NameServerProtocol::DoH { endpoint_url })
+    }
+
+    /// Create a DNS-over-QUIC name server entry.
+    pub(crate) fn doq(addr: SocketAddr, tls_server_name: String) -> Self {
+        Self::new(addr, NameServerProtocol::DoQ { tls_server_name })
+    }
+
+    /// Override whether negative responses from this server are trusted.
+    pub(crate) fn with_trust_negative_responses(mut self, trust: bool) -> Self {
+        self.trust_negative_responses = trust;
+        self
+    }
+}
+
+/// A split-DNS routing rule assigning a domain subtree to specific upstream
+/// name servers (for example macOS `/etc/resolver/<domain>` files).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DomainRoute {
+    /// Canonical lowercase domain suffix without a leading or trailing dot.
+    pub(crate) domain: String,
+    /// Upstream name servers serving this domain subtree in priority order.
+    pub(crate) name_servers: Vec<NameServer>,
+    /// Optional resolver priority order (lower values take higher priority,
+    /// matching macOS `resolver(5)` `search_order`).
+    pub(crate) search_order: Option<u32>,
+    /// Optional per-route query timeout override.
+    pub(crate) timeout: Option<Duration>,
+}
+
+impl DomainRoute {
+    /// Returns `true` if `host` equals `self.domain` or is a strict subdomain
+    /// of `self.domain` under RFC 4343 §3 ASCII case-insensitive comparison.
+    pub(crate) fn matches(&self, host: &str) -> bool {
+        let Some(canonical) = canonicalize_domain_cow(host) else {
+            return false;
+        };
+        domain_matches_suffix(&canonical, &self.domain)
+    }
+}
+
+/// Resolution source consulted by the stub resolver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LookupSource {
+    /// Local static hosts table (`/etc/hosts` or Windows `hosts`).
+    Files,
+    /// Upstream DNS name servers.
+    Dns,
+}
+
+/// Stub resolver query options parsed from system configuration or supplied
+/// explicitly.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LookupOptions {
+    /// Minimum number of dots required before attempting an initial absolute
+    /// query prior to applying search domains (`ndots`, default `1`).
+    pub(crate) ndots: u8,
+    /// Per-attempt query timeout (`timeout`, default `5s`).
+    pub(crate) timeout: Duration,
+    /// Number of attempts per name server (`attempts`, default `2`).
+    pub(crate) attempts: u8,
+    /// Round-robin name server selection across queries (`rotate`).
+    pub(crate) rotate: bool,
+    /// Advertise EDNS0 OPT records (`edns0`, default `true`).
+    pub(crate) edns0: bool,
+    /// Force TCP (`use-vc` / `usevc`) for all queries.
+    pub(crate) use_vc: bool,
+    /// Set/trust the Authenticated Data (AD) bit (`trust-ad`).
+    pub(crate) trust_ad: bool,
+    /// Suppress AAAA queries (`no-aaaa`).
+    pub(crate) no_aaaa: bool,
+    /// Disable automatic system configuration reloading (`no-reload`).
+    pub(crate) no_reload: bool,
+    /// Ordered list of lookup sources (default `[Files, Dns]`).
+    pub(crate) lookup_order: Vec<LookupSource>,
+}
+
+impl Default for LookupOptions {
+    fn default() -> Self {
+        Self {
+            ndots: DEFAULT_NDOTS,
+            timeout: DEFAULT_TIMEOUT,
+            attempts: DEFAULT_ATTEMPTS,
+            rotate: false,
+            edns0: true,
+            use_vc: false,
+            trust_ad: false,
+            no_aaaa: false,
+            no_reload: false,
+            lookup_order: vec![LookupSource::Files, LookupSource::Dns],
+        }
+    }
+}
+
+/// Structured record of OS-level DNS policies observed while loading system
+/// configuration that a standalone stub resolver does not natively execute.
+///
+/// Callers can inspect this record to decide whether to warn or fall back to
+/// [`crate::SystemResolver`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct UnhandledOsPolicy {
+    /// Non-standard Linux `/etc/nsswitch.conf` `hosts:` modules (for example
+    /// `mdns4_minimal`, `myhostname`, `nis`, or custom modules).
+    pub(crate) nss_unknown_modules: Vec<String>,
+    /// Whether `/etc/nsswitch.conf` configures the `resolve` (`systemd-resolved`)
+    /// NSS module.
+    pub(crate) systemd_resolved_nss: bool,
+    /// Whether `/etc/resolv.conf` points to `systemd-resolved`'s local stub
+    /// listener (`127.0.0.53`), which handles per-link split-DNS transparently
+    /// over standard DNS.
+    pub(crate) systemd_resolved_stub: bool,
+    /// Whether Windows Name Resolution Policy Table (NRPT) rules were detected.
+    pub(crate) windows_nrpt_detected: bool,
+    /// Whether macOS scoped or supplemental DNS resolvers were detected in
+    /// `SCDynamicStore` beyond global DNS and `/etc/resolver/*`.
+    pub(crate) macos_scoped_resolvers_detected: bool,
+    /// Whether macOS `SCDynamicStore` returned no global name servers and the
+    /// loader fell back to `/etc/resolv.conf`.
+    pub(crate) macos_resolv_conf_fallback: bool,
+    /// Additional diagnostic notes (for example non-standard NSS action rules).
+    pub(crate) notes: Vec<String>,
+}
+
+impl UnhandledOsPolicy {
+    /// Returns `true` if any detected OS DNS policy cannot be fully honored by
+    /// a standalone stub resolver.
+    ///
+    /// When `systemd-resolved` is listed in `/etc/nsswitch.conf` and
+    /// `/etc/resolv.conf` points to its stub listener (`127.0.0.53`), queries to
+    /// `127.0.0.53` automatically inherit per-link split-DNS and encrypted
+    /// upstream policies, so `systemd_resolved_nss` alone is considered handled.
+    pub(crate) fn has_unhandled_policy(&self) -> bool {
+        !self.nss_unknown_modules.is_empty()
+            || (self.systemd_resolved_nss && !self.systemd_resolved_stub)
+            || self.windows_nrpt_detected
+            || self.macos_scoped_resolvers_detected
+            || self.macos_resolv_conf_fallback
+            || !self.notes.is_empty()
+    }
+}
+
+/// Deterministic fingerprint of DNS upstream topology (`name_servers` and
+/// `domain_routes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TopologyFingerprint(u64);
+
+impl TopologyFingerprint {
+    /// Returns the raw 64-bit fingerprint value.
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// DNS stub resolver configuration: upstream servers, search domains,
+/// split-DNS routes, and lookup options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct DnsConfig {
+    /// Primary upstream name servers in priority order.
+    pub(crate) name_servers: Vec<NameServer>,
+    /// Search domain suffixes in evaluation order.
+    pub(crate) search: Vec<String>,
+    /// Per-domain split-DNS routing rules (for example macOS `/etc/resolver/*`).
+    pub(crate) domain_routes: Vec<DomainRoute>,
+    /// Stub resolver lookup options.
+    pub(crate) options: LookupOptions,
+}
+
+impl DnsConfig {
+    /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,
+    /// if any.
+    ///
+    /// Specificity is determined by the longest matching domain suffix, breaking
+    /// ties by lowest `search_order` (with explicit values preceding `None`),
+    /// then by declaration order.
+    pub(crate) fn route_for(&self, host: &str) -> Option<&DomainRoute> {
+        let canonical = canonicalize_domain_cow(host)?;
+        let mut best: Option<&DomainRoute> = None;
+
+        for route in &self.domain_routes {
+            if !domain_matches_suffix(&canonical, &route.domain) {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(current) => {
+                    let route_len = route.domain.len();
+                    let current_len = current.domain.len();
+                    if route_len != current_len {
+                        route_len > current_len
+                    } else {
+                        route.search_order.unwrap_or(u32::MAX)
+                            < current.search_order.unwrap_or(u32::MAX)
+                    }
+                }
+            };
+            if replace {
+                best = Some(route);
+            }
+        }
+
+        best
+    }
+
+    /// Returns `true` if `self` and `other` have identical upstream server
+    /// lists and split-DNS domain routes.
+    pub(crate) fn topology_matches(&self, other: &Self) -> bool {
+        self.name_servers == other.name_servers && self.domain_routes == other.domain_routes
+    }
+
+    /// Computes a deterministic fingerprint over `name_servers` and
+    /// `domain_routes`.
+    pub(crate) fn topology_fingerprint(&self) -> TopologyFingerprint {
+        let mut hasher = Fnv1a64::new();
+        hasher.write_usize(self.name_servers.len());
+        for ns in &self.name_servers {
+            hasher.write_name_server(ns);
+        }
+        hasher.write_usize(self.domain_routes.len());
+        for route in &self.domain_routes {
+            hasher.write_str(&route.domain);
+            hasher.write_usize(route.name_servers.len());
+            for ns in &route.name_servers {
+                hasher.write_name_server(ns);
+            }
+            match route.search_order {
+                Some(order) => {
+                    hasher.write_u8(1);
+                    hasher.write_u32(order);
+                }
+                None => hasher.write_u8(0),
+            }
+            match route.timeout {
+                Some(timeout) => {
+                    hasher.write_u8(1);
+                    hasher.write_u64(timeout.as_secs());
+                    hasher.write_u32(timeout.subsec_nanos());
+                }
+                None => hasher.write_u8(0),
+            }
+        }
+        TopologyFingerprint(hasher.finish())
+    }
+}
+
+/// Complete point-in-time snapshot of OS DNS configuration, hosts entries, and
+/// detected unhandled policies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SystemConfigSnapshot {
+    /// Upstream DNS configuration and lookup options.
+    pub(crate) config: DnsConfig,
+    /// Parsed local hosts table (`/etc/hosts` or Windows `hosts`).
+    pub(crate) hosts: HostsTable,
+    /// Structured record of OS DNS policies not natively executed by the stub.
+    pub(crate) unhandled_policy: UnhandledOsPolicy,
+}
+
+impl SystemConfigSnapshot {
+    /// Returns `true` if the upstream nameserver list and split-DNS routes
+    /// match `other`.
+    pub(crate) fn topology_matches(&self, other: &Self) -> bool {
+        self.config.topology_matches(&other.config)
+    }
+
+    /// Returns the deterministic topology fingerprint of this snapshot.
+    pub(crate) fn topology_fingerprint(&self) -> TopologyFingerprint {
+        self.config.topology_fingerprint()
+    }
+}
+
+/// Canonicalizes a DNS domain name or hostname according to RFC 4343 §3 (ASCII
+/// case folding only) and RFC 1035 §2.3.4 label/length bounds.
+///
+/// Strips at most one trailing `.` and rejects empty strings, leading/trailing
+/// empty labels, interior `..`, control/whitespace bytes, labels longer than 63
+/// octets, and total names longer than 253 octets.
+pub(crate) fn canonicalize_domain(raw: &str) -> Option<String> {
+    canonicalize_domain_cow(raw).map(Cow::into_owned)
+}
+
+/// Allocation-free canonicalization when `raw` already has no uppercase ASCII
+/// letters.
+pub(crate) fn canonicalize_domain_cow(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+    if !is_valid_domain_shape(trimmed) {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(trimmed.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(trimmed))
+    }
+}
+
+/// Appends `item` to `list` only if an equal element is not already present,
+/// preserving first-seen insertion order.
+pub(crate) fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn is_valid_domain_shape(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > MAX_DNS_DOMAIN_LEN {
+        return false;
+    }
+    if domain
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
+            return false;
+        }
+    }
+    true
+}
+
+fn domain_matches_suffix(canonical_host: &str, canonical_suffix: &str) -> bool {
+    if canonical_host == canonical_suffix {
+        return true;
+    }
+    canonical_host
+        .strip_suffix(canonical_suffix)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Parses an IPv4 or IPv6 address string, safely stripping an IPv6 `%zone`
+/// scope identifier if present.
+///
+/// Rejects empty zone identifiers (`fe80::1%`) and IPv4 addresses with `%`.
+pub(crate) fn parse_ip_stripping_zone(raw: &str) -> Option<IpAddr> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (addr_part, zone_part) = raw.split_once('%')?;
+    if zone_part.is_empty()
+        || zone_part
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    addr_part.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+}
+
+/// Parses a nameserver endpoint token with a fallback `default_port`.
+///
+/// Accepts plain IPv4 (`1.1.1.1`), plain IPv6 (`2001:db8::1`), IPv6 with
+/// `%zone` (`fe80::1%en0`), bracketed IPv6 (`[fe80::1%en0]` or
+/// `[2001:db8::1]:5353`), and `ipv4:port` (`127.0.0.1:5353`). Rejects port `0`.
+pub(crate) fn parse_nameserver_addr(raw: &str, default_port: u16) -> Option<SocketAddr> {
+    if let Some(ip) = parse_ip_stripping_zone(raw) {
+        if default_port == 0 {
+            return None;
+        }
+        return Some(SocketAddr::new(ip, default_port));
+    }
+
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr_part, tail) = rest.split_once(']')?;
+        let ip = parse_ip_stripping_zone(addr_part)?;
+        if !ip.is_ipv6() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            port_str.parse::<u16>().ok()?
+        };
+        if port == 0 {
+            return None;
+        }
+        return Some(SocketAddr::new(ip, port));
+    }
+
+    if let Ok(v4) = raw.parse::<SocketAddrV4>() {
+        if v4.port() == 0 {
+            return None;
+        }
+        return Some(SocketAddr::V4(v4));
+    }
+
+    None
+}
+
+/// Deterministic 64-bit FNV-1a hasher for topology fingerprinting.
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_str(&mut self, value: &str) {
+        self.write_usize(value.len());
+        self.write_bytes(value.as_bytes());
+    }
+
+    fn write_name_server(&mut self, ns: &NameServer) {
+        match ns.addr {
+            SocketAddr::V4(v4) => {
+                self.write_u8(4);
+                self.write_bytes(&v4.ip().octets());
+                self.write_u16(v4.port());
+            }
+            SocketAddr::V6(v6) => {
+                self.write_u8(6);
+                self.write_bytes(&v6.ip().octets());
+                self.write_u16(v6.port());
+            }
+        }
+        match &ns.protocol {
+            NameServerProtocol::Udp => self.write_u8(1),
+            NameServerProtocol::Tcp => self.write_u8(2),
+            NameServerProtocol::DoT { tls_server_name } => {
+                self.write_u8(3);
+                self.write_str(tls_server_name);
+            }
+            NameServerProtocol::DoH { endpoint_url } => {
+                self.write_u8(4);
+                self.write_str(endpoint_url);
+            }
+            NameServerProtocol::DoQ { tls_server_name } => {
+                self.write_u8(5);
+                self.write_str(tls_server_name);
+            }
+        }
+        self.write_u8(u8::from(ns.trust_negative_responses));
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ns_udp(addr: &str) -> NameServer {
+        NameServer::udp(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn lookup_options_defaults_match_spec() {
+        let opts = LookupOptions::default();
+        assert_eq!(opts.ndots, 1);
+        assert_eq!(opts.timeout, Duration::from_secs(5));
+        assert_eq!(opts.attempts, 2);
+        assert!(!opts.rotate);
+        assert!(opts.edns0);
+        assert!(!opts.use_vc);
+        assert!(!opts.trust_ad);
+        assert!(!opts.no_aaaa);
+        assert!(!opts.no_reload);
+        assert_eq!(
+            opts.lookup_order,
+            vec![LookupSource::Files, LookupSource::Dns]
+        );
+    }
+
+    #[test]
+    fn name_server_constructors_and_protocols() {
+        let udp =
+            NameServer::udp("1.1.1.1:53".parse().unwrap()).with_trust_negative_responses(false);
+        assert_eq!(udp.protocol, NameServerProtocol::Udp);
+        assert!(!udp.trust_negative_responses);
+
+        let tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap());
+        assert_eq!(tcp.protocol, NameServerProtocol::Tcp);
+        assert!(tcp.trust_negative_responses);
+
+        let dot = NameServer::dot(
+            SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOT_PORT),
+            "cloudflare-dns.com".to_owned(),
+        );
+        assert_eq!(
+            dot.protocol,
+            NameServerProtocol::DoT {
+                tls_server_name: "cloudflare-dns.com".to_owned()
+            }
+        );
+
+        let doh = NameServer::doh(
+            SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOH_PORT),
+            "https://cloudflare-dns.com/dns-query".to_owned(),
+        );
+        assert_eq!(
+            doh.protocol,
+            NameServerProtocol::DoH {
+                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned()
+            }
+        );
+
+        let doq = NameServer::doq(
+            SocketAddr::new("9.9.9.9".parse().unwrap(), DEFAULT_DOQ_PORT),
+            "dns.quad9.net".to_owned(),
+        );
+        assert_eq!(
+            doq.protocol,
+            NameServerProtocol::DoQ {
+                tls_server_name: "dns.quad9.net".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn canonicalize_domain_enforces_rfc4343_and_rfc1035_bounds() {
+        assert_eq!(
+            canonicalize_domain("API.Example.COM.").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            canonicalize_domain("localhost").as_deref(),
+            Some("localhost")
+        );
+        // RFC 4343 §3: non-ASCII characters are NOT case-folded.
+        assert_eq!(
+            canonicalize_domain("É.example").as_deref(),
+            Some("É.example")
+        );
+
+        assert_eq!(canonicalize_domain(""), None);
+        assert_eq!(canonicalize_domain("."), None);
+        assert_eq!(canonicalize_domain(".example.com"), None);
+        assert_eq!(canonicalize_domain("example..com"), None);
+        assert_eq!(canonicalize_domain("example.com.."), None);
+        assert_eq!(canonicalize_domain("bad host.example"), None);
+
+        let max_label = "a".repeat(63);
+        assert_eq!(
+            canonicalize_domain(&max_label).as_deref(),
+            Some(max_label.as_str())
+        );
+        let too_long_label = "a".repeat(64);
+        assert_eq!(canonicalize_domain(&too_long_label), None);
+
+        // 4 labels of 62 chars + 3 dots = 251 <= 253 (valid), + ".aa" = 254 (invalid).
+        let base = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(62),
+            "b".repeat(62),
+            "c".repeat(62),
+            "d".repeat(62)
+        );
+        assert_eq!(base.len(), 251);
+        assert!(canonicalize_domain(&format!("{base}.x")).is_some()); // 253
+        assert!(canonicalize_domain(&format!("{base}.xx")).is_none()); // 254
+    }
+
+    #[test]
+    fn parse_ip_and_nameserver_addr_handle_zones_and_ports() {
+        assert_eq!(
+            parse_ip_stripping_zone("fe80::1%en0"),
+            Some("fe80::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ip_stripping_zone("fe80::1%14"),
+            Some("fe80::1".parse().unwrap())
+        );
+        assert_eq!(parse_ip_stripping_zone("fe80::1%"), None);
+        assert_eq!(parse_ip_stripping_zone("127.0.0.1%eth0"), None);
+
+        assert_eq!(
+            parse_nameserver_addr("1.1.1.1", 53),
+            Some("1.1.1.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_nameserver_addr("127.0.0.1:5353", 53),
+            Some("127.0.0.1:5353".parse().unwrap())
+        );
+        assert_eq!(
+            parse_nameserver_addr("[2001:4860:4860::8888]:5353", 53),
+            Some("[2001:4860:4860::8888]:5353".parse().unwrap())
+        );
+        assert_eq!(
+            parse_nameserver_addr("[fe80::1%en0]:5353", 53),
+            Some("[fe80::1]:5353".parse().unwrap())
+        );
+        assert_eq!(
+            parse_nameserver_addr("[fe80::1%en0]", 53),
+            Some("[fe80::1]:53".parse().unwrap())
+        );
+        assert_eq!(parse_nameserver_addr("127.0.0.1:0", 53), None);
+        assert_eq!(parse_nameserver_addr("[::1]:0", 53), None);
+        assert_eq!(parse_nameserver_addr("1.1.1.1", 0), None);
+    }
+
+    #[test]
+    fn domain_route_matching_and_precedence() {
+        let broad = DomainRoute {
+            domain: "example.com".to_owned(),
+            name_servers: vec![ns_udp("10.0.0.1:53")],
+            search_order: Some(100),
+            timeout: None,
+        };
+        let specific_low = DomainRoute {
+            domain: "corp.example.com".to_owned(),
+            name_servers: vec![ns_udp("10.0.0.2:53")],
+            search_order: Some(200),
+            timeout: None,
+        };
+        let specific_high = DomainRoute {
+            domain: "corp.example.com".to_owned(),
+            name_servers: vec![ns_udp("10.0.0.3:53")],
+            search_order: Some(50),
+            timeout: Some(Duration::from_secs(2)),
+        };
+
+        assert!(broad.matches("EXAMPLE.COM."));
+        assert!(broad.matches("api.example.com"));
+        assert!(!broad.matches("notexample.com"));
+
+        let cfg = DnsConfig {
+            domain_routes: vec![broad, specific_low, specific_high],
+            ..DnsConfig::default()
+        };
+
+        // Longest suffix wins over lower search_order on broader domain;
+        // among equal suffixes, lower search_order wins.
+        let matched = cfg.route_for("svc.CORP.example.com.").unwrap();
+        assert_eq!(matched.name_servers, vec![ns_udp("10.0.0.3:53")]);
+
+        let broad_match = cfg.route_for("www.example.com").unwrap();
+        assert_eq!(broad_match.name_servers, vec![ns_udp("10.0.0.1:53")]);
+
+        assert!(cfg.route_for("unrelated.org").is_none());
+    }
+
+    #[test]
+    fn topology_fingerprint_tracks_nameservers_and_routes_only() {
+        let mut a = SystemConfigSnapshot::default();
+        a.config.name_servers = vec![ns_udp("1.1.1.1:53")];
+        a.config.search = vec!["corp.local".to_owned()];
+
+        let mut b = a.clone();
+        // Changing search, options, or hosts does not alter upstream topology.
+        b.config.search = vec!["other.local".to_owned()];
+        b.config.options.ndots = 5;
+        b.hosts = HostsTable::parse("127.0.0.1 demo");
+        assert!(a.topology_matches(&b));
+        assert_eq!(
+            a.topology_fingerprint().as_u64(),
+            b.topology_fingerprint().as_u64()
+        );
+
+        // Changing name servers or domain routes alters topology.
+        let mut c = a.clone();
+        c.config.name_servers.push(ns_udp("8.8.8.8:53"));
+        assert!(!a.topology_matches(&c));
+        assert_ne!(a.topology_fingerprint(), c.topology_fingerprint());
+
+        let mut d = a.clone();
+        d.config.domain_routes.push(DomainRoute {
+            domain: "internal.test".to_owned(),
+            name_servers: vec![ns_udp("10.0.0.53:53")],
+            search_order: Some(10),
+            timeout: None,
+        });
+        assert!(!a.topology_matches(&d));
+        assert_ne!(a.topology_fingerprint(), d.topology_fingerprint());
+    }
+
+    #[test]
+    fn unhandled_os_policy_treats_systemd_resolved_stub_as_handled() {
+        let mut policy = UnhandledOsPolicy::default();
+        assert!(!policy.has_unhandled_policy());
+
+        policy.systemd_resolved_nss = true;
+        assert!(policy.has_unhandled_policy());
+
+        policy.systemd_resolved_stub = true;
+        assert!(!policy.has_unhandled_policy());
+
+        policy.nss_unknown_modules.push("mdns4_minimal".to_owned());
+        assert!(policy.has_unhandled_policy());
+    }
+}
