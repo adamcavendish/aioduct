@@ -33,7 +33,7 @@ pub(super) struct GetOptions {
     pub(super) max_bytes: Option<u64>,
 }
 
-/// Dispatch seam unifying `ChunkDownloadSend` and `ChunkDownloadLocal` on a
+/// Dispatch seam unifying `ChunkDownload` across `SendMode` and `LocalMode` on a
 /// single RFC 9110 download engine.
 pub(super) trait DownloadTransport {
     type Body: Body<Data = Bytes, Error = AioductError>;

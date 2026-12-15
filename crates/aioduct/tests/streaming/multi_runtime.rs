@@ -579,5 +579,5 @@ mod contract {
     streaming_contract!(smol, SmolRuntime, SmolClient, chunk_download);
 
     #[cfg(feature = "compio")]
-    streaming_contract!(compio, CompioRuntime, CompioClient, chunk_download_local);
+    streaming_contract!(compio, CompioRuntime, CompioClient, chunk_download);
 }

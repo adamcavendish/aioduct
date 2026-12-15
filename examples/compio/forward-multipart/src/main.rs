@@ -55,11 +55,7 @@ async fn start_broker(upstream: SocketAddr) -> SocketAddr {
             let client = client.clone();
             let upstream = upstream.clone();
             async move {
-                let response = client
-                    .forward_local(request)
-                    .upstream(upstream)
-                    .send()
-                    .await;
+                let response = client.forward(request).upstream(upstream).send().await;
                 let response = match response {
                     Ok(response) => {
                         let status = response.status();

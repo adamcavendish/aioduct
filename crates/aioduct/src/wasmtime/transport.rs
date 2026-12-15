@@ -309,7 +309,7 @@ where
     O: crate::observer::Observer,
 {
     let mut forward = transport
-        .forward_local(request)
+        .forward(request)
         .upstream(options.upstream)
         .without_message_signature()
         .connect_timeout(options.connect_timeout)

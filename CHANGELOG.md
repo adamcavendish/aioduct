@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `content_range()` on `Response`, `BlockingResponse`,
   `WasiResponse`, and `ResponseExt` for single-part `206 Partial Content` and
   unsatisfied `416 Range Not Satisfiable` responses.
-- Add parallel chunk-download controls on both `ChunkDownloadSend` and
-  `ChunkDownloadLocal`: `Probe` (`Head`, `Get`), `Validator` (`Strong`,
+- Add parallel chunk-download controls on `ChunkDownload` (across `SendMode`
+  and `LocalMode`): `Probe` (`Head`, `Get`), `Validator` (`Strong`,
   `StrongEtag`, `None`), `.probe(Probe)`, `.chunk_bytes(u64)`,
   `.concurrency(usize)`, `.max_bytes(u64)`, `.if_range(Validator)`,
   `.retry(RetryConfig)`, and `.download_into(&mut Vec<u8>) -> Result<u64, AioductError>`,
@@ -36,6 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Unify `ChunkDownloadSend`/`ChunkDownloadLocal` into
+  `ChunkDownload<R, C, O = NoopObserver, M = SendMode>`,
+  `ForwardBuilderSend`/`ForwardBuilderLocal` into
+  `ForwardBuilder<'a, R, C, B, O = NoopObserver, M = SendMode>`, and
+  `connector::ConnectorServiceSend`/`ConnectorServiceLocal` into
+  `connector::ConnectorService<C, R, M = SendMode>`. Unify
+  `HttpEngine::chunk_download()`, `HttpEngine::forward()`, and
+  `ForwardBuilder::response_message_signature_async()` across `SendMode` and
+  `LocalMode`, removing `chunk_download_local()`, `forward_local()`, and
+  `response_message_signature_async_local()` without deprecation shims.
 - **Breaking** Unify native HTTP engines and request builders behind
   `ExecutionMode` and the sealed `EngineMode<R, C, O>` capability trait,
   replacing `HttpEngineSend`/`HttpEngineLocal` with
@@ -96,10 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a full physical cap. Existing connection and request deadlines apply.
   GOAWAY allows a replacement as soon as physical capacity permits, even
   while all local exchanges on the retiring connection are occupied.
-- **Breaking** Both chunk download builders reject a final part count, part
-  size or concurrency of zero. `download()` and `download_into()` return
-  `AioductError::ZeroLimit { field }` before sending the probe. The last call
-  to `chunks(usize)` or `chunk_bytes(u64)` selects the sizing mode.
+- **Breaking** `ChunkDownload` rejects a final part count, part size or
+  concurrency of zero across both `SendMode` and `LocalMode`. `download()` and
+  `download_into()` return `AioductError::ZeroLimit { field }` before sending
+  the probe. The last call to `chunks(usize)` or `chunk_bytes(u64)` selects the
+  sizing mode.
 - **Breaking** Parallel range downloads now enforce RFC 9110 §§8.8.2.2, 8.8.3,
   13.1.5, and 15.3.7.3 strong validators by default (`Validator::Strong`),
   falling back to a single `GET` when the probe lacks a strong `ETag` (or, with

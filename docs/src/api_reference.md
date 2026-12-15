@@ -395,8 +395,9 @@ future does not need to be `Send`. Async signers receive an owned
 await point.
 
 Forward builders can sign the downstream response with
-`response_message_signature(...)`, `response_message_signature_async(...)`, or
-`response_message_signature_async_local(...)`. Forward response signing runs
+`response_message_signature(...)` or `response_message_signature_async(...)`
+(accepting `MessageSignatureAsyncSigner` on `SendMode` or
+`MessageSignatureLocalAsyncSigner` on `LocalMode`). Forward response signing runs
 after upstream response hop-by-hop cleanup and `on_response`, preserves unrelated
 signature labels, replaces its configured label, and uses the inbound request
 snapshot for related-request components. Use `downstream_target_uri(...)` when an

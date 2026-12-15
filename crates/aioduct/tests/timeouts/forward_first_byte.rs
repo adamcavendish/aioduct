@@ -150,7 +150,7 @@ async fn check_compio(h2: bool) {
                 compio_runtime::spawn(async move {
                     let client = aioduct::CompioClient::new();
                     let post = client
-                        .forward_local(request)
+                        .forward(request)
                         .upstream(origin)
                         .first_byte_timeout(FIRST_BYTE)
                         .timeout(OVERALL);

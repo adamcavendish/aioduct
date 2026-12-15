@@ -232,7 +232,7 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
         let error = compio_runtime::time::timeout(
             CLEANUP_TIMEOUT,
             client
-                .forward_local(request)
+                .forward(request)
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .on_response(move |response| *response = replacement)
                 .send(),
@@ -294,7 +294,7 @@ fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
         let error = compio_runtime::time::timeout(
             CLEANUP_TIMEOUT,
             client
-                .forward_local(request)
+                .forward(request)
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
                 .on_response(move |response| *response = replacement)

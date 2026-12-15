@@ -15,11 +15,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         println!("Starting parallel chunk download...");
         println!("URL: {url}");
 
-        let result = client
-            .chunk_download_local(url)
-            .chunks(4)
-            .download()
-            .await?;
+        let result = client.chunk_download(url).chunks(4).download().await?;
 
         println!("Total size: {} bytes", result.total_size);
         println!("Data length: {} bytes", result.data.len());

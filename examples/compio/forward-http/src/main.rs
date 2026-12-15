@@ -69,7 +69,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         println!("\nForwarding: GET /api/users?page=2 → upstream with /api stripped\n");
 
         let resp = client
-            .forward_local(incoming_req)
+            .forward(incoming_req)
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
                     .parse::<http::Uri>()

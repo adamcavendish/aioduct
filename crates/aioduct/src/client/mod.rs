@@ -12,7 +12,7 @@ mod discovery;
 mod dispatch_local;
 mod dispatch_machine;
 mod dispatch_send;
-mod engine_local;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 mod engine_send;
 mod execute_local;
 mod execute_machine;
@@ -394,6 +394,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         self.core.bandwidth_limiter.as_ref()
     }
 
+    /// Start a parallel chunk download for the given URL.
+    pub fn chunk_download(&self, url: &str) -> crate::chunk_download::ChunkDownload<R, C, O, M>
+    where
+        C: Clone,
+    {
+        crate::chunk_download::ChunkDownload::new(self.clone(), url.to_owned())
+    }
+
     pub(crate) fn default_timeout(&self) -> Option<Duration> {
         self.core.timeout
     }
@@ -534,6 +542,34 @@ impl<R, C, O: crate::observer::Observer, M: ExecutionMode> HttpEngine<R, C, O, M
         Ok(crate::request::RequestBuilder::new(
             self, method, uri, fragment,
         ))
+    }
+}
+
+impl<R, C, O: crate::observer::Observer> HttpEngine<R, C, O, SendMode> {
+    /// Forward an incoming HTTP request to an upstream server on a [`SendMode`] runtime.
+    pub fn forward<B>(
+        &self,
+        request: http::Request<B>,
+    ) -> crate::forward::ForwardBuilder<'_, R, C, B, O, SendMode>
+    where
+        B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        crate::forward::ForwardBuilder::new(self, request)
+    }
+}
+
+impl<R, C, O: crate::observer::Observer> HttpEngine<R, C, O, LocalMode> {
+    /// Forward an incoming HTTP request to an upstream server on a [`LocalMode`] runtime.
+    pub fn forward<B>(
+        &self,
+        request: http::Request<B>,
+    ) -> crate::forward::ForwardBuilder<'_, R, C, B, O, LocalMode>
+    where
+        B: http_body::Body<Data = bytes::Bytes> + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        crate::forward::ForwardBuilder::new(self, request)
     }
 }
 

@@ -554,7 +554,7 @@ client_fifo!(
     HttpEngineLocal,
     build,
     get,
-    forward_local
+    forward
 );
 
 #[cfg(feature = "tokio")]

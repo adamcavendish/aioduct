@@ -289,7 +289,7 @@ async fn local_adaptive_probe_terminal_precedes_any_association() {
                     .unwrap();
                 let mut send = Box::pin(
                     client
-                        .forward_local(forward_request())
+                        .forward(forward_request())
                         .upstream(format!("http://{address}"))
                         .adaptive_h2c()
                         .connect_timeout(std::time::Duration::from_millis(80))
@@ -417,7 +417,7 @@ async fn local_rejected_adaptive_candidate_has_no_established_or_closed_event() 
                 .build()
                 .unwrap();
             let response = client
-                .forward_local(forward_request())
+                .forward(forward_request())
                 .upstream(format!("http://{address}"))
                 .adaptive_h2c()
                 .timeout(std::time::Duration::from_secs(2))

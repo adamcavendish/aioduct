@@ -207,8 +207,9 @@ from the target URI use the upstream URI; `@request-target` uses the final URI
 form sent on the wire.
 
 Forward builders can also sign the response returned downstream with
-`response_message_signature(...)`, `response_message_signature_async(...)`, or
-`response_message_signature_async_local(...)`. Response signing runs after
+`response_message_signature(...)` or `response_message_signature_async(...)`
+(`MessageSignatureAsyncSigner` on `SendMode`, `MessageSignatureLocalAsyncSigner`
+on `LocalMode`). Response signing runs after
 upstream response hop-by-hop headers are stripped and after `on_response` runs,
 then strips hop-by-hop headers again before generating the base. Related-request
 components use the inbound request snapshot, not the rewritten upstream request.

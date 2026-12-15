@@ -6,10 +6,11 @@ use std::task::{Context, Poll};
 
 use tower_service::Service;
 
+use crate::mode::SendMode;
 use crate::runtime::transport::connect_send;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
-use super::ConnectInfo;
+use super::{ConnectInfo, ConnectorService};
 
 /// Type-erased tower connector slot that can be stored without trait bounds on the struct.
 ///
@@ -35,41 +36,7 @@ impl TowerConnectorSendSlot {
     }
 }
 
-/// Default connector that delegates to a [`ConnectorSend`] instance's `connect` method.
-pub struct ConnectorServiceSend<C: ConnectorSend, R: RuntimePoll> {
-    connector: C,
-    runtime: std::marker::PhantomData<fn() -> R>,
-}
-
-impl<C: ConnectorSend, R: RuntimePoll> ConnectorServiceSend<C, R> {
-    /// Create a new connector service wrapping the given connector.
-    pub fn new(connector: C) -> Self {
-        Self {
-            connector,
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: ConnectorSend + Default, R: RuntimePoll> Default for ConnectorServiceSend<C, R> {
-    fn default() -> Self {
-        Self {
-            connector: C::default(),
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: ConnectorSend, R: RuntimePoll> Clone for ConnectorServiceSend<C, R> {
-    fn clone(&self) -> Self {
-        Self {
-            connector: self.connector.clone(),
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: ConnectorSend, R: RuntimePoll> Service<ConnectInfo> for ConnectorServiceSend<C, R> {
+impl<C: ConnectorSend, R: RuntimePoll> Service<ConnectInfo> for ConnectorService<C, R, SendMode> {
     type Response = C::Stream;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<C::Stream>> + Send>>;
@@ -170,7 +137,7 @@ pub(crate) fn apply_layer_send<R: RuntimePoll, C, L>(
 ) -> LayeredConnectorSend<C>
 where
     C: ConnectorSend,
-    L: tower_layer::Layer<ConnectorServiceSend<C, R>>,
+    L: tower_layer::Layer<ConnectorService<C, R, SendMode>>,
     L::Service: Service<ConnectInfo, Response = C::Stream, Error = io::Error>
         + Send
         + Sync
@@ -178,7 +145,7 @@ where
         + 'static,
     <L::Service as Service<ConnectInfo>>::Future: Send + 'static,
 {
-    let base = ConnectorServiceSend::new(connector);
+    let base = ConnectorService::<C, R, SendMode>::new(connector);
     let layered = layer.layer(base);
     LayeredConnectorSend::new(layered)
 }
@@ -208,7 +175,7 @@ mod tests {
 
     #[test]
     fn connector_service_poll_ready() {
-        let mut conn = ConnectorServiceSend::<_, TokioRuntime>::new(TcpConnector);
+        let mut conn = ConnectorService::<_, TokioRuntime>::new(TcpConnector);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let result = Service::poll_ready(&mut conn, &mut cx);
@@ -217,7 +184,7 @@ mod tests {
 
     #[test]
     fn connector_service_default() {
-        let conn = ConnectorServiceSend::<TcpConnector, TokioRuntime>::default();
+        let conn = ConnectorService::<TcpConnector, TokioRuntime>::default();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut conn = conn;

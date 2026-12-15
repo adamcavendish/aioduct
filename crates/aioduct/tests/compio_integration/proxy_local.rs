@@ -1182,7 +1182,7 @@ fn test_compio_proxy_tcp_observer_fires_before_socks_auth_failure_local() {
             .unwrap();
 
         client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/auth-failure")
                     .header(http::header::HOST, "downstream.test")
@@ -1223,7 +1223,7 @@ fn compio_socks5_auth_negotiation_failure_survives_configured_retry() {
             .unwrap();
 
         let error = client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/auth-failure")
                     .header(http::header::HOST, "downstream.test")
@@ -1459,7 +1459,7 @@ fn compio_adaptive_h2c_probes_h2_through_proxy_and_caches_route() {
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let response = client
-                .forward_local(super::valid_forward_request(request))
+                .forward(super::valid_forward_request(request))
                 .upstream(upstream.clone())
                 .adaptive_h2c()
                 .send()
@@ -1498,7 +1498,7 @@ fn compio_adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let response = client
-                .forward_local(super::valid_forward_request(request))
+                .forward(super::valid_forward_request(request))
                 .upstream(upstream.clone())
                 .adaptive_h2c()
                 .send()
@@ -1533,7 +1533,7 @@ fn compio_adaptive_h2c_times_out_silent_settings_through_proxy() {
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let response = client
-                .forward_local(super::valid_forward_request(request))
+                .forward(super::valid_forward_request(request))
                 .upstream(format!("http://{target_addr}"))
                 .adaptive_h2c()
                 .send()
@@ -1613,7 +1613,7 @@ fn compio_adaptive_h2c_uses_normal_alpn_for_proxied_https_h1_origin() {
             .build()
             .unwrap();
         let response = client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/proxied-https-h1")
                     .header(http::header::HOST, "downstream.test")
@@ -1659,7 +1659,7 @@ fn compio_adaptive_h2c_uses_normal_alpn_for_proxied_https_h2_origin() {
             .build()
             .unwrap();
         let response = client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/proxied-https-h2")
                     .header(http::header::HOST, "downstream.test")
@@ -1717,7 +1717,7 @@ fn compio_adaptive_h2c_cache_distinguishes_locally_resolved_socks5_targets() {
             .unwrap();
 
         let first = client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/h1")
                     .header(http::header::HOST, "downstream.test")
@@ -1733,7 +1733,7 @@ fn compio_adaptive_h2c_cache_distinguishes_locally_resolved_socks5_targets() {
         assert_eq!(first.text().await.unwrap(), "hello aioduct");
 
         let second = client
-            .forward_local(super::valid_forward_request(
+            .forward(super::valid_forward_request(
                 hyper::Request::builder()
                     .uri("/h2")
                     .header(http::header::HOST, "downstream.test")

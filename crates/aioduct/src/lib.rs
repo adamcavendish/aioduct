@@ -116,7 +116,7 @@ pub mod chunk_download;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client;
 /// Tower-based connector layer support.
-#[cfg(feature = "tower")]
+#[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
 pub mod connector;
 /// Request forwarding for proxy/gateway use cases.
 #[cfg(not(target_arch = "wasm32"))]
@@ -238,14 +238,12 @@ pub use problem::ProblemDetails;
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BodyNext, BodyStream};
 #[cfg(not(target_arch = "wasm32"))]
-pub use chunk_download::{ChunkDownloadLocal, ChunkDownloadSend, Probe, Validator};
+pub use chunk_download::{ChunkDownload, Probe, Validator};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{HttpEngine, HttpEngineBuilder, HttpEngineCore};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use forward::ForwardBuilderSend;
-#[cfg(not(target_arch = "wasm32"))]
-pub use forward::forward_local::ForwardBuilderLocal;
+pub use forward::ForwardBuilder;
 #[cfg(feature = "hickory-dns")]
 pub use hickory::HickoryResolver;
 #[cfg(not(target_arch = "wasm32"))]

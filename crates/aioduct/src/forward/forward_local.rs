@@ -1,287 +1,53 @@
 use std::sync::Arc;
-use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::HeaderName;
+use http_body::Body;
 
 use crate::body::RequestBodyLocal;
-use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngineLocal};
-use crate::error::{AioductError, BuilderError};
+use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired};
+use crate::error::AioductError;
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureLocalAsyncSigner,
-    MessageSignatureSigner,
 };
 use crate::mode::LocalMode;
-use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
-use bytes::Bytes;
-use http::Uri;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
-use http_body::Body;
 
 use super::dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
 };
 use super::{
-    apply_forward_response_content_digest, is_h1_upgrade_request,
+    ForwardBuilder, apply_forward_response_content_digest, is_h1_upgrade_request,
     prepare_forward_response_related_request, reject_response_finalization_for_tunnel_or_upgrade,
     sanitize_forward_response_body,
 };
 
-type RequestHook = Box<dyn FnOnce(&mut http::request::Parts)>;
-type ResponseHook = Box<dyn FnOnce(&mut Response)>;
-
-/// Builder for forwarding an incoming HTTP request on a `!Send` runtime.
-///
-/// Created via [`HttpEngine::forward_local`](crate::HttpEngine::forward_local). Mirrors [`super::ForwardBuilderSend`]
-/// for completion-based runtimes.
-#[must_use = "call .send() to send the request"]
-pub struct ForwardBuilderLocal<
-    'a,
-    R: RuntimeLocal,
-    C: ConnectorLocal + Clone,
-    B,
-    O = crate::observer::NoopObserver,
-> where
+impl<'a, R, C, B, O> ForwardBuilder<'a, R, C, B, O, LocalMode>
+where
     O: crate::observer::Observer,
 {
-    client: &'a HttpEngineLocal<R, C, O>,
-    request: http::Request<B>,
-    upstream: Option<Uri>,
-    strip_prefix: Option<String>,
-    preserve_host: bool,
-    timeout: Option<Duration>,
-    connect_timeout: Option<Duration>,
-    first_byte_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-    extra_headers: HeaderMap,
-    remove_headers: Vec<HeaderName>,
-    forward_headers: Vec<HeaderName>,
-    protocol_hint: ProtocolHint,
-    sign_final_request: bool,
-    builder_error: Option<BuilderError>,
-    on_request: Option<RequestHook>,
-    on_response: Option<ResponseHook>,
-    force_h1_upgrade: bool,
-    downstream_target_uri: Option<Uri>,
-    response_content_digest_max_bytes: Option<usize>,
-    response_message_signature: Option<AutomaticMessageSignature>,
-    observation_disabled: bool,
-    observation_context: Option<O::Context>,
-}
-
-impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, B, O> ForwardBuilderLocal<'a, R, C, B, O>
-where
-    O: crate::observer::Observer + 'static,
-    B: Body<Data = Bytes> + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    pub(crate) fn new(client: &'a HttpEngineLocal<R, C, O>, request: http::Request<B>) -> Self {
-        let protocol_hint = request
-            .extensions()
-            .get::<ProtocolHint>()
-            .copied()
-            .unwrap_or(ProtocolHint::Auto);
-        Self {
-            client,
-            request,
-            upstream: None,
-            strip_prefix: None,
-            preserve_host: false,
-            timeout: None,
-            connect_timeout: None,
-            first_byte_timeout: None,
-            write_timeout: None,
-            read_timeout: None,
-            extra_headers: HeaderMap::new(),
-            remove_headers: Vec::new(),
-            forward_headers: Vec::new(),
-            protocol_hint,
-            sign_final_request: true,
-            builder_error: None,
-            on_request: None,
-            on_response: None,
-            force_h1_upgrade: false,
-            downstream_target_uri: None,
-            response_content_digest_max_bytes: None,
-            response_message_signature: None,
-            observation_disabled: false,
-            observation_context: None,
-        }
-    }
-
-    /// Set the upstream origin to forward to.
-    pub fn upstream<U>(mut self, uri: U) -> Self
-    where
-        U: TryInto<Uri>,
-        U::Error: std::fmt::Debug,
-    {
-        match uri.try_into() {
-            Ok(u) => self.upstream = Some(u),
-            Err(e) => BuilderError::set_once(
-                &mut self.builder_error,
-                BuilderError::invalid_url(format!("invalid forward upstream: {e:?}")),
-            ),
-        }
-        self
-    }
-
-    /// Strip a path prefix before forwarding.
-    pub fn strip_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.strip_prefix = Some(prefix.into());
-        self
-    }
-
-    /// Preserve the original Host header instead of rewriting it to the upstream.
-    pub fn preserve_host(mut self) -> Self {
-        self.preserve_host = true;
-        self
-    }
-
-    /// Set a total timeout for the forwarded request.
-    pub fn timeout(mut self, duration: Duration) -> Self {
-        self.timeout = Some(duration);
-        self
-    }
-
-    /// Set a timeout for establishing a forwarded upstream connection.
-    pub fn connect_timeout(mut self, duration: Duration) -> Self {
-        self.connect_timeout = Some(duration);
-        self
-    }
-
-    /// Set a timeout for receiving response headers from the upstream.
-    ///
-    /// The timer starts when the transport consumes the end of the upload
-    /// source. An empty body starts the timer at the first send.
-    pub fn first_byte_timeout(mut self, duration: Duration) -> Self {
-        self.first_byte_timeout = Some(duration);
-        self
-    }
-
-    /// Set a timeout for gaps while streaming the request body upstream.
-    pub fn write_timeout(mut self, duration: Duration) -> Self {
-        self.write_timeout = Some(duration);
-        self
-    }
-
-    /// Set a timeout for gaps while streaming the response body downstream.
-    pub fn read_timeout(mut self, duration: Duration) -> Self {
-        self.read_timeout = Some(duration);
-        self
-    }
-
-    /// Disable observation for this forwarded request.
-    pub fn disable_observation(mut self) -> Self {
-        self.observation_disabled = true;
-        self
-    }
-
-    /// Supply the observer context for this forwarded request.
-    pub fn observation_context(mut self, context: O::Context) -> Self {
-        self.observation_context = Some(context);
-        self
-    }
-
-    /// Disable automatic HTTP Message Signatures for this forwarded request.
-    pub fn without_message_signature(mut self) -> Self {
-        self.sign_final_request = false;
-        self
-    }
-
-    /// Set the downstream request URI used for related-request response signatures.
-    ///
-    /// Forwarded origin-form requests do not carry a scheme or authority. Set this
-    /// to the original full downstream URI when a response signature covers
-    /// related-request `@scheme`, `@authority`, or `@target-uri` components.
-    /// The path and query must match the incoming request target.
-    pub fn downstream_target_uri<U>(mut self, uri: U) -> Self
-    where
-        U: TryInto<Uri>,
-        U::Error: std::fmt::Debug,
-    {
-        match uri.try_into() {
-            Ok(u) if u.scheme().is_some() && u.authority().is_some() => {
-                self.downstream_target_uri = Some(u);
-            }
-            Ok(_) => BuilderError::set_once(
-                &mut self.builder_error,
-                BuilderError::invalid_url(
-                    "forward: downstream target URI must include scheme and authority",
-                ),
-            ),
-            Err(e) => BuilderError::set_once(
-                &mut self.builder_error,
-                BuilderError::invalid_url(format!("invalid downstream target URI: {e:?}")),
-            ),
-        }
-        self
-    }
-
-    /// Add a header to the upstream request.
-    pub fn header(mut self, name: impl Into<HeaderName>, value: impl Into<HeaderValue>) -> Self {
-        self.extra_headers.insert(name.into(), value.into());
-        self
-    }
-
-    /// Forward (copy) a named header from the incoming request to the upstream.
-    pub fn forward_header(mut self, name: impl Into<HeaderName>) -> Self {
-        self.forward_headers.push(name.into());
-        self
-    }
-
-    /// Remove a header before forwarding to the upstream.
-    pub fn remove_header(mut self, name: impl Into<HeaderName>) -> Self {
-        self.remove_headers.push(name.into());
-        self
-    }
-
     /// Mutate the request parts just before sending to the upstream.
+    ///
+    /// This is the escape hatch for any transformation not covered by other
+    /// builder methods.
     pub fn on_request(mut self, f: impl FnOnce(&mut http::request::Parts) + 'static) -> Self {
         self.on_request = Some(Box::new(f));
         self
     }
 
     /// Mutate the response before returning to the caller.
+    ///
+    /// Use `resp.headers_mut()`, `resp.extensions_mut()`, etc.
     pub fn on_response(mut self, f: impl FnOnce(&mut Response) + 'static) -> Self {
         self.on_response = Some(Box::new(f));
         self
     }
 
-    /// Sign the downstream response returned by this forward operation.
-    ///
-    /// The signature is generated after upstream response hop-by-hop headers are
-    /// stripped and after [`on_response`](Self::on_response) runs, so user
-    /// response mutations are covered. Related-request components (`;req`) use
-    /// the incoming request as received by this builder, not the rewritten
-    /// upstream request.
-    pub fn response_message_signature(
-        mut self,
-        config: MessageSignatureConfig,
-        signer: impl MessageSignatureSigner,
-    ) -> Self {
-        self.response_message_signature =
-            Some(AutomaticMessageSignature::new(config, Arc::new(signer)));
-        self
-    }
-
-    /// Generate a SHA-256 `Content-Digest` header for the downstream response.
-    ///
-    /// The response body is buffered up to `max_bytes` after upstream response
-    /// hop-by-hop cleanup and after [`on_response`](Self::on_response) runs. If
-    /// the response already has `Content-Digest`, it is preserved and the body is
-    /// not buffered. When combined with response message signing, digest
-    /// generation runs before signing so `content-digest` can be covered.
-    /// Responses that cannot carry content, such as `HEAD`, `204`, `205`, and
-    /// `304`, are not assigned synthesized digest fields.
-    pub fn response_content_digest(mut self, max_bytes: usize) -> Self {
-        self.response_content_digest_max_bytes = Some(max_bytes);
-        self
-    }
-
-    /// Sign the downstream response with an async signer on local runtimes.
+    /// Sign the downstream response with an async signer on [`LocalMode`] runtimes.
     ///
     /// The returned signing future does not need to be [`Send`].
-    pub fn response_message_signature_async_local(
+    pub fn response_message_signature_async(
         mut self,
         config: MessageSignatureConfig,
         signer: impl MessageSignatureLocalAsyncSigner,
@@ -292,30 +58,14 @@ where
         ));
         self
     }
+}
 
-    /// Marks this as an HTTP/1.1 upgrade request.
-    ///
-    /// The request must still contain valid `Connection: upgrade` and
-    /// `Upgrade` fields; this method cannot infer a stripped protocol value.
-    pub fn upgrade(mut self) -> Self {
-        self.force_h1_upgrade = true;
-        self.forward_headers.push(http::header::CONNECTION);
-        self.forward_headers.push(http::header::UPGRADE);
-        self
-    }
-
-    /// Force HTTP/2 prior knowledge (h2c) on this forward.
-    pub fn h2c(mut self) -> Self {
-        self.protocol_hint = ProtocolHint::H2c;
-        self
-    }
-
-    /// Probe h2c, fall back to H1; result cached per-authority.
-    pub fn adaptive_h2c(mut self) -> Self {
-        self.protocol_hint = ProtocolHint::AdaptiveH2c;
-        self
-    }
-
+impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, B, O> ForwardBuilder<'a, R, C, B, O, LocalMode>
+where
+    O: crate::observer::Observer,
+    B: Body<Data = Bytes> + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     /// Execute the forwarded request.
     pub async fn send(mut self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         if let Some(error) = self.builder_error.take() {
@@ -609,6 +359,10 @@ where
 
 #[cfg(all(test, feature = "compio"))]
 mod tests {
+    use std::time::Duration;
+
+    use http::header::HeaderValue;
+
     use super::*;
     use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
@@ -629,7 +383,7 @@ mod tests {
     fn strip_prefix_sets_field() {
         let client = test_client();
         let req = dummy_request("/api/users");
-        let builder = ForwardBuilderLocal::new(&client, req).strip_prefix("/api");
+        let builder = ForwardBuilder::new(&client, req).strip_prefix("/api");
         assert_eq!(builder.strip_prefix.as_deref(), Some("/api"));
     }
 
@@ -637,7 +391,7 @@ mod tests {
     fn preserve_host_sets_flag() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).preserve_host();
+        let builder = ForwardBuilder::new(&client, req).preserve_host();
         assert!(builder.preserve_host);
     }
 
@@ -645,7 +399,7 @@ mod tests {
     fn timeout_sets_duration() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).timeout(Duration::from_secs(5));
+        let builder = ForwardBuilder::new(&client, req).timeout(Duration::from_secs(5));
         assert_eq!(builder.timeout, Some(Duration::from_secs(5)));
     }
 
@@ -653,7 +407,7 @@ mod tests {
     fn phase_timeouts_set_fields() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req)
+        let builder = ForwardBuilder::new(&client, req)
             .connect_timeout(Duration::from_secs(1))
             .first_byte_timeout(Duration::from_secs(2))
             .write_timeout(Duration::from_secs(3))
@@ -668,7 +422,7 @@ mod tests {
     fn without_message_signature_clears_signing_flag() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).without_message_signature();
+        let builder = ForwardBuilder::new(&client, req).without_message_signature();
         assert!(!builder.sign_final_request);
     }
 
@@ -676,7 +430,7 @@ mod tests {
     fn header_adds_to_extra_headers() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req)
+        let builder = ForwardBuilder::new(&client, req)
             .header(http::header::ACCEPT, HeaderValue::from_static("text/html"));
         assert_eq!(builder.extra_headers.get("accept").unwrap(), "text/html");
     }
@@ -685,8 +439,7 @@ mod tests {
     fn forward_header_adds_to_list() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder =
-            ForwardBuilderLocal::new(&client, req).forward_header(http::header::AUTHORIZATION);
+        let builder = ForwardBuilder::new(&client, req).forward_header(http::header::AUTHORIZATION);
         assert_eq!(builder.forward_headers.len(), 1);
         assert_eq!(builder.forward_headers[0], http::header::AUTHORIZATION);
     }
@@ -695,7 +448,7 @@ mod tests {
     fn remove_header_adds_to_list() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).remove_header(http::header::COOKIE);
+        let builder = ForwardBuilder::new(&client, req).remove_header(http::header::COOKIE);
         assert_eq!(builder.remove_headers.len(), 1);
         assert_eq!(builder.remove_headers[0], http::header::COOKIE);
     }
@@ -704,7 +457,7 @@ mod tests {
     fn upstream_sets_uri() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).upstream("http://backend:8080");
+        let builder = ForwardBuilder::new(&client, req).upstream("http://backend:8080");
         assert_eq!(
             builder.upstream.unwrap().to_string(),
             "http://backend:8080/"
@@ -715,7 +468,7 @@ mod tests {
     fn upgrade_pushes_connection_and_upgrade_headers() {
         let client = test_client();
         let req = dummy_request("/ws");
-        let builder = ForwardBuilderLocal::new(&client, req).upgrade();
+        let builder = ForwardBuilder::new(&client, req).upgrade();
         assert!(builder.force_h1_upgrade);
         assert_eq!(builder.forward_headers.len(), 2);
         assert_eq!(builder.forward_headers[0], http::header::CONNECTION);
@@ -726,7 +479,7 @@ mod tests {
     fn on_request_hook_is_set() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).on_request(|_parts| {});
+        let builder = ForwardBuilder::new(&client, req).on_request(|_parts| {});
         assert!(builder.on_request.is_some());
     }
 
@@ -734,7 +487,7 @@ mod tests {
     fn on_response_hook_is_set() {
         let client = test_client();
         let req = dummy_request("/path");
-        let builder = ForwardBuilderLocal::new(&client, req).on_response(|_resp| {});
+        let builder = ForwardBuilder::new(&client, req).on_response(|_resp| {});
         assert!(builder.on_response.is_some());
     }
 
@@ -742,7 +495,7 @@ mod tests {
     fn chained_builder() {
         let client = test_client();
         let req = dummy_request("/api/users?page=1");
-        let builder = ForwardBuilderLocal::new(&client, req)
+        let builder = ForwardBuilder::new(&client, req)
             .upstream("http://backend:8080")
             .strip_prefix("/api")
             .preserve_host()
@@ -778,7 +531,7 @@ mod tests {
         let client = test_client();
         let req = dummy_request("/path");
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let result = ForwardBuilderLocal::new(&client, req).send().await;
+            let result = ForwardBuilder::new(&client, req).send().await;
             assert!(result.is_err());
             match result.unwrap_err() {
                 crate::error::AioductError::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
@@ -792,7 +545,7 @@ mod tests {
         let client = test_client();
         let req = dummy_request("/path");
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let result = ForwardBuilderLocal::new(&client, req)
+            let result = ForwardBuilder::new(&client, req)
                 .upstream("/just-a-path")
                 .send()
                 .await;
@@ -810,7 +563,7 @@ mod tests {
         let client = test_client();
         let req = dummy_request("/path");
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let result = ForwardBuilderLocal::new(&client, req)
+            let result = ForwardBuilder::new(&client, req)
                 .upstream("http://bad host")
                 .send()
                 .await;
