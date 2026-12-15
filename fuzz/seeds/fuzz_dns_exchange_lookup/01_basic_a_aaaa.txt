@@ -1,0 +1,4 @@
+@basic
+# Basic A/AAAA ExchangeMachine + LookupMachine answer with EDNS0 and 0x20
+192.0.2.10 app.example.test
+2001:db8::10 app.example.test

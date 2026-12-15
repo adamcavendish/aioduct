@@ -1,0 +1,3 @@
+@tc-fallback
+# Truncated UDP (TC=1) response triggering immediate TCP fallback on the same server
+big.example.test 192.0.2.20 198.51.100.53

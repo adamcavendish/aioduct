@@ -106,6 +106,14 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   and structure-aware generators verifying Kubernetes `ndots:5` and long search
   lists, OpenBSD `lookup`, IPv6 `%zone` and macOS trailing-dot ports, RFC 3879
   site-local IPv6 filtering, BOM/CRLF handling, and canonical deduplication.
+- `fuzz_dns_exchange_lookup`: fuzzes internal Sans-IO DNS state machines
+  (`ExchangeMachine`, `LookupMachine`, `DnsCache`, and `ServerTracker`) under
+  deterministic synthetic time and deterministic `SeededDnsRng` with raw wire
+  packets and structure-aware scripts verifying bounded stepping, RFC 5452
+  TxId/0x20/peer-address validation, `TC=1` UDP-to-TCP fallback, EDNS0
+  `FORMERR`/`BADVERS`/`NOTIMP` downgrade, CNAME hop cap (<= 8) and loop
+  detection, RFC 7686 `.onion.` zero-wire-leak, RFC 2308 negative caching, and
+  RFC 8767 serve-stale fallback.
 
 ## Common commands
 
@@ -132,6 +140,7 @@ just fuzz-check parse_retry_after
 just fuzz-check parse_cache_control
 just fuzz-check parse_message_framing
 just fuzz-check parse_dns_system_conf
+just fuzz-check fuzz_dns_exchange_lookup
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -153,6 +162,7 @@ just fuzz-explore parse_retry_after 30
 just fuzz-explore parse_cache_control 30
 just fuzz-explore parse_message_framing 30
 just fuzz-explore parse_dns_system_conf 30
+just fuzz-explore fuzz_dns_exchange_lookup 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

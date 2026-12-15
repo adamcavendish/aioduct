@@ -1,0 +1,3 @@
+@edns-downgrade
+# EDNS0 FORMERR/BADVERS/NOTIMP downgrade caching and unextended retry
+legacy.example.test 192.0.2.30
