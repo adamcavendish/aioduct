@@ -68,17 +68,17 @@ For proxy/gateway use cases, see [Request Forwarding](request_forwarding.md) whi
 2. **HTTP/2**: Insert a `Protocol` extension into the request and use `CONNECT` method. The server must have `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled.
 3. Send the request and check for `101` (H1) or `200` (H2 CONNECT).
 4. Consume the native aioduct response with `response.upgrade().await?`. On
-   Send runtimes this gives you an `UpgradedSend`. On Local runtimes you get
-   an `UpgradedLocal`.
+   Send runtimes this gives you an `Upgraded` (`Upgraded<SendMode>`). On Local
+   runtimes you get an `Upgraded<LocalMode>`.
 5. An HTTP/1 tunnel occupies the whole TCP connection through transport
    disposal. An HTTP/2 CONNECT tunnel occupies one stream on the shared
    connection.
 
 Read any response metadata you need before calling `response.upgrade().await?`.
 The returned handle owns the tunnel and, on a pooled H2 connection, carries
-its stream reservation. On Send runtimes, `upgraded.into_inner()` detaches
-channel observation and keeps the reservation with the I/O handle. A claimed
-H2 tunnel remains usable after you drop the client while its runtime is running.
+its stream reservation. Calling `upgraded.into_inner()` detaches channel
+observation and keeps the reservation with the I/O handle. A claimed H2 tunnel
+remains usable after you drop the client while its runtime is running.
 
 Dropping the aioduct response or converting it with `into_http_response()`
 abandons an unclaimed tunnel. For HTTP/1 this requests connection closure.
@@ -97,16 +97,18 @@ If you control the peer, returning `200 Connection Established` works
 across all three runtimes.
 [RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)
 
-## The UpgradedSend Type
+## The Upgraded Type
 
-`UpgradedSend` is a bidirectional IO stream:
+`Upgraded<M = SendMode>` is a bidirectional IO stream (`Upgraded` defaults to
+`SendMode` and is `Send`; `Upgraded<LocalMode>` is `!Send` for completion-based
+runtimes):
 
 - Implements `hyper::rt::Read` and `hyper::rt::Write` (always available)
 - Implements `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` (when the `tokio` feature is enabled)
 - Calling `.into_inner()` detaches channel observation and returns a
-  `RawUpgraded` handle implementing Hyper's `Read` and `Write`. With the
+  `RawUpgraded<M>` handle implementing Hyper's `Read` and `Write`. With the
   `tokio` feature it also implements Tokio's async I/O traits.
-- Can be constructed from `hyper::upgrade::Upgraded` via `UpgradedSend::from()`
+- On `SendMode`, can be constructed from `hyper::upgrade::Upgraded` via `Upgraded::from()`
 
 Code that used `downcast::<T>()` or `RawUpgradedParts<T>::read_buf` can read and
 write through the handle directly. Reads deliver any bytes Hyper read past
@@ -115,7 +117,7 @@ pending read wakes and the retired handle reports `NotConnected`.
 
 ## Using with WebSocket Libraries
 
-Pass the `UpgradedSend` stream to your WebSocket library of choice. For example, with `tokio-tungstenite`:
+Pass the `Upgraded` stream to your WebSocket library of choice. For example, with `tokio-tungstenite`:
 
 ```rust,ignore
 let upgraded = resp.upgrade().await?;

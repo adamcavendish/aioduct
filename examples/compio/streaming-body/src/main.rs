@@ -12,8 +12,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         println!("Status: {}", resp.status());
 
         // The response can be converted to a byte stream via into_bytes_stream().
-        // The returned BodyStreamSend implements futures_core::Stream<Item = Result<Bytes, Error>>,
-        // so you can use StreamExt from the futures crate to consume it.
+        // Poll the returned BodyStream<LocalMode> with stream.next().await to consume chunks incrementally.
         // For simplicity, we just collect all bytes at once here:
         let resp = client
             .get_local("https://httpbin.org/stream-bytes/2048")?

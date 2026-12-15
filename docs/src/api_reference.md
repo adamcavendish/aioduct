@@ -626,9 +626,11 @@ without giving up ownership of the response, then read the body on either branch
 Status and body are intentionally decoupled, and reading the body consumes the
 response (no implicit buffering), matching reqwest's and aiohttp's model.
 
-## ResponseBodySend / ResponseBodyLocal
+## Response / ResponseBody
 
-The response type returned after sending a request. `ResponseBodySend` is returned by `HttpEngineSend`; `ResponseBodyLocal` by `HttpEngineLocal`. Both implement `ResponseExt`.
+The response type returned after sending a request. `HttpEngineSend` returns `Response` (`Response<ResponseBody<SendMode>>`); `HttpEngineLocal` returns `Response<ResponseBody<LocalMode>>`. Both implement `ResponseExt` and `SseResponseExt`.
+
+Native streaming and upgrade carriers share a sealed `ExecutionMode` type parameter that defaults to `SendMode` (`Send + Unpin`, used by Tokio and smol) and accepts `LocalMode` (`!Send + Unpin`, used by Compio): `ResponseBody<M>`, `BodyStream<M>`, `BodyNext<'a, M>`, `SseStream<M>`, `SseNext<'a, M>`, `Upgraded<M>`, and `RawUpgraded<M>`.
 
 ### Inspecting
 
@@ -702,9 +704,11 @@ let body = client.get("http://example.com")?.send().await?.into_body();
 
 ## Blocking Client
 
-With the `blocking` feature enabled, `BlockingTokioClient` wraps `TokioClient`
+With the `blocking` feature enabled, `BlockingTokioClient`, `BlockingSmolClient`,
+and `BlockingCompioClient` wrap `TokioClient`, `SmolClient`, and `CompioClient`
 for synchronous callers. `BlockingResponse` exposes the same buffered consumers
-as async responses and native response metadata accessors before body
+as async responses (including `json()` with the `json` feature) and native
+response metadata accessors across both `SendMode` and `LocalMode` before body
 consumption. Blocking request builders forward the common buffered request-body
 and per-request behavior controls, including `body()`, `form()`, `timeout()`,
 `read_timeout()`, `connect_timeout()`, `no_decompression()`, `query()`, and
@@ -735,7 +739,9 @@ These traits provide a common interface across client types. Implementations mus
 | `HttpClient`        | Common client interface (`get`, `post`, etc.)            |
 | `RequestBuilderExt` | Common request builder methods (`header`, `body`, etc.)  |
 | `ResponseExt`       | Common response methods (`status`, `headers`, `content_range`, `text`, `bytes`, etc.)|
-| `ByteStreamExt`     | Streaming body helpers                                   |
+| `ByteStreamExt`     | Streaming body helpers (`next`)                          |
+| `SseResponseExt`    | Response capability for establishing an SSE stream (`into_sse_stream`) |
+| `SseStreamExt`      | Streaming SSE helpers (`next`, `with_max_payload_size`)  |
 
 Use these traits to write generic code that works with any aioduct client type.
 

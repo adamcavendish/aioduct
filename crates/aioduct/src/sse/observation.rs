@@ -7,9 +7,9 @@ use crate::body::{
 use crate::error::AioductError;
 use crate::observer::{Interest, ResponseSseEvent, SseStatisticsSnapshot};
 
-use super::stream::SseSink;
+use crate::mode::sealed::SseSink;
 
-pub(super) trait Receiver {
+pub(crate) trait Receiver {
     fn interest(&self) -> Interest;
     fn event(&self, event: ResponseSseEvent<'_>);
 }
@@ -34,7 +34,7 @@ impl Receiver for Rc<dyn LocalBodyObserver> {
     }
 }
 
-pub(super) trait HttpOwner {
+pub(crate) trait HttpOwner: 'static {
     type Receiver: Receiver;
     fn receiver(&self) -> Option<Self::Receiver>;
     fn is_terminal(&self) -> bool;
@@ -121,23 +121,23 @@ impl<R: Receiver> Drop for SseObservation<R> {
 
 /// Linear HTTP responsibility and independent SSE state share only the receiver.
 /// This lives in the SSE wrapper, not in its inner response body carrier.
-pub(super) struct SseContinuation<H: HttpOwner> {
+pub(crate) struct SseContinuation<H: HttpOwner> {
     http: Option<H>,
     sse: Option<SseObservation<H::Receiver>>,
 }
 
 impl<H: HttpOwner> SseContinuation<H> {
-    pub(super) fn from_owner(owner: H) -> Option<Box<Self>> {
-        let sse = owner.receiver().map(SseObservation::new);
+    pub(crate) fn from_owner(owner: H) -> Option<Box<Self>> {
+        let receiver = owner.receiver();
         let http = (!owner.is_terminal()).then_some(owner);
-        if http.is_none() && sse.is_none() {
+        if http.is_none() && receiver.is_none() {
             return None;
         }
-        let continuation = Box::new(Self { http, sse });
-        if let Some(sse) = &continuation.sse {
-            sse.receiver.event(ResponseSseEvent::Started);
+        if let Some(receiver) = &receiver {
+            receiver.event(ResponseSseEvent::Started);
         }
-        Some(continuation)
+        let sse = receiver.map(SseObservation::new);
+        Some(Box::new(Self { http, sse }))
     }
 }
 
@@ -192,8 +192,8 @@ impl<H: HttpOwner> SseSink for Option<Box<SseContinuation<H>>> {
     }
 }
 
-pub(super) type SendSseContinuation = SseContinuation<SendObservationHandle>;
-pub(super) type LocalSseContinuation = SseContinuation<LocalObservationHandle>;
+pub(crate) type SendSseContinuation = SseContinuation<SendObservationHandle>;
+pub(crate) type LocalSseContinuation = SseContinuation<LocalObservationHandle>;
 
 #[cfg(test)]
 mod tests;

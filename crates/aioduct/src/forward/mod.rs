@@ -25,7 +25,7 @@ use crate::message_signatures::{
     MessageSignatureSigner,
 };
 use crate::pool::ProtocolHint;
-use crate::response::{Response, ResponseBodySend};
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll};
 
 use dispatch_plan::{
@@ -76,7 +76,7 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
     let eager_validate = policy.eager_validate_before_handoff();
     let response = response.map_body(|body| {
         let (body, owner) = body.into_parts();
-        ResponseBodySend::with_owner(
+        ResponseBody::with_owner(
             SanitizedForwardResponseBody {
                 inner: Some(body),
                 policy,

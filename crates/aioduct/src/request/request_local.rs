@@ -581,7 +581,12 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     /// Send the request and return the response.
     pub fn send(
         self,
-    ) -> impl Future<Output = Result<Response<crate::body::ResponseBodyLocal>, AioductError>> {
+    ) -> impl Future<
+        Output = Result<
+            Response<crate::response::ResponseBody<crate::mode::LocalMode>>,
+            AioductError,
+        >,
+    > {
         // Return the dispatch future directly so an outer async block does
         // not retain another builder-sized slot in every request future.
         self.send_inner(None)
@@ -592,7 +597,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     pub(crate) async fn send_inner(
         mut self,
         part_attempt: Option<&mut u32>,
-    ) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
+    ) -> Result<Response<crate::response::ResponseBody<crate::mode::LocalMode>>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }

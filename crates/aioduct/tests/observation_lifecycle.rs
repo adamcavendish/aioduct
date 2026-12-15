@@ -1372,7 +1372,7 @@ fn local_observation_accepts_non_send_state_and_fixed_response() {
         .observer(LocalObserver(records.clone()))
         .build_local()
         .unwrap();
-        let response: aioduct::Response<aioduct::body::ResponseBodyLocal> = client
+        let response: aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>> = client
             .get_local(&format!("http://{addr}/"))
             .unwrap()
             .observation_context(Rc::new(()))
@@ -1490,7 +1490,7 @@ async fn sse_buffered_events_and_parser_errors_do_not_reopen_http_lifecycle() {
     .await;
     let records = Arc::new(Records::default());
     let client = client(&records, interests());
-    let mut sse: aioduct::sse::SseStreamSend = client
+    let mut sse: aioduct::SseStream = client
         .get(&format!("http://{addr}/"))
         .unwrap()
         .send()

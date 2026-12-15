@@ -1,5 +1,6 @@
 use super::*;
-use crate::response::ResponseBodySend;
+use crate::mode::LocalMode;
+use crate::response::ResponseBody;
 
 use bytes::Bytes;
 use http_body::Body;
@@ -127,8 +128,8 @@ impl SendBodyObserver for SendEndRecorder {
     }
 }
 
-fn observed_send_body(body: RequestBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> ResponseBodySend {
-    ResponseBodySend::with_owner(
+fn observed_send_body(body: RequestBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> ResponseBody {
+    ResponseBody::with_owner(
         body,
         Some(SendObservationHandle::new(Arc::new(SendEndRecorder(ends)))),
     )
@@ -188,8 +189,8 @@ fn send_observation_handoff_is_terminal() {
 fn observed_local_body(
     body: impl http_body::Body<Data = Bytes, Error = crate::error::AioductError> + 'static,
     ends: Rc<RefCell<Vec<LocalBodyEnd>>>,
-) -> ResponseBodyLocal {
-    ResponseBodyLocal::with_owner(
+) -> ResponseBody<LocalMode> {
+    ResponseBody::<LocalMode>::with_local_owner(
         Box::pin(body),
         Some(LocalObservationHandle::new(Rc::new(LocalEndRecorder(ends)))),
     )
@@ -371,9 +372,9 @@ fn body_stream_debug() {
     let hyper_body: RequestBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
-    let stream = BodyStreamSend::new(hyper_body);
+    let stream = BodyStream::new(hyper_body);
     let dbg = format!("{stream:?}");
-    assert!(dbg.contains("BodyStreamSend"));
+    assert!(dbg.contains("BodyStream"));
 }
 
 #[tokio::test]
@@ -381,7 +382,7 @@ async fn body_stream_empty_returns_none() {
     let hyper_body: RequestBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
     assert!(stream.next().await.is_none());
 }
 
@@ -390,7 +391,7 @@ async fn body_stream_with_data() {
     let hyper_body: RequestBodySend = http_body_util::Full::new(Bytes::from("hello"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
     let chunk = stream.next().await.unwrap().unwrap();
     assert_eq!(&chunk[..], b"hello");
     assert!(stream.next().await.is_none());
@@ -401,7 +402,7 @@ async fn body_stream_done_stays_none() {
     let hyper_body: RequestBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
     assert!(stream.next().await.is_none());
     assert!(stream.next().await.is_none());
 }
@@ -452,7 +453,7 @@ async fn body_stream_error_propagates_and_marks_done() {
     }
 
     let hyper_body: RequestBodySend = ErrorAfterFirst { sent: false }.boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
 
     // First call should return the error
     let result = stream.next().await;
@@ -499,7 +500,7 @@ async fn body_stream_skips_non_data_frames() {
     }
 
     let hyper_body: RequestBodySend = TrailerThenData { state: 0 }.boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
 
     // The trailers frame should be skipped, only data returned
     let chunk = stream.next().await.unwrap().unwrap();
@@ -543,7 +544,7 @@ async fn body_stream_exposes_trailers_after_drain() {
     }
 
     let body: RequestBodySend = DataThenTrailer { state: 0 }.boxed_unsync();
-    let mut stream = BodyStreamSend::new(body);
+    let mut stream = BodyStream::new(body);
 
     // Trailers are not available until the body is fully drained.
     assert!(stream.trailers().is_none());
@@ -560,7 +561,7 @@ async fn body_stream_no_trailers_stays_none() {
     let body: RequestBodySend = http_body_util::Full::new(Bytes::from("no trailers"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut stream = BodyStreamSend::new(body);
+    let mut stream = BodyStream::new(body);
     while stream.next().await.is_some() {}
     assert!(stream.trailers().is_none());
 }
@@ -596,7 +597,7 @@ async fn body_stream_skips_empty_data_frames() {
     }
 
     let hyper_body: RequestBodySend = EmptyThenData { state: 0 }.boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
 
     // Only the non-empty chunk is yielded.
     let chunk = stream.next().await.unwrap().unwrap();
@@ -614,7 +615,7 @@ async fn body_stream_without_observer_still_works() {
     let hyper_body: RequestBodySend = http_body_util::Full::new(Bytes::from("no observer"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
 
     let chunk = stream.next().await.unwrap().unwrap();
     assert_eq!(&chunk[..], b"no observer");
@@ -649,7 +650,7 @@ async fn body_stream_empty_with_only_trailers() {
     }
 
     let hyper_body: RequestBodySend = TrailersOnlyBody { sent: false }.boxed_unsync();
-    let mut stream = BodyStreamSend::new(hyper_body);
+    let mut stream = BodyStream::new(hyper_body);
 
     // No data frames — next() returns None without panicking
     assert!(stream.next().await.is_none());
@@ -691,8 +692,9 @@ fn body_stream_local_skips_trailers() {
     }
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let local_body = ResponseBodyLocal::from_inner(Box::pin(TrailerThenData { state: 0 }));
-        let mut stream = BodyStreamLocal::from_response_body(local_body);
+        let local_body =
+            ResponseBody::<LocalMode>::from_inner(Box::pin(TrailerThenData { state: 0 }));
+        let mut stream = BodyStream::<LocalMode>::from_response_body(local_body);
 
         // The trailers frame should be skipped, only data returned
         let chunk = stream.next().await.unwrap().unwrap();
@@ -732,8 +734,9 @@ fn body_stream_local_skips_empty_data_frames() {
     }
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let local_body = ResponseBodyLocal::from_inner(Box::pin(EmptyThenData { state: 0 }));
-        let mut stream = BodyStreamLocal::from_response_body(local_body);
+        let local_body =
+            ResponseBody::<LocalMode>::from_inner(Box::pin(EmptyThenData { state: 0 }));
+        let mut stream = BodyStream::<LocalMode>::from_response_body(local_body);
 
         let chunk = stream.next().await.unwrap().unwrap();
         assert_eq!(&chunk[..], b"hello");
@@ -742,4 +745,45 @@ fn body_stream_local_skips_empty_data_frames() {
             "empty data frames must not be yielded as empty chunks"
         );
     });
+}
+
+#[test]
+fn local_observation_handle_from_send_preserves_awaiting_handoff() {
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let mut send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
+    send_handle.await_handoff();
+
+    let local_handle = LocalObservationHandle::from_send(send_handle);
+    // Complete must be suppressed while awaiting handoff, allowing HandedOff to fire.
+    local_handle.finish(BodyEnd::Complete);
+    assert!(ends.lock().unwrap().is_empty());
+    local_handle.handoff();
+    drop(local_handle);
+    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::HandedOff]);
+}
+
+#[test]
+fn local_observation_handle_from_send_discard_suppresses_abandonment() {
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
+    let local_handle = LocalObservationHandle::from_send(send_handle);
+    local_handle.discard();
+    drop(local_handle);
+    assert!(ends.lock().unwrap().is_empty());
+}
+
+#[test]
+fn local_observation_handle_from_send_preserves_already_terminal() {
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
+    send_handle.finish(BodyEnd::Complete);
+    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::Complete]);
+
+    let local_handle = LocalObservationHandle::from_send(send_handle);
+    assert!(local_handle.is_terminal());
+    local_handle.finish(BodyEnd::Complete);
+    local_handle.fail(&AioductError::Other("late".into()));
+    local_handle.handoff();
+    drop(local_handle);
+    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::Complete]);
 }

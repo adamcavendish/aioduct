@@ -20,7 +20,8 @@ src/
   tls/                    # TLS traits plus the rustls connector state machine
   h3/                     # HTTP/3 request lifecycle and Quinn adapter
   message_signatures/     # RFC 9421 parsing, signing, and verification
-  upgrade/                # UpgradedSend and UpgradedLocal
+  mode.rs                 # ExecutionMode, SendMode, and LocalMode markers
+  upgrade/                # Upgraded<M> and RawUpgraded<M>
   chunk_download/         # Send/local parallel range downloaders
   cache/ cookie/ sse/     # Higher-level HTTP facilities
   wasm.rs / wasi_p2.rs    # Platform-managed guest transports
@@ -53,7 +54,7 @@ client.get("http://example.com/path")?
       -> supervise upload completion and return response headers
     -> apply redirects, cookies, cache policy,
        decompression, read timeout, and bandwidth limiting
-  -> ResponseBodySend
+  -> Response<ResponseBody>
 ```
 
 The Local engine follows the same policy with `RequestBuilderLocal`, local
@@ -83,7 +84,7 @@ The v0.2 architecture splits the client into two engine types to cleanly support
 - **`HttpEngineSend<R: RuntimePoll, C: ConnectorSend>`** — for runtimes where futures are `Send` (tokio, smol). The connector produces streams that are `Send`, enabling work-stealing schedulers.
 - **`HttpEngineLocal<R: RuntimeLocal, C: ConnectorLocal>`** — for thread-per-core runtimes (compio) where futures are `!Send`. The connector produces streams that stay on the local thread.
 
-Both share `HttpEngineCore<B>` for configuration state (pool settings, timeouts, netrc, TLS, etc.), minimizing code duplication.
+Both share `HttpEngineCore<B>` for configuration state (pool settings, timeouts, netrc, TLS, etc.), minimizing code duplication. Response, byte-stream, SSE-stream, and upgrade carriers (`ResponseBody<M>`, `BodyStream<M>`, `SseStream<M>`, `Upgraded<M>`, `RawUpgraded<M>`) are unified across both engines via the sealed `ExecutionMode` marker (`mode.rs`).
 
 ### Connector Abstraction
 
@@ -104,7 +105,7 @@ Each runtime module provides a default `TcpConnector` that implements the approp
 
 ### Portable Traits
 
-The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, and `ByteStreamExt` traits provide a common interface that works across both `Send` and `Local` engine variants, enabling generic code that is runtime-agnostic.
+The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, `ByteStreamExt`, `SseResponseExt`, and `SseStreamExt` traits provide a common interface across `Send`, `Local`, `wasm`, and `wasi-p2` clients, enabling generic code that is runtime-agnostic.
 
 ### Connection Pool
 

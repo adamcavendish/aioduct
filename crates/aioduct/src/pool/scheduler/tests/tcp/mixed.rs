@@ -532,7 +532,7 @@ async fn tokio_h2_connect_claim_or_convert() {
         async move {
             tokio::spawn(async move {
                 let io = ::hyper::upgrade::on(&mut req).await.unwrap();
-                let mut io = crate::UpgradedSend::from(io);
+                let mut io = crate::Upgraded::from(io);
                 let (closed, peer_closed) = oneshot::channel();
                 opened.send(peer_closed).unwrap();
                 let mut byte = [0];

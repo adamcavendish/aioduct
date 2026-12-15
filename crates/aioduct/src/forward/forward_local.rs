@@ -8,8 +8,9 @@ use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureLocalAsyncSigner,
     MessageSignatureSigner,
 };
+use crate::mode::LocalMode;
 use crate::pool::ProtocolHint;
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use bytes::Bytes;
 use http::Uri;
@@ -316,7 +317,7 @@ where
     }
 
     /// Execute the forwarded request.
-    pub async fn send(mut self) -> Result<Response<crate::body::ResponseBodyLocal>, AioductError> {
+    pub async fn send(mut self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }

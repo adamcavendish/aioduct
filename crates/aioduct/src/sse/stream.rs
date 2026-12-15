@@ -1,35 +1,15 @@
-use bytes::BytesMut;
-use http_body::Body;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use bytes::BytesMut;
+use http_body::Body;
+
 use crate::error::AioductError;
+use crate::mode::{ExecutionMode, SendMode, sealed::SseSink};
+use crate::response::ResponseBody;
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::observation::{LocalSseContinuation, SendSseContinuation};
 use super::{SseDecoder, SseEvent};
-use crate::observer::SseStatisticsSnapshot;
-
-pub(super) trait SseSink {
-    fn statistics(&mut self) -> Option<&mut SseStatisticsSnapshot> {
-        None
-    }
-
-    fn observes_body(&self) -> bool {
-        false
-    }
-
-    fn body_complete(&mut self) {}
-    fn body_error(&mut self, _error: &AioductError) {}
-    fn error(&mut self, _error: &AioductError) {}
-    fn end(&mut self) {}
-}
-
-#[cfg(target_arch = "wasm32")]
-struct Unobserved;
-#[cfg(target_arch = "wasm32")]
-impl SseSink for Unobserved {}
 
 // Shared parsing/reading state; no public Observer type or lifecycle guard.
 struct SseCore<B> {
@@ -105,104 +85,43 @@ impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
     }
 }
 
-/// Async iterator over a `text/event-stream` response body.
+/// Async iterator over a `text/event-stream` response body, parameterized by
+/// [`ExecutionMode`].
 ///
-/// Generic over the inner body type `B`. Obtained via
-/// [`Response::into_sse_stream()`](crate::response::Response::into_sse_stream).
-pub struct SseStream<B> {
-    core: SseCore<B>,
-    #[cfg(not(target_arch = "wasm32"))]
-    continuation: Option<Box<SendSseContinuation>>,
+/// - `SseStream` (default [`SendMode`]) is `Send` and used by poll-based
+///   runtimes (`tokio`, `smol`).
+/// - `SseStream<LocalMode>` is `!Send` and used by completion-based runtimes
+///   (`compio`).
+///
+/// Obtained via [`Response::into_sse_stream()`](crate::response::Response::into_sse_stream).
+pub struct SseStream<M: ExecutionMode = SendMode> {
+    core: SseCore<ResponseBody<M>>,
+    continuation: M::SseContinuation,
 }
 
 /// Future returned by [`SseStream::next`], normally consumed with `.await`.
+///
+/// - `SseNext<'a>` (default [`SendMode`]) is `Send`.
+/// - `SseNext<'a, LocalMode>` is `!Send`:
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::SseNext<'static, aioduct::LocalMode>>();
+/// ```
+///
 /// Fields are private and its layout is not a stable ABI.
 #[must_use = "futures do nothing unless polled or awaited"]
-pub struct SseNext<'a, B> {
-    stream: &'a mut SseStream<B>,
+pub struct SseNext<'a, M: ExecutionMode = SendMode> {
+    stream: &'a mut SseStream<M>,
 }
 
-impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> Future for SseNext<'_, B> {
-    type Output = Option<Result<SseEvent, AioductError>>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let stream = &mut *self.get_mut().stream;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            stream.core.poll_next(cx, &mut stream.continuation)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            stream.core.poll_next(cx, &mut Unobserved)
-        }
-    }
-}
-
-impl<B> std::fmt::Debug for SseStream<B> {
+impl<M: ExecutionMode> std::fmt::Debug for SseNext<'_, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SseStream").finish()
+        f.debug_struct("SseNext").finish_non_exhaustive()
     }
 }
 
-impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseStream<B> {
-    pub(crate) fn new(body: B) -> Self {
-        Self {
-            core: SseCore::new(body),
-            #[cfg(not(target_arch = "wasm32"))]
-            continuation: None,
-        }
-    }
-
-    /// Create a stream with a custom maximum payload size per event.
-    /// Pass `0` to disable the limit.
-    pub fn with_max_payload_size(mut self, max: usize) -> Self {
-        self.core.decoder.set_max_payload_size(max);
-        self
-    }
-
-    /// Returns the next SSE event, or `None` when the stream ends.
-    #[allow(clippy::should_implement_trait)] // Async protocol reading, not Iterator.
-    pub fn next(&mut self) -> SseNext<'_, B> {
-        SseNext { stream: self }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SseStream<crate::response::ResponseBodySend> {
-    pub(crate) fn from_response_body(mut body: crate::response::ResponseBodySend) -> Self {
-        let owner = body.take_owner();
-        let mut stream = Self::new(body);
-        stream.continuation = owner.and_then(SendSseContinuation::from_owner);
-        stream
-    }
-}
-
-/// SSE stream for Send runtimes (tokio, smol).
-///
-/// The fixed response-body carrier keeps the private request continuation
-/// attached through this conversion without exposing an observer type.
-#[cfg(not(target_arch = "wasm32"))]
-pub type SseStreamSend = SseStream<crate::response::ResponseBodySend>;
-
-/// SSE stream for host-managed browser and WASI response bodies.
-#[cfg(target_arch = "wasm32")]
-pub type SseStreamSend = SseStream<crate::body::RequestBodySend>;
-
-/// SSE stream for Local runtimes (compio).
-#[cfg(not(target_arch = "wasm32"))]
-pub struct SseStreamLocal {
-    core: SseCore<crate::body::ResponseBodyLocal>,
-    continuation: Option<Box<LocalSseContinuation>>,
-}
-
-/// Future returned by [`SseStreamLocal::next`]. It intentionally need not be Send.
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use = "futures do nothing unless polled or awaited"]
-pub struct SseNextLocal<'a> {
-    stream: &'a mut SseStreamLocal,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Future for SseNextLocal<'_> {
+impl<M: ExecutionMode> Future for SseNext<'_, M> {
     type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let stream = &mut *self.get_mut().stream;
@@ -210,25 +129,27 @@ impl Future for SseNextLocal<'_> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl std::fmt::Debug for SseStreamLocal {
+impl<M: ExecutionMode> std::fmt::Debug for SseStream<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SseStreamLocal").finish()
+        f.debug_struct("SseStream").finish()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl SseStreamLocal {
-    pub(crate) fn new(mut body: crate::body::ResponseBodyLocal) -> Self {
-        let owner = body.take_owner();
+impl<M: ExecutionMode> SseStream<M> {
+    pub(crate) fn from_response_body(mut body: ResponseBody<M>) -> Self {
+        let continuation = body
+            .take_owner_storage()
+            .map(M::sse_continuation_from_owner)
+            .unwrap_or_default();
         Self {
             core: SseCore::new(body),
-            continuation: owner.and_then(LocalSseContinuation::from_owner),
+            continuation,
         }
     }
 
-    /// Set the maximum payload size for each event.
+    /// Create a stream with a custom maximum payload size per event.
     /// Pass `0` to disable the limit.
+    #[must_use]
     pub fn with_max_payload_size(mut self, max: usize) -> Self {
         self.core.decoder.set_max_payload_size(max);
         self
@@ -236,14 +157,25 @@ impl SseStreamLocal {
 
     /// Returns the next SSE event, or `None` when the stream ends.
     #[allow(clippy::should_implement_trait)] // Async protocol reading, not Iterator.
-    pub fn next(&mut self) -> SseNextLocal<'_> {
-        SseNextLocal { stream: self }
+    pub fn next(&mut self) -> SseNext<'_, M> {
+        SseNext { stream: self }
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
+impl SseStream<SendMode> {
+    pub(crate) fn new<B: Body<Data = bytes::Bytes, Error = AioductError> + Send + 'static>(
+        body: B,
+    ) -> Self {
+        use http_body_util::BodyExt;
+        Self::from_response_body(ResponseBody::from_boxed(body.boxed_unsync()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observer::SseStatisticsSnapshot;
     use http_body_util::BodyExt;
 
     #[test]
@@ -277,9 +209,8 @@ mod tests {
             .boxed_unsync()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn local_body(data: &[u8]) -> crate::body::ResponseBodyLocal {
-        crate::body::ResponseBodyLocal::from_inner(Box::pin(
+    fn local_body(data: &[u8]) -> crate::response::ResponseBody<crate::mode::LocalMode> {
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
             http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
                 .map_err(|never| match never {}),
         ))
@@ -346,9 +277,15 @@ mod tests {
     #[test]
     fn debug_impl() {
         let body = send_body(b"");
-        let stream = SseStream::new(body);
-        let dbg = format!("{stream:?}");
-        assert!(dbg.contains("SseStream"));
+        let mut stream = SseStream::new(body);
+        assert!(format!("{stream:?}").contains("SseStream"));
+        assert!(format!("{:?}", stream.next()).contains("SseNext"));
+
+        let local = local_body(b"");
+        assert!(format!("{local:?}").contains("ResponseBody"));
+        let mut local_stream = SseStream::<crate::mode::LocalMode>::from_response_body(local);
+        assert!(format!("{local_stream:?}").contains("SseStream"));
+        assert!(format!("{:?}", local_stream.next()).contains("SseNext"));
     }
 
     #[tokio::test]
@@ -392,11 +329,10 @@ mod tests {
         assert!(result.unwrap().is_err());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn local_body_stream_works() {
         let body = local_body(b"data: local\n\n");
-        let mut stream = SseStreamLocal::new(body);
+        let mut stream = SseStream::<crate::mode::LocalMode>::from_response_body(body);
         let event = stream.next().await.unwrap().unwrap();
         match event {
             SseEvent::Message(m) => assert_eq!(m.data, "local"),

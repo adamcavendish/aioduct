@@ -3,11 +3,11 @@ use http::Method;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::time::Duration;
 
-use super::{ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt};
-use crate::body::{BodyStreamLocal, ResponseBodyLocal};
+use super::{HttpClient, RequestBuilderExt};
 use crate::client::HttpEngineLocal;
 use crate::error::AioductError;
-use crate::response::Response;
+use crate::mode::LocalMode;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
 /// An owned request builder that does not borrow the [`HttpEngineLocal`].
@@ -62,7 +62,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> H
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> RequestBuilderExt
     for OwnedRequestBuilderLocal<R, C, O>
 {
-    type Response = Response<ResponseBodyLocal>;
+    type Response = Response<ResponseBody<LocalMode>>;
 
     fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.inner = self.inner.header(name, value);
@@ -124,45 +124,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> R
         self
     }
 
-    async fn send(self) -> Result<Response<ResponseBodyLocal>, AioductError> {
+    async fn send(self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         let url = self.inner.uri().clone();
         self.inner.send().await.map_err(|e| e.with_url(url))
-    }
-}
-
-impl ResponseExt for Response<ResponseBodyLocal> {
-    type ByteStream = BodyStreamLocal;
-
-    fn status(&self) -> http::StatusCode {
-        self.status()
-    }
-
-    fn headers(&self) -> &HeaderMap {
-        self.headers()
-    }
-
-    async fn bytes(self) -> Result<Bytes, AioductError> {
-        self.bytes().await
-    }
-
-    async fn text(self) -> Result<String, AioductError> {
-        self.text().await
-    }
-
-    #[cfg(feature = "json")]
-    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
-        self.json().await
-    }
-
-    fn into_bytes_stream(self) -> BodyStreamLocal {
-        self.into_bytes_stream()
-    }
-}
-
-impl ByteStreamExt for BodyStreamLocal {
-    type Next<'a> = crate::body::BodyNextLocal<'a>;
-
-    fn next(&mut self) -> Self::Next<'_> {
-        BodyStreamLocal::next(self)
     }
 }

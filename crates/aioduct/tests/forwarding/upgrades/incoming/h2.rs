@@ -78,7 +78,7 @@ async fn forward_real_incoming_h2_extended_connect_round_trips_tunnel_bytes() {
         assert_eq!(response.status(), http::StatusCode::OK);
 
         let upgraded = hyper::upgrade::on(&mut response).await.unwrap();
-        let mut tunnel = aioduct::UpgradedSend::from(upgraded);
+        let mut tunnel = aioduct::Upgraded::from(upgraded);
         exchange_tunnel(&mut tunnel).await;
         drop(tunnel);
         drop(sender);

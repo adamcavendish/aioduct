@@ -119,7 +119,7 @@ impl HandoffMetadata {
     }
 }
 
-pub(super) trait Receiver: Clone {
+pub(crate) trait Receiver: Clone {
     fn interest(&self) -> Interest;
     fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>);
     fn io(&self, event: &ChannelIoEvent<'_>);
@@ -166,10 +166,10 @@ impl<R: Receiver> Handoff<R> {
     }
 
     pub(super) fn start(receiver: R, metadata: HandoffMetadata) -> Self {
-        let handoff = Self {
+        let mut handoff = Self {
             receiver,
             metadata,
-            waiting: true,
+            waiting: false,
         };
         if handoff
             .receiver
@@ -183,6 +183,7 @@ impl<R: Receiver> Handoff<R> {
                     at: Instant::now(),
                 });
         }
+        handoff.waiting = true;
         handoff
     }
 
@@ -204,11 +205,6 @@ impl<R: Receiver> Handoff<R> {
 
     pub(super) fn succeeded(mut self) -> Option<Box<Channel<R>>> {
         self.waiting = false;
-        let channel = self
-            .receiver
-            .interest()
-            .contains(Interest::CHANNEL_LIFECYCLE)
-            .then(|| Box::new(Channel::new(&self.receiver)));
         if self
             .receiver
             .interest()
@@ -222,7 +218,10 @@ impl<R: Receiver> Handoff<R> {
                     at: Instant::now(),
                 });
         }
-        channel
+        self.receiver
+            .interest()
+            .contains(Interest::CHANNEL_LIFECYCLE)
+            .then(|| Box::new(Channel::new(&self.receiver)))
     }
 }
 
@@ -243,7 +242,7 @@ impl<R: Receiver> Drop for Handoff<R> {
     }
 }
 
-pub(super) struct Channel<R: Receiver> {
+pub(crate) struct Channel<R: Receiver> {
     receiver: R,
     // Allocated only when byte collection is selected, not on lifecycle-only paths.
     bytes: Option<Box<(u64, u64)>>,
@@ -265,6 +264,11 @@ impl<R: Receiver + Clone> Channel<R> {
             detached: false,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(receiver: &R) -> Self {
+        Self::new(receiver)
+    }
 }
 
 impl<R: Receiver> Channel<R> {
@@ -276,7 +280,7 @@ impl<R: Receiver> Channel<R> {
         self.bytes.as_ref().map(|bytes| bytes.1)
     }
 
-    pub(super) fn read(&mut self, available: usize, delivered: usize) {
+    pub(crate) fn read(&mut self, available: usize, delivered: usize) {
         if self.detached || self.read_eof {
             return;
         }
@@ -291,7 +295,7 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(super) fn written(&mut self, accepted: usize) {
+    pub(crate) fn written(&mut self, accepted: usize) {
         if !self.detached
             && !self.write_shutdown
             && let Some(bytes) = &mut self.bytes
@@ -300,7 +304,7 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(super) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) {
         if !self.detached && !std::mem::replace(&mut self.write_shutdown, true) {
             self.receiver.io(&ChannelIoEvent::WriteShutdown {
                 write_bytes_so_far: self.write_bytes(),
@@ -325,7 +329,7 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(super) fn detach(&mut self, reason: ChannelDetachReason) {
+    pub(crate) fn detach(&mut self, reason: ChannelDetachReason) {
         if std::mem::replace(&mut self.detached, true) || (self.read_eof && self.write_shutdown) {
             return;
         }
@@ -345,11 +349,11 @@ impl<R: Receiver> Drop for Channel<R> {
     }
 }
 
-pub(super) type SendChannel = Channel<Arc<dyn SendBodyObserver>>;
-pub(super) type LocalChannel = Channel<Rc<dyn LocalBodyObserver>>;
+pub(crate) type SendChannel = Channel<Arc<dyn SendBodyObserver>>;
+pub(crate) type LocalChannel = Channel<Rc<dyn LocalBodyObserver>>;
 
 /// Preserve the original io::Error allocation while borrowing it as aioduct::AioductError.
-pub(super) fn io_error<T, R: Receiver>(
+pub(crate) fn io_error<T, R: Receiver>(
     channel: &Option<Box<Channel<R>>>,
     operation: ChannelIoOperation,
     error: std::io::Error,

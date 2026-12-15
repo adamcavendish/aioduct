@@ -356,7 +356,7 @@ async fn pump_send_body(mut body: crate::body::RequestBodySend, mut sender: Body
 
 #[cfg(feature = "compio")]
 async fn pump_local_response_body(
-    mut body: crate::body::ResponseBodyLocal,
+    mut body: crate::response::ResponseBody<crate::mode::LocalMode>,
     mut sender: BodyFrameSender,
 ) {
     while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {

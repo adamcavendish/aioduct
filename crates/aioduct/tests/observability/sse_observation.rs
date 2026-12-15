@@ -152,7 +152,7 @@ async fn sse_statistics_are_independent_of_cache_and_request_finish() {
             if cache {
                 assert!(before > 0);
             }
-            let stream: aioduct::SseStreamSend = response.into_sse_stream();
+            let stream: aioduct::SseStream = response.into_sse_stream();
             let messages = tokio::spawn(consume_send(stream)).await.unwrap().unwrap();
             assert_eq!(messages, 2);
         }
@@ -432,7 +432,7 @@ fn local_sse_accepts_rc_observation_and_generic_non_send_next() {
             .observer(Local(events.clone()))
             .build_local()
             .unwrap();
-        let stream: aioduct::SseStreamLocal = client
+        let stream: aioduct::SseStream<aioduct::LocalMode> = client
             .get_local(&url)
             .unwrap()
             .observation_context(Rc::new(()))

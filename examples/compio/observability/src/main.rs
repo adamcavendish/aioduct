@@ -214,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("echo · {}", observability::text_preview(&echoed)),
         );
 
-        observer.section(14, "channel detachment · local owner dropped");
+        observer.section(14, "raw extraction · explicit channel detachment");
         let response = client
             .get_local(&fixture.url("/upgrade"))?
             .observation_context(14)
@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .send()
             .await?;
         let channel = response.upgrade().await?;
-        drop(channel);
+        let _raw = channel.into_inner();
 
         observer.section(15, "HTTP/1 CONNECT · distinct handoff mode");
         let response = client

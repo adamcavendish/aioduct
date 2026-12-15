@@ -410,7 +410,7 @@ fn empty_response(status: u16, headers: &[(&str, &str)]) -> Response {
         .map_err(|never| match never {})
         .boxed_unsync();
     let inner = builder
-        .body(crate::response::ResponseBodySend::from_boxed(body))
+        .body(crate::response::ResponseBody::from_boxed(body))
         .unwrap();
     Response::new(inner, "http://example.com/".parse().unwrap())
 }

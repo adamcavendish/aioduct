@@ -252,7 +252,7 @@ pin_project! {
     /// Body wrapper that enforces a timeout between data chunks.
     ///
     /// Generic over the inner body type `B` — works with both `RequestBodySend`
-    /// (Send path) and `ResponseBodyLocal` (Local path).
+    /// (Send path) and `ResponseBody<LocalMode>` (Local path).
     pub(crate) struct ReadTimeoutBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,
@@ -540,7 +540,7 @@ mod tests {
         let inner: crate::body::RequestBodySend = http_body_util::Full::new(Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync();
-        let resp_body = crate::response::ResponseBodySend::from_boxed(inner);
+        let resp_body = crate::response::ResponseBody::from_boxed(inner);
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(resp_body, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
         let waker = std::task::Waker::noop();
@@ -561,9 +561,11 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let local_body = crate::body::ResponseBodyLocal::from_inner(Box::pin(
-            http_body_util::Full::new(Bytes::from("local data")).map_err(|never| match never {}),
-        ));
+        let local_body =
+            crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+                http_body_util::Full::new(Bytes::from("local data"))
+                    .map_err(|never| match never {}),
+            ));
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(local_body, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
         let waker = std::task::Waker::noop();
@@ -599,7 +601,9 @@ mod tests {
             }
         }
 
-        let local_body = crate::body::ResponseBodyLocal::from_inner(Box::pin(PendingLocalBody));
+        let local_body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(
+            Box::pin(PendingLocalBody),
+        );
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(local_body, Duration::from_millis(1));
         let mut boxed = Box::pin(body);
 

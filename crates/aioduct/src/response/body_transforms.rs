@@ -8,7 +8,7 @@ use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
 
-use super::{Response, ResponseBodySend};
+use super::{Response, ResponseBody};
 
 impl Response {
     pub(crate) fn decompress(
@@ -66,7 +66,7 @@ impl Response {
         let accept = accept.with_max_decoded_size(max_download_bytes);
         let boxed = crate::decompress::maybe_decompress(&mut parts.headers, boxed, &accept);
         Ok(Self {
-            inner: http::Response::from_parts(parts, ResponseBodySend::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         })
     }
@@ -80,7 +80,7 @@ impl Response {
         let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(boxed, duration);
         let boxed: RequestBodySend = timeout_body.map_err(|e| e).boxed_unsync();
         Self {
-            inner: http::Response::from_parts(parts, ResponseBodySend::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         }
     }
@@ -94,7 +94,7 @@ impl Response {
         let wrapped = crate::bandwidth::BandwidthBody::<_, R>::new(boxed, limiter);
         let boxed: RequestBodySend = wrapped.boxed_unsync();
         Self {
-            inner: http::Response::from_parts(parts, ResponseBodySend::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         }
     }

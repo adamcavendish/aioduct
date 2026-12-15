@@ -1,13 +1,13 @@
 //! Consumer-facing client trait and extension traits.
 //!
 //! These traits provide a unified interface across `HttpEngineSend`,
-//! `WasmClient`, and `WasiClient`.
+//! `HttpEngineLocal`, `WasmClient`, and `WasiClient`.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_local;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_send;
-#[cfg(all(test, not(target_arch = "wasm32"), feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(feature = "wasi-p2")]
 mod wasi;
@@ -191,13 +191,51 @@ pub trait SseStreamExt: Sized {
     fn with_max_payload_size(self, max: usize) -> Self;
 }
 
-impl<B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin> SseStreamExt
-    for crate::sse::SseStream<B>
+#[cfg(not(target_arch = "wasm32"))]
+impl<M: crate::mode::ExecutionMode> ByteStreamExt for crate::body::BodyStream<M> {
+    type Next<'a> = crate::body::BodyNext<'a, M>;
+
+    fn next(&mut self) -> Self::Next<'_> {
+        crate::body::BodyStream::next(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<M: crate::mode::ExecutionMode> ResponseExt
+    for crate::response::Response<crate::response::ResponseBody<M>>
 {
-    type Next<'a>
-        = crate::sse::SseNext<'a, B>
-    where
-        Self: 'a;
+    type ByteStream = crate::body::BodyStream<M>;
+
+    fn status(&self) -> StatusCode {
+        self.status()
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        self.headers()
+    }
+
+    async fn bytes(self) -> Result<Bytes, AioductError> {
+        self.bytes().await
+    }
+
+    async fn text(self) -> Result<String, AioductError> {
+        self.text().await
+    }
+
+    #[cfg(feature = "json")]
+    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
+        self.json().await
+    }
+
+    fn into_bytes_stream(self) -> Self::ByteStream {
+        self.into_bytes_stream()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<M: crate::mode::ExecutionMode> SseStreamExt for crate::sse::SseStream<M> {
+    type Next<'a> = crate::sse::SseNext<'a, M>;
+
     fn next(&mut self) -> Self::Next<'_> {
         self.next()
     }
@@ -208,28 +246,11 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin> SseStreamEx
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl SseStreamExt for crate::sse::SseStreamLocal {
-    type Next<'a> = crate::sse::SseNextLocal<'a>;
-    fn next(&mut self) -> Self::Next<'_> {
-        self.next()
-    }
+impl<M: crate::mode::ExecutionMode> SseResponseExt
+    for crate::response::Response<crate::response::ResponseBody<M>>
+{
+    type SseStream = crate::sse::SseStream<M>;
 
-    fn with_max_payload_size(self, max: usize) -> Self {
-        self.with_max_payload_size(max)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SseResponseExt for crate::response::Response {
-    type SseStream = crate::sse::SseStreamSend;
-    fn into_sse_stream(self) -> Self::SseStream {
-        self.into_sse_stream()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SseResponseExt for crate::response::Response<crate::body::ResponseBodyLocal> {
-    type SseStream = crate::sse::SseStreamLocal;
     fn into_sse_stream(self) -> Self::SseStream {
         self.into_sse_stream()
     }

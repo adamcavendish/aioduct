@@ -147,21 +147,21 @@ encoding, and serializable form values through `serde_urlencoded`.
 | `text()` | ✓ | ✓ | ✓ | ✓ `wasm` | ✓ `wasi-p2` |
 | `json()` | ✓ `json` | ✓ `json` | ✓ `json` | ✓ `json` | ✓ `json` |
 | Streaming (`into_bytes_stream()`) | ✓ `tokio` | ✓ `smol` | ✓ `compio` | ✓ `wasm` | ⚠ sync-only [1] |
-| SSE (Server-Sent Events) | ✓ | ✓ | ✓ | ✗ | ✗ |
+| SSE (Server-Sent Events) | ✓ | ✓ | ✓ | ✓ `wasm` | ⚠ sync-only [1] |
 
-[1] WASI-P2: `WasiResponse::into_bytes_stream()` returns `WasiBodyStream`,
-which uses the WASI input stream's `blocking_read` operation internally. Its
-`next()` operation blocks the calling thread and is not an asynchronous poll.
-This is adequate for simple single-threaded WASI guests but not for concurrent
-workloads.
+[1] WASI-P2: `WasiResponse::into_bytes_stream()` and `into_sse_stream()` return
+`WasiBodyStream` and `WasiSseStream`, which use the WASI input stream's
+`blocking_read` operation internally. Their `next()` operations block the
+calling thread and are not asynchronous polls. This is adequate for simple
+single-threaded WASI guests but not for concurrent workloads.
 
 WASM: `WasmResponse::into_bytes_stream()` returns `WasmBodyStream`, which wraps
 the browser's `ReadableStream` and waits asynchronously through `JsFuture`.
 
-SSE: The `SseDecoder` (portable) can parse event streams from raw bytes on any
-target. However, the streaming `SseStream<B>` type requires `B: Body<Data =
-Bytes, Error = AioductError>`, which the WASM/WASI body stream types do not implement.
-Feed bytes through `SseDecoder` manually on these targets.
+SSE: The portable `SseDecoder` can parse event streams from raw bytes on any
+target. Native runtimes expose the unified `SseStream<M>` carrier (`SendMode`
+or `LocalMode`), while `wasm` and `wasi-p2` expose `WasmSseStream` and
+`WasiSseStream` via `into_sse_stream()` (and `SseResponseExt::into_sse_stream()`).
 
 ### Redirects
 

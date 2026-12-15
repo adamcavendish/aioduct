@@ -36,6 +36,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Unify native response, streaming, SSE, and upgrade carriers
+  behind the sealed `ExecutionMode` marker (`SendMode` default, `LocalMode` for
+  completion-based runtimes), removing `ResponseBodySend`/`ResponseBodyLocal`,
+  `BodyStreamSend`/`BodyStreamLocal`, `BodyNextSend`/`BodyNextLocal`,
+  `SseStreamSend`/`SseStreamLocal`/`SseNextLocal`, and
+  `UpgradedSend`/`UpgradedLocal` in favor of `ResponseBody<M = SendMode>`,
+  `BodyStream<M = SendMode>`, `BodyNext<'a, M = SendMode>`,
+  `SseStream<M = SendMode>` (replacing body-generic `SseStream<B>`),
+  `SseNext<'a, M = SendMode>`, `Upgraded<M = SendMode>`, and
+  `RawUpgraded<M = SendMode>`, all gated symmetrically under
+  `#[cfg(not(target_arch = "wasm32"))]`. Enable `Upgraded::into_inner()` and
+  `Response::into_body()` on `LocalMode`, unify
+  `Response<ResponseBody<M>>::upgrade()` and `BlockingResponse` native
+  accessors across both modes, and re-export `ResponseBody`, `BodyNext`,
+  `SseNext`, and `ByteStreamExt` at the crate root.
 - **Breaking** `HickoryResolver::new()` now queries AAAA first and A in
   parallel, matching DNS-over-HTTPS and DNS-over-TLS. For endpoint discovery
   with custom options, replace `Ipv4thenIpv6` or `Ipv6thenIpv4` with
@@ -348,8 +363,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 - **Breaking** Remove `RawUpgraded::downcast<T>()` and `RawUpgradedParts<T>`.
-  Use `response.upgrade().await?` for a bidirectional stream. On Send runtimes,
-  `into_inner()` detaches channel observation and returns a `RawUpgraded`
+  Use `response.upgrade().await?` for a bidirectional stream. Calling
+  `into_inner()` detaches channel observation and returns a `RawUpgraded<M>`
   handle implementing Hyper's `Read` and `Write`. Read previously buffered
   bytes directly from that handle.
   Hyper 1.13.0 has a known limitation with
@@ -358,8 +373,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `response.upgrade().await?`. Migrate H2 callers using
   `hyper::upgrade::on(&mut converted_response)` to this method, including
   extended CONNECT. Converting to `http::Response` abandons an unclaimed
-  tunnel. On Send runtimes, `upgraded.into_inner()` keeps its stream
-  reservation with the returned I/O handle.
+  tunnel. Calling `upgraded.into_inner()` keeps its stream reservation with
+  the returned I/O handle.
 - Remove `Middleware`, `.middleware(...)`, `TracingMiddleware`, `OtelMiddleware`,
   and `NetrcMiddleware`, including middleware-only body proxies and replay audits.
 - Remove the `otel` feature. Keep `tracing` for transport diagnostic events.

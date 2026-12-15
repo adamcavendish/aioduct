@@ -527,7 +527,7 @@ impl<B: 'static> HttpEngineCore<B> {
         let mut result = match &mut conn.conn {
             HttpConnection::H1(sender) => {
                 let resp = sender.send_request(request).await?;
-                let resp = resp.map(crate::response::ResponseBodySend::from_incoming);
+                let resp = resp.map(crate::response::ResponseBody::from_incoming);
                 Ok(Response::new(resp, url))
             }
             HttpConnection::H2(sender) => {
@@ -553,7 +553,7 @@ impl<B: 'static> HttpEngineCore<B> {
                     conn.retire_multiplex_transport();
                     Err(error)
                 } else {
-                    let resp = resp.map(crate::response::ResponseBodySend::from_incoming);
+                    let resp = resp.map(crate::response::ResponseBody::from_incoming);
                     Ok(Response::new(resp, url))
                 }
             }
@@ -714,7 +714,7 @@ impl<B: 'static> HttpEngineCore<B> {
             {
                 response.extensions_mut().insert(metadata);
             }
-            let response = response.map(crate::response::ResponseBodySend::from_incoming);
+            let response = response.map(crate::response::ResponseBody::from_incoming);
             Response::new(response, url)
         });
         if let Ok(ref response) = response

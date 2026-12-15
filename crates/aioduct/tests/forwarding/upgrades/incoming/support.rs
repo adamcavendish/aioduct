@@ -156,7 +156,7 @@ async fn bridge_tunnels(
     let downstream = downstream_upgrade
         .await
         .map_err(|error| format!("downstream upgrade failed: {error}"))?;
-    let mut downstream = aioduct::UpgradedSend::from(downstream);
+    let mut downstream = aioduct::Upgraded::from(downstream);
     let mut upstream = upstream_response
         .upgrade()
         .await
@@ -177,7 +177,7 @@ pub(super) fn spawn_tunnel_peer(
             let upgraded = upgrade
                 .await
                 .map_err(|error| format!("upstream upgrade failed: {error}"))?;
-            let mut tunnel = aioduct::UpgradedSend::from(upgraded);
+            let mut tunnel = aioduct::Upgraded::from(upgraded);
             tunnel
                 .write_all(UPSTREAM_GREETING)
                 .await

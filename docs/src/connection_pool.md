@@ -236,7 +236,7 @@ DATA frames as credit becomes available. [Stream concurrency](https://www.rfc-ed
 An ordinary exchange releases its slot once the response has finished and
 the upload body and any buffered upload DATA have been released. A CONNECT
 tunnel claimed with `response.upgrade().await?`
-holds the slot through `UpgradedSend::into_inner()`. Dropping the tunnel
+holds the slot through `Upgraded::into_inner()`. Dropping the tunnel
 ends the caller's use. Hyper does not provide a stream disposal receipt for
 CONNECT, so this path keeps its local slot charged until connection retirement.
 

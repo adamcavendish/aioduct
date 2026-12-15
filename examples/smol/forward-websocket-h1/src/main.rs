@@ -29,7 +29,7 @@ async fn start_ws_upstream() -> SocketAddr {
                             {
                                 tokio::spawn(async move {
                                     if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                        let mut io = aioduct::UpgradedSend::from(upgraded);
+                                        let mut io = aioduct::Upgraded::from(upgraded);
                                         let mut buf = vec![0u8; 1024];
                                         loop {
                                             let n =

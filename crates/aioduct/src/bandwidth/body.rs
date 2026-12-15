@@ -13,7 +13,7 @@ pin_project! {
     /// Body wrapper that enforces bandwidth limits on data frames.
     ///
     /// Generic over the inner body type `B` — works with both `RequestBodySend`
-    /// (Send path) and `ResponseBodyLocal` (Local path).
+    /// (Send path) and `ResponseBody<LocalMode>` (Local path).
     pub(crate) struct BandwidthBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,
@@ -197,8 +197,10 @@ mod tokio_tests {
         OneChunkBody { data: Some(chunk) }.boxed_unsync()
     }
 
-    fn local_body(chunk: Bytes) -> crate::body::ResponseBodyLocal {
-        crate::body::ResponseBodyLocal::from_inner(Box::pin(OneChunkBody { data: Some(chunk) }))
+    fn local_body(chunk: Bytes) -> crate::response::ResponseBody<crate::mode::LocalMode> {
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+            OneChunkBody { data: Some(chunk) },
+        ))
     }
 
     #[tokio::test(start_paused = true)]

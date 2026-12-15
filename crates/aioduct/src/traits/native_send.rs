@@ -3,8 +3,7 @@ use http::Method;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::time::Duration;
 
-use super::{ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt};
-use crate::body::BodyStreamSend;
+use super::{HttpClient, RequestBuilderExt};
 use crate::client::HttpEngineSend;
 use crate::error::AioductError;
 use crate::response::Response;
@@ -138,42 +137,5 @@ where
 
     async fn send(self) -> Result<Response, AioductError> {
         self.inner.send().await
-    }
-}
-
-impl ResponseExt for Response {
-    type ByteStream = BodyStreamSend;
-
-    fn status(&self) -> http::StatusCode {
-        self.status()
-    }
-
-    fn headers(&self) -> &HeaderMap {
-        self.headers()
-    }
-
-    async fn bytes(self) -> Result<Bytes, AioductError> {
-        self.bytes().await
-    }
-
-    async fn text(self) -> Result<String, AioductError> {
-        self.text().await
-    }
-
-    #[cfg(feature = "json")]
-    async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
-        self.json().await
-    }
-
-    fn into_bytes_stream(self) -> BodyStreamSend {
-        self.into_bytes_stream()
-    }
-}
-
-impl ByteStreamExt for BodyStreamSend {
-    type Next<'a> = crate::body::BodyNextSend<'a>;
-
-    fn next(&mut self) -> Self::Next<'_> {
-        BodyStreamSend::next(self)
     }
 }

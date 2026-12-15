@@ -13,7 +13,7 @@ use super::HttpEngineCore;
 use crate::body::RequestBodySend;
 use crate::client::HttpEngineSend;
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
-use crate::response::{Response, ResponseBodySend};
+use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::CloseOnDrop;
 
@@ -139,7 +139,7 @@ impl H1BodyTerminal for SendTerminal {
 /// Lives inside the raw body, below decoding, timeouts, SSE and Send-to-Local
 /// conversion. Only the first terminal frame can transfer this exchange.
 struct H1Body<T: H1BodyTerminal> {
-    inner: ResponseBodySend,
+    inner: ResponseBody,
     close: Option<CloseOnDrop>,
     terminal: T,
 }
@@ -270,7 +270,7 @@ fn attach_terminal<T: H1BodyTerminal + Send + 'static>(
     terminal: T,
 ) -> Response {
     response.map_body(|inner| {
-        ResponseBodySend::from_boxed(
+        ResponseBody::from_boxed(
             H1Body {
                 inner,
                 close,

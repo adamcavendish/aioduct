@@ -2,8 +2,9 @@
 //!
 //! This module provides the boxed body type aliases used throughout the
 //! dispatch pipeline, the [`RequestBody`] enum (buffered vs streaming), and
-//! the [`BodyStreamSend`] / [`BodyStreamLocal`] async byte-stream iterators.
+//! (on native targets) the `BodyStream` async byte-stream iterator.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod stream;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -30,8 +31,7 @@ use std::rc::Rc;
 use crate::error::AioductError;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{BodyNextLocal, BodyStreamLocal};
-pub use stream::{BodyNextSend, BodyStreamSend};
+pub use stream::{BodyNext, BodyStream};
 
 /// The terminal fact observed when a response body continuation ends.
 ///
@@ -341,18 +341,6 @@ pub(crate) fn observe_request_body_local(
     Box::pin(ObservedRequestBodyLocal::new(body, observer))
 }
 
-/// `!Send` response body carrier for completion-based runtimes (compio).
-///
-/// This is intentionally a nominal type rather than a type alias. The inner
-/// body is erased, while the private owner slot gives the response pipeline a
-/// linear place to carry request-scoped state across raw-body, SSE, and
-/// upgrade hand-offs without exposing an observer type parameter to callers.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct ResponseBodyLocal {
-    inner: RequestBodyLocal,
-    owner: Option<LocalObservationHandle>,
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type LocalBodyEnd = BodyEnd;
 
@@ -382,36 +370,39 @@ pub(crate) trait LocalBodyObserver: 'static {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl LocalBodyObserver for SendObservationHandle {
+struct SendBodyObserverAdapter(Arc<dyn SendBodyObserver>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalBodyObserver for SendBodyObserverAdapter {
     fn on_response_body(&self, event: &crate::observer::ResponseBodyEvent<'_>) {
-        self.observer.on_response_body(event);
+        self.0.on_response_body(event);
     }
 
     fn on_response_channel_handoff(
         &self,
         event: &crate::observer::ResponseChannelHandoffEvent<'_>,
     ) {
-        self.observer.on_response_channel_handoff(event);
+        self.0.on_response_channel_handoff(event);
     }
 
     fn on_channel_io(&self, event: &crate::observer::ChannelIoEvent<'_>) {
-        self.observer.on_channel_io(event);
+        self.0.on_channel_io(event);
     }
 
     fn sse_interest(&self) -> crate::observer::Interest {
-        self.observer.sse_interest()
+        self.0.sse_interest()
     }
 
     fn on_response_sse(&self, event: crate::observer::ResponseSseEvent<'_>) {
-        self.observer.on_response_sse(event);
+        self.0.on_response_sse(event);
     }
 
     fn on_body_end(&self, end: LocalBodyEnd) {
-        self.finish(end);
+        self.0.on_body_end(end);
     }
 
     fn on_body_error(&self, error: &AioductError) {
-        self.fail(error);
+        self.0.on_body_error(error);
     }
 }
 
@@ -455,7 +446,15 @@ impl LocalObservationHandle {
     }
 
     pub(crate) fn from_send(owner: SendObservationHandle) -> Self {
-        Self::new(Rc::new(owner))
+        let terminal = owner.is_terminal();
+        let awaiting_handoff = owner.awaiting_handoff;
+        let observer = owner.observer.clone();
+        owner.discard();
+        Self {
+            observer: Rc::new(SendBodyObserverAdapter(observer)),
+            terminal: Cell::new(terminal),
+            awaiting_handoff,
+        }
     }
     #[allow(dead_code)]
     pub(crate) fn new(observer: Rc<dyn LocalBodyObserver>) -> Self {
@@ -505,93 +504,6 @@ impl LocalObservationHandle {
 impl Drop for LocalObservationHandle {
     fn drop(&mut self) {
         self.finish(LocalBodyEnd::Abandoned);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ResponseBodyLocal {
-    pub(crate) fn channel_receiver(&self) -> Option<Rc<dyn LocalBodyObserver>> {
-        self.owner.as_ref()?.channel_receiver()
-    }
-
-    pub(crate) fn take_owner(&mut self) -> Option<LocalObservationHandle> {
-        self.owner.take()
-    }
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn from_inner(
-        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>,
-    ) -> Self {
-        Self { inner, owner: None }
-    }
-
-    pub(crate) fn with_owner(
-        inner: Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>,
-        owner: Option<LocalObservationHandle>,
-    ) -> Self {
-        Self { inner, owner }
-    }
-
-    pub(crate) fn into_parts(self) -> (RequestBodyLocal, Option<LocalObservationHandle>) {
-        (self.inner, self.owner)
-    }
-
-    pub(crate) fn finish_handoff(&mut self) {
-        if let Some(owner) = self.owner.take() {
-            owner.handoff();
-        }
-    }
-
-    pub(crate) fn finish_error(&self, error: &AioductError) {
-        if let Some(owner) = &self.owner {
-            owner.fail(error);
-        }
-    }
-
-    pub(crate) fn set_owner(&mut self, owner: LocalObservationHandle) {
-        debug_assert!(self.owner.is_none(), "response body owner was already set");
-        self.owner = Some(owner);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl http_body::Body for ResponseBodyLocal {
-    type Data = Bytes;
-    type Error = AioductError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let result = self.inner.as_mut().poll_frame(cx);
-        match &result {
-            std::task::Poll::Ready(Some(Err(error))) => {
-                if let Some(owner) = &self.owner {
-                    owner.fail(error);
-                }
-            }
-            std::task::Poll::Ready(None) => {
-                if let Some(owner) = &self.owner {
-                    owner.finish(LocalBodyEnd::Complete);
-                }
-            }
-            std::task::Poll::Ready(Some(Ok(_))) => {
-                if let Some(owner) = &self.owner
-                    && self.inner.is_end_stream()
-                {
-                    owner.finish(LocalBodyEnd::Complete);
-                }
-            }
-            std::task::Poll::Pending => {}
-        }
-        result
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
     }
 }
 

@@ -8,12 +8,12 @@ use bytes::Bytes;
 use http::Method;
 use http::header::{IF_RANGE, RANGE};
 
-use crate::body::ResponseBodyLocal;
 use crate::client::HttpEngineLocal;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
+use crate::mode::LocalMode;
 use crate::observer::{NoopObserver, Observer};
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
@@ -21,7 +21,7 @@ use super::engine::{DownloadTransport, GetOptions, run_download_into};
 use super::{ChunkDownloadResult, DownloadConfig, PartSizing, Probe, Validator};
 
 type LocalRequestFut<'a> =
-    Pin<Box<dyn Future<Output = Result<Response<ResponseBodyLocal>, AioductError>> + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Response<ResponseBody<LocalMode>>, AioductError>> + 'a>>;
 
 struct LocalTransport<R: RuntimeLocal, C: ConnectorLocal + Clone, O> {
     client: HttpEngineLocal<R, C, O>,
@@ -30,7 +30,7 @@ struct LocalTransport<R: RuntimeLocal, C: ConnectorLocal + Clone, O> {
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
     for LocalTransport<R, C, O>
 {
-    type Body = ResponseBodyLocal;
+    type Body = ResponseBody<LocalMode>;
     type Sleep = R::Sleep;
     type RequestFut<'a>
         = LocalRequestFut<'a>

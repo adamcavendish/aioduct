@@ -8,7 +8,7 @@ use super::*;
 use crate::error::PoolLimitKind;
 use crate::pool::ActiveStreamPermit;
 use crate::pool::scheduler::{AcquireError, WaiterId};
-use crate::response::ResponseBodySend;
+use crate::response::ResponseBody;
 
 fn scheduler(pool: &Pool) -> Scheduler<Connection> {
     pool.inner.lock().unwrap().physical.clone()
@@ -134,7 +134,7 @@ async fn tokio_streaming_load_follows_the_response_and_excludes_retained_credit(
         panic!()
     };
     drop(lease.submit(()));
-    let body = lease.receive(ResponseBodySend::from_boxed(
+    let body = lease.receive(ResponseBody::from_boxed(
         Full::new(Bytes::from_static(b"data: event\n\n"))
             .map_err(|never| match never {})
             .boxed_unsync(),

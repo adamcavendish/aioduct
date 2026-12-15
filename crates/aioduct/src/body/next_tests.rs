@@ -99,7 +99,7 @@ fn send_trait_next_keeps_empty_frame_and_trailer_contract() {
         trailer("x-last", "two"),
         data(b""),
     ]);
-    let mut stream = BodyStreamSend::new(body.boxed_unsync());
+    let mut stream = BodyStream::new(body.boxed_unsync());
     let chunk = run(ByteStreamExt::next(&mut stream)).unwrap().unwrap();
     assert_eq!(chunk.as_ref(), b"hello");
     assert!(run(ByteStreamExt::next(&mut stream)).is_none());
@@ -116,7 +116,7 @@ fn cancelling_send_next_keeps_consumed_trailers_and_remaining_data() {
         Step::Pending,
         data(b"after"),
     ]);
-    let mut stream = BodyStreamSend::new(body.boxed_unsync());
+    let mut stream = BodyStream::new(body.boxed_unsync());
     drop(ByteStreamExt::next(&mut stream));
     assert_eq!(polls.load(Ordering::Relaxed), 0);
     {
@@ -160,8 +160,10 @@ fn local_trait_next_preserves_rc_source_trailers_and_cancellation() {
         data(b"local"),
         data(b""),
     ]);
-    let body = ResponseBodyLocal::from_inner(Box::pin(LocalScript(body, Rc::new(()))));
-    let mut stream = BodyStreamLocal::from_response_body(body);
+    let body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+        LocalScript(body, Rc::new(())),
+    ));
+    let mut stream = BodyStream::<crate::mode::LocalMode>::from_response_body(body);
     drop(ByteStreamExt::next(&mut stream));
     assert_eq!(polls.load(Ordering::Relaxed), 0);
     {
@@ -210,14 +212,72 @@ fn error_is_moved_unchanged_and_both_native_streams_remain_fused() {
         ]);
         if local {
             check_error(
-                BodyStreamLocal::from_response_body(ResponseBodyLocal::from_inner(Box::pin(
-                    LocalScript(body, Rc::new(())),
-                ))),
+                BodyStream::<crate::mode::LocalMode>::from_response_body(
+                    crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+                        LocalScript(body, Rc::new(())),
+                    )),
+                ),
                 identity,
                 &polls,
             );
         } else {
-            check_error(BodyStreamSend::new(body.boxed_unsync()), identity, &polls);
+            check_error(BodyStream::new(body.boxed_unsync()), identity, &polls);
+        }
+    }
+}
+
+#[test]
+fn local_and_send_streams_merge_trailers_preserve_after_error_and_format_debug() {
+    let (body, _) = script([
+        data(b""),
+        trailer("x-first", "one"),
+        data(b"hello"),
+        trailer("x-second", "two"),
+        data(b""),
+    ]);
+    let mut local_stream =
+        BodyStream::<crate::mode::LocalMode>::from_response_body(crate::response::ResponseBody::<
+            crate::mode::LocalMode,
+        >::from_inner(Box::pin(
+            LocalScript(body, Rc::new(())),
+        )));
+    assert!(format!("{local_stream:?}").contains("BodyStream"));
+    {
+        let next = local_stream.next();
+        assert!(format!("{next:?}").contains("BodyNext"));
+    }
+    assert_eq!(
+        run(local_stream.next()).unwrap().unwrap(),
+        Bytes::from_static(b"hello")
+    );
+    assert!(run(local_stream.next()).is_none());
+    assert!(run(local_stream.next()).is_none());
+    let trailers = local_stream.trailers().unwrap();
+    assert_eq!(trailers["x-first"], "one");
+    assert_eq!(trailers["x-second"], "two");
+
+    // Trailers captured before an error must remain accessible after Err in both modes.
+    for is_local in [false, true] {
+        let (body, _) = script([
+            trailer("x-before-err", "kept"),
+            Step::Error(AioductError::Other(Box::new(IdentityError(7)))),
+            data(b"ignored"),
+        ]);
+        if is_local {
+            let mut stream = BodyStream::<crate::mode::LocalMode>::from_response_body(
+                crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+                    LocalScript(body, Rc::new(())),
+                )),
+            );
+            assert!(run(stream.next()).unwrap().is_err());
+            assert!(run(stream.next()).is_none());
+            assert_eq!(stream.trailers().unwrap()["x-before-err"], "kept");
+        } else {
+            let mut stream = BodyStream::new(body.boxed_unsync());
+            assert!(format!("{:?}", stream.next()).contains("BodyNext"));
+            assert!(run(stream.next()).unwrap().is_err());
+            assert!(run(stream.next()).is_none());
+            assert_eq!(stream.trailers().unwrap()["x-before-err"], "kept");
         }
     }
 }
@@ -228,7 +288,7 @@ fn generic_send_future_moves_to_64_concurrent_threads() {
     let threads: Vec<_> = (0..64)
         .map(|_| {
             let (body, _) = script([data(b"hello"), Step::Pending, data(b"world")]);
-            let future = collect_send(BodyStreamSend::new(body.boxed_unsync()));
+            let future = collect_send(BodyStream::new(body.boxed_unsync()));
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();

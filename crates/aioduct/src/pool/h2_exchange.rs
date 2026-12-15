@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use super::connection::ActiveStreamPermit;
 use super::scheduler::MemberLoad;
-use crate::response::ResponseBodySend;
+use crate::response::ResponseBody;
 use crate::runtime::task_group::{H2DriverState, TaskGroup};
 
 pub(crate) struct ExchangeBudget {
@@ -497,7 +497,7 @@ impl<B: Body<Data = Bytes>> Body for H2Body<B> {
 }
 
 struct H2Response {
-    inner: Option<(ResponseBodySend, H2Lease)>,
+    inner: Option<(ResponseBody, H2Lease)>,
 }
 
 impl H2Response {
@@ -559,17 +559,17 @@ impl http_body::Body for H2Response {
 }
 
 impl H2Lease {
-    pub(crate) fn receive(mut self, body: ResponseBodySend) -> ResponseBodySend {
+    pub(crate) fn receive(mut self, body: ResponseBody) -> ResponseBody {
         if body.is_end_stream() {
             drop(body);
             self.complete();
-            ResponseBodySend::from_boxed(
+            ResponseBody::from_boxed(
                 http_body_util::Empty::new()
                     .map_err(|never| match never {})
                     .boxed_unsync(),
             )
         } else {
-            ResponseBodySend::from_boxed(
+            ResponseBody::from_boxed(
                 H2Response {
                     inner: Some((body, self)),
                 }

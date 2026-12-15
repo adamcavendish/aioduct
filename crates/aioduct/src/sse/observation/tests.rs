@@ -143,7 +143,7 @@ fn response(steps: impl IntoIterator<Item = Step>) -> (crate::Response, Arc<Atom
 fn send(
     steps: impl IntoIterator<Item = Step>,
     recorder: &Recorder,
-) -> (crate::sse::SseStreamSend, Arc<AtomicUsize>) {
+) -> (crate::sse::SseStream, Arc<AtomicUsize>) {
     let (mut response, polls) = response(steps);
     let method = http::Method::GET;
     let uri = "http://localhost/".parse().unwrap();
@@ -169,7 +169,10 @@ fn send(
 fn local(
     steps: impl IntoIterator<Item = Step>,
     recorder: &Recorder,
-) -> (crate::sse::SseStreamLocal, Arc<AtomicUsize>) {
+) -> (
+    crate::sse::SseStream<crate::mode::LocalMode>,
+    Arc<AtomicUsize>,
+) {
     let (response, polls) = response(steps);
     let mut response = response.into_local();
     let method = http::Method::GET;
@@ -481,4 +484,203 @@ fn production_sse_receiver_supports_64_concurrent_threads() {
             .count(),
         64
     );
+}
+
+#[test]
+fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes() {
+    struct HttpOnlyRecorder(Arc<Mutex<Vec<Fact>>>);
+
+    impl Observer for HttpOnlyRecorder {
+        type Context = ();
+        type Observation = Recorder;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Recorder) {
+            (
+                Interest::REQUEST_FINISH,
+                Recorder {
+                    facts: self.0.clone(),
+                    panic_on_end: false,
+                },
+            )
+        }
+    }
+
+    for is_local in [false, true] {
+        for abandon in [false, true] {
+            let facts = Arc::new(Mutex::new(Vec::new()));
+            let observer = HttpOnlyRecorder(facts.clone());
+            let (mut resp, _) = response([Step::Data(b"data: one\n\n")]);
+            let method = http::Method::GET;
+            let uri = "http://localhost/".parse().unwrap();
+
+            if is_local {
+                let mut resp = resp.into_local();
+                let mut handle = LocalRequestObservationHandle::new(
+                    &observer,
+                    RequestInfo {
+                        method: &method,
+                        initial_uri: &uri,
+                    },
+                    None,
+                )
+                .unwrap();
+                handle.observe_headers(ResponseInfo {
+                    status: http::StatusCode::OK,
+                    version: Some(http::Version::HTTP_11),
+                    source: ResponseSource::Transport,
+                });
+                handle.attach_to_local_response(&mut resp, false);
+                drop(handle);
+
+                let mut stream = resp.into_sse_stream();
+                assert!(facts.lock().unwrap().is_empty());
+                if abandon {
+                    drop(stream);
+                } else {
+                    assert!(run(stream.next()).unwrap().is_ok());
+                    assert!(run(stream.next()).is_none());
+                }
+            } else {
+                let mut handle = SendRequestObservationHandle::new(
+                    &observer,
+                    RequestInfo {
+                        method: &method,
+                        initial_uri: &uri,
+                    },
+                    None,
+                )
+                .unwrap();
+                handle.observe_headers(ResponseInfo {
+                    status: http::StatusCode::OK,
+                    version: Some(http::Version::HTTP_11),
+                    source: ResponseSource::Transport,
+                });
+                handle.attach_to_send_response(&mut resp, false);
+                drop(handle);
+
+                let mut stream = resp.into_sse_stream();
+                assert!(facts.lock().unwrap().is_empty());
+                if abandon {
+                    drop(stream);
+                } else {
+                    assert!(run(stream.next()).unwrap().is_ok());
+                    assert!(run(stream.next()).is_none());
+                }
+            }
+
+            let expected = if abandon {
+                vec![Fact::HttpAbandoned]
+            } else {
+                vec![Fact::HttpEnded]
+            };
+            assert_eq!(*facts.lock().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
+    struct PanicOnStart(Arc<Mutex<Vec<Fact>>>);
+
+    impl Observer for PanicOnStart {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (
+                Interest::SSE_STATISTICS | Interest::REQUEST_FINISH,
+                Self(self.0.clone()),
+            )
+        }
+    }
+
+    impl RequestObservation for PanicOnStart {
+        fn on_request_finish(&self, event: &RequestFinish<'_>) {
+            let fact = match event.reason {
+                RequestFinishReason::ConsumerAbandoned => Fact::HttpAbandoned,
+                _ => panic!("unexpected HTTP finish"),
+            };
+            self.0.lock().unwrap().push(fact);
+        }
+
+        fn on_response_sse(&self, event: ResponseSseEvent<'_>) {
+            match event {
+                ResponseSseEvent::Started => {
+                    self.0.lock().unwrap().push(Fact::Started);
+                    panic!("panic in SSE Started");
+                }
+                ResponseSseEvent::Abandoned { statistics } => {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(Fact::Abandoned(statistics.copied()));
+                }
+                _ => panic!("unexpected SSE event"),
+            }
+        }
+    }
+
+    for is_local in [false, true] {
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let observer = PanicOnStart(facts.clone());
+        let (mut resp, _) = response([Step::Data(b"data: x\n\n")]);
+        let method = http::Method::GET;
+        let uri = "http://localhost/".parse().unwrap();
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if is_local {
+                let mut resp = resp.into_local();
+                let mut handle = LocalRequestObservationHandle::new(
+                    &observer,
+                    RequestInfo {
+                        method: &method,
+                        initial_uri: &uri,
+                    },
+                    None,
+                )
+                .unwrap();
+                handle.observe_headers(ResponseInfo {
+                    status: http::StatusCode::OK,
+                    version: Some(http::Version::HTTP_11),
+                    source: ResponseSource::Transport,
+                });
+                handle.attach_to_local_response(&mut resp, false);
+                drop(handle);
+                let _ = resp.into_sse_stream();
+            } else {
+                let mut handle = SendRequestObservationHandle::new(
+                    &observer,
+                    RequestInfo {
+                        method: &method,
+                        initial_uri: &uri,
+                    },
+                    None,
+                )
+                .unwrap();
+                handle.observe_headers(ResponseInfo {
+                    status: http::StatusCode::OK,
+                    version: Some(http::Version::HTTP_11),
+                    source: ResponseSource::Transport,
+                });
+                handle.attach_to_send_response(&mut resp, false);
+                drop(handle);
+                let _ = resp.into_sse_stream();
+            }
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            *facts.lock().unwrap(),
+            vec![Fact::Started, Fact::HttpAbandoned]
+        );
+    }
 }
