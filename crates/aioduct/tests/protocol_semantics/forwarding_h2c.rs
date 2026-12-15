@@ -13,17 +13,7 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
 use aioduct_test_server::h2::h2_server_with;
 
-fn valid_forward_request<B>(mut request: http::Request<B>) -> http::Request<B> {
-    if request.version() == http::Version::HTTP_11
-        && !request.headers().contains_key(http::header::HOST)
-    {
-        request.headers_mut().insert(
-            http::header::HOST,
-            http::HeaderValue::from_static("downstream.test"),
-        );
-    }
-    request
-}
+use crate::common::valid_forward_request;
 
 // =============================================================================
 // Per-Forward h2c and Adaptive h2c Tests
