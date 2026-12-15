@@ -106,9 +106,13 @@ where
                     let mut dns_acquisition = attempt_observer.and_then(|observer| {
                         observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
                     });
+                    let resolve_deadline = deadline.acquisition_deadline().end;
                     let resolved = deadline
-                        .run::<R, _, _>(ProxyConnectCandidates::resolve(
-                            &self.core, plan, force_addr,
+                        .run::<R, _, _>(ProxyConnectCandidates::resolve::<R, _>(
+                            &self.core,
+                            plan,
+                            force_addr,
+                            resolve_deadline,
                         ))
                         .await;
                     if let Some(scope) = &mut dns_acquisition {

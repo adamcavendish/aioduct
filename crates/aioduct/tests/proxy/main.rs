@@ -383,10 +383,9 @@ async fn ech_https_proxy_hops_fail_before_dns_or_connector_io() {
             )
             .tls(ech_grease_connector())
             .proxy_chain(aioduct::ProxyChain::new(proxies))
-            .resolver(move |_host: &str, _port: u16| {
+            .resolver(move |_request: aioduct::ResolveRequest| {
                 resolver_counter.fetch_add(1, AtomicOrdering::SeqCst);
-                Box::pin(async { Ok("127.0.0.1:9".parse().unwrap()) })
-                    as std::pin::Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>
+                async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
             })
             .build()
             .unwrap();

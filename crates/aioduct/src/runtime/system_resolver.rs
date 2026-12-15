@@ -1,16 +1,15 @@
 mod discovery;
 
-use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::pin::Pin;
 
 use blocking::unblock;
 
-pub(super) use discovery::discover;
 pub(crate) use discovery::for_client;
+pub(super) use discovery::{Client, ClientScopedStream, discover};
 
-use super::{EndpointAnswers, EndpointQuery, Resolve};
+use super::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest};
+use crate::AddressFamily;
 
 /// An OS DNS resolver that can run on any native executor.
 ///
@@ -26,7 +25,31 @@ use super::{EndpointAnswers, EndpointQuery, Resolve};
 pub struct SystemResolver;
 
 fn no_addresses() -> io::Error {
-    io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "failed to resolve: no addresses found",
+    )
+}
+
+fn no_addresses_for_family() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "failed to resolve: no addresses matched the requested address family",
+    )
+}
+
+pub(super) fn finalize_resolved_addrs(
+    addrs: Vec<SocketAddr>,
+    family: AddressFamily,
+) -> io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(no_addresses());
+    }
+    let filtered = family.apply(addrs);
+    if filtered.is_empty() {
+        return Err(no_addresses_for_family());
+    }
+    Ok(filtered)
 }
 
 fn lookup_all(addr: impl ToSocketAddrs) -> io::Result<Vec<SocketAddr>> {
@@ -38,33 +61,19 @@ fn lookup_all(addr: impl ToSocketAddrs) -> io::Result<Vec<SocketAddr>> {
 }
 
 impl Resolve for SystemResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let host = host.to_owned();
-        Box::pin(async move {
-            unblock(move || {
-                (host.as_str(), port)
-                    .to_socket_addrs()?
-                    .next()
-                    .ok_or_else(no_addresses)
-            })
-            .await
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let host = request.host;
+        let port = request.port;
+        let family = request.address_family;
+        let deadline = request.deadline;
+        ResolvePlan::from_future(async move {
+            let addrs = unblock(move || lookup_all((host.as_str(), port))).await?;
+            Ok(finalize_resolved_addrs(addrs, family)?)
         })
+        .with_deadline(deadline)
     }
 
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let host = host.to_owned();
-        Box::pin(async move { unblock(move || lookup_all((host.as_str(), port))).await })
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         discover(query)
     }
 }

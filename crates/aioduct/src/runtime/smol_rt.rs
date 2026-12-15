@@ -9,11 +9,11 @@ use std::time::Duration;
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
-use super::system_resolver::discover;
+use super::system_resolver::{discover, finalize_resolved_addrs};
 use super::tcp_transport::TcpTransport;
 use super::{
-    BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
-    RuntimePoll, TransportLifetime,
+    BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
+    ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
 
 /// Smol async runtime implementation.
@@ -261,39 +261,18 @@ impl super::ConnectorSend for TcpConnector {
 pub struct DefaultResolver;
 
 impl Resolve for DefaultResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(async move {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let addr = format!("{}:{}", request.host, request.port);
+        let family = request.address_family;
+        let deadline = request.deadline;
+        ResolvePlan::from_future(async move {
             let addrs: Vec<SocketAddr> = smol::net::resolve(addr).await?;
-            addrs.into_iter().next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
-            })
+            Ok(finalize_resolved_addrs(addrs, family)?)
         })
+        .with_deadline(deadline)
     }
 
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = smol::net::resolve(addr).await?;
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "no addresses found",
-                ));
-            }
-            Ok(addrs)
-        })
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         discover(query)
     }
 }
@@ -461,12 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn default_resolver_resolve_single() {
-        use crate::runtime::Resolve;
+    fn default_resolver_resolves_localhost() {
+        use crate::runtime::{Resolve, ResolveRequest};
         smol::block_on(async {
             let resolver = super::DefaultResolver;
-            let addr = resolver.resolve("localhost", 80).await.unwrap();
-            assert_eq!(addr.port(), 80);
+            let addrs = resolver
+                .resolve(ResolveRequest::new("localhost", 80))
+                .drive::<SmolRuntime>()
+                .await
+                .unwrap();
+            assert!(!addrs.is_empty());
+            for addr in &addrs {
+                assert_eq!(addr.port(), 80);
+            }
         });
     }
 
@@ -572,15 +558,16 @@ mod tests {
         });
     }
 
-    // ── DefaultResolver resolve_all error ─────────────────────────────
+    // ── DefaultResolver invalid host ──────────────────────────────────
 
     #[test]
-    fn default_resolver_resolve_all_invalid_host_errors() {
-        use crate::runtime::Resolve;
+    fn default_resolver_invalid_host_errors() {
+        use crate::runtime::{Resolve, ResolveRequest};
         smol::block_on(async {
             let resolver = super::DefaultResolver;
             let result = resolver
-                .resolve_all("this.host.does.not.exist.invalid", 80)
+                .resolve(ResolveRequest::new("this.host.does.not.exist.invalid", 80))
+                .drive::<SmolRuntime>()
                 .await;
             assert!(result.is_err());
         });
@@ -686,33 +673,6 @@ mod tests {
             // inner() returns a reference to the TcpStream
             let peer = io.inner().peer_addr();
             assert!(peer.is_ok());
-        });
-    }
-
-    // ── DefaultResolver resolve_all ────────────────────────────────────
-
-    #[test]
-    fn default_resolver_resolve_all_multiple() {
-        use crate::runtime::Resolve;
-        smol::block_on(async {
-            let resolver = super::DefaultResolver;
-            let addrs = resolver.resolve_all("localhost", 80).await.unwrap();
-            assert!(!addrs.is_empty());
-            for addr in &addrs {
-                assert_eq!(addr.port(), 80);
-            }
-        });
-    }
-
-    #[test]
-    fn default_resolver_invalid_host_errors() {
-        use crate::runtime::Resolve;
-        smol::block_on(async {
-            let resolver = super::DefaultResolver;
-            let result = resolver
-                .resolve("this.host.does.not.exist.invalid", 80)
-                .await;
-            assert!(result.is_err());
         });
     }
 

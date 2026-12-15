@@ -680,8 +680,13 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
         builder(()).resolve("other.test", "127.0.0.1:82".parse().unwrap()),
     ] {
         let resolver = config.build_resolver().unwrap().unwrap();
-        let address = smol::block_on(resolver.resolve("runtime.test", 80)).unwrap();
-        assert_eq!(address.port(), 81);
+        let addresses = smol::block_on(
+            resolver
+                .resolve(crate::ResolveRequest::new("runtime.test", 80))
+                .drive::<CustomRuntime>(),
+        )
+        .unwrap();
+        assert_eq!(addresses[0].port(), 81);
     }
 }
 
@@ -698,20 +703,14 @@ fn builder_static_resolver_setup() {
 #[test]
 fn builder_static_resolver_with_custom_resolver_fallback() {
     use std::net::SocketAddr;
-    use std::pin::Pin;
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let client =
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-            .resolver(
-                |_host: &str,
-                 _port: u16|
-                 -> Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                > { Box::pin(async { Ok("127.0.0.1:80".parse().unwrap()) }) },
-            )
-            .resolve("example.com", addr)
-            .build()
-            .unwrap();
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .resolver(|_request: crate::ResolveRequest| async {
+            Ok(vec!["127.0.0.1:80".parse().unwrap()])
+        })
+        .resolve("example.com", addr)
+        .build()
+        .unwrap();
     assert!(client.core.resolver.is_some());
 }
 

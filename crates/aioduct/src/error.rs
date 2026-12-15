@@ -452,6 +452,7 @@ impl AioductError {
             | AioductError::ReadTimeout
             | AioductError::WriteTimeout
             | AioductError::PoolWaitTimeout => true,
+            AioductError::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
@@ -771,11 +772,11 @@ fn is_closed_io_error(error: &std::io::Error) -> bool {
 
 fn is_dns_io_error(error: &std::io::Error) -> bool {
     let msg = error.to_string();
-    msg.contains("dns")
-        || msg.contains("resolve")
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("dns")
+        || lower.contains("resolve")
         || msg.contains("Name or service not known")
         || msg.contains("nodename nor servname")
-        || msg.contains("no DNS resolver")
 }
 
 fn redact_url(uri: &Uri) -> String {
@@ -1480,6 +1481,20 @@ mod tests {
             !err.is_dns(),
             "AioductError::InvalidUrl without DNS keywords should not match is_dns()"
         );
+    }
+
+    #[test]
+    fn is_dns_matches_uppercase_dns_and_io_timed_out_is_timeout() {
+        let hickory_err =
+            AioductError::Io(std::io::Error::other("DNS resolution failed: servfail"));
+        assert!(hickory_err.is_dns());
+
+        let timeout_io = AioductError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DNS resolution failed: timed out",
+        ));
+        assert!(timeout_io.is_timeout());
+        assert!(timeout_io.is_dns());
     }
 
     #[test]

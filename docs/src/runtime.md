@@ -52,11 +52,45 @@ opt into a second lookup. IP literals and requests with `.force_addr()`
 bypass hostname resolution.
 
 `SystemResolver` is now a distinct type. It works on any native executor,
-including inside `StaticResolver` and `FallbackResolver`. Its `resolve` and
-`resolve_all` methods submit OS lookups to the shared worker pool of the
-`blocking` crate. Custom runtimes inherit this resolver when
-a native runtime feature is enabled and can override `default_resolver()`
-to supply their own adapter or return `None`.
+including inside `StaticResolver` and `FallbackResolver`. Its `resolve` method
+submits OS lookups to the shared worker pool of the `blocking` crate. Custom
+runtimes inherit this resolver when a native runtime feature is enabled and can
+override `default_resolver()` to supply their own adapter or return `None`.
+
+### Unified `Resolve` trait and execution plans
+
+Hostname resolution and endpoint discovery share a single object-safe
+`Resolve` trait (`Send + Sync + 'static`):
+
+```rust,ignore
+pub trait Resolve: Send + Sync + 'static {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan;
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+        EndpointPlan::unsupported()
+    }
+}
+```
+
+- **`ResolveRequest`** carries `host`, `port`, `address_family`, and an
+  optional absolute `deadline`. Construct one with `ResolveRequest::new(host, port)`
+  and refine it with `.with_address_family(...)` or `.with_deadline(...)`.
+- **`ResolvePlan`** and **`EndpointPlan`** are `Send` execution plans rather
+  than runtime-bound futures or streams. Custom resolvers return
+  `ResolvePlan::ready`, `ResolvePlan::from_future`, `EndpointPlan::from_stream`,
+  or `EndpointPlan::from_answers`. Built-in combinators (`StaticResolver`,
+  `FallbackResolver`) preserve plan structure so future sans-IO DNS resolvers
+  can run on any `RuntimeCompletion` runtime (`TokioRuntime`, `SmolRuntime`,
+  `CompioRuntime`, or a custom runtime) without splitting `Resolve` into
+  separate `Send` and `Local` traits.
+- Drive plans on a chosen runtime with `ResolvePlan::drive::<R>()` (returning
+  `ResolvePlanFuture<R>`) or `EndpointPlan::drive::<R>()` (returning
+  `EndpointPlanStream<R>`). Both types automatically implement `Send` whenever
+  `R::Sleep: Send` (`TokioRuntime`, `SmolRuntime`) and work natively without
+  `Send` on local runtimes.
+- Any async closure `Fn(ResolveRequest) -> Fut + Send + Sync + 'static` where
+  `Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static`
+  implements `Resolve` automatically (without manual `Box::pin`).
 
 ### RuntimePoll (Send-capable runtimes)
 
@@ -175,11 +209,13 @@ Dropping the last client stops the driver and prevents late publications.
 
 ## Endpoint discovery for native resolvers
 
-Ordinary DNS resolution still uses `Resolve::resolve` and `resolve_all`.
-Implement `resolve_endpoints` when a caller needs complete address sets,
-their origin and expiry, or authoritative negative answers. Calling this
-method directly performs one lookup. It does not start background refresh
-or change how the HTTP client selects connections.
+Ordinary DNS resolution uses `Resolve::resolve`, which takes a `ResolveRequest`
+and returns a `ResolvePlan`.
+Implement `resolve_endpoints` (returning an `EndpointPlan`) when a caller needs
+complete address sets, their origin and expiry, or authoritative negative
+answers. Calling this method directly and driving the plan with
+`.drive::<R>()` performs one lookup on runtime `R`. It does not start
+background refresh or change how the HTTP client selects connections.
 
 ### System lookups during discovery
 
@@ -209,8 +245,14 @@ and concurrency limits.
 
 ### Migrating a resolver to 0.3
 
-Keep returning `EndpointAnswers`, a single stream of
-`Result<EndpointAnswer, AioductError>`. Replace the old `previous` and
+Implement `Resolve::resolve(&self, request: ResolveRequest) -> ResolvePlan`
+(replacing the previous split `resolve` and `resolve_all` methods) and return
+`Result<Vec<SocketAddr>, AioductError>` via `ResolvePlan::ready` or
+`ResolvePlan::from_future`. For discovery, return `EndpointPlan` from
+`Resolve::resolve_endpoints` (using `EndpointPlan::from_stream`,
+`EndpointPlan::from_answers`, or `EndpointPlan::unsupported`) and drive it
+with `.drive::<R>()`, which produces `EndpointPlanStream<R>`, a single `Unpin`
+stream of `Result<EndpointAnswer, AioductError>` (`Send` whenever `R::Sleep: Send`). Replace the old `previous` and
 `allow_view_change` query fields with `selection`. Preserve the caller's
 absolute `deadline` when forwarding a query. Use `None` for an unbounded
 round. This adds no HTTP client timeout setting.
@@ -285,7 +327,7 @@ For a custom DNS configuration, use
 same `Ipv6AndIpv4` strategy. To prefer IPv4, set `ip_strategy` to
 `Ipv4AndIpv6`. To query only one family, use `Ipv4Only` or `Ipv6Only`.
 `Ipv4thenIpv6` and `Ipv6thenIpv4` stop after the first success and can
-hide changes in the other family. They work for `resolve` and `resolve_all`
+hide changes in the other family. They work for `resolve`
 but cause `resolve_endpoints` to return `AioductError::Unsupported`
 before sending a query.
 

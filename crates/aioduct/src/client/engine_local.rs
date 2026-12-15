@@ -125,7 +125,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         host: &str,
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
-        self.core.resolve_all_authority_raw(host, port).await
+        self.core.resolve_all_authority_raw::<R>(host, port).await
     }
 
     /// Forward an incoming HTTP request to an upstream server.

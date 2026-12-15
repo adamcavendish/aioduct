@@ -1,4 +1,4 @@
-use std::future::{Future, ready};
+use std::future::ready;
 use std::io;
 use std::mem;
 use std::sync::Mutex;
@@ -10,7 +10,8 @@ use futures_util::{FutureExt, StreamExt, stream};
 use tokio::time;
 
 use super::*;
-use crate::{FallbackResolver, Resolve, StaticResolver};
+use crate::runtime::resolve_plan::TestRuntime;
+use crate::{EndpointPlan, FallbackResolver, Resolve, ResolvePlan, ResolveRequest, StaticResolver};
 
 fn complete_endpoints(addresses: Vec<SocketAddr>) -> EndpointAnswer {
     EndpointAnswer {
@@ -36,17 +37,14 @@ fn query() -> EndpointQuery {
 }
 
 #[test]
-fn legacy_closure_remains_object_safe_and_reports_unsupported_discovery() {
-    let resolve = |_: &str, _: u16| {
-        let future: Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> =
-            Box::pin(async { Ok("127.0.0.1:80".parse().unwrap()) });
-        future
-    };
+fn closure_remains_object_safe_and_reports_unsupported_discovery() {
+    let resolve = |_: ResolveRequest| async { Ok(vec!["127.0.0.1:80".parse().unwrap()]) };
     smol::block_on(async {
         let resolver: &dyn Resolve = &resolve;
         assert_eq!(
             resolver
-                .resolve_all("service.test", 80)
+                .resolve(ResolveRequest::new("service.test", 80))
+                .drive::<TestRuntime>()
                 .await
                 .unwrap()
                 .len(),
@@ -54,6 +52,7 @@ fn legacy_closure_remains_object_safe_and_reports_unsupported_discovery() {
         );
         let error = resolver
             .resolve_endpoints(query())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -70,21 +69,15 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
         resolver.add(query.host.clone(), Vec::new());
         assert!(
             resolver
-                .resolve_all(&query.host, query.port)
+                .resolve(ResolveRequest::new(&query.host, query.port))
+                .drive::<TestRuntime>()
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            resolver
-                .resolve(&query.host, query.port)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::AddrNotAvailable,
-        );
         let answer = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -98,6 +91,7 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
         resolver.add(query.host.clone(), vec![addr]);
         let answer = resolver
             .resolve_endpoints(query)
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -109,6 +103,7 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
                 host: "unconfigured.test".into(),
                 ..self::query()
             })
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -123,7 +118,7 @@ fn static_empty_is_explicit_and_static_addresses_keep_their_port() {
 fn system_resolver_returns_the_original_io_error() {
     smol::block_on(async {
         let source = io::Error::other("test OS lookup failure");
-        let mut answers = system_list_answers(ready(Err(source)), query());
+        let mut answers = system_list_answers(ready(Err(source)), query()).drive::<TestRuntime>();
         let error = answers.next().await.unwrap().unwrap_err();
         assert!(matches!(error, AioductError::Io(source)
             if source.kind() == io::ErrorKind::Other && source.to_string() == "test OS lookup failure"));
@@ -135,7 +130,7 @@ fn system_resolver_returns_the_original_io_error() {
 async fn assert_system_list(resolver: &dyn Resolve) {
     let mut query = query();
     query.host = "localhost".into();
-    let mut answers = resolver.resolve_endpoints(query);
+    let mut answers = resolver.resolve_endpoints(query).drive::<TestRuntime>();
     let answer = answers.next().await.unwrap().unwrap();
     assert!(answers.next().await.is_none());
     assert_eq!(answer.families, EndpointFamilies::Both);
@@ -150,12 +145,17 @@ async fn assert_system_list(resolver: &dyn Resolve) {
 #[test]
 fn explicit_system_resolver_preserves_os_scope_outside_the_client_runtime() {
     smol::block_on(async {
-        let address = crate::SystemResolver
-            .resolve("localhost", 80)
+        let addresses = crate::SystemResolver
+            .resolve(ResolveRequest::new("localhost", 80))
+            .drive::<TestRuntime>()
             .await
             .unwrap();
-        assert!(address.ip().is_loopback());
-        assert_eq!(address.port(), 80);
+        assert!(!addresses.is_empty());
+        assert!(
+            addresses
+                .iter()
+                .all(|a| a.ip().is_loopback() && a.port() == 80)
+        );
         assert_system_list(&crate::SystemResolver).await;
     });
 }
@@ -164,11 +164,13 @@ fn explicit_system_resolver_preserves_os_scope_outside_the_client_runtime() {
 #[test]
 fn explicit_system_resolver_honors_an_expired_deadline_outside_tokio() {
     smol::block_on(async {
-        let mut answers = crate::SystemResolver.resolve_endpoints(EndpointQuery {
-            host: "localhost".into(),
-            deadline: Some(Instant::now()),
-            ..query()
-        });
+        let mut answers = crate::SystemResolver
+            .resolve_endpoints(EndpointQuery {
+                host: "localhost".into(),
+                deadline: Some(Instant::now()),
+                ..query()
+            })
+            .drive::<TestRuntime>();
         assert!(matches!(
             answers.next().await,
             Some(Err(AioductError::Timeout))
@@ -214,20 +216,16 @@ impl ScriptedResolver {
 }
 
 impl Resolve for ScriptedResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(ready(Err(io::ErrorKind::Unsupported.into())))
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::ready(Err(io::Error::from(io::ErrorKind::Unsupported).into()))
     }
 
-    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointPlan {
         if self.stall.load(Ordering::Relaxed) {
-            return Box::pin(stream::pending());
+            return EndpointPlan::from_stream(stream::pending());
         }
         let answers = mem::take(&mut *self.answers.lock().unwrap());
-        Box::pin(stream::iter(answers.into_iter().map(Ok)))
+        EndpointPlan::from_stream(stream::iter(answers.into_iter().map(Ok)))
     }
 }
 
@@ -245,6 +243,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
         let mut query = query();
         let first = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -261,7 +260,9 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
             *primary.lock().unwrap() = vec![insufficient];
             *fallback.lock().unwrap() =
                 vec![complete_endpoints(vec!["127.0.0.2:80".parse().unwrap()])];
-            let mut answers = resolver.resolve_endpoints(query.clone());
+            let mut answers = resolver
+                .resolve_endpoints(query.clone())
+                .drive::<TestRuntime>();
             assert_eq!(answers.next().await.unwrap().unwrap().scope, first.scope);
             assert!(answers.next().await.is_none());
         }
@@ -274,6 +275,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
         query.selection = EndpointSelection::Pinned(first.scope.clone());
         let empty = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -285,6 +287,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
         // The primary's addresses are still queued in its fixture.
         let error = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -297,6 +300,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
         *fallback.lock().unwrap() = vec![complete_endpoints(vec!["127.0.0.3:80".parse().unwrap()])];
         let recovered = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -309,6 +313,7 @@ fn fallback_uses_a_complete_view_before_switching_sources() {
         query.selection = EndpointSelection::Refresh(first.scope.clone());
         let selected = resolver
             .resolve_endpoints(query)
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -334,6 +339,7 @@ fn fallback_refresh_uses_current_view_while_primary_is_pending() {
         );
         let old = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -344,6 +350,7 @@ fn fallback_refresh_uses_current_view_while_primary_is_pending() {
 
         let withdrawn = resolver
             .resolve_endpoints(query)
+            .drive::<TestRuntime>()
             .next()
             .now_or_never()
             .expect("refresh should poll the current view even while the primary is pending")
@@ -375,7 +382,11 @@ fn fallback_forwards_selected_scoped_failures_in_either_arrival_order() {
                     stall: Arc::new(AtomicBool::new(true)),
                 },
             );
-            let answers: Vec<_> = resolver.resolve_endpoints(query()).collect().await;
+            let answers: Vec<_> = resolver
+                .resolve_endpoints(query())
+                .drive::<TestRuntime>()
+                .collect()
+                .await;
             assert_eq!(answers.len(), 2);
             let answers: Vec<_> = answers.into_iter().map(Result::unwrap).collect();
             assert_eq!(answers[0].scope, answers[1].scope);
@@ -409,6 +420,7 @@ fn fallback_preserves_lookup_error_when_no_branch_provides_evidence() {
         );
         let error = resolver
             .resolve_endpoints(query())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -436,6 +448,7 @@ fn complete_primary_view_can_replace_a_pending_fallback() {
         let mut query = query();
         let current = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -447,6 +460,7 @@ fn complete_primary_view_can_replace_a_pending_fallback() {
 
         let replacement = resolver
             .resolve_endpoints(query)
+            .drive::<TestRuntime>()
             .next()
             .now_or_never()
             .expect("complete primary result should be available while the fallback waits")
@@ -477,6 +491,7 @@ fn a_fast_fallback_does_not_cancel_the_primary_refresh() {
             .push(complete_endpoints(vec![fallback_addr]));
         let current = resolver
             .resolve_endpoints(query.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -490,7 +505,7 @@ fn a_fast_fallback_does_not_cancel_the_primary_refresh() {
             .lock()
             .unwrap()
             .push(complete_endpoints(vec![primary_addr]));
-        let mut refresh = resolver.resolve_endpoints(query);
+        let mut refresh = resolver.resolve_endpoints(query).drive::<TestRuntime>();
         assert_eq!(refresh.next().await.unwrap().unwrap().scope, current.scope);
         let replacement = refresh
             .next()
@@ -509,16 +524,12 @@ fn source(f: impl Fn(EndpointQuery) -> EndpointAnswers + Send + Sync + 'static) 
     struct Source<F>(F);
 
     impl<F: Fn(EndpointQuery) -> EndpointAnswers + Send + Sync + 'static> Resolve for Source<F> {
-        fn resolve(
-            &self,
-            _: &str,
-            _: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            Box::pin(ready(Err(io::ErrorKind::Unsupported.into())))
+        fn resolve(&self, _: ResolveRequest) -> ResolvePlan {
+            ResolvePlan::ready(Err(io::Error::from(io::ErrorKind::Unsupported).into()))
         }
 
-        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-            (self.0)(query)
+        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+            EndpointPlan::from_answers((self.0)(query))
         }
     }
     Source(f)
@@ -573,10 +584,12 @@ fn initial_lookup_never_treats_ineligible_addresses_as_negative_evidence() {
                 Box::pin(stream::iter([Ok(answer)]))
             }),
         );
-        let mut answers = resolver.resolve_endpoints(EndpointQuery {
-            address_family: AddressFamily::Ipv4Only,
-            ..query()
-        });
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                address_family: AddressFamily::Ipv4Only,
+                ..query()
+            })
+            .drive::<TestRuntime>();
         let negative = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert!(negative.scope.view.starts_with_fallback(), "{negative:?}");
         assert_eq!(negative.families, EndpointFamilies::Ipv4);
@@ -604,10 +617,12 @@ fn an_explicit_ipv4_answer_keeps_mapped_addresses_under_dual_stack_policies() {
             }),
             source(|_| panic!("the primary supplied an eligible IPv4 address")),
         );
-        let mut answers = resolver.resolve_endpoints(EndpointQuery {
-            address_family,
-            ..query()
-        });
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                address_family,
+                ..query()
+            })
+            .drive::<TestRuntime>();
         let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert!(matches!(answer.outcome, EndpointOutcome::Addresses(a) if a == [expected]));
     }
@@ -619,10 +634,12 @@ fn initial_nodata_for_the_only_eligible_family_survives_a_failed_backup() {
         source(|_| Box::pin(stream::iter([Ok(no_data(EndpointFamilies::Ipv4))]))),
         source(|_| Box::pin(stream::iter([Err(AioductError::Timeout)]))),
     );
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        address_family: AddressFamily::Ipv4Only,
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            address_family: AddressFamily::Ipv4Only,
+            ..query()
+        })
+        .drive::<TestRuntime>();
     let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(answer.scope.families, EndpointFamilies::Both);
     assert_eq!(answer.families, EndpointFamilies::Ipv4);
@@ -641,10 +658,12 @@ fn initial_lookup_projects_joint_addresses_without_narrowing_the_scope() {
             source(move |_| Box::pin(stream::iter([Ok(complete_endpoints(vec![v4, v6]))]))),
             source(|_| panic!("the primary has a usable address")),
         );
-        let mut answers = resolver.resolve_endpoints(EndpointQuery {
-            address_family,
-            ..query()
-        });
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                address_family,
+                ..query()
+            })
+            .drive::<TestRuntime>();
         let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(answer.scope.families, EndpointFamilies::Both);
         assert_eq!(answer.families, families);
@@ -663,10 +682,12 @@ fn initial_unscoped_failure_starts_the_backup_without_waiting_for_eof() {
         }),
         source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
     );
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        deadline: None,
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            deadline: None,
+            ..query()
+        })
+        .drive::<TestRuntime>();
     let answer = answers
         .next()
         .now_or_never()
@@ -697,16 +718,19 @@ fn refresh_keeps_the_initial_service_policy_when_the_source_covers_both_families
         };
         let answer = resolver
             .resolve_endpoints(initial.clone())
+            .drive::<TestRuntime>()
             .next()
             .now_or_never()
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(answer.scope.families, EndpointFamilies::Both);
-        let mut refresh = resolver.resolve_endpoints(EndpointQuery {
-            selection: EndpointSelection::Refresh(answer.scope),
-            ..initial
-        });
+        let mut refresh = resolver
+            .resolve_endpoints(EndpointQuery {
+                selection: EndpointSelection::Refresh(answer.scope),
+                ..initial
+            })
+            .drive::<TestRuntime>();
         assert!(matches!(
             refresh.next().now_or_never(),
             Some(Some(Err(AioductError::Io(_))))
@@ -731,11 +755,13 @@ fn a_projected_joint_answer_does_not_prove_complete_replacement_coverage() {
         }),
     );
     let scope = adopted_scope(EndpointFamilies::Ipv4);
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        address_family: AddressFamily::Ipv4Only,
-        selection: EndpointSelection::Refresh(scope.clone()),
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            address_family: AddressFamily::Ipv4Only,
+            selection: EndpointSelection::Refresh(scope.clone()),
+            ..query()
+        })
+        .drive::<TestRuntime>();
     let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(current.scope, scope);
     assert!(answers.next().now_or_never().unwrap().is_none());
@@ -758,7 +784,7 @@ fn initial_lookup_rejects_a_late_positive_from_a_conflicting_view() {
         ScriptedResolver::new(Arc::new(Mutex::new(vec![nx, selected, late]))),
         source(|_| panic!("primary has a complete usable view")),
     );
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(answer.scope, expected);
     assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == [addr]));
@@ -784,7 +810,7 @@ fn initial_lookup_keeps_the_fallback_negative_separate_from_a_failed_view() {
             negative,
         ]))),
     );
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(answer.scope, expected);
     assert!(matches!(answer.outcome, EndpointOutcome::NoData));
@@ -810,7 +836,7 @@ fn initial_lookup_rejects_overlapping_negatives_but_keeps_other_views_eligible()
         ]))),
         source(|_| Box::pin(stream::empty())),
     );
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     for family in [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6] {
         let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(answer.scope, expected);
@@ -831,7 +857,7 @@ fn initial_lookup_does_not_switch_to_an_incomplete_second_view() {
         ]))),
         source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
     );
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert!(answer.scope.view.starts_with_fallback());
     assert!(answers.next().now_or_never().unwrap().is_none());
@@ -853,7 +879,7 @@ fn refresh_does_not_forward_old_view_answers_after_a_same_branch_replacement() {
             no_data(EndpointFamilies::Ipv6),
         ]))),
     );
-    let mut answers = resolver.resolve_endpoints(adopted());
+    let mut answers = resolver.resolve_endpoints(adopted()).drive::<TestRuntime>();
     let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(&current.scope, adopted().selection.scope().unwrap());
     let new = answers.next().now_or_never().unwrap().unwrap().unwrap();
@@ -878,7 +904,7 @@ fn replacement_waits_for_coverage_but_not_for_either_stream_to_close() {
             Box::pin(stream::iter([Ok(v4_answer())]).chain(stream::pending()))
         }),
     );
-    let mut answers = resolver.resolve_endpoints(adopted());
+    let mut answers = resolver.resolve_endpoints(adopted()).drive::<TestRuntime>();
     let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert!(current.scope.view.starts_with_fallback());
     tx.unbounded_send(Ok(v4_answer())).unwrap();
@@ -915,7 +941,12 @@ fn a_replacement_cannot_combine_names_views_or_incompatible_families() {
             ScriptedResolver::new(Arc::new(Mutex::new(vec![v4_answer(), v6]))),
             source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
         );
-        let answers = smol::block_on(resolver.resolve_endpoints(adopted()).collect::<Vec<_>>());
+        let answers = smol::block_on(
+            resolver
+                .resolve_endpoints(adopted())
+                .drive::<TestRuntime>()
+                .collect::<Vec<_>>(),
+        );
         assert_eq!(answers.len(), 1);
         assert!(
             answers[0]
@@ -934,7 +965,7 @@ fn replacements_after_refresh(candidates: Vec<EndpointAnswer>) -> Vec<EndpointAn
         source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
     );
     smol::block_on(async {
-        let mut answers = resolver.resolve_endpoints(adopted());
+        let mut answers = resolver.resolve_endpoints(adopted()).drive::<TestRuntime>();
         let current = answers.next().await.unwrap().unwrap();
         assert!(current.scope.view.starts_with_fallback());
         answers.map(Result::unwrap).collect().await
@@ -1010,7 +1041,7 @@ fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
         inner,
         source(|_| panic!("pinned primary must skip the outer fallback")),
     ));
-    let mut answers = resolver.resolve_endpoints(query);
+    let mut answers = resolver.resolve_endpoints(query).drive::<TestRuntime>();
     assert_eq!(
         answers
             .next()
@@ -1030,11 +1061,13 @@ fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
 struct PausedClock;
 
 impl Clock for PausedClock {
+    type Sleep = time::Sleep;
+
     fn now(self) -> Instant {
         time::Instant::now().into_std()
     }
 
-    fn until(self, end: Instant) -> impl Future + Send + 'static {
+    fn until(self, end: Instant) -> Self::Sleep {
         time::sleep_until(end.into())
     }
 }
@@ -1119,7 +1152,9 @@ async fn expiry_cancels_pending_lookups_and_skips_unstarted_branches() {
 #[test]
 fn native_timer_wakes_a_pending_stream_outside_tokio() {
     let end = Instant::now() + Duration::from_millis(10);
-    let mut answers = with_deadline(Some(end), Box::pin(stream::pending()));
+    let mut answers = EndpointPlan::from_stream(stream::pending())
+        .with_deadline(Some(end))
+        .drive::<TestRuntime>();
     assert!(matches!(
         smol::block_on(answers.next()),
         Some(Err(AioductError::Timeout))
@@ -1139,6 +1174,7 @@ fn static_partial_refresh_preserves_scope_and_rejects_a_foreign_pin() {
         );
         let mut scope = resolver
             .resolve_endpoints(q.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -1148,6 +1184,7 @@ fn static_partial_refresh_preserves_scope_and_rejects_a_foreign_pin() {
         q.address_family = AddressFamily::Ipv4Only;
         let answer = resolver
             .resolve_endpoints(q.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -1158,7 +1195,15 @@ fn static_partial_refresh_preserves_scope_and_rejects_a_foreign_pin() {
 
         scope.view = EndpointView::new();
         q.selection = EndpointSelection::Pinned(scope);
-        assert!(resolver.resolve_endpoints(q).next().await.unwrap().is_err());
+        assert!(
+            resolver
+                .resolve_endpoints(q)
+                .drive::<TestRuntime>()
+                .next()
+                .await
+                .unwrap()
+                .is_err()
+        );
     });
 }
 
@@ -1180,7 +1225,7 @@ fn dropping_a_refresh_cancels_both_live_branches() {
     );
     let mut q = adopted();
     q.address_family = AddressFamily::Ipv4Only;
-    let mut answers = resolver.resolve_endpoints(q);
+    let mut answers = resolver.resolve_endpoints(q).drive::<TestRuntime>();
     fallback.unbounded_send(Ok(v4_answer())).unwrap();
     assert!(answers.next().now_or_never().unwrap().unwrap().is_ok());
     assert!(!primary.is_closed() && !fallback.is_closed());
@@ -1226,7 +1271,7 @@ fn later_views_from_the_selected_branch_also_need_complete_coverage() {
                 Box::pin(stream::iter(items.map(Ok)))
             }),
         );
-        let mut answers = resolver.resolve_endpoints(adopted());
+        let mut answers = resolver.resolve_endpoints(adopted()).drive::<TestRuntime>();
         let current = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(&current.scope, adopted().selection.scope().unwrap());
         if complete {
@@ -1283,11 +1328,13 @@ fn partial_refresh_accepts_a_complete_replacement_on_the_other_family() {
         scope
             .view
             .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
-        let mut answers = resolver.resolve_endpoints(EndpointQuery {
-            address_family: requested,
-            selection: EndpointSelection::Refresh(scope.clone()),
-            ..query()
-        });
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                address_family: requested,
+                selection: EndpointSelection::Refresh(scope.clone()),
+                ..query()
+            })
+            .drive::<TestRuntime>();
         let first = answers.next().now_or_never().unwrap().unwrap().unwrap();
         let second = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert_ne!(first.scope, scope);
@@ -1317,11 +1364,13 @@ fn a_single_family_policy_still_excludes_an_ineligible_replacement() {
         }),
     );
     let scope = adopted_scope(EndpointFamilies::Ipv4);
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        address_family: AddressFamily::Ipv4Only,
-        selection: EndpointSelection::Refresh(scope.clone()),
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            address_family: AddressFamily::Ipv4Only,
+            selection: EndpointSelection::Refresh(scope.clone()),
+            ..query()
+        })
+        .drive::<TestRuntime>();
     assert_eq!(
         answers
             .next()
@@ -1347,10 +1396,12 @@ fn pinned_failures_keep_their_scope_and_family() {
         }),
     );
     let scope = adopted().selection.scope().unwrap().clone();
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        selection: EndpointSelection::Pinned(scope.clone()),
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            selection: EndpointSelection::Pinned(scope.clone()),
+            ..query()
+        })
+        .drive::<TestRuntime>();
     for family in [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6] {
         let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(answer.scope, scope);
@@ -1373,7 +1424,7 @@ fn current_failure_is_immediate_and_does_not_cancel_a_replacement() {
             Box::pin(stream::iter([Ok(failed(EndpointFamilies::Ipv4))]).chain(stream::pending()))
         }),
     );
-    let mut answers = resolver.resolve_endpoints(adopted());
+    let mut answers = resolver.resolve_endpoints(adopted()).drive::<TestRuntime>();
     let first = answers
         .next()
         .now_or_never()
@@ -1408,10 +1459,12 @@ fn primary_refresh_keeps_scoped_failure_and_still_tries_the_backup() {
     scope
         .view
         .prepend_branch(ResolutionBranch::Primary, EndpointFamilies::Both);
-    let mut answers = resolver.resolve_endpoints(EndpointQuery {
-        selection: EndpointSelection::Refresh(scope.clone()),
-        ..query()
-    });
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            selection: EndpointSelection::Refresh(scope.clone()),
+            ..query()
+        })
+        .drive::<TestRuntime>();
     let first = answers.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(first.scope, scope);
     assert!(matches!(first.outcome, EndpointOutcome::Failed(_)));
@@ -1429,7 +1482,8 @@ fn os_family_filter_emptying_list_is_opaque_error_not_authoritative_empty() {
             address_family: AddressFamily::Ipv6Only,
             ..query()
         };
-        let mut answers = system_list_answers(ready(Ok(ipv4_only.clone())), initial_v6.clone());
+        let mut answers = system_list_answers(ready(Ok(ipv4_only.clone())), initial_v6.clone())
+            .drive::<TestRuntime>();
         let error = answers.next().await.unwrap().unwrap_err();
         assert!(matches!(
             error,
@@ -1447,7 +1501,8 @@ fn os_family_filter_emptying_list_is_opaque_error_not_authoritative_empty() {
             selection: EndpointSelection::Pinned(pinned_scope),
             ..query()
         };
-        let mut pinned = system_list_answers(ready(Ok(ipv4_only.clone())), pinned_v6);
+        let mut pinned =
+            system_list_answers(ready(Ok(ipv4_only.clone())), pinned_v6).drive::<TestRuntime>();
         let error = pinned.next().await.unwrap().unwrap_err();
         assert!(matches!(
             error,
@@ -1462,10 +1517,13 @@ fn os_family_filter_emptying_list_is_opaque_error_not_authoritative_empty() {
             answer.families = EndpointFamilies::Ipv6;
             Box::pin(stream::iter([Ok(answer)]))
         });
-        let primary = source(move |q| system_list_answers(ready(Ok(ipv4_only.clone())), q));
+        let primary = source(move |q| {
+            Box::pin(system_list_answers(ready(Ok(ipv4_only.clone())), q).drive::<TestRuntime>())
+        });
         let resolver = FallbackResolver::new(primary, fallback);
         let answer = resolver
             .resolve_endpoints(initial_v6.clone())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -1480,6 +1538,7 @@ fn os_family_filter_emptying_list_is_opaque_error_not_authoritative_empty() {
         static_resolver.add("service.test".into(), vec!["192.0.2.1:80".parse().unwrap()]);
         let answer = static_resolver
             .resolve_endpoints(initial_v6)
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -1495,7 +1554,7 @@ async fn assert_os_filtered_empty_fails(resolver: &dyn Resolve) {
         address_family: AddressFamily::Ipv6Only,
         ..query()
     };
-    let mut answers = resolver.resolve_endpoints(query);
+    let mut answers = resolver.resolve_endpoints(query).drive::<TestRuntime>();
     let error = answers.next().await.unwrap().unwrap_err();
     assert!(matches!(
         error,
@@ -1551,7 +1610,11 @@ fn initial_single_family_negative_does_not_cancel_fallback_before_other_family()
                     Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))
                 }),
             );
-            let answers: Vec<_> = resolver.resolve_endpoints(query()).collect().await;
+            let answers: Vec<_> = resolver
+                .resolve_endpoints(query())
+                .drive::<TestRuntime>()
+                .collect()
+                .await;
             assert_eq!(answers.len(), 1);
             let answer = answers.into_iter().next().unwrap().unwrap();
             assert!(answer.scope.view.starts_with_fallback());
@@ -1571,6 +1634,7 @@ fn initial_single_family_negative_does_not_cancel_fallback_before_other_family()
         );
         let answers: Vec<_> = resolver
             .resolve_endpoints(query())
+            .drive::<TestRuntime>()
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1640,6 +1704,7 @@ fn initial_complete_negative_tries_fallback_and_preserves_negative_if_backup_fai
         );
         let hit = with_hosts_fallback
             .resolve_endpoints(query())
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -1664,6 +1729,7 @@ fn initial_complete_negative_tries_fallback_and_preserves_negative_if_backup_fai
         );
         let answers: Vec<_> = both_negative
             .resolve_endpoints(query())
+            .drive::<TestRuntime>()
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1686,7 +1752,7 @@ fn initial_lookup_uses_a_complete_fallback_negative_when_primary_fails() {
             Box::pin(stream::iter([Ok(answer)]))
         }),
     );
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     let answer = smol::block_on(answers.next()).unwrap().unwrap();
     assert!(answer.scope.view.starts_with_fallback());
     assert!(matches!(answer.outcome, EndpointOutcome::NoData));
@@ -1751,6 +1817,7 @@ fn primary_refresh_single_family_negative_keeps_backup_until_full_coverage() {
                 selection: EndpointSelection::Refresh(scope.clone()),
                 ..query()
             })
+            .drive::<TestRuntime>()
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1778,6 +1845,7 @@ fn primary_refresh_single_family_negative_keeps_backup_until_full_coverage() {
                 selection: EndpointSelection::Refresh(scope.clone()),
                 ..query()
             })
+            .drive::<TestRuntime>()
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1798,6 +1866,7 @@ fn primary_refresh_single_family_negative_keeps_backup_until_full_coverage() {
                 selection: EndpointSelection::Refresh(scope.clone()),
                 ..query()
             })
+            .drive::<TestRuntime>()
             .collect::<Vec<_>>()
             .await
             .into_iter()

@@ -1,7 +1,6 @@
 #![cfg(all(feature = "tokio", feature = "rustls"))]
 
 use std::convert::Infallible;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +11,6 @@ use aioduct::{
     RuntimePoll,
 };
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use http::{StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 
@@ -55,11 +53,7 @@ impl Peer {
             .tls(aioduct::tls::RustlsConnector::with_extra_roots(
                 std::slice::from_ref(&self.root),
             ))
-            .resolver(
-                move |_: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    Box::pin(async move { Ok(addr) })
-                },
-            )
+            .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
             .timeout(Duration::from_secs(5));
         #[cfg(feature = "http3")]
         if self.version == Version::HTTP_3 {
@@ -1029,15 +1023,16 @@ async fn a_single_origin_handoff_starts_no_optional_dns() {
     let addr = peer.addr;
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
-        .resolver(
-            move |_: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                if resolver.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Box::pin(async move { Ok(addr) })
+        .resolver(move |_: aioduct::ResolveRequest| {
+            let first = resolver.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if first {
+                    Ok(vec![addr])
                 } else {
-                    Box::pin(std::future::pending())
+                    std::future::pending().await
                 }
-            },
-        )
+            }
+        })
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
@@ -1072,18 +1067,18 @@ fn pause_b_dns_after(
 ) {
     let (starts, observed) = tokio::sync::watch::channel(0);
     let (release, gate) = tokio::sync::watch::channel(false);
-    let resolver = move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-        if host == B {
+    let resolver = move |request: aioduct::ResolveRequest| {
+        if request.host == B {
             starts.send_modify(|count| *count += 1);
         }
-        let delay = host == B && *starts.borrow() > ready_lookups;
+        let delay = request.host == B && *starts.borrow() > ready_lookups;
         let mut gate = gate.clone();
-        Box::pin(async move {
+        async move {
             if delay {
                 gate.wait_for(|open| *open).await.unwrap();
             }
-            Ok(addr)
-        })
+            Ok(vec![addr])
+        }
     };
     (resolver, observed, release)
 }
@@ -1346,12 +1341,10 @@ async fn a_queued_origin_requires_the_resolved_peer_even_with_a_matching_san() {
             a.root.clone(),
             b.root.clone(),
         ]))
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let addr = if host == B { b_addr } else { a_addr };
-                Box::pin(async move { Ok(addr) })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let addr = if request.host == B { b_addr } else { a_addr };
+            async move { Ok(vec![addr]) }
+        })
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
@@ -1390,18 +1383,16 @@ async fn a_fast_alias_respects_the_full_target_queue_while_its_dns_is_pending() 
     let (release, dns) = tokio::sync::watch::channel(false);
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let delay = host == B && calls.fetch_add(1, Ordering::Relaxed) == 1;
-                let mut dns = dns.clone();
-                Box::pin(async move {
-                    if delay {
-                        dns.wait_for(|done| *done).await.unwrap();
-                    }
-                    Ok(addr)
-                })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let delay = request.host == B && calls.fetch_add(1, Ordering::Relaxed) == 1;
+            let mut dns = dns.clone();
+            async move {
+                if delay {
+                    dns.wait_for(|done| *done).await.unwrap();
+                }
+                Ok(vec![addr])
+            }
+        })
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_max_waiters(1)

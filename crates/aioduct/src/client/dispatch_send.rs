@@ -366,18 +366,23 @@ where
         let resolve_alias = async |key: &crate::pool::PoolKey, deadline: ConnectionDeadline| {
             let mut dns = attempt_observer
                 .and_then(|o| o.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns));
+            let resolve_deadline = deadline.acquisition_deadline().end;
             let resolved = deadline
                 .run::<R, _, _>(async {
                     #[cfg(feature = "http3")]
                     if let Some((host, port)) = &key.h3_endpoint {
-                        return self.core.resolve_h3_authority(host, *port).await;
+                        return self
+                            .core
+                            .resolve_h3_authority::<R>(host, *port, resolve_deadline)
+                            .await;
                     }
                     #[cfg(not(feature = "http3"))]
                     let _ = key;
                     self.core
-                        .resolve_all_authority_raw(
+                        .resolve_all_authority_on::<R>(
                             authority.host(),
                             authority.port_u16().unwrap_or(443),
+                            resolve_deadline,
                         )
                         .await
                 })
@@ -662,7 +667,11 @@ where
                     let mut dns_acquisition = attempt_observer.and_then(|observer| {
                         observer.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns)
                     });
-                    let lookup = self.core.resolve_h3_authority(connect_host, h3_port);
+                    let lookup = self.core.resolve_h3_authority::<R>(
+                        connect_host,
+                        h3_port,
+                        connection_deadline.acquisition_deadline().end,
+                    );
                     let resolved = connection_deadline.run::<R, _, _>(lookup).await;
                     if let Some(acquisition) = &mut dns_acquisition {
                         acquisition.result(&resolved);
@@ -1127,7 +1136,11 @@ where
                     let mut dns_acquisition = attempt_observer.as_ref().and_then(|observer| {
                         observer.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns)
                     });
-                    let lookup = self.core.resolve_all_authority_raw(host, port);
+                    let lookup = self.core.resolve_all_authority_on::<R>(
+                        host,
+                        port,
+                        connection_deadline.acquisition_deadline().end,
+                    );
                     let resolved = connection_deadline.run::<R, _, _>(lookup).await;
                     if let Some(acquisition) = &mut dns_acquisition {
                         acquisition.result(&resolved);

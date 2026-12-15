@@ -1702,19 +1702,13 @@ fn compio_adaptive_h2c_cache_distinguishes_locally_resolved_socks5_targets() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
-            .resolver(move |host: &str, _port: u16| {
-                assert_eq!(host, "adaptive-socks-target.test");
+            .resolver(move |request: aioduct::ResolveRequest| {
+                assert_eq!(request.host, "adaptive-socks-target.test");
                 let addr = match resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                     0 => h1_addr,
                     _ => h2_addr,
                 };
-                Box::pin(async move { Ok(addr) })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>>
-                                + Send,
-                        >,
-                    >
+                async move { Ok(vec![addr]) }
             })
             .no_connection_reuse()
             .timeout(Duration::from_secs(5))
@@ -2408,16 +2402,9 @@ fn test_compio_ech_https_proxy_hops_fail_before_dns_or_connector_io_local() {
             )
             .tls(ech_grease_connector())
             .proxy_chain(aioduct::ProxyChain::new(proxies))
-            .resolver(move |_host: &str, _port: u16| {
+            .resolver(move |_request: aioduct::ResolveRequest| {
                 resolver_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async { Ok("127.0.0.1:9".parse().unwrap()) })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = std::io::Result<std::net::SocketAddr>,
-                                > + Send,
-                        >,
-                    >
+                async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
             })
             .build_local()
             .unwrap();

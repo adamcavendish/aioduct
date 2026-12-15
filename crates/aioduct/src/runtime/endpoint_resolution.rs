@@ -2,17 +2,18 @@ pub(crate) mod evidence;
 
 use std::future::Future;
 use std::io;
+use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use async_io::Timer;
 use futures_core::Stream;
 use futures_util::stream;
 use pin_project_lite::pin_project;
 
+use super::{EndpointPlan, RuntimeCompletion};
 use crate::{AddressFamily, AioductError};
 
 /// Results from a single endpoint discovery query.
@@ -267,22 +268,33 @@ pub enum EndpointOutcome {
 }
 
 pin_project! {
-    struct LimitedStream<Cl, S, T> {
+    pub(super) struct LimitedStream<Cl: Clock, S> {
         clock: Cl,
         end: Instant,
         delivered: bool,
         #[pin]
         answers: Option<S>,
         #[pin]
-        timer: Option<T>,
+        timer: Option<Cl::Sleep>,
     }
 }
 
-impl<Cl, S, T> Stream for LimitedStream<Cl, S, T>
+impl<Cl: Clock, S> LimitedStream<Cl, S> {
+    pub(super) fn new(clock: Cl, end: Instant, answers: S) -> Self {
+        Self {
+            clock,
+            end,
+            delivered: false,
+            answers: Some(answers),
+            timer: None,
+        }
+    }
+}
+
+impl<Cl, S> Stream for LimitedStream<Cl, S>
 where
     Cl: Clock,
     S: Stream<Item = Result<EndpointAnswer, AioductError>>,
-    T: Future,
 {
     type Item = Result<EndpointAnswer, AioductError>;
 
@@ -302,11 +314,7 @@ where
                 }
                 Poll::Ready(None) => expired = false,
                 Poll::Pending
-                    if this
-                        .timer
-                        .as_mut()
-                        .as_pin_mut()
-                        .is_some_and(|timer| timer.poll(cx).is_pending()) =>
+                    if poll_until(*this.clock, *this.end, this.timer.as_mut(), cx).is_pending() =>
                 {
                     return Poll::Pending;
                 }
@@ -322,49 +330,98 @@ where
 }
 
 // The deadline and the primary's head start use the same monotonic clock.
-// Only the timer is executor-independent. The source can require its own runtime.
-pub(super) trait Clock: Copy + Send + 'static {
+pub(super) trait Clock: Copy + Unpin + 'static {
+    type Sleep: Future + 'static;
+
     fn now(self) -> Instant;
 
     #[must_use = "the deadline cannot wake the caller unless the timer is polled"]
-    fn until(self, end: Instant) -> impl Future + Send + 'static;
+    fn until(self, end: Instant) -> Self::Sleep;
+}
 
-    fn limit<S>(self, deadline: Option<Instant>, answers: S) -> EndpointAnswers
-    where
-        S: Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
-    {
-        let Some(end) = deadline else {
-            return Box::pin(answers);
-        };
-        let timer = self.until(end);
-        Box::pin(LimitedStream {
-            clock: self,
-            end,
-            delivered: false,
-            answers: Some(answers),
-            timer: Some(timer),
-        })
+pub(super) fn poll_until<Cl: Clock>(
+    clock: Cl,
+    end: Instant,
+    mut timer: Pin<&mut Option<Cl::Sleep>>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    let mut rearmed = false;
+    loop {
+        if clock.now() >= end {
+            timer.set(None);
+            return Poll::Ready(());
+        }
+        if timer.is_none() {
+            timer.set(Some(clock.until(end)));
+        }
+        if let Some(sleep) = timer.as_mut().as_pin_mut() {
+            if sleep.poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            timer.set(None);
+            if clock.now() >= end {
+                return Poll::Ready(());
+            }
+            if rearmed {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            rearmed = true;
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct MonotonicClock;
+pin_project! {
+    /// Sleep until an absolute monotonic instant on runtime `R`, re-arming if
+    /// `R::sleep` wakes early before `end`.
+    pub(super) struct SleepUntil<R: RuntimeCompletion> {
+        end: Instant,
+        #[pin]
+        sleep: Option<R::Sleep>,
+    }
+}
 
-impl Clock for MonotonicClock {
+impl<R: RuntimeCompletion> SleepUntil<R> {
+    pub(super) fn new(end: Instant) -> Self {
+        Self { end, sleep: None }
+    }
+}
+
+impl<R: RuntimeCompletion> Future for SleepUntil<R> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        poll_until(RuntimeClock::<R>::new(), *this.end, this.sleep, cx)
+    }
+}
+
+pub(super) struct RuntimeClock<R>(PhantomData<fn() -> R>);
+
+impl<R> Copy for RuntimeClock<R> {}
+
+impl<R> Clone for RuntimeClock<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: RuntimeCompletion> RuntimeClock<R> {
+    pub(super) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<R: RuntimeCompletion> Clock for RuntimeClock<R> {
+    type Sleep = R::Sleep;
+
     fn now(self) -> Instant {
         Instant::now()
     }
 
-    fn until(self, end: Instant) -> impl Future + Send + 'static {
-        Timer::at(end)
+    fn until(self, end: Instant) -> Self::Sleep {
+        R::sleep(end.saturating_duration_since(Instant::now()))
     }
-}
-
-pub(crate) fn with_deadline<S>(deadline: Option<Instant>, answers: S) -> EndpointAnswers
-where
-    S: Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
-{
-    MonotonicClock.limit(deadline, answers)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,7 +436,7 @@ enum EmptyListPolicy {
 pub(super) fn static_list_answers(
     lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
     query: EndpointQuery,
-) -> EndpointAnswers {
+) -> EndpointPlan {
     list_answers(lookup, query, EmptyListPolicy::AuthoritativeEmpty)
 }
 
@@ -387,7 +444,7 @@ pub(super) fn static_list_answers(
 pub(super) fn system_list_answers(
     lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
     query: EndpointQuery,
-) -> EndpointAnswers {
+) -> EndpointPlan {
     list_answers(lookup, query, EmptyListPolicy::OpaqueError)
 }
 
@@ -395,7 +452,7 @@ fn list_answers(
     lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
     query: EndpointQuery,
     empty_policy: EmptyListPolicy,
-) -> EndpointAnswers {
+) -> EndpointPlan {
     let deadline = query.deadline;
     let answer = async move {
         let requested = EndpointFamilies::from_policy(query.address_family);
@@ -443,7 +500,7 @@ fn list_answers(
             valid_until: None,
         })
     };
-    with_deadline(deadline, stream::once(answer))
+    EndpointPlan::from_stream(stream::once(answer)).with_deadline(deadline)
 }
 
 #[cfg(test)]

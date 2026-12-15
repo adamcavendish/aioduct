@@ -8,6 +8,7 @@ use smol::block_on;
 use super::*;
 use crate::EndpointFamilies::{Both, Ipv4, Ipv6};
 use crate::EndpointOutcome::{Addresses, Failed, NoData, NxDomain};
+use crate::runtime::resolve_plan::TestRuntime;
 use crate::{EndpointQuery, EndpointView, FallbackResolver, Resolve, StaticResolver};
 
 fn table() -> Membership {
@@ -535,6 +536,7 @@ fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_emp
         };
         let answer = initial
             .resolve_endpoints(query(table.selection()))
+            .drive::<TestRuntime>()
             .next()
             .await
             .unwrap()
@@ -542,7 +544,9 @@ fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_emp
         let current = answer.scope.clone();
         publish(&mut table, now, answer);
         let resolver = FallbackResolver::new(source(vec![v4(2)]), source(vec![]));
-        let mut stream = resolver.resolve_endpoints(query(table.selection()));
+        let mut stream = resolver
+            .resolve_endpoints(query(table.selection()))
+            .drive::<TestRuntime>();
         let id = table.begin(Both, None);
         let first = stream.next().await.unwrap();
         assert_eq!(table.observe(id, now, first), Publication::Published);
@@ -666,13 +670,15 @@ fn static_and_fallback_sources_apply_the_transport_family_to_mapped_addresses() 
             (AddressFamily::Ipv6Only, v6(9)),
         ] {
             let mut table = Membership::new(family, None).unwrap();
-            let mut answers = resolver.resolve_endpoints(EndpointQuery {
-                host: "infer.test".into(),
-                port: 80,
-                address_family: family,
-                selection: table.selection(),
-                deadline: None,
-            });
+            let mut answers = resolver
+                .resolve_endpoints(EndpointQuery {
+                    host: "infer.test".into(),
+                    port: 80,
+                    address_family: family,
+                    selection: table.selection(),
+                    deadline: None,
+                })
+                .drive::<TestRuntime>();
             let id = table.begin(Both, None);
             while let Some(item) = answers.next().await {
                 table.observe(id, Instant::now(), item);

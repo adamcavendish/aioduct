@@ -19,13 +19,13 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
             .local_address("127.0.0.1".parse().unwrap())
     };
     assert!(
-        conflicting()
+        !conflicting()
             .build()
             .unwrap()
             .core
             .client_side_load_balancing
-            .is_none()
     );
+    assert!(conflicting().build().unwrap().discovery.is_none());
     assert!(matches!(
         conflicting()
             .client_side_load_balancing(Default::default())
@@ -112,8 +112,8 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
         .unwrap();
     let cloned = client.clone();
     assert!(std::sync::Arc::ptr_eq(
-        client.core.client_side_load_balancing.as_ref().unwrap(),
-        cloned.core.client_side_load_balancing.as_ref().unwrap()
+        client.discovery.as_ref().unwrap(),
+        cloned.discovery.as_ref().unwrap()
     ));
 
     for url in [

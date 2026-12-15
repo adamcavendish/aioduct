@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use event_listener::Event;
 use futures_channel::oneshot;
+use futures_core::Stream;
 use futures_util::{FutureExt, future::Shared};
 use http::Uri;
 use parking_lot::Mutex;
@@ -21,22 +22,34 @@ use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, Rou
 use crate::pool::{PoolKey, PoolOrigin, ProtocolHint, TcpPublisher};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
-use crate::runtime::{Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::runtime::{
+    EndpointAnswer, EndpointAnswers, EndpointPlan, LocalEndpointAnswers, Resolve,
+    RuntimeCompletion, RuntimeLocal, RuntimePoll,
+};
 use crate::timeout::race_deadline;
 use crate::{
     AddressFamily, AioductError, ClientSideLoadBalancingConfig, EndpointDiscoveryErrorKind,
     NoEndpointsReason,
 };
 
-pub(super) struct Discovery<B> {
-    config: ClientSideLoadBalancingConfig,
-    origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B>>>>,
+pub(crate) trait AnswerStream:
+    Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin
+{
 }
 
-impl<B> Discovery<B> {
-    pub(super) fn new(config: ClientSideLoadBalancingConfig) -> Self {
+impl<S> AnswerStream for S where S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin {}
+
+pub(super) struct Discovery<B, S: AnswerStream> {
+    config: ClientSideLoadBalancingConfig,
+    drive: fn(EndpointPlan) -> S,
+    origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B, S>>>>,
+}
+
+impl<B, S: AnswerStream> Discovery<B, S> {
+    pub(super) fn new(config: ClientSideLoadBalancingConfig, drive: fn(EndpointPlan) -> S) -> Self {
         Self {
             config,
+            drive,
             origins: Mutex::default(),
         }
     }
@@ -45,7 +58,7 @@ impl<B> Discovery<B> {
         &self,
         key: &PoolOrigin,
         core: &HttpEngineCore<B>,
-    ) -> Result<Arc<Origin<B>>, AioductError> {
+    ) -> Result<Arc<Origin<B, S>>, AioductError> {
         let mut origins = self.origins.lock();
         if let Some(origin) = origins.get(key) {
             return Ok(origin.clone());
@@ -58,6 +71,7 @@ impl<B> Discovery<B> {
             resolver: Arc::downgrade(core.resolver.as_ref().ok_or_else(|| {
                 AioductError::Unsupported("endpoint discovery requires a resolver".into())
             })?),
+            drive: self.drive,
             state: Mutex::new(State {
                 table: Membership::new(core.address_family, core.local_address)?,
                 schedule: Schedule::default(),
@@ -76,7 +90,7 @@ impl<B> Discovery<B> {
     }
 }
 
-impl<B> Drop for Discovery<B> {
+impl<B, S: AnswerStream> Drop for Discovery<B, S> {
     fn drop(&mut self) {
         for origin in self.origins.get_mut().values() {
             let lookup = {
@@ -92,23 +106,24 @@ impl<B> Drop for Discovery<B> {
     }
 }
 
-struct Origin<B> {
+struct Origin<B, S: AnswerStream> {
     publisher: TcpPublisher<B>,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
     proxy: Option<ProxySettings>,
     resolver: Weak<dyn Resolve>,
-    state: Mutex<State<B>>,
+    drive: fn(EndpointPlan) -> S,
+    state: Mutex<State<B, S>>,
     idle: Event,
     shutdown: Event,
 }
 
-struct State<B> {
+struct State<B, S: AnswerStream> {
     table: Membership,
     schedule: Schedule,
     active: usize,
     drivers: Vec<Session>,
-    lookup: Option<Lookup<B>>,
+    lookup: Option<Lookup<B, S>>,
     // The most recent direct destination for periodic refresh. Clear it on
     // idle so the membership table does not retain a request path or query.
     uri: Option<Uri>,
@@ -144,7 +159,7 @@ enum Outcome {
     },
 }
 
-impl<B> State<B> {
+impl<B, S: AnswerStream> State<B, S> {
     fn admit(&mut self, uri: &Uri, config: &ClientSideLoadBalancingConfig) -> Admission {
         let now = Instant::now();
         self.uri = Some(uri.clone());
@@ -191,9 +206,9 @@ impl<B> State<B> {
     }
 }
 
-pub(crate) struct Activity<B>(Arc<Origin<B>>);
+pub(crate) struct Activity<B, S: AnswerStream>(Arc<Origin<B, S>>);
 
-impl<B> Activity<B> {
+impl<B, S: AnswerStream> Activity<B, S> {
     // Admission must recheck freshness and generation under the publication
     // lock. Do not carry a snapshot across a wait for physical capacity.
     #[allow(dead_code, reason = "used by transport admission")]
@@ -206,7 +221,7 @@ impl<B> Activity<B> {
     }
 }
 
-impl<B> Drop for Activity<B> {
+impl<B, S: AnswerStream> Drop for Activity<B, S> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
         state.active -= 1;
@@ -230,14 +245,15 @@ fn discovery_route(
 }
 
 impl<B: 'static> HttpEngineCore<B> {
-    async fn discover<R: RuntimeCompletion>(
+    async fn discover<R: RuntimeCompletion, S: AnswerStream + 'static>(
         &self,
+        discovery: Option<&Discovery<B, S>>,
         uri: &Uri,
         deadline: DispatchDeadline,
-        spawn: impl FnOnce(Driver<B>),
-    ) -> Result<Option<Activity<B>>, AioductError> {
+        spawn: impl FnOnce(Driver<B, S>),
+    ) -> Result<Option<Activity<B, S>>, AioductError> {
         deadline.check()?;
-        let Some(discovery) = &self.client_side_load_balancing else {
+        let Some(discovery) = discovery else {
             return Ok(None);
         };
         let route = discovery_route(uri, self.proxy_chain.as_ref(), self.proxy.as_ref())?;
@@ -315,9 +331,9 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<RequestBodySend>>, AioductError> {
+    ) -> Result<Option<Activity<RequestBodySend, EndpointAnswers>>, AioductError> {
         self.core
-            .discover::<R>(uri, deadline, |driver| {
+            .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
                 R::spawn_send(driver.run::<R>(self.core.pool.discovery_activity()));
             })
             .await
@@ -330,9 +346,9 @@ impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<RequestBodyLocal>>, AioductError> {
+    ) -> Result<Option<Activity<RequestBodyLocal, LocalEndpointAnswers>>, AioductError> {
         self.core
-            .discover::<R>(uri, deadline, |driver| {
+            .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
                 R::spawn_local(driver.run::<R>(self.core.pool.discovery_activity()));
             })
             .await

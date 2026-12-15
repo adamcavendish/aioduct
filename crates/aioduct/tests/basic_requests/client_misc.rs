@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -234,8 +233,6 @@ async fn test_bandwidth_limiter_download() {
 }
 #[tokio::test]
 async fn overridden_dns_resolution() {
-    use std::pin::Pin;
-
     let (addr, _counter) = h1_server_with(|_req| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("resolved"))))
     })
@@ -246,16 +243,7 @@ async fn overridden_dns_resolution() {
 
     let target_addr = addr;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .resolver(
-            move |_host: &str,
-                  _port: u16|
-                  -> Pin<
-                Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-            > {
-                let target = target_addr;
-                Box::pin(async move { Ok(target) })
-            },
-        )
+        .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![target_addr]) })
         .build()
         .unwrap();
 

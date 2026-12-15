@@ -32,18 +32,33 @@ impl AddressFamily {
     ///
     /// `Only` variants filter out the other family; `Prefer` variants stably
     /// reorder so the preferred family comes first; `Any` is unchanged.
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are treated as IPv4 for
+    /// family matching and canonicalized to IPv4 under [`AddressFamily::Ipv4Only`].
     /// Order within each family is preserved.
     pub(crate) fn apply(self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         match self {
             AddressFamily::Any => addrs,
-            AddressFamily::Ipv4Only => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
-            AddressFamily::Ipv6Only => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
+            AddressFamily::Ipv4Only => addrs
+                .into_iter()
+                .filter_map(|addr| {
+                    let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                    canonical.is_ipv4().then_some(canonical)
+                })
+                .collect(),
+            AddressFamily::Ipv6Only => addrs
+                .into_iter()
+                .filter(|addr| addr.is_ipv6() && addr.ip().to_canonical().is_ipv6())
+                .collect(),
             AddressFamily::PreferIpv4 => {
-                let (v4, v6): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv4());
+                let (v4, v6): (Vec<_>, Vec<_>) = addrs
+                    .into_iter()
+                    .partition(|addr| addr.ip().to_canonical().is_ipv4());
                 v4.into_iter().chain(v6).collect()
             }
             AddressFamily::PreferIpv6 => {
-                let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
+                let (v6, v4): (Vec<_>, Vec<_>) = addrs
+                    .into_iter()
+                    .partition(|addr| addr.ip().to_canonical().is_ipv6());
                 v6.into_iter().chain(v4).collect()
             }
         }
@@ -107,6 +122,30 @@ mod tests {
     #[test]
     fn default_is_any() {
         assert_eq!(AddressFamily::default(), AddressFamily::Any);
+    }
+
+    #[test]
+    fn mapped_ipv6_follows_canonical_ipv4_family() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        let canonical: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let native_v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+
+        assert_eq!(
+            AddressFamily::Ipv4Only.apply(vec![native_v6, mapped]),
+            vec![canonical]
+        );
+        assert_eq!(
+            AddressFamily::Ipv6Only.apply(vec![mapped, native_v6]),
+            vec![native_v6]
+        );
+        assert_eq!(
+            AddressFamily::PreferIpv4.apply(vec![native_v6, mapped]),
+            vec![mapped, native_v6]
+        );
+        assert_eq!(
+            AddressFamily::PreferIpv6.apply(vec![mapped, native_v6]),
+            vec![native_v6, mapped]
+        );
     }
 
     // End-to-end ordering: `apply` then the Happy Eyeballs `interleave_addrs`.

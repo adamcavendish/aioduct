@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::pool::ConnectionPool;
-use crate::runtime::{ConnectorSend, RuntimePoll};
+use crate::runtime::{ConnectorSend, EndpointPlan, RuntimePoll};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -319,10 +319,7 @@ where
                 cookie_jar: self_.cookie_jar,
                 proxy: self_.proxy,
                 proxy_chain: self_.proxy_chain,
-                client_side_load_balancing: self_
-                    .client_side_load_balancing
-                    .map(Discovery::new)
-                    .map(Arc::new),
+                client_side_load_balancing: self_.client_side_load_balancing.is_some(),
                 resolver,
                 auto_tune: self_.auto_tune,
                 http2: self_.http2,
@@ -349,6 +346,14 @@ where
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
             },
+            discovery: self_
+                .client_side_load_balancing
+                .map(|config| {
+                    Discovery::new(config, |plan: EndpointPlan| {
+                        Box::pin(plan.drive::<R>()) as crate::runtime::EndpointAnswers
+                    })
+                })
+                .map(Arc::new),
             h1_returns: Default::default(),
             connector: self_.connector,
             observer: std::sync::Arc::new(self_.observer),

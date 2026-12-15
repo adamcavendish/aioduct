@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::pool::ConnectionPool;
-use crate::runtime::{ConnectorLocal, RuntimeLocal};
+use crate::runtime::{ConnectorLocal, EndpointPlan, RuntimeLocal};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -182,7 +182,19 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
             precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
 
+        let discovery = self
+            .client_side_load_balancing
+            .map(|config| {
+                Discovery::new(config, |plan: EndpointPlan| {
+                    Box::pin(plan.drive::<R>()) as crate::runtime::LocalEndpointAnswers
+                })
+            })
+            .map(Arc::new);
+
+        let has_discovery = discovery.is_some();
+
         Ok(HttpEngineLocal {
+            discovery,
             h1_returns: Default::default(),
             core: HttpEngineCore {
                 pool,
@@ -214,10 +226,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 cookie_jar: self.cookie_jar,
                 proxy: self.proxy,
                 proxy_chain: self.proxy_chain,
-                client_side_load_balancing: self
-                    .client_side_load_balancing
-                    .map(Discovery::new)
-                    .map(Arc::new),
+                client_side_load_balancing: has_discovery,
                 resolver,
                 auto_tune: self.auto_tune,
                 http2: self.http2,

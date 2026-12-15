@@ -10,11 +10,11 @@ use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
 use super::executor::Session;
-use super::system_resolver::discover;
+use super::system_resolver::{discover, finalize_resolved_addrs};
 use super::tcp_transport::TcpTransport;
 use super::{
-    BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
-    RuntimePoll, TransportLifetime,
+    BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
+    ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
 
 /// Tokio async runtime implementation.
@@ -251,38 +251,18 @@ impl super::ConnectorSend for TcpConnector {
 pub struct DefaultResolver;
 
 impl Resolve for DefaultResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(async move {
-            tokio::net::lookup_host(addr).await?.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
-            })
-        })
-    }
-
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(async move {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let addr = format!("{}:{}", request.host, request.port);
+        let family = request.address_family;
+        let deadline = request.deadline;
+        ResolvePlan::from_future(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "no addresses found",
-                ));
-            }
-            Ok(addrs)
+            Ok(finalize_resolved_addrs(addrs, family)?)
         })
+        .with_deadline(deadline)
     }
 
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         discover(query)
     }
 }
@@ -519,27 +499,24 @@ mod tests {
 
     #[tokio::test]
     async fn default_resolver_resolves_localhost() {
-        use crate::runtime::Resolve;
+        use crate::runtime::{Resolve, ResolveRequest};
         let resolver = DefaultResolver;
-        let addr = resolver.resolve("localhost", 80).await.unwrap();
-        assert!(addr.ip().is_loopback());
-    }
-
-    #[tokio::test]
-    async fn default_resolver_resolve_all_localhost() {
-        use crate::runtime::Resolve;
-        let resolver = DefaultResolver;
-        let addrs = resolver.resolve_all("localhost", 80).await.unwrap();
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|a| a.ip().is_loopback()));
     }
 
     #[tokio::test]
     async fn default_resolver_invalid_host_errors() {
-        use crate::runtime::Resolve;
+        use crate::runtime::{Resolve, ResolveRequest};
         let resolver = DefaultResolver;
         let result = resolver
-            .resolve("this.host.does.not.exist.invalid", 80)
+            .resolve(ResolveRequest::new("this.host.does.not.exist.invalid", 80))
+            .drive::<TokioRuntime>()
             .await;
         assert!(result.is_err());
     }
@@ -683,27 +660,21 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(20));
     }
 
-    // ── DefaultResolver resolve_all ────────────────────────────────────
+    // ── DefaultResolver resolve ────────────────────────────────────────
 
     #[tokio::test]
-    async fn default_resolver_resolve_all_returns_multiple() {
-        use crate::runtime::Resolve;
+    async fn default_resolver_preserves_port() {
+        use crate::runtime::{Resolve, ResolveRequest};
         let resolver = DefaultResolver;
-        let addrs = resolver.resolve_all("localhost", 80).await.unwrap();
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
         assert!(!addrs.is_empty());
         for addr in &addrs {
             assert_eq!(addr.port(), 80);
         }
-    }
-
-    #[tokio::test]
-    async fn default_resolver_resolve_all_invalid_host_errors() {
-        use crate::runtime::Resolve;
-        let resolver = DefaultResolver;
-        let result = resolver
-            .resolve_all("this.host.does.not.exist.invalid", 80)
-            .await;
-        assert!(result.is_err());
     }
 
     // ── ConnectorLocal connect_bound IPv6 path ─────────────────────────────

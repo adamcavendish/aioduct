@@ -256,9 +256,6 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     during_dns: bool,
     phase: Budget,
 ) {
-    use futures_util::future::BoxFuture;
-    use std::net::SocketAddr;
-
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
     let addr = server.local_addr().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
@@ -269,18 +266,16 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
-        .resolver(
-            move |_: &str, _: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
-                let call = calls.fetch_add(1, Ordering::SeqCst);
-                let wait = (call == 1 && during_dns).then(|| gate.lock().unwrap().take().unwrap());
-                Box::pin(async move {
-                    if let Some(wait) = wait {
-                        wait.await.unwrap();
-                    }
-                    Ok(addr)
-                })
-            },
-        )
+        .resolver(move |_: crate::ResolveRequest| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let wait = (call == 1 && during_dns).then(|| gate.lock().unwrap().take().unwrap());
+            async move {
+                if let Some(wait) = wait {
+                    wait.await.unwrap();
+                }
+                Ok(vec![addr])
+            }
+        })
         .retry(crate::RetryConfig::default().max_retries(0))
         .build()
         .unwrap();

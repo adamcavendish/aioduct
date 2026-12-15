@@ -3,7 +3,7 @@ use super::{
     PendingResolver, TcpConnector, TokioRuntime, assert_connect_timeout,
 };
 #[cfg(feature = "rustls")]
-use super::{SocketAddr, io, pending, start_stalled_tcp_server};
+use super::{pending, start_stalled_tcp_server};
 #[cfg(feature = "rustls")]
 use aioduct_test_support::observation::TestObserver as RecordingObserver;
 
@@ -33,17 +33,13 @@ async fn coalescing_dns_uses_the_connection_deadline() {
     let observer = RecordingObserver::default();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(der.to_vec())])
-        .resolver(
-            move |_: &str,
-                  port: u16|
-                  -> futures_util::future::BoxFuture<'static, io::Result<SocketAddr>> {
-                if port == addr.port() {
-                    Box::pin(async move { Ok(addr) })
-                } else {
-                    Box::pin(pending())
-                }
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| async move {
+            if request.port == addr.port() {
+                Ok(vec![addr])
+            } else {
+                pending().await
+            }
+        })
         .observer(observer.clone())
         .timeout(Duration::from_secs(3))
         .build()

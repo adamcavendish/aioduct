@@ -1,15 +1,17 @@
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use http::uri::Authority;
 
 use crate::error::AioductError;
 use crate::proxy::ProxyDispatchRoute;
+use crate::runtime::{ResolveRequest, RuntimeCompletion};
 
 use super::HttpEngineCore;
 
 impl<B> HttpEngineCore<B> {
     pub(super) fn load_balancing_applies(&self, authority: &Authority) -> bool {
-        self.client_side_load_balancing.is_some() && parse_ip_literal(authority.host()).is_none()
+        self.client_side_load_balancing && parse_ip_literal(authority.host()).is_none()
     }
 
     pub(super) fn check_load_balancing_route(
@@ -31,55 +33,67 @@ impl<B> HttpEngineCore<B> {
     }
 
     #[allow(dead_code, reason = "used by later request dispatch integration")]
-    pub(crate) async fn resolve_authority(
+    pub(crate) async fn resolve_authority<R: RuntimeCompletion>(
         &self,
         authority: &http::uri::Authority,
         default_port: u16,
     ) -> Result<std::net::SocketAddr, AioductError> {
         let host = authority.host();
         let port = authority.port_u16().unwrap_or(default_port);
-        self.resolve_authority_raw(host, port).await
+        self.resolve_authority_raw::<R>(host, port).await
     }
 
     #[allow(dead_code, reason = "used by later request dispatch integration")]
-    pub(crate) async fn resolve_authority_raw(
+    pub(crate) async fn resolve_authority_raw<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,
     ) -> Result<std::net::SocketAddr, AioductError> {
-        self.resolve_all_authority_raw(host, port)
+        self.resolve_all_authority_raw::<R>(host, port)
             .await
             .map(|addrs| addrs[0])
     }
 
-    /// Resolve a hostname and port to all available socket addresses.
+    /// Resolve a hostname and port to all available socket addresses on runtime `R`.
     ///
     /// If `host` is an IP literal, returns it as a single-element `Vec` without
     /// consulting the resolver. Otherwise delegates to the configured
     /// [`Resolve`](crate::Resolve) implementation.
-    pub async fn resolve_all_authority_raw(
+    pub async fn resolve_all_authority_raw<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
-        if let Some(ip) = parse_ip_literal(host) {
-            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
-        }
-        self.resolve_with_family(host, port, |addrs| self.address_family.apply(addrs))
-            .await
+        self.resolve_all_authority_on::<R>(host, port, None).await
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) async fn resolve_h3_authority(
+    pub(super) async fn resolve_all_authority_on<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
+        if let Some(ip) = parse_ip_literal(host) {
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+        self.resolve_with_family::<R>(host, port, deadline, |addrs| {
+            self.address_family.apply(addrs)
+        })
+        .await
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) async fn resolve_h3_authority<R: RuntimeCompletion>(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Option<Instant>,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         if let Some(ip) = parse_ip_literal(host) {
             // Certificate verification still uses the original IP literal.
             return Ok(vec![std::net::SocketAddr::new(ip.to_canonical(), port)]);
         }
-        self.resolve_with_family(host, port, |mut addrs| {
+        self.resolve_with_family::<R>(host, port, deadline, |mut addrs| {
             for addr in &mut addrs {
                 *addr = crate::h3_transport::transport_addr(*addr);
             }
@@ -88,20 +102,31 @@ impl<B> HttpEngineCore<B> {
         .await
     }
 
-    async fn resolve_with_family(
+    async fn resolve_with_family<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,
+        deadline: Option<Instant>,
         apply_family: impl FnOnce(Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr>,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, port = port, "dns.resolve.start");
 
         let result = if let Some(resolver) = &self.resolver {
+            let request = ResolveRequest::new(host, port)
+                .with_address_family(self.address_family)
+                .with_deadline(deadline);
             resolver
-                .resolve_all(host, port)
+                .resolve(request)
+                .drive::<R>()
                 .await
-                .map_err(|e| AioductError::InvalidUrl(format!("cannot resolve {host}:{port}: {e}")))
+                .map_err(|e| match e {
+                    AioductError::Unsupported(_) => e,
+                    e if e.is_timeout() => e,
+                    other => {
+                        AioductError::InvalidUrl(format!("cannot resolve {host}:{port}: {other}"))
+                    }
+                })
         } else {
             Err(AioductError::InvalidUrl(format!(
                 "no DNS resolver configured for {host}:{port} — use .resolver() on the builder"

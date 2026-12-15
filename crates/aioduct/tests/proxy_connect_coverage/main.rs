@@ -787,16 +787,8 @@ async fn connection_coalescing_reuses_h2_with_sans() {
         .tls(connector)
         .connection_coalescing(true)
         .observer(obs.clone())
-        .resolver(move |host: &str, _port: u16| {
-            let port = port;
-            let _ = host;
-            Box::pin(async move { Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port))) })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>>
-                            + Send,
-                    >,
-                >
+        .resolver(move |_request: aioduct::ResolveRequest| async move {
+            Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
         })
         .timeout(Duration::from_secs(5))
         .build()

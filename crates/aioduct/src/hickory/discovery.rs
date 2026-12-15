@@ -17,8 +17,7 @@ use hickory_resolver::{
 
 use crate::{
     AddressFamily, AioductError, EndpointAnswer, EndpointAnswers, EndpointFamilies,
-    EndpointOutcome, EndpointQuery, EndpointScope, EndpointView,
-    runtime::endpoint_resolution::with_deadline,
+    EndpointOutcome, EndpointPlan, EndpointQuery, EndpointScope, EndpointView,
 };
 
 pub(super) struct Discovery {
@@ -57,7 +56,7 @@ impl Discovery {
         self: &Arc<Self>,
         resolver: Arc<TokioResolver>,
         query: EndpointQuery,
-    ) -> EndpointAnswers {
+    ) -> EndpointPlan {
         let discovery = self.clone();
         let deadline = query.deadline;
         let lookup = async move {
@@ -136,7 +135,7 @@ impl Discovery {
                 .into()
             }))
         };
-        with_deadline(deadline, Box::pin(stream::once(lookup).flatten()))
+        EndpointPlan::from_stream(stream::once(lookup).flatten()).with_deadline(deadline)
     }
 
     fn names(&self, query: &EndpointQuery) -> Result<Vec<Name>, AioductError> {

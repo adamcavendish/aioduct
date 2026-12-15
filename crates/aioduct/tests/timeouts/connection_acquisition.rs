@@ -1,14 +1,15 @@
 use std::future::{Future, pending};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
-use aioduct::{AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{
+    AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
+};
 use bytes::Bytes;
 use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,12 +26,8 @@ fn assert_connect_timeout(error: &aioduct::AioductError) {
 struct PendingResolver;
 
 impl Resolve for PendingResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(pending())
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::from_future(pending())
     }
 }
 
@@ -41,16 +38,12 @@ struct DelayedResolver {
 }
 
 impl Resolve for DelayedResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
         let addr = self.addr;
         let delay = self.delay;
-        Box::pin(async move {
+        ResolvePlan::from_future(async move {
             tokio::time::sleep(delay).await;
-            Ok(addr)
+            Ok(vec![addr])
         })
     }
 }

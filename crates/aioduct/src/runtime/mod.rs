@@ -3,6 +3,7 @@ pub(crate) mod executor;
 mod fallback_resolver;
 #[cfg(any(test, feature = "smol", feature = "compio"))]
 mod read_buf;
+pub(crate) mod resolve_plan;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub(crate) mod system_resolver;
 pub(crate) mod task_group;
@@ -17,6 +18,10 @@ pub use endpoint_resolution::{
     EndpointScope, EndpointSelection, EndpointView,
 };
 pub use fallback_resolver::FallbackResolver;
+pub(crate) use resolve_plan::LocalEndpointAnswers;
+pub use resolve_plan::{
+    EndpointPlan, EndpointPlanStream, ResolvePlan, ResolvePlanFuture, ResolveRequest,
+};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub use system_resolver::SystemResolver;
 pub use traits::{
@@ -28,45 +33,39 @@ use std::collections::HashMap;
 use std::future::{Future, ready};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 
-use self::endpoint_resolution::{static_list_answers, with_deadline};
+use self::endpoint_resolution::static_list_answers;
 use crate::AioductError;
 
-/// Custom DNS resolver trait.
+/// DNS resolver trait shared across all native runtimes (`tokio`, `smol`, `compio`).
 ///
-/// Implement this to override the runtime's default DNS resolution.
+/// Implement [`Resolve::resolve`] to override a runtime's default hostname
+/// resolution. Return [`ResolvePlan::ready`] or [`ResolvePlan::from_future`]
+/// for custom resolvers.
+///
+/// Built-in combinators ([`StaticResolver`], [`FallbackResolver`]) and future
+/// Sans-IO DNS backends preserve plan structure inside [`ResolvePlan`] and
+/// [`EndpointPlan`], allowing both `Send` (`tokio`, `smol`) and completion-based
+/// (`compio`) engines to drive resolution natively without a separate local
+/// resolver trait.
 pub trait Resolve: Send + Sync + 'static {
-    /// Resolve a hostname and port to a socket address.
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>;
-
-    /// Resolve a hostname and port to all available socket addresses.
+    /// Plan an ordinary hostname lookup for `request`.
     ///
-    /// The default implementation delegates to [`Resolve::resolve`] and wraps
-    /// the single result in a `Vec`.
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let fut = self.resolve(host, port);
-        Box::pin(async move { fut.await.map(|a| vec![a]) })
-    }
+    /// Resolvers should honor [`ResolveRequest::address_family`] and
+    /// [`ResolveRequest::deadline`] when possible; the HTTP client also
+    /// enforces its configured address-family preference and request/connect
+    /// deadlines.
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan;
 
-    /// Resolve complete endpoint sets and their DNS scope for discovery.
+    /// Plan an endpoint discovery lookup for `query`.
     ///
-    /// Existing implementations that only provide addresses through
-    /// [`Resolve::resolve`] or [`Resolve::resolve_all`] yield
-    /// [`AioductError::Unsupported`] here. Opt in by supplying a complete
-    /// address set for each reported scope and family. Keep the coverage in
-    /// [`EndpointScope`] stable across partial refreshes. Honor
+    /// Implementations that only provide addresses through [`Resolve::resolve`]
+    /// yield [`AioductError::Unsupported`] here by default. Opt in by supplying
+    /// a complete address set for each reported scope and family. Keep the
+    /// coverage in [`EndpointScope`] stable across partial refreshes. Honor
     /// [`EndpointSelection::Pinned`] and carry [`EndpointQuery::deadline`]
     /// through nested queries.
     ///
@@ -81,28 +80,19 @@ pub trait Resolve: Send + Sync + 'static {
     ///   matching addresses after family filtering).
     /// - Reports failures attributable to a known scope and family as
     ///   `Ok(EndpointAnswer { outcome: EndpointOutcome::Failed(_), .. })`.
-    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointAnswers {
-        Box::pin(stream::once(async {
-            Err(AioductError::Unsupported(
-                "resolver does not provide complete endpoint sets".to_owned(),
-            ))
-        }))
+    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointPlan {
+        EndpointPlan::unsupported()
     }
 }
 
-impl<F> Resolve for F
+impl<F, Fut> Resolve for F
 where
-    F: Fn(&str, u16) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>
-        + Send
-        + Sync
-        + 'static,
+    F: Fn(ResolveRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static,
 {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        (self)(host, port)
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let deadline = request.deadline;
+        ResolvePlan::from_future((self)(request)).with_deadline(deadline)
     }
 }
 
@@ -138,59 +128,38 @@ impl StaticResolver {
 }
 
 impl Resolve for StaticResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        if let Some(addrs) = self.overrides.get(host) {
-            let addr = addrs.first().copied();
-            return Box::pin(async move {
-                addr.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "empty static address set")
-                })
-            });
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let deadline = request.deadline;
+        if let Some(addrs) = self.overrides.get(&request.host) {
+            let filtered = request.address_family.apply(addrs.clone());
+            return ResolvePlan::ready(Ok(filtered)).with_deadline(deadline);
         }
         if let Some(ref fallback) = self.fallback {
-            return fallback.resolve(host, port);
+            return ResolvePlan::delegate(fallback.clone(), request);
         }
-        let msg = format!("no resolver configured for {host}:{port}");
-        Box::pin(async move { Err(io::Error::new(io::ErrorKind::AddrNotAvailable, msg)) })
+        let msg = format!(
+            "no DNS resolver configured for {}:{}",
+            request.host, request.port
+        );
+        ResolvePlan::ready(Err(
+            io::Error::new(io::ErrorKind::AddrNotAvailable, msg).into()
+        ))
+        .with_deadline(deadline)
     }
 
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        if let Some(addrs) = self.overrides.get(host) {
-            let addrs = addrs.clone();
-            return Box::pin(async move { Ok(addrs) });
-        }
-        if let Some(ref fallback) = self.fallback {
-            return fallback.resolve_all(host, port);
-        }
-        let msg = format!("no resolver configured for {host}:{port}");
-        Box::pin(async move { Err(io::Error::new(io::ErrorKind::AddrNotAvailable, msg)) })
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         if let Some(addresses) = self.overrides.get(&query.host) {
             return static_list_answers(ready(Ok(addresses.clone())), query);
         }
+        if let Some(ref fallback) = self.fallback {
+            return EndpointPlan::delegate(fallback.clone(), query);
+        }
         let deadline = query.deadline;
-        let fallback = self.fallback.clone();
-        let lookup = async move {
-            if let Some(fallback) = fallback {
-                return fallback.resolve_endpoints(query);
-            }
-            let error = AioductError::InvalidUrl(format!(
-                "no DNS resolver configured for {}:{}",
-                query.host, query.port
-            ));
-            Box::pin(stream::iter([Err(error)])) as EndpointAnswers
-        };
-        with_deadline(deadline, stream::once(lookup).flatten())
+        let error = AioductError::InvalidUrl(format!(
+            "no DNS resolver configured for {}:{}",
+            query.host, query.port
+        ));
+        EndpointPlan::from_stream(stream::iter([Err(error)])).with_deadline(deadline)
     }
 }
 
@@ -212,52 +181,297 @@ pub mod compio_rt;
 #[cfg(feature = "compio")]
 pub use compio_rt::CompioRuntime;
 
+#[cfg(test)]
+mod plan_tests {
+    use std::marker::PhantomData;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use futures_core::Stream;
+    use futures_util::StreamExt;
+
+    use super::resolve_plan::{TestRuntime, TestSleep};
+    use super::*;
+
+    struct LocalSleep {
+        inner: TestSleep,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Future for LocalSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.inner).poll(cx)
+        }
+    }
+
+    struct LocalOnlyRuntime;
+
+    impl RuntimeCompletion for LocalOnlyRuntime {
+        type Sleep = LocalSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            LocalSleep {
+                inner: TestRuntime::sleep(duration),
+                _not_send: PhantomData,
+            }
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    struct EarlyWakeRuntime;
+
+    impl RuntimeCompletion for EarlyWakeRuntime {
+        type Sleep = std::future::Ready<()>;
+
+        fn sleep(_duration: Duration) -> Self::Sleep {
+            std::future::ready(())
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    fn assert_drives_plans<R: RuntimeCompletion>(host: &str, addr: SocketAddr) {
+        let mut static_res = StaticResolver::new(None);
+        static_res.add(host.into(), vec![addr]);
+        let resolver = FallbackResolver::new(StaticResolver::new(None), static_res);
+
+        R::block_on(async {
+            let addrs = resolver
+                .resolve(ResolveRequest::new(host, addr.port()))
+                .drive::<R>()
+                .await
+                .unwrap();
+            assert_eq!(addrs, vec![addr]);
+
+            let mut answers = resolver
+                .resolve_endpoints(EndpointQuery {
+                    host: host.into(),
+                    port: addr.port(),
+                    address_family: crate::AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    deadline: Some(Instant::now() + Duration::from_secs(2)),
+                })
+                .drive::<R>();
+            let answer = answers.next().await.unwrap().unwrap();
+            match answer.outcome {
+                EndpointOutcome::Addresses(found) => assert_eq!(found, vec![addr]),
+                other => panic!("expected addresses, got {other:?}"),
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_plan_and_endpoint_plan_send_bounds() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_unpin<T: Unpin>() {}
+
+        assert_send::<ResolvePlan>();
+        assert_send::<EndpointPlan>();
+        assert_send_sync::<ResolveRequest>();
+        assert_unpin::<EndpointPlanStream<LocalOnlyRuntime>>();
+
+        #[cfg(feature = "tokio")]
+        {
+            assert_send::<ResolvePlanFuture<TokioRuntime>>();
+            assert_send::<EndpointPlanStream<TokioRuntime>>();
+            assert_unpin::<EndpointPlanStream<TokioRuntime>>();
+        }
+        #[cfg(feature = "smol")]
+        {
+            assert_send::<ResolvePlanFuture<SmolRuntime>>();
+            assert_send::<EndpointPlanStream<SmolRuntime>>();
+            assert_unpin::<EndpointPlanStream<SmolRuntime>>();
+        }
+        #[cfg(feature = "compio")]
+        {
+            assert_unpin::<EndpointPlanStream<CompioRuntime>>();
+        }
+    }
+
+    #[test]
+    fn non_send_runtime_drives_resolve_plan_and_endpoint_plan() {
+        assert_drives_plans::<LocalOnlyRuntime>(
+            "local-only.example",
+            "10.0.0.7:8080".parse().unwrap(),
+        );
+    }
+
+    #[test]
+    fn early_timer_wake_does_not_spuriously_time_out_resolve_or_endpoint_plan() {
+        let mut resolve_fut = std::pin::pin!(
+            ResolvePlan::from_future(std::future::pending())
+                .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+                .drive::<EarlyWakeRuntime>()
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(resolve_fut.as_mut().poll(&mut cx).is_pending());
+
+        let mut endpoint_stream = EndpointPlan::from_stream(stream::pending())
+            .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+            .drive::<EarlyWakeRuntime>();
+        assert!(
+            Pin::new(&mut endpoint_stream)
+                .poll_next(&mut cx)
+                .is_pending()
+        );
+    }
+
+    #[test]
+    fn ready_plan_polled_after_deadline_returns_timeout() {
+        let addr: SocketAddr = "10.0.0.9:80".parse().unwrap();
+        let fut = ResolvePlan::ready(Ok(vec![addr]))
+            .with_deadline(Some(Instant::now() + Duration::from_millis(10)))
+            .drive::<LocalOnlyRuntime>();
+        std::thread::sleep(Duration::from_millis(20));
+        let err = LocalOnlyRuntime::block_on(fut).unwrap().unwrap_err();
+        assert!(matches!(err, AioductError::Timeout));
+    }
+
+    #[test]
+    fn static_resolver_miss_is_lazy_and_respects_expired_deadline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_fallback = calls.clone();
+        let resolver = StaticResolver::with_fallback(move |_req: ResolveRequest| {
+            calls_for_fallback.fetch_add(1, Ordering::SeqCst);
+            async { Ok(vec!["127.0.0.1:80".parse().unwrap()]) }
+        });
+
+        let expired = ResolveRequest::new("unmatched.example", 80)
+            .with_deadline(Some(Instant::now() - Duration::from_millis(1)));
+        let plan = resolver.resolve(expired);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let err = LocalOnlyRuntime::block_on(plan.drive::<LocalOnlyRuntime>())
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, AioductError::Timeout));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn static_resolver_filters_addresses_by_request_family() {
+        let v4: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let mut sr = StaticResolver::new(None);
+        sr.add("dual.example".into(), vec![v4, v6]);
+
+        let only_v6 = LocalOnlyRuntime::block_on(
+            sr.resolve(
+                ResolveRequest::new("dual.example", 443)
+                    .with_address_family(crate::AddressFamily::Ipv6Only),
+            )
+            .drive::<LocalOnlyRuntime>(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(only_v6, vec![v6]);
+    }
+
+    #[cfg(feature = "smol")]
+    #[test]
+    fn resolve_plan_and_endpoint_plan_drive_on_smol() {
+        assert_drives_plans::<SmolRuntime>("smol.example", "10.0.0.5:8080".parse().unwrap());
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn resolve_plan_and_endpoint_plan_drive_on_compio() {
+        assert_drives_plans::<CompioRuntime>("local.example", "10.0.0.6:8080".parse().unwrap());
+    }
+}
+
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
-    use super::*;
     use std::net::SocketAddr;
+    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use super::*;
 
     #[tokio::test]
-    async fn resolve_default_resolve_all_wraps_single() {
+    async fn resolve_plan_ready_returns_addresses() {
         struct SingleResolver(SocketAddr);
         impl Resolve for SingleResolver {
-            fn resolve(
-                &self,
-                _host: &str,
-                _port: u16,
-            ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                let addr = self.0;
-                Box::pin(async move { Ok(addr) })
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Ok(vec![self.0]))
             }
         }
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let resolver = SingleResolver(addr);
-        let result = resolver.resolve_all("example.com", 80).await.unwrap();
+        let result = resolver
+            .resolve(ResolveRequest::new("example.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
         assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
     async fn resolve_closure_blanket_impl() {
-        let resolver = |_host: &str,
-                        _port: u16|
-         -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            Box::pin(async { Ok("127.0.0.1:443".parse().unwrap()) })
+        let resolver = |request: ResolveRequest| async move {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], request.port))])
         };
-        let result = resolver.resolve("example.com", 443).await.unwrap();
-        assert_eq!(result, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+        let result = resolver
+            .resolve(ResolveRequest::new("example.com", 443))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]);
     }
 
     #[tokio::test]
-    async fn resolve_closure_resolve_all_default() {
-        let resolver = |_host: &str,
-                        _port: u16|
-         -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            Box::pin(async { Ok("10.0.0.1:8080".parse().unwrap()) })
+    async fn resolve_plan_deadline_times_out_pending_lookup() {
+        let resolver = |_request: ResolveRequest| {
+            std::future::pending::<Result<Vec<SocketAddr>, AioductError>>()
         };
-        let result = resolver.resolve_all("example.com", 8080).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "10.0.0.1:8080".parse::<SocketAddr>().unwrap());
+        let err = resolver
+            .resolve(
+                ResolveRequest::new("slow.example", 443)
+                    .with_deadline(Some(Instant::now() + Duration::from_millis(15))),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AioductError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn resolve_plan_already_expired_deadline_skips_ready_result() {
+        let addr: SocketAddr = "10.0.0.1:80".parse().unwrap();
+        let err = ResolvePlan::ready(Ok(vec![addr]))
+            .with_deadline(Some(Instant::now() - Duration::from_millis(1)))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AioductError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn resolve_plan_drive_works_on_tokio() {
+        let addr: SocketAddr = "10.0.0.5:8080".parse().unwrap();
+        let resolver = FallbackResolver::new(
+            StaticResolver::new(None),
+            move |_req: ResolveRequest| async move { Ok(vec![addr]) },
+        );
+        let result = resolver
+            .resolve(ResolveRequest::new("fallback.example", 8080))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
@@ -412,62 +626,53 @@ mod tests {
         let addr: SocketAddr = "10.0.0.1:443".parse().unwrap();
         let mut sr = StaticResolver::new(None);
         sr.add("example.com".into(), vec![addr]);
-        let result = sr.resolve("example.com", 443).await.unwrap();
-        assert_eq!(result, addr);
+        let result = sr
+            .resolve(ResolveRequest::new("example.com", 443))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
     async fn static_resolver_override_miss_no_fallback() {
         let sr = StaticResolver::new(None);
-        let err = sr.resolve("unknown.com", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        let err = sr
+            .resolve(ResolveRequest::new("unknown.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::AddrNotAvailable)
+        );
     }
 
     #[tokio::test]
     async fn static_resolver_fallback() {
         let addr: SocketAddr = "192.168.1.1:80".parse().unwrap();
-        let fallback: Arc<dyn Resolve> = Arc::new(
-            move |_host: &str,
-                  _port: u16|
-                  -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                Box::pin(async move { Ok(addr) })
-            },
-        );
+        let fallback: Arc<dyn Resolve> =
+            Arc::new(move |_req: ResolveRequest| async move { Ok(vec![addr]) });
         let sr = StaticResolver::new(Some(fallback));
-        let result = sr.resolve("fallback.com", 80).await.unwrap();
-        assert_eq!(result, addr);
-    }
-
-    #[tokio::test]
-    async fn static_resolver_resolve_all_override_hit() {
-        let addr1: SocketAddr = "10.0.0.1:443".parse().unwrap();
-        let addr2: SocketAddr = "10.0.0.2:443".parse().unwrap();
-        let mut sr = StaticResolver::new(None);
-        sr.add("example.com".into(), vec![addr1, addr2]);
-        let result = sr.resolve_all("example.com", 443).await.unwrap();
-        assert_eq!(result, vec![addr1, addr2]);
-    }
-
-    #[tokio::test]
-    async fn static_resolver_resolve_all_fallback() {
-        let addr: SocketAddr = "192.168.1.1:80".parse().unwrap();
-        let fallback: Arc<dyn Resolve> = Arc::new(
-            move |_host: &str,
-                  _port: u16|
-                  -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                Box::pin(async move { Ok(addr) })
-            },
-        );
-        let sr = StaticResolver::new(Some(fallback));
-        let result = sr.resolve_all("fallback.com", 80).await.unwrap();
+        let result = sr
+            .resolve(ResolveRequest::new("fallback.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
         assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
-    async fn static_resolver_resolve_all_no_fallback_error() {
-        let sr = StaticResolver::new(None);
-        let err = sr.resolve_all("missing.com", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+    async fn static_resolver_multiple_override_hit() {
+        let addr1: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let addr2: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let mut sr = StaticResolver::new(None);
+        sr.add("example.com".into(), vec![addr1, addr2]);
+        let result = sr
+            .resolve(ResolveRequest::new("example.com", 443))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr1, addr2]);
     }
 
     // ── DummyConnectorSend connect error ────────────────────────────────
@@ -504,34 +709,39 @@ mod tests {
     async fn static_resolver_new_empty_overrides() {
         let sr = StaticResolver::new(None);
         // No overrides, no fallback — everything should error
-        let err = sr.resolve("any.host", 1).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
-        let err = sr.resolve_all("any.host", 1).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        let err = sr
+            .resolve(ResolveRequest::new("any.host", 1))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::AddrNotAvailable)
+        );
     }
 
-    // ── Resolve trait: resolve returns error propagates to resolve_all ───
+    // ── Resolve trait: error propagation ─────────────────────────────────
 
     #[tokio::test]
-    async fn resolve_trait_default_resolve_all_propagates_error() {
+    async fn resolve_trait_propagates_error() {
         struct FailingResolver;
         impl Resolve for FailingResolver {
-            fn resolve(
-                &self,
-                _host: &str,
-                _port: u16,
-            ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                Box::pin(async {
-                    Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        "test error",
-                    ))
-                })
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "test error",
+                )
+                .into()))
             }
         }
         let resolver = FailingResolver;
-        let err = resolver.resolve_all("fail.host", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        let err = resolver
+            .resolve(ResolveRequest::new("fail.host", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::ConnectionRefused)
+        );
         assert!(err.to_string().contains("test error"));
     }
 
@@ -539,17 +749,15 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_closure_error_propagation() {
-        let resolver = |_host: &str,
-                        _port: u16|
-         -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            Box::pin(async { Err(io::Error::new(io::ErrorKind::TimedOut, "dns timeout")) })
+        let resolver = |_request: ResolveRequest| async {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "dns timeout").into())
         };
-        let err = resolver.resolve("timeout.host", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-
-        // Default resolve_all should also propagate the error
-        let err = resolver.resolve_all("timeout.host", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let err = resolver
+            .resolve(ResolveRequest::new("timeout.host", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::TimedOut));
     }
 
     // ── StaticResolver: override replaces previous value ────────────────
@@ -562,8 +770,12 @@ mod tests {
         sr.add("example.com".into(), vec![addr1]);
         sr.add("example.com".into(), vec![addr2]);
         // Should return the second value
-        let result = sr.resolve("example.com", 80).await.unwrap();
-        assert_eq!(result, addr2);
+        let result = sr
+            .resolve(ResolveRequest::new("example.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr2]);
     }
 
     // ── DummyStream: Read/Write trait behavior ──────────────────────────

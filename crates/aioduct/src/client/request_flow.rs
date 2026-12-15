@@ -153,7 +153,7 @@ impl<B> HttpEngineCore<B> {
         force_addr: Option<SocketAddr>,
     ) -> Option<SocketAddr> {
         let addr = force_addr?;
-        if self.client_side_load_balancing.is_none() {
+        if !self.client_side_load_balancing {
             return Some(addr);
         }
         // Match the pool's origin identity even when a relative redirect

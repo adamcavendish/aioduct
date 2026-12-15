@@ -14,7 +14,6 @@ use aioduct_test_server::ConnectionCounter;
 use aioduct_test_server::h3::h3_server_streaming;
 use aioduct_test_server::tls::tls_server_with;
 use bytes::{Buf, Bytes};
-use futures_util::future::BoxFuture;
 use http::{Response, Version, header::ALT_SVC};
 use http_body_util::{BodyExt, Full};
 use tokio::runtime::{Builder, Runtime};
@@ -149,11 +148,9 @@ impl Peers {
     fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
         HttpEngineSend::<R, C>::builder()
             .tls(RustlsConnector::with_extra_roots(&self.roots))
-            .resolver(
-                |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    Box::pin(async move { Ok(([127, 0, 0, 1], port).into()) })
-                },
-            )
+            .resolver(|request: aioduct::ResolveRequest| async move {
+                Ok(vec![([127, 0, 0, 1], request.port).into()])
+            })
             .alt_svc_h3(true)
             .unwrap()
             .pool_max_connections_per_key(1)
@@ -337,19 +334,17 @@ async fn queued_stream_can_use_an_established_connection_after_replacement() {
     let client = p
         .builder::<TokioRuntime, tokio_rt::TcpConnector>()
         .pool_max_in_flight_requests_per_connection(2)
-        .resolver(
-            move |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let started = started.clone();
-                let mut gate = gate.clone();
-                Box::pin(async move {
-                    if port != origin_port {
-                        started.notify_one();
-                        gate.wait_for(|open| *open).await.unwrap();
-                    }
-                    Ok(([127, 0, 0, 1], port).into())
-                })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let started = started.clone();
+            let mut gate = gate.clone();
+            async move {
+                if request.port != origin_port {
+                    started.notify_one();
+                    gate.wait_for(|open| *open).await.unwrap();
+                }
+                Ok(vec![([127, 0, 0, 1], request.port).into()])
+            }
+        })
         .build()
         .unwrap();
     let get = |path| client.get(&format!("{}{path}", p.origin)).unwrap().send();
@@ -716,22 +711,25 @@ async fn stale_dns_at_the_same_port_cannot_fail_an_explicit_h3_request() {
             .tls(RustlsConnector::danger_accept_invalid_certs())
             .alt_svc_h3(true)
             .unwrap()
-            .resolver(
-                move |host: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    assert_eq!(port, b.port());
-                    if host == "new.test" {
-                        return Box::pin(std::future::ready(Ok(b)));
+            .resolver(move |request: aioduct::ResolveRequest| {
+                assert_eq!(request.port, b.port());
+                let is_new = request.host == "new.test";
+                if !is_new {
+                    assert_eq!(request.host, "old.test");
+                }
+                let mut wait = wait.clone();
+                let started = started.clone();
+                async move {
+                    if is_new {
+                        return Ok(vec![b]);
                     }
-                    assert_eq!(host, "old.test");
-                    let mut wait = wait.clone();
-                    let started = started.clone();
-                    Box::pin(async move {
-                        started.notify_one();
-                        wait.wait_for(|ready| *ready).await.unwrap();
-                        old_answer.map_err(Into::into)
-                    })
-                },
-            )
+                    started.notify_one();
+                    wait.wait_for(|ready| *ready).await.unwrap();
+                    old_answer
+                        .map(|addr| vec![addr])
+                        .map_err(|e| std::io::Error::from(e).into())
+                }
+            })
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();

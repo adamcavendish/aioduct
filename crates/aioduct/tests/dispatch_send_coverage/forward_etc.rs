@@ -936,15 +936,9 @@ async fn stale_if_error_serves_cached_on_network_failure() {
     let client2 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_millis(500))
-        .resolver(move |_host: &str, _port: u16| {
+        .resolver(move |_request: aioduct::ResolveRequest| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], dead_port));
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>>
-                            + Send,
-                    >,
-                >
+            async move { Ok(vec![addr]) }
         })
         .build()
         .unwrap();

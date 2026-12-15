@@ -171,19 +171,18 @@ fn stalled_origin_dns(
     Arc<tokio::sync::Notify>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    use futures_util::future::BoxFuture;
     let started = Arc::new(tokio::sync::Notify::new());
     let dns = started.clone();
     let (release, gate) = tokio::sync::oneshot::channel();
     let gate = Mutex::new(Some(gate));
-    let resolver = move |host: &str, _: u16| -> BoxFuture<'static, std::io::Result<_>> {
-        assert_eq!(host, "origin.test");
+    let resolver = move |request: crate::ResolveRequest| {
+        assert_eq!(request.host, "origin.test");
         let gate = gate.lock().unwrap().take().unwrap();
         dns.notify_one();
-        Box::pin(async move {
+        async move {
             gate.await.unwrap();
-            Ok(addr)
-        })
+            Ok(vec![addr])
+        }
     };
     (resolver, started, release)
 }
