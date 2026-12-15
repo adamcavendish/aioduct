@@ -1073,7 +1073,7 @@ fn truncated_body() -> ServerBody {
 }
 
 async fn echo_upgraded(upgraded: hyper::upgrade::Upgraded) {
-    let mut io = aioduct::UpgradedSend::from(upgraded);
+    let mut io = aioduct::Upgraded::from(upgraded);
     let mut buf = [0_u8; 1024];
 
     loop {

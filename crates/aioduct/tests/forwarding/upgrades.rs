@@ -458,7 +458,7 @@ async fn forward_h1_upgrade_survives_response_hook_extension_clear() {
                     if req.headers().get("upgrade").map(|v| v.as_bytes()) == Some(b"websocket") {
                         tokio::spawn(async move {
                             if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                let mut upgraded = aioduct::UpgradedSend::from(upgraded);
+                                let mut upgraded = aioduct::Upgraded::from(upgraded);
                                 let mut buf = vec![0u8; 64];
                                 let n = AsyncReadExt::read(&mut upgraded, &mut buf).await.unwrap();
                                 AsyncWriteExt::write_all(&mut upgraded, &buf[..n])
@@ -957,7 +957,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
                                     assert_eq!(req.uri().path(), "/ws/chat");
                                     tokio::spawn(async move {
                                         if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                            let mut io = aioduct::UpgradedSend::from(upgraded);
+                                            let mut io = aioduct::Upgraded::from(upgraded);
                                             let mut buf = vec![0u8; 1024];
                                             loop {
                                                 let n = match AsyncReadExt::read(&mut io, &mut buf)
@@ -1074,7 +1074,7 @@ async fn forward_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
                             );
                             tokio::spawn(async move {
                                 if let Ok(upgraded) = hyper::upgrade::on(&mut request).await {
-                                    let mut upgraded = aioduct::UpgradedSend::from(upgraded);
+                                    let mut upgraded = aioduct::Upgraded::from(upgraded);
                                     let mut buffer = [0_u8; 64];
                                     loop {
                                         let read = match upgraded.read(&mut buffer).await {
@@ -1219,7 +1219,7 @@ async fn no_connection_reuse_keeps_h2_connect_tunnel_alive() {
                 service_fn(|mut request: Request<hyper::body::Incoming>| async move {
                     assert_eq!(request.method(), http::Method::CONNECT);
                     tokio::spawn(async move {
-                        let mut upgraded = aioduct::UpgradedSend::from(
+                        let mut upgraded = aioduct::Upgraded::from(
                             hyper::upgrade::on(&mut request).await.unwrap(),
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

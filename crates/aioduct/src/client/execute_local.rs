@@ -10,11 +10,12 @@ use super::execute_machine::{
 use super::{
     AttemptTimeouts, FinalizedRequestState, HttpEngineLocal, PendingResponse, ResponseProcessing,
 };
-use crate::body::{RequestBody, ResponseBodyLocal};
+use crate::body::RequestBody;
 use crate::error::AioductError;
+use crate::mode::LocalMode;
 use crate::observer::{LocalAttemptObserver, Observer, RequestAttemptCounter};
 use crate::pool::ProtocolHint;
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
@@ -127,7 +128,7 @@ where
         resp: Response,
         processing: ResponseProcessing,
         max_download_bytes: Option<u64>,
-    ) -> Result<(Response<ResponseBodyLocal>, bool), AioductError> {
+    ) -> Result<(Response<ResponseBody<LocalMode>>, bool), AioductError> {
         let resp = self.core.decompress_response_if_needed(
             resp,
             &processing.method,

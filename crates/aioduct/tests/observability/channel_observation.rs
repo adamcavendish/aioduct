@@ -357,6 +357,46 @@ async fn into_inner_detaches_channel_observation_while_io_continues() {
     assert_eq!(recorder.0.lock().unwrap().len(), 4);
 }
 
+#[cfg(feature = "compio")]
+#[test]
+fn local_into_inner_detaches_channel_observation_while_io_continues() {
+    let recorder = recorder(
+        Interest::RESPONSE_CHANNEL_HANDOFF | Interest::CHANNEL_BYTES | Interest::REQUEST_FINISH,
+    );
+    let client = aioduct::CompioClient::builder()
+        .observer(recorder.clone())
+        .build_local()
+        .unwrap();
+    let (url, server) = server(false);
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let response = client
+            .get_local(&url)
+            .unwrap()
+            .header_str("connection", "upgrade")
+            .unwrap()
+            .header_str("upgrade", "test")
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let channel = response.upgrade().await.unwrap();
+        let raw = channel.into_inner();
+        assert_eq!(
+            recorder.0.lock().unwrap().last(),
+            Some(&Fact::Detached(
+                ChannelDetachReason::IntoInner,
+                false,
+                false,
+                Some(0),
+                Some(0)
+            ))
+        );
+        exchange(raw).await;
+        assert_eq!(server.await, b"xyz");
+        assert_eq!(recorder.0.lock().unwrap().len(), 4);
+    });
+}
+
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn h2_plain_connect_streams_share_the_actual_connection_association() {
@@ -388,7 +428,7 @@ async fn h2_plain_connect_streams_share_the_actual_connection_association() {
                                     );
                                     tokio::spawn(async move {
                                         let raw = hyper::upgrade::on(&mut request).await.unwrap();
-                                        let mut channel = aioduct::UpgradedSend::from(raw);
+                                        let mut channel = aioduct::Upgraded::from(raw);
                                         channel.write_all(b"abc").await.unwrap();
                                         let mut received = Vec::new();
                                         channel.read_to_end(&mut received).await.unwrap();

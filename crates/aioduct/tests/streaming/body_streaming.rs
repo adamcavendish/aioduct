@@ -1210,7 +1210,7 @@ async fn upload_echo_large() {
 // ── Trailers via the byte stream ────────────────────────────────────────────
 
 /// A chunked response with trailers exposes them through
-/// `BodyStreamSend::trailers()` after the stream is drained.
+/// `BodyStream::trailers()` after the stream is drained.
 #[tokio::test]
 async fn bytes_stream_exposes_trailers() {
     use aioduct_test_server::raw::raw_streaming_server;

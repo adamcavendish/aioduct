@@ -361,3 +361,307 @@ fn accepted_wire_modes_are_not_inferred_from_status_alone() {
     .unwrap();
     assert!(metadata.connection.is_none());
 }
+
+#[test]
+fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
+    #[derive(Clone)]
+    struct PanicReceiver {
+        facts: Arc<Mutex<Vec<&'static str>>>,
+        panic_on_start: bool,
+        panic_on_succeeded: bool,
+    }
+
+    impl Receiver for PanicReceiver {
+        fn interest(&self) -> Interest {
+            Interest::RESPONSE_CHANNEL_HANDOFF | Interest::CHANNEL_LIFECYCLE
+        }
+
+        fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+            match event {
+                ResponseChannelHandoffEvent::ChannelHandoffStarted { .. } => {
+                    self.facts.lock().unwrap().push("started");
+                    if self.panic_on_start {
+                        panic!("panic in ChannelHandoffStarted");
+                    }
+                }
+                ResponseChannelHandoffEvent::ResponseChannelHandoff { .. } => {
+                    self.facts.lock().unwrap().push("handoff");
+                    if self.panic_on_succeeded {
+                        panic!("panic in ResponseChannelHandoff");
+                    }
+                }
+                ResponseChannelHandoffEvent::ChannelHandoffCancelled { .. } => {
+                    self.facts.lock().unwrap().push("cancelled");
+                }
+                ResponseChannelHandoffEvent::ChannelHandoffFailed { .. } => {
+                    self.facts.lock().unwrap().push("failed");
+                }
+            }
+        }
+
+        fn io(&self, _: &ChannelIoEvent<'_>) {
+            self.facts.lock().unwrap().push("io");
+        }
+    }
+
+    let make_meta = || HandoffMetadata {
+        mode: ChannelHandoffMode::Http1Upgrade,
+        protocol: Some(Protocol::Upgrade(http::HeaderValue::from_static("raw"))),
+        status: http::StatusCode::SWITCHING_PROTOCOLS,
+        connection: Some(ConnectionAssociation::allocate()),
+    };
+
+    // Panic in ChannelHandoffStarted must not emit ChannelHandoffCancelled.
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let receiver = PanicReceiver {
+        facts: facts.clone(),
+        panic_on_start: true,
+        panic_on_succeeded: false,
+    };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = Handoff::start(receiver, make_meta());
+    }));
+    assert!(caught.is_err());
+    assert_eq!(*facts.lock().unwrap(), vec!["started"]);
+
+    // Panic in ResponseChannelHandoff must not emit ChannelHandoffCancelled or Detached.
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let receiver = PanicReceiver {
+        facts: facts.clone(),
+        panic_on_start: false,
+        panic_on_succeeded: true,
+    };
+    let handoff = Handoff::start(receiver, make_meta());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = handoff.succeeded();
+    }));
+    assert!(caught.is_err());
+    assert_eq!(*facts.lock().unwrap(), vec!["started", "handoff"]);
+}
+
+#[test]
+fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
+    use crate::observer::{
+        LocalRequestObservationHandle, NoopConnectionObservation, Observer, RequestFinish,
+        RequestFinishReason, RequestInfo, RequestObservation, ResponseInfo, ResponseSource,
+        SendRequestObservationHandle,
+    };
+    use crate::runtime::task_group::TaskGroup;
+    use crate::upgrade::{LocalH1Handoff, PendingUpgrade};
+    use http_body_util::BodyExt;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        HandoffStarted,
+        HandoffCancelled,
+        HandoffFailed,
+        HttpFailed,
+        HttpAbandoned,
+    }
+
+    #[derive(Clone)]
+    struct UpgradeObserver(Arc<Mutex<Vec<Event>>>);
+
+    impl Observer for UpgradeObserver {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (
+                Interest::RESPONSE_CHANNEL_HANDOFF | Interest::REQUEST_FINISH,
+                self.clone(),
+            )
+        }
+    }
+
+    impl RequestObservation for UpgradeObserver {
+        fn on_request_finish(&self, event: &RequestFinish<'_>) {
+            let mapped = match event.reason {
+                RequestFinishReason::ConsumerAbandoned => Event::HttpAbandoned,
+                RequestFinishReason::Failed { .. } => Event::HttpFailed,
+                _ => panic!("unexpected HTTP finish"),
+            };
+            self.0.lock().unwrap().push(mapped);
+        }
+
+        fn on_response_channel_handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+            let mapped = match event {
+                ResponseChannelHandoffEvent::ChannelHandoffStarted { .. } => Event::HandoffStarted,
+                ResponseChannelHandoffEvent::ChannelHandoffCancelled { .. } => {
+                    Event::HandoffCancelled
+                }
+                ResponseChannelHandoffEvent::ChannelHandoffFailed { .. } => Event::HandoffFailed,
+                ResponseChannelHandoffEvent::ResponseChannelHandoff { .. } => {
+                    panic!("unexpected handoff success")
+                }
+            };
+            self.0.lock().unwrap().push(mapped);
+        }
+    }
+
+    let make_send_resp = |observer: &UpgradeObserver, pending: Option<PendingUpgrade>| {
+        let body = http_body_util::Empty::<bytes::Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let mut inner = http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .body(body)
+            .unwrap();
+        inner.extensions_mut().insert(HandoffMetadata {
+            mode: ChannelHandoffMode::Http1Upgrade,
+            protocol: Some(Protocol::Upgrade(http::HeaderValue::from_static("raw"))),
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            connection: Some(ConnectionAssociation::allocate()),
+        });
+        let mut resp = crate::Response::from_boxed(inner, "http://localhost/".parse().unwrap());
+        resp.pending_upgrade = pending.map(Box::new);
+        let method = http::Method::GET;
+        let uri = "http://localhost/".parse().unwrap();
+        let mut handle = SendRequestObservationHandle::new(
+            observer,
+            RequestInfo {
+                method: &method,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .unwrap();
+        handle.observe_headers(ResponseInfo {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            version: Some(http::Version::HTTP_11),
+            source: ResponseSource::Transport,
+        });
+        handle.attach_to_send_response(&mut resp, true);
+        drop(handle);
+        resp
+    };
+
+    let make_local_resp = |observer: &UpgradeObserver, pending: Option<PendingUpgrade>| {
+        let body = http_body_util::Empty::<bytes::Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let mut inner = http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .body(body)
+            .unwrap();
+        inner.extensions_mut().insert(HandoffMetadata {
+            mode: ChannelHandoffMode::Http1Upgrade,
+            protocol: Some(Protocol::Upgrade(http::HeaderValue::from_static("raw"))),
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            connection: Some(ConnectionAssociation::allocate()),
+        });
+        let mut resp =
+            crate::Response::from_boxed(inner, "http://localhost/".parse().unwrap()).into_local();
+        resp.pending_upgrade = pending.map(Box::new);
+        let method = http::Method::GET;
+        let uri = "http://localhost/".parse().unwrap();
+        let mut handle = LocalRequestObservationHandle::new(
+            observer,
+            RequestInfo {
+                method: &method,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .unwrap();
+        handle.observe_headers(ResponseInfo {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            version: Some(http::Version::HTTP_11),
+            source: ResponseSource::Transport,
+        });
+        handle.attach_to_local_response(&mut resp, true);
+        drop(handle);
+        resp
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // 1. Unpolled upgrade future drop: HttpAbandoned only (no Started/Cancelled).
+    for is_local in [false, true] {
+        let obs = UpgradeObserver(Arc::new(Mutex::new(Vec::new())));
+        if is_local {
+            let fut = make_local_resp(&obs, None).upgrade();
+            drop(fut);
+        } else {
+            let fut = make_send_resp(&obs, None).upgrade();
+            drop(fut);
+        }
+        assert_eq!(*obs.0.lock().unwrap(), vec![Event::HttpAbandoned]);
+    }
+
+    // 2. Polled upgrade future cancelled while waiting: Started -> Cancelled -> HttpAbandoned.
+    {
+        let obs = UpgradeObserver(Arc::new(Mutex::new(Vec::new())));
+        let group = TaskGroup::default();
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let pending = PendingUpgrade::H1Send(
+            crate::upgrade::PendingUpgradeSend::from_parts_for_test(rx, group.close_on_drop()),
+        );
+        let resp = make_send_resp(&obs, Some(pending));
+        {
+            let mut fut = pin!(resp.upgrade());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(*obs.0.lock().unwrap(), vec![Event::HandoffStarted]);
+        }
+        drop(tx);
+        assert_eq!(
+            *obs.0.lock().unwrap(),
+            vec![
+                Event::HandoffStarted,
+                Event::HandoffCancelled,
+                Event::HttpAbandoned,
+            ]
+        );
+    }
+
+    {
+        let obs = UpgradeObserver(Arc::new(Mutex::new(Vec::new())));
+        let group = TaskGroup::default();
+        let handoff = LocalH1Handoff::default();
+        handoff.request_started();
+        let local_upgrade = handoff.finish_headers(true).unwrap();
+        let pending = PendingUpgrade::H1Local(local_upgrade, group.close_on_drop());
+        let resp = make_local_resp(&obs, Some(pending));
+        {
+            let mut fut = pin!(resp.upgrade());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(*obs.0.lock().unwrap(), vec![Event::HandoffStarted]);
+        }
+        assert_eq!(
+            *obs.0.lock().unwrap(),
+            vec![
+                Event::HandoffStarted,
+                Event::HandoffCancelled,
+                Event::HttpAbandoned,
+            ]
+        );
+    }
+
+    // 3. Upgrade failure ordering: Started -> HttpFailed -> HandoffFailed.
+    for is_local in [false, true] {
+        let obs = UpgradeObserver(Arc::new(Mutex::new(Vec::new())));
+        if is_local {
+            let mut fut = pin!(make_local_resp(&obs, None).upgrade());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        } else {
+            let mut fut = pin!(make_send_resp(&obs, None).upgrade());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        }
+        assert_eq!(
+            *obs.0.lock().unwrap(),
+            vec![
+                Event::HandoffStarted,
+                Event::HttpFailed,
+                Event::HandoffFailed,
+            ]
+        );
+    }
+}

@@ -1,8 +1,8 @@
 use super::*;
 use http_body_util::BodyExt;
 
-fn empty_body() -> ResponseBodySend {
-    ResponseBodySend::from_boxed(
+fn empty_body() -> ResponseBody {
+    ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::new())
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -259,7 +259,7 @@ fn links_parsed_from_header() {
 
 #[tokio::test]
 async fn bytes_returns_body() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -272,7 +272,7 @@ async fn bytes_returns_body() {
 
 #[tokio::test]
 async fn text_returns_string() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("world"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -307,7 +307,7 @@ fn error_for_status_ref_5xx() {
 
 #[test]
 fn is_end_stream_empty_boxed() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -317,7 +317,7 @@ fn is_end_stream_empty_boxed() {
 
 #[test]
 fn is_end_stream_non_empty_boxed() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -327,7 +327,7 @@ fn is_end_stream_non_empty_boxed() {
 
 #[test]
 fn size_hint_empty_boxed() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -338,7 +338,7 @@ fn size_hint_empty_boxed() {
 
 #[test]
 fn size_hint_full_boxed() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -362,7 +362,7 @@ fn error_for_status_ref_1xx_is_ok() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_valid() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(r#"{"key":"value"}"#))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -377,7 +377,7 @@ async fn json_valid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_invalid() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("not json"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -391,7 +391,7 @@ async fn json_invalid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_matching_content_type() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(
             r#"{"type":"about:blank","title":"Not Found","status":404}"#,
         ))
@@ -412,7 +412,7 @@ async fn problem_details_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_non_matching_content_type() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("{}"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -428,7 +428,7 @@ async fn problem_details_non_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_no_content_type() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("{}"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -440,7 +440,7 @@ async fn problem_details_no_content_type() {
 
 #[tokio::test]
 async fn text_non_utf8() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(vec![0xff, 0xfe, 0x41]))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -507,7 +507,7 @@ fn tls_info_initially_none_and_remote_addr_none() {
 #[tokio::test]
 async fn text_with_charset_latin1() {
     // Latin-1 encoded byte 0xe9 is 'e' with acute accent
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -524,7 +524,7 @@ async fn text_with_charset_latin1() {
 #[cfg(feature = "charset")]
 #[tokio::test]
 async fn text_with_charset_defaults_to_utf8() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello utf8"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -545,7 +545,7 @@ fn into_boxed_from_incoming_variant() {
     let boxed: RequestBodySend = http_body_util::Full::new(bytes::Bytes::from("test"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let body = ResponseBodySend::from_boxed(boxed);
+    let body = ResponseBody::from_boxed(boxed);
     // Verify the body has data
     assert!(!http_body::Body::is_end_stream(&body));
     let hint = http_body::Body::size_hint(&body);
@@ -554,7 +554,7 @@ fn into_boxed_from_incoming_variant() {
 
 #[test]
 fn decompress_passthrough_no_encoding() {
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("raw"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -581,7 +581,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
     let encoded = encoder.finish().unwrap();
     let slice = bytes::Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
 
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(slice.clone())
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -622,7 +622,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
 fn decompress_skips_204_and_304_and_preserves_headers() {
     let accept = crate::decompress::AcceptEncoding::default();
     for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
-        let body = ResponseBodySend::from_boxed(
+        let body = ResponseBody::from_boxed(
             http_body_util::Empty::new()
                 .map_err(|never| match never {})
                 .boxed_unsync(),
@@ -656,7 +656,7 @@ fn decompress_skips_204_and_304_and_preserves_headers() {
 #[test]
 fn apply_read_timeout_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("timeout"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -671,7 +671,7 @@ fn apply_read_timeout_wraps_body() {
 #[test]
 fn apply_bandwidth_limit_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBodySend::from_boxed(
+    let body = ResponseBody::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("limited"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -683,27 +683,29 @@ fn apply_bandwidth_limit_wraps_body() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-// ── Tests for Response<ResponseBodyLocal> ────────────────────────────────
+// ── Tests for Response<ResponseBody<LocalMode>> ───────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
 mod local_tests {
     use super::*;
     use http_body_util::BodyExt;
 
-    fn local_body(data: &[u8]) -> crate::body::ResponseBodyLocal {
-        crate::body::ResponseBodyLocal::from_inner(Box::pin(
+    fn local_body(data: &[u8]) -> crate::response::ResponseBody<crate::mode::LocalMode> {
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
             http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
                 .map_err(|never| match never {}),
         ))
     }
 
-    fn empty_local_body() -> crate::body::ResponseBodyLocal {
-        crate::body::ResponseBodyLocal::from_inner(Box::pin(
+    fn empty_local_body() -> crate::response::ResponseBody<crate::mode::LocalMode> {
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
             http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
         ))
     }
 
-    fn make_local_response(status: u16) -> Response<crate::body::ResponseBodyLocal> {
+    fn make_local_response(
+        status: u16,
+    ) -> Response<crate::response::ResponseBody<crate::mode::LocalMode>> {
         let inner = http::Response::builder()
             .status(status)
             .body(empty_local_body())
@@ -789,7 +791,7 @@ mod local_tests {
 
     #[test]
     fn into_local_conversion() {
-        let send_body = ResponseBodySend::from_boxed(
+        let send_body = ResponseBody::from_boxed(
             http_body_util::Full::new(bytes::Bytes::from("test"))
                 .map_err(|never| match never {})
                 .boxed_unsync(),

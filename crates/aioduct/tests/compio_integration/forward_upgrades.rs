@@ -274,7 +274,10 @@ fn start_tls_h2_connect_echo_server(
     (rx.recv().unwrap(), certificate_der, negotiated_h2)
 }
 
-async fn assert_local_upgrade_echo(upgraded: &mut aioduct::UpgradedLocal, payload: &'static [u8]) {
+async fn assert_local_upgrade_echo(
+    upgraded: &mut aioduct::Upgraded<aioduct::LocalMode>,
+    payload: &'static [u8],
+) {
     compio_runtime::time::timeout(Duration::from_secs(2), async {
         let mut remaining = payload;
         while !remaining.is_empty() {
@@ -563,6 +566,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
 
         let mut upgraded = response.upgrade().await.unwrap();
         assert_local_upgrade_echo(&mut upgraded, b"local h2 tunnel").await;
+        let raw = upgraded.into_inner();
 
         let ordinary = client
             .get_local(&format!("http://{upstream_addr}/ordinary"))
@@ -575,8 +579,9 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
         assert_eq!(
             connections.load(std::sync::atomic::Ordering::SeqCst),
             2,
-            "an extended CONNECT tunnel must retain its active-stream capacity"
+            "into_inner must retain the local H2 CONNECT active-stream capacity"
         );
+        drop(raw);
     });
 }
 

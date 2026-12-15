@@ -1237,7 +1237,7 @@ impl SendRequestObservationHandle {
         response.map_body(|body| {
             use http_body_util::BodyExt;
             let (body, owner) = body.into_parts();
-            crate::response::ResponseBodySend::with_owner(
+            crate::response::ResponseBody::with_owner(
                 original_data::OriginalDataBody::new(body, snapshot).boxed_unsync(),
                 owner,
             )
@@ -1516,7 +1516,7 @@ impl LocalRequestObservationHandle {
         response.map_body(|body| {
             use http_body_util::BodyExt;
             let (body, owner) = body.into_parts();
-            crate::response::ResponseBodySend::with_owner(
+            crate::response::ResponseBody::with_owner(
                 original_data::OriginalDataBody::new(body, snapshot).boxed_unsync(),
                 owner,
             )
@@ -1551,7 +1551,9 @@ impl LocalRequestObservationHandle {
 
     pub(crate) fn attach_to_local_response(
         &mut self,
-        response: &mut crate::response::Response<crate::body::ResponseBodyLocal>,
+        response: &mut crate::response::Response<
+            crate::response::ResponseBody<crate::mode::LocalMode>,
+        >,
         awaiting_handoff: bool,
     ) {
         if let Some(mut owner) = self.owner.take() {

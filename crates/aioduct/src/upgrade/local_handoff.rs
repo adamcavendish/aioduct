@@ -1,5 +1,6 @@
 use super::managed::{ManagedIo, closed};
-use super::{PendingUpgrade, UpgradedLocal};
+use super::{LocalBufferedIo, PendingUpgrade, RawUpgraded};
+use crate::mode::LocalMode;
 use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 use futures_channel::oneshot;
 use parking_lot::Mutex;
@@ -67,7 +68,7 @@ impl LocalH1Handoff {
 }
 
 impl LocalUpgrade {
-    pub(crate) fn attach(self, response: &mut crate::Response, group: &TaskGroup) {
+    pub(crate) fn attach<B>(self, response: &mut crate::Response<B>, group: &TaskGroup) {
         response
             .extensions_mut()
             .remove::<hyper::upgrade::OnUpgrade>();
@@ -81,7 +82,7 @@ impl LocalUpgrade {
 // The shared response pipeline carries Send values. Only the claim and its
 // acknowledgement cross that boundary. The driver delivers Local I/O on its
 // thread.
-type Destination = RefCell<Option<UpgradedLocal>>;
+type Destination = RefCell<Option<RawUpgraded<LocalMode>>>;
 thread_local! {
     static CLAIMS: RefCell<HashMap<usize, Weak<Destination>>> = RefCell::default();
 }
@@ -126,7 +127,7 @@ impl LocalUpgrade {
     pub(super) async fn claim(
         self,
         close: CloseOnDrop,
-    ) -> Result<UpgradedLocal, crate::AioductError> {
+    ) -> Result<RawUpgraded<LocalMode>, crate::AioductError> {
         let waiting = Waiting::new();
         let (ready, received) = oneshot::channel();
         self.0
@@ -164,8 +165,8 @@ impl LocalH1Handoff {
         let Some(slot) = slot else {
             return;
         };
-        let (io, owner) = ManagedIo::new(UpgradedLocal::new(parts.io, parts.read_buf));
-        slot.replace(Some(UpgradedLocal::new(io, bytes::Bytes::new())));
+        let (io, owner) = ManagedIo::new(LocalBufferedIo::new(parts.io, parts.read_buf));
+        slot.replace(Some(RawUpgraded::<LocalMode>::from_managed(io)));
         drop(slot);
         if claim.ready.send(()).is_ok() {
             owner.await;

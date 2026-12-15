@@ -11,7 +11,7 @@ use crate::client::HttpEngineSend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::observer::{NoopObserver, Observer};
-use crate::response::{Response, ResponseBodySend};
+use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
@@ -31,7 +31,7 @@ where
     O::Observation: Send + Sync,
     O::ConnectionObservation: Send + Sync,
 {
-    type Body = ResponseBodySend;
+    type Body = ResponseBody;
     type Sleep = R::Sleep;
     type RequestFut<'a>
         = SendRequestFut<'a>

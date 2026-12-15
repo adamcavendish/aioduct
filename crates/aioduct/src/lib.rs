@@ -127,6 +127,9 @@ mod happy_eyeballs;
 /// Hickory DNS resolver integration.
 #[cfg(feature = "hickory-dns")]
 pub mod hickory;
+/// Execution mode markers distinguishing `Send` and `!Send` carriers.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mode;
 /// Internal connection pool for HTTP keep-alive.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pool;
@@ -179,9 +182,7 @@ pub mod http3;
 
 pub use address_family::AddressFamily;
 pub use bandwidth::BandwidthLimiter;
-#[cfg(not(target_arch = "wasm32"))]
-pub use body::BodyStreamLocal;
-pub use body::{BodyStreamSend, RequestBody};
+pub use body::RequestBody;
 pub use cache::{CacheConfig, CacheEntry, CacheStore, HttpCache, InMemoryCacheStore};
 pub use client_side_load_balancing::ClientSideLoadBalancingConfig;
 pub use content_range::ContentRange;
@@ -228,17 +229,19 @@ pub use proxy::{NoProxy, ProxyChain, ProxyConfig, ProxySettings};
 pub use proxy_credential::{CompositeResolver, CredentialResolver, EnvCredentialResolver};
 pub use redirect::{RedirectAction, RedirectPolicy};
 pub use retry::{RetryBudget, RetryConfig, RetryContext, RetryDecision, RetryOutcome};
-#[cfg(not(target_arch = "wasm32"))]
-pub use sse::SseStreamLocal;
-pub use sse::{SseDecoder, SseEvent, SseMessage, SseStream, SseStreamSend};
+pub use sse::{SseDecoder, SseEvent, SseMessage};
 pub use throttle::RateLimiter;
-pub use traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt};
+pub use traits::{
+    ByteStreamExt, HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt,
+};
 
 #[cfg(feature = "json")]
 pub use problem::ProblemDetails;
 
 // ── Re-exports: native-only ──────────────────────────────────────────────────
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use body::{BodyNext, BodyStream};
 #[cfg(not(target_arch = "wasm32"))]
 pub use chunk_download::{ChunkDownloadLocal, ChunkDownloadSend, Probe, Validator};
 #[cfg(not(target_arch = "wasm32"))]
@@ -257,12 +260,14 @@ pub use forward::forward_local::ForwardBuilderLocal;
 #[cfg(feature = "hickory-dns")]
 pub use hickory::HickoryResolver;
 #[cfg(not(target_arch = "wasm32"))]
+pub use mode::{ExecutionMode, LocalMode, SendMode};
+#[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilderLocal;
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilderSend;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use response::Response;
+pub use response::{Response, ResponseBody};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub use runtime::SystemResolver;
 #[cfg(not(target_arch = "wasm32"))]
@@ -273,6 +278,8 @@ pub use runtime::{
     ResolvePlanFuture, ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
     StaticResolver,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use sse::{SseNext, SseStream};
 #[cfg(feature = "wasi-p2")]
 pub use traits::OwnedWasiRequestBuilder;
 #[cfg(feature = "wasm")]
@@ -281,11 +288,7 @@ pub use traits::OwnedWasmRequestBuilder;
 pub use traits::{OwnedRequestBuilderLocal, OwnedRequestBuilderSend};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use upgrade::RawUpgraded;
-#[cfg(not(target_arch = "wasm32"))]
-pub use upgrade::UpgradedLocal;
-#[cfg(not(target_arch = "wasm32"))]
-pub use upgrade::UpgradedSend;
+pub use upgrade::{RawUpgraded, Upgraded};
 
 /// Convenience alias for [`HttpEngineSend`] using the Tokio runtime.
 #[cfg(feature = "tokio")]

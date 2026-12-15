@@ -265,7 +265,7 @@ retained_upgrade_case!(
     TokioClient,
     build,
     request,
-    crate::UpgradedSend::into_inner
+    crate::Upgraded::into_inner
 );
 #[cfg(feature = "smol")]
 retained_upgrade_case!(
@@ -275,7 +275,7 @@ retained_upgrade_case!(
     SmolClient,
     build,
     request,
-    crate::UpgradedSend::into_inner
+    crate::Upgraded::into_inner
 );
 #[cfg(feature = "compio")]
 retained_upgrade_case!(
@@ -285,7 +285,7 @@ retained_upgrade_case!(
     CompioClient,
     build_local,
     request_local,
-    std::convert::identity
+    crate::Upgraded::into_inner
 );
 
 #[cfg(feature = "compio")]

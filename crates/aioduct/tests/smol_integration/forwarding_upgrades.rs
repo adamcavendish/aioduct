@@ -60,7 +60,7 @@ async fn start_upgrade_upstream() -> (SocketAddr, TunnelReport) {
                         let upgraded = upgrade
                             .await
                             .map_err(|error| format!("upstream upgrade failed: {error}"))?;
-                        let mut tunnel = aioduct::UpgradedSend::from(upgraded);
+                        let mut tunnel = aioduct::Upgraded::from(upgraded);
                         hyper_write_all(&mut tunnel, UPSTREAM_GREETING).await?;
                         let mut payload = vec![0; DOWNSTREAM_PAYLOAD.len()];
                         hyper_read_exact(&mut tunnel, &mut payload).await?;
@@ -135,7 +135,7 @@ async fn start_upgrade_broker(
                         let downstream = downstream_upgrade
                             .await
                             .map_err(|error| format!("downstream upgrade failed: {error}"))?;
-                        let mut downstream = aioduct::UpgradedSend::from(downstream);
+                        let mut downstream = aioduct::Upgraded::from(downstream);
                         let mut upstream = upstream_response
                             .upgrade()
                             .await
@@ -214,7 +214,7 @@ async fn h2_connect_echo_response(
         let Ok(upgraded) = hyper::upgrade::on(&mut request).await else {
             return;
         };
-        let mut tunnel = aioduct::UpgradedSend::from(upgraded);
+        let mut tunnel = aioduct::Upgraded::from(upgraded);
         let mut buffer = [0_u8; 64];
         loop {
             let read = match hyper_read(&mut tunnel, &mut buffer).await {
@@ -345,7 +345,7 @@ async fn start_h2_connect_broker(
                         let downstream = downstream_upgrade
                             .await
                             .map_err(|error| format!("downstream H2 upgrade failed: {error}"))?;
-                        let mut downstream = aioduct::UpgradedSend::from(downstream);
+                        let mut downstream = aioduct::Upgraded::from(downstream);
                         let mut upstream = upstream_response
                             .upgrade()
                             .await
@@ -430,7 +430,7 @@ async fn assert_real_incoming_h2_connect_round_trips(expected_protocol: Option<&
     )
     .await
     .unwrap();
-    let mut tunnel = aioduct::UpgradedSend::from(upgraded);
+    let mut tunnel = aioduct::Upgraded::from(upgraded);
     hyper_write_all(&mut tunnel, DOWNSTREAM_PAYLOAD)
         .await
         .unwrap();

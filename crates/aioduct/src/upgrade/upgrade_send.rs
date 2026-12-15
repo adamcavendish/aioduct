@@ -1,57 +1,79 @@
 use std::pin::Pin;
-use std::task::Poll;
+use std::task::{Context, Poll};
 
-use super::PendingUpgrade;
-use super::managed::{ManagedIo, closed};
-use crate::runtime::RuntimePoll;
-use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 use futures_channel::oneshot;
 
-use super::observation::{Handoff, HandoffMetadata, SendChannel, io_error};
+use super::managed::{ManagedIo, closed};
+use super::observation::{Handoff, HandoffMetadata};
+use super::{PendingUpgrade, RawUpgraded, Upgraded};
 use crate::error::AioductError;
-use crate::observer::{ChannelDetachReason, ChannelIoOperation};
+use crate::mode::{
+    SendMode,
+    sealed::{SendChannelSlot, SendUpgradeIo},
+};
+use crate::runtime::RuntimePoll;
+use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
-/// A bidirectional IO stream from an HTTP upgrade on a `Send` runtime.
-///
-/// Obtained by calling [`Response::upgrade()`](crate::Response::upgrade) after
-/// receiving an HTTP/1 upgrade or a successful CONNECT tunnel. Implements
-/// Hyper's `Read` and `Write` traits for use with WebSocket libraries.
-pub struct UpgradedSend {
-    inner: RawUpgraded,
-    continuation: Option<Box<SendChannel>>,
+pub(crate) struct SendIo(SendIoInner);
+
+enum SendIoInner {
+    Managed(ManagedIo<hyper::upgrade::Upgraded>),
+    Hyper(hyper::upgrade::Upgraded),
 }
 
-/// Bidirectional I/O returned by [`UpgradedSend::into_inner`]. Buffered bytes
-/// are read first. The handle retains the tunnel's transport or stream lease.
-pub struct RawUpgraded {
-    io: SendIo,
-    _close: Option<CloseOnDrop>,
-    _active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
+impl hyper::rt::Read for SendIo {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().0 {
+            SendIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
+            SendIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
+        }
+    }
 }
 
-impl RawUpgraded {
+impl hyper::rt::Write for SendIo {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut self.get_mut().0 {
+            SendIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
+            SendIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().0 {
+            SendIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
+            SendIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().0 {
+            SendIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
+            SendIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
+        }
+    }
+}
+
+impl RawUpgraded<SendMode> {
     fn from_hyper(
         io: hyper::upgrade::Upgraded,
         permit: Option<crate::pool::ActiveStreamPermit>,
     ) -> Self {
         Self {
-            io: SendIo::Hyper(io),
-            _close: None,
+            io: SendUpgradeIo(SendIo(SendIoInner::Hyper(io))),
+            close: None,
             _active_stream_permit: permit,
-        }
-    }
-}
-
-enum SendIo {
-    Managed(ManagedIo<hyper::upgrade::Upgraded>),
-    Hyper(hyper::upgrade::Upgraded),
-}
-
-impl SendIo {
-    fn pinned(&mut self) -> Pin<&mut dyn super::UpgradeIo> {
-        match self {
-            Self::Managed(io) => Pin::new(io),
-            Self::Hyper(io) => Pin::new(io),
         }
     }
 }
@@ -92,280 +114,46 @@ impl PendingUpgradeSend {
         }
     }
 
-    pub(super) async fn claim(self) -> Result<RawUpgraded, AioductError> {
+    pub(super) async fn claim(self) -> Result<RawUpgraded<SendMode>, AioductError> {
         let io = self.ready.await.map_err(|_| closed())??;
         if self.close.is_closing() {
             return Err(closed().into());
         }
         Ok(RawUpgraded {
-            io: SendIo::Managed(io),
-            _close: Some(self.close),
+            io: SendUpgradeIo(SendIo(SendIoInner::Managed(io))),
+            close: Some(self.close),
             _active_stream_permit: None,
         })
     }
-}
 
-impl hyper::rt::Read for RawUpgraded {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        self.io.pinned().poll_read(cx, buf)
+    #[cfg(test)]
+    pub(super) fn from_parts_for_test(
+        ready: oneshot::Receiver<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
+        close: CloseOnDrop,
+    ) -> Self {
+        Self { ready, close }
     }
 }
 
-impl hyper::rt::Write for RawUpgraded {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        self.io.pinned().poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        self.io.pinned().poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        self.io.pinned().poll_shutdown(cx)
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl tokio::io::AsyncRead for RawUpgraded {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // SAFETY: Hyper reborrows only the unfilled tail and preserves initialized bytes.
-        let n = unsafe {
-            let mut hbuf = hyper::rt::ReadBuf::uninit(buf.unfilled_mut());
-            match hyper::rt::Read::poll_read(std::pin::Pin::new(&mut *self), cx, hbuf.unfilled()) {
-                Poll::Ready(Ok(())) => hbuf.filled().len(),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        // SAFETY: Hyper filled exactly n bytes in the borrowed Tokio tail.
-        unsafe { buf.assume_init(n) };
-        buf.advance(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl tokio::io::AsyncWrite for RawUpgraded {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        hyper::rt::Write::poll_write(std::pin::Pin::new(&mut *self), cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_flush(std::pin::Pin::new(&mut *self), cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_shutdown(std::pin::Pin::new(&mut *self), cx)
-    }
-}
-
-impl UpgradedSend {
-    pub(crate) fn new(inner: hyper::upgrade::Upgraded) -> Self {
+impl Upgraded<SendMode> {
+    fn new(inner: hyper::upgrade::Upgraded) -> Self {
         Self {
             inner: RawUpgraded::from_hyper(inner, None),
-            continuation: None,
+            continuation: SendChannelSlot(None),
         }
-    }
-
-    /// Detach channel observation and continue using the managed I/O handle.
-    pub fn into_inner(mut self) -> RawUpgraded {
-        if let Some(channel) = &mut self.continuation {
-            channel.detach(ChannelDetachReason::IntoInner);
-        }
-        self.inner
     }
 }
 
-impl From<hyper::upgrade::Upgraded> for UpgradedSend {
+impl From<hyper::upgrade::Upgraded> for Upgraded<SendMode> {
     fn from(inner: hyper::upgrade::Upgraded) -> Self {
         Self::new(inner)
     }
 }
 
-impl hyper::rt::Read for UpgradedSend {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.continuation.is_none() {
-            return std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-        let available = buf.remaining();
-        // SAFETY: the child cursor borrows the caller's unfilled memory. Only a
-        // successful read's initialized extent is committed to its parent.
-        let result = unsafe {
-            let mut child = hyper::rt::ReadBuf::uninit(buf.as_mut());
-            match std::pin::Pin::new(&mut self.inner).poll_read(cx, child.unfilled()) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(child.filled().len())),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Pending => Poll::Pending,
-            }
-        };
-        match result {
-            Poll::Ready(Ok(delivered)) => {
-                // SAFETY: delivered is the filled length of this cursor's child buffer.
-                unsafe {
-                    buf.advance(delivered);
-                }
-                if let Some(channel) = &mut self.continuation {
-                    channel.read(available, delivered);
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(io_error(
-                &self.continuation,
-                ChannelIoOperation::Read,
-                error,
-            )),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl hyper::rt::Write for UpgradedSend {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(accepted)) => {
-                if let Some(channel) = &mut self.continuation {
-                    channel.written(accepted);
-                }
-                Poll::Ready(Ok(accepted))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(io_error(
-                &self.continuation,
-                ChannelIoOperation::Write,
-                error,
-            )),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(Err(error)) => Poll::Ready(io_error(
-                &self.continuation,
-                ChannelIoOperation::Flush,
-                error,
-            )),
-            result => result,
-        }
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => {
-                if let Some(channel) = &mut self.continuation {
-                    channel.shutdown();
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(io_error(
-                &self.continuation,
-                ChannelIoOperation::Shutdown,
-                error,
-            )),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl std::fmt::Debug for UpgradedSend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpgradedSend").finish()
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl tokio::io::AsyncRead for UpgradedSend {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // SAFETY: Hyper reborrows only the unfilled tail and preserves initialized bytes.
-        let n = unsafe {
-            let mut hbuf = hyper::rt::ReadBuf::uninit(buf.unfilled_mut());
-            match hyper::rt::Read::poll_read(std::pin::Pin::new(&mut *self), cx, hbuf.unfilled()) {
-                Poll::Ready(Ok(())) => hbuf.filled().len(),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        // SAFETY: Hyper filled exactly n bytes in the borrowed Tokio tail.
-        unsafe { buf.assume_init(n) };
-        buf.advance(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl tokio::io::AsyncWrite for UpgradedSend {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        hyper::rt::Write::poll_write(std::pin::Pin::new(&mut *self), cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_flush(std::pin::Pin::new(&mut *self), cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        hyper::rt::Write::poll_shutdown(std::pin::Pin::new(&mut *self), cx)
-    }
-}
-
 pub(crate) async fn on_upgrade(
-    response: &mut http::Response<crate::response::ResponseBodySend>,
+    response: &mut http::Response<crate::response::ResponseBody>,
     pending: Option<PendingUpgrade>,
-) -> Result<UpgradedSend, AioductError> {
+) -> Result<Upgraded, AioductError> {
     let mut handoff = response
         .extensions_mut()
         .remove::<HandoffMetadata>()
@@ -409,9 +197,9 @@ pub(crate) async fn on_upgrade(
     }
     response.body_mut().finish_handoff();
     let continuation = handoff.and_then(Handoff::succeeded);
-    Ok(UpgradedSend {
+    Ok(Upgraded {
         inner: upgraded,
-        continuation,
+        continuation: SendChannelSlot(continuation),
     })
 }
 
@@ -421,7 +209,7 @@ mod tests {
     use crate::runtime::tokio_rt::TokioIo;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn upgraded_from_handshake() -> (UpgradedSend, tokio::io::DuplexStream) {
+    async fn upgraded_from_handshake() -> (Upgraded, tokio::io::DuplexStream) {
         let (client_io, server_io) = tokio::io::duplex(1024);
         let io = TokioIo::new(client_io);
 
@@ -456,14 +244,14 @@ mod tests {
 
         let hyper_upgraded = hyper::upgrade::on(resp).await.unwrap();
         let server = server_handle.await.unwrap();
-        (UpgradedSend::new(hyper_upgraded), server)
+        (Upgraded::new(hyper_upgraded), server)
     }
 
     #[tokio::test]
     async fn debug_format() {
         let (upgraded, _server) = upgraded_from_handshake().await;
         let dbg = format!("{upgraded:?}");
-        assert!(dbg.contains("UpgradedSend"));
+        assert!(dbg.contains("Upgraded"));
     }
 
     #[tokio::test]

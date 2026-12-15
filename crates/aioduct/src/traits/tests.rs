@@ -2,18 +2,24 @@ use http::header::CONTENT_RANGE;
 use http_body_util::{BodyExt, Full};
 
 use super::*;
+#[cfg(feature = "tokio")]
 use crate::client::HttpEngineSend;
+#[cfg(any(feature = "tokio", feature = "compio"))]
 use crate::error::AioductError;
-use crate::response::{Response, ResponseBodySend};
+use crate::response::{Response, ResponseBody};
+#[cfg(feature = "tokio")]
 use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
+#[cfg(any(feature = "tokio", feature = "compio"))]
 fn assert_http_client<C: HttpClient>() {}
 
+#[cfg(feature = "tokio")]
 #[test]
 fn http_engine_implements_http_client() {
     assert_http_client::<HttpEngineSend<TokioRuntime, TcpConnector>>();
 }
 
+#[cfg(any(feature = "tokio", feature = "compio"))]
 fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, AioductError> {
     client
         .get("http://example.com")?
@@ -26,6 +32,7 @@ fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, Aioduct
     client.post("http://example.com")
 }
 
+#[cfg(feature = "tokio")]
 #[test]
 fn generic_request_building() {
     let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
@@ -41,7 +48,7 @@ fn make_send_response_with_headers(
     let body = Full::new(Bytes::from(body_bytes.to_vec()))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let send_body = ResponseBodySend::from_boxed(body);
+    let send_body = ResponseBody::from_boxed(body);
     let mut inner = http::Response::builder()
         .status(status)
         .body(send_body)
@@ -76,11 +83,41 @@ fn response_ext_content_range_send() {
     assert_eq!(rns_range.complete_length(), Some(12));
 }
 
+#[tokio::test]
+async fn generic_sse_response_ext_send_bounds_work() {
+    use super::{SseResponseExt, SseStreamExt};
+    use crate::sse::SseEvent;
+
+    async fn collect_sse_send<R>(resp: R) -> Vec<String>
+    where
+        R: SseResponseExt + Send,
+        R::SseStream: Send,
+        for<'a> <R::SseStream as SseStreamExt>::Next<'a>: Send,
+    {
+        let mut stream = resp.into_sse_stream().with_max_payload_size(1024);
+        let mut out = Vec::new();
+        while let Some(event) = stream.next().await {
+            if let SseEvent::Message(msg) = event.unwrap() {
+                out.push(msg.data);
+            }
+        }
+        out
+    }
+
+    let resp = make_send_response_with_headers(
+        StatusCode::OK,
+        HeaderMap::new(),
+        b"data: alpha\n\ndata: beta\n\n",
+    );
+    let data = tokio::spawn(collect_sse_send(resp)).await.unwrap();
+    assert_eq!(data, vec!["alpha", "beta"]);
+}
+
 #[cfg(feature = "compio")]
 mod compio_local_tests {
     use super::*;
-    use crate::body::ResponseBodyLocal;
     use crate::client::HttpEngineLocal;
+    use crate::mode::LocalMode;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector as CompioTcpConnector};
 
     #[test]
@@ -112,12 +149,12 @@ mod compio_local_tests {
         assert!(engine.get("not a valid url\n").is_err());
     }
 
-    /// Helper to construct a `Response<ResponseBodyLocal>` for trait tests.
+    /// Helper to construct a `Response<ResponseBody<LocalMode>>` for trait tests.
     fn make_local_response_with_headers(
         status: StatusCode,
         headers: HeaderMap,
         body_bytes: &[u8],
-    ) -> Response<ResponseBodyLocal> {
+    ) -> Response<ResponseBody<LocalMode>> {
         make_send_response_with_headers(status, headers, body_bytes).into_local()
     }
 
@@ -209,5 +246,32 @@ mod compio_local_tests {
         assert_eq!(range.byte_len(), Some(10));
         assert_eq!(range.complete_length(), Some(100));
         assert!(!range.is_unsatisfied());
+    }
+
+    #[test]
+    fn generic_sse_response_ext_local_works() {
+        use super::{SseResponseExt, SseStreamExt};
+        use crate::sse::SseEvent;
+
+        async fn collect_sse<R: SseResponseExt>(resp: R) -> Vec<String> {
+            let mut stream = resp.into_sse_stream().with_max_payload_size(1024);
+            let mut out = Vec::new();
+            while let Some(event) = stream.next().await {
+                if let SseEvent::Message(msg) = event.unwrap() {
+                    out.push(msg.data);
+                }
+            }
+            out
+        }
+
+        compio_runtime::Runtime::new().unwrap().block_on(async {
+            let resp = make_local_response_with_headers(
+                StatusCode::OK,
+                HeaderMap::new(),
+                b"data: local-1\n\ndata: local-2\n\n",
+            );
+            let data = collect_sse(resp).await;
+            assert_eq!(data, vec!["local-1", "local-2"]);
+        });
     }
 }

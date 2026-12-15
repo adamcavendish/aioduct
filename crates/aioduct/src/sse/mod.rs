@@ -2,11 +2,13 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod observation;
+#[cfg(not(target_arch = "wasm32"))]
 mod stream;
 
-pub use stream::{SseNext, SseStream, SseStreamSend};
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{SseNextLocal, SseStreamLocal};
+pub(crate) use observation::{LocalSseContinuation, SendSseContinuation};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::{SseNext, SseStream};
 
 use std::sync::Arc;
 

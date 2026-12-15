@@ -18,7 +18,7 @@ request-level `Observer` against all public native callback families:
 | `/hang` plus outer timeout | `ExecutionAbandoned` when no response is selected |
 | `.disable_observation()` | per-request opt-out; `Observer::begin` is not called for that request |
 | `/upgrade` | HTTP/1.1 `Upgrade`, response handoff, and independent channel I/O lifecycle |
-| `UpgradedSend::into_inner()` | explicit channel detachment without exposing aioduct's private wrapper |
+| `Upgraded::into_inner()` | explicit channel detachment without exposing aioduct's private wrapper |
 | ordinary `CONNECT` | HTTP/1.1 CONNECT handoff, distinct from HTTP/1.1 Upgrade |
 
 The observer asks for every `Interest` bit. By default, the terminal renderer

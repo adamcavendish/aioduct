@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use super::{AfterResponse, H1Return, LocalH1Returns, SendH1Returns};
 use crate::body::{RequestBodyLocal, RequestBodySend};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
-use crate::response::{Response, ResponseBodySend};
+use crate::response::{Response, ResponseBody};
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
@@ -61,7 +61,7 @@ fn non_empty_response(payload: &'static [u8]) -> Response {
     let body: RequestBodySend = Full::new(Bytes::from_static(payload))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let inner = http::Response::new(ResponseBodySend::from_boxed(body));
+    let inner = http::Response::new(ResponseBody::from_boxed(body));
     Response::new(inner, "http://example.com/".parse().unwrap())
 }
 
@@ -143,7 +143,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
 
     let raw = sender.send_request(request).await.unwrap();
     let resp = Response::new(
-        raw.map(ResponseBodySend::from_incoming),
+        raw.map(ResponseBody::from_incoming),
         "http://example.com/upload".parse().unwrap(),
     );
 
@@ -323,7 +323,7 @@ async fn setup_gated_h1_exchange(
 
     let raw = sender.send_request(request).await.unwrap();
     let resp = Response::new(
-        raw.map(ResponseBodySend::from_incoming),
+        raw.map(ResponseBody::from_incoming),
         "http://example.com/gated".parse().unwrap(),
     );
 

@@ -389,9 +389,13 @@ impl<Resp: ResponseExt, R: BlockingRuntime> std::fmt::Debug for BlockingResponse
     }
 }
 
-/// Additional methods available when the inner response is [`Response`](crate::Response).
+/// Additional methods available when the inner response is [`Response`](crate::Response)
+/// (`Response<ResponseBody<M>>`, covering both [`SendMode`](crate::SendMode) and
+/// [`LocalMode`](crate::LocalMode)).
 #[cfg(not(target_arch = "wasm32"))]
-impl<R: BlockingRuntime> BlockingResponse<crate::Response, R> {
+impl<M: crate::mode::ExecutionMode, R: BlockingRuntime>
+    BlockingResponse<crate::Response<crate::ResponseBody<M>>, R>
+{
     /// Returns the final URL of this response, after any redirects.
     pub fn url(&self) -> &http::Uri {
         self.inner.url()
@@ -980,5 +984,48 @@ mod tests {
         let info: Info = resp.json().unwrap();
         assert_eq!(info.name, "aioduct");
         assert_eq!(info.version, 1);
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn blocking_compio_response_metadata_and_json() {
+        let addr = aioduct_test_server::h1::spawn_h1_server_with(|_req| async {
+            let body = r#"{"name":"compio","version":3}"#;
+            Ok(hyper::Response::builder()
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                .unwrap())
+        });
+        let client = crate::BlockingCompioClient::new(crate::CompioClient::new()).unwrap();
+        let mut resp = client
+            .get(&format!("http://{addr}/meta"))
+            .unwrap()
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.version(), http::Version::HTTP_11);
+        assert_eq!(resp.url().path(), "/meta");
+        assert!(resp.remote_addr().is_some());
+        assert!(resp.tls_info().is_none());
+        resp.headers_mut().insert(
+            http::header::HeaderName::from_static("x-local-meta"),
+            http::header::HeaderValue::from_static("ok"),
+        );
+        assert_eq!(resp.headers().get("x-local-meta").unwrap(), "ok");
+        assert!(resp.extensions().is_empty());
+        resp.extensions_mut().insert(42u32);
+        assert_eq!(resp.extensions().get::<u32>(), Some(&42));
+
+        #[cfg(feature = "json")]
+        {
+            #[derive(serde::Deserialize, Debug)]
+            struct Info {
+                name: String,
+                version: u32,
+            }
+            let info: Info = resp.json().unwrap();
+            assert_eq!(info.name, "compio");
+            assert_eq!(info.version, 3);
+        }
     }
 }
