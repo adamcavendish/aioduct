@@ -9,6 +9,7 @@ and thread-local execution traits:
 
 ```rust
 pub trait RuntimeCompletion: 'static {
+    type Mode: aioduct::ExecutionMode;
     type Sleep: Future<Output = ()>;
 
     fn sleep(duration: Duration) -> Self::Sleep;
@@ -17,7 +18,7 @@ pub trait RuntimeCompletion: 'static {
     fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 
-pub trait RuntimePoll: RuntimeCompletion<Sleep: Send> + Send + Sync {
+pub trait RuntimePoll: RuntimeCompletion<Mode = aioduct::SendMode, Sleep: Send> + Send + Sync {
     fn spawn_send<F>(future: F)
     where
         F: Future<Output = ()> + Send + 'static;
@@ -32,10 +33,12 @@ pub trait RuntimeLocal: RuntimeCompletion {
 
 ### RuntimeCompletion (Base)
 
-The foundation trait. It defines the runtime's sleep future and provides
-`block_on` to drive a future to completion on a new runtime instance. Runtime
-construction can fail, so `block_on` returns `Result`. Every native runtime
-implements this trait.
+The foundation trait. It associates the runtime with an `ExecutionMode`
+(`SendMode` for poll-based runtimes such as `TokioRuntime` and `SmolRuntime`;
+`LocalMode` for thread-local completion runtimes such as `CompioRuntime`),
+defines the runtime's sleep future, and provides `block_on` to drive a future
+to completion on a new runtime instance. Runtime construction can fail, so
+`block_on` returns `Result`. Every native runtime implements this trait.
 
 ### Native DNS resolution
 
@@ -85,9 +88,10 @@ pub trait Resolve: Send + Sync + 'static {
   separate `Send` and `Local` traits.
 - Drive plans on a chosen runtime with `ResolvePlan::drive::<R>()` (returning
   `ResolvePlanFuture<R>`) or `EndpointPlan::drive::<R>()` (returning
-  `EndpointPlanStream<R>`). Both types automatically implement `Send` whenever
-  `R::Sleep: Send` (`TokioRuntime`, `SmolRuntime`) and work natively without
-  `Send` on local runtimes.
+  `EndpointPlanStream<R>`). Both types carry `R::Mode` internally, implementing
+  `Send` whenever `R::Mode = SendMode` and `R::Sleep: Send` (`TokioRuntime`,
+  `SmolRuntime`) while staying `!Send` for `LocalMode` runtimes
+  (`CompioRuntime`).
 - Any async closure `Fn(ResolveRequest) -> Fut + Send + Sync + 'static` where
   `Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static`
   implements `Resolve` automatically (without manual `Box::pin`).
@@ -98,7 +102,7 @@ Extends `RuntimeCompletion` with:
 
 - **`spawn_send`**: Spawn a `Send` future as a detached background task. Used for driving hyper connection futures on work-stealing schedulers.
 
-Its `RuntimeCompletion::Sleep` future must also be `Send`.
+Its `RuntimeCompletion::Mode` must be `SendMode` and its `RuntimeCompletion::Sleep` future must be `Send`.
 
 Implemented by `TokioRuntime` and `SmolRuntime`.
 
@@ -108,7 +112,7 @@ Extends `RuntimeCompletion` with:
 
 - **`spawn_local`**: Spawn a `!Send` future on the current thread. Used for thread-per-core runtimes where tasks never cross thread boundaries.
 
-Its `RuntimeCompletion::Sleep` future does not need to be `Send`.
+Its `RuntimeCompletion::Mode` is unconstrained (typically `LocalMode` for thread-local runtimes like `CompioRuntime`) and its `RuntimeCompletion::Sleep` future does not need to be `Send`.
 
 Implemented by `CompioRuntime`.
 
@@ -263,7 +267,8 @@ Implement `Resolve::resolve(&self, request: ResolveRequest) -> ResolvePlan`
 `Resolve::resolve_endpoints` (using `EndpointPlan::from_stream`,
 `EndpointPlan::from_answers`, or `EndpointPlan::unsupported`) and drive it
 with `.drive::<R>()`, which produces `EndpointPlanStream<R>`, a single `Unpin`
-stream of `Result<EndpointAnswer, AioductError>` (`Send` whenever `R::Sleep: Send`). Replace the old `previous` and
+stream of `Result<EndpointAnswer, AioductError>` (`Send` whenever
+`R::Mode = SendMode` and `R::Sleep: Send`, `!Send` for `LocalMode` runtimes). Replace the old `previous` and
 `allow_view_change` query fields with `selection`. Preserve the caller's
 absolute `deadline` when forwarding a query. Use `None` for an unbounded
 round. This adds no HTTP client timeout setting.
@@ -543,10 +548,10 @@ runtime trait contract.
 
 To add a new poll-based runtime:
 
-1. Implement `RuntimeCompletion` and `RuntimePoll` for your runtime marker type.
+1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type.
 2. Implement `ConnectorSend` for a connector struct that establishes TCP connections using your runtime's networking primitives.
 3. Provide an IO adapter that implements `hyper::rt::Read` and `hyper::rt::Write` by delegating to your runtime's native async IO traits.
 
-For a thread-local runtime, implement `RuntimeCompletion` and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
+For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

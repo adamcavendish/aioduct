@@ -245,6 +245,16 @@ fn check(client: aioduct::CompioClient, req: http::Request<http_body_util::Empty
     assert_send(client.forward(req).send());
 }
 ```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::ResolvePlanFuture<aioduct::runtime::CompioRuntime>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::EndpointPlanStream<aioduct::runtime::CompioRuntime>>();
+```
 "#
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -635,6 +645,9 @@ pub(crate) mod sealed {
     #[allow(async_fn_in_trait)]
     pub trait Sealed: Copy + 'static {
         type PoolBody: 'static;
+        type ResolveFuture: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, AioductError>>
+            + Unpin
+            + 'static;
         type DiscoveryAnswers: futures_core::Stream<Item = Result<crate::runtime::EndpointAnswer, AioductError>>
             + Unpin
             + 'static;
@@ -653,6 +666,10 @@ pub(crate) mod sealed {
         type UpgradedIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
         type Channel: ChannelSink + Default;
 
+        fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture;
+
+        fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers;
+
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation;
 
         async fn upgrade_response(
@@ -665,6 +682,7 @@ pub(crate) mod sealed {
 
     impl Sealed for super::SendMode {
         type PoolBody = crate::body::RequestBodySend;
+        type ResolveFuture = crate::runtime::SendResolveFuture;
         type DiscoveryAnswers = crate::runtime::EndpointAnswers;
         type H1Returns = crate::client::SendH1Returns;
         type ObserverHandle<O> = std::sync::Arc<O>;
@@ -678,6 +696,16 @@ pub(crate) mod sealed {
         type SseContinuation = SendSseSlot;
         type UpgradedIo = SendUpgradeIo;
         type Channel = SendChannelSlot;
+
+        #[inline]
+        fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
+            future
+        }
+
+        #[inline]
+        fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
+            answers
+        }
 
         #[inline]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation {
@@ -695,6 +723,7 @@ pub(crate) mod sealed {
 
     impl Sealed for super::LocalMode {
         type PoolBody = crate::body::RequestBodyLocal;
+        type ResolveFuture = crate::runtime::LocalResolveFuture;
         type DiscoveryAnswers = crate::runtime::LocalEndpointAnswers;
         type H1Returns = crate::client::LocalH1Returns;
         type ObserverHandle<O> = std::rc::Rc<O>;
@@ -708,6 +737,16 @@ pub(crate) mod sealed {
         type SseContinuation = LocalSseSlot;
         type UpgradedIo = LocalUpgradeIo;
         type Channel = LocalChannelSlot;
+
+        #[inline]
+        fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
+            future
+        }
+
+        #[inline]
+        fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
+            answers
+        }
 
         #[inline]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation {
@@ -1079,6 +1118,9 @@ mod tests {
 
         let _client = build_inferred();
         let _ = new_inferred();
+
+        assert_unpin::<crate::ResolvePlanFuture<crate::runtime::CompioRuntime>>();
+        assert_unpin::<crate::EndpointPlanStream<crate::runtime::CompioRuntime>>();
     }
 
     #[cfg(feature = "compio")]

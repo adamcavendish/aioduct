@@ -225,6 +225,7 @@ thread_local! {
 struct DiscardUploadRuntime;
 
 impl RuntimeCompletion for DiscardUploadRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -289,6 +290,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
 struct CapturedRuntime;
 
 impl RuntimeCompletion for CapturedRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -379,6 +381,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
 }
 
 impl RuntimeCompletion for DiscardTasks {
+    type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {

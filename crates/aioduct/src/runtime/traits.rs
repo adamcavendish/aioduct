@@ -5,12 +5,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Resolve, TransportLifetime};
+use crate::mode::{ExecutionMode, SendMode};
 
 /// Scheduling and default DNS resolution for native runtimes.
 ///
 /// Spawning is split into [`RuntimeLocal`] and [`RuntimePoll`] to prevent
 /// runtime-inappropriate spawn calls from compiling.
 pub trait RuntimeCompletion: 'static {
+    /// Execution mode associating this runtime with `Send` or thread-local
+    /// resolution carriers.
+    ///
+    /// Poll-based runtimes (`TokioRuntime`, `SmolRuntime`) set [`SendMode`],
+    /// while thread-local completion runtimes (`CompioRuntime`) set
+    /// [`LocalMode`](crate::mode::LocalMode).
+    type Mode: ExecutionMode;
+
     /// A sleep future returned by the runtime.
     type Sleep: Future<Output = ()>;
 
@@ -71,8 +80,10 @@ pub trait RuntimeLocal: RuntimeCompletion {
 /// Poll-based runtime superset — work-stealing, `Send` futures.
 ///
 /// Runtimes that support migrating tasks between worker threads (tokio, smol)
-/// implement this trait in addition to [`RuntimeCompletion`].
-pub trait RuntimePoll: RuntimeCompletion<Sleep: Send> + Send + Sync {
+/// implement this trait in addition to [`RuntimeCompletion`], setting
+/// [`RuntimeCompletion::Mode`] to [`SendMode`] and providing a `Send`
+/// [`RuntimeCompletion::Sleep`] future.
+pub trait RuntimePoll: RuntimeCompletion<Mode = SendMode, Sleep: Send> + Send + Sync {
     /// Spawn a `Send` future that can be stolen by any worker thread.
     fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F);
 }

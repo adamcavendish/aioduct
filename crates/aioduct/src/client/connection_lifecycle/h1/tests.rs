@@ -32,6 +32,7 @@ thread_local! {
 struct CountingRuntime;
 
 impl RuntimeCompletion for CountingRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = std::future::Ready<()>;
 
     fn sleep(_duration: Duration) -> Self::Sleep {

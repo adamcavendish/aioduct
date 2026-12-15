@@ -15,12 +15,18 @@ use super::fallback_resolver::FallbackStream;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use super::system_resolver::{Client, ClientScopedStream};
 use super::{EndpointAnswer, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion};
+use crate::mode::{ExecutionMode, sealed::Sealed};
 use crate::{AddressFamily, AioductError};
 
-type ResolveFuture =
+/// Boxed `Send` future used for ordinary hostname resolution in [`SendMode`](crate::mode::SendMode).
+pub(crate) type SendResolveFuture =
     Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static>>;
 
-/// Boxed `!Send` stream used internally by `HttpEngineLocal` for endpoint discovery.
+/// Boxed `!Send` future used for ordinary hostname resolution in [`LocalMode`](crate::mode::LocalMode).
+pub(crate) type LocalResolveFuture =
+    Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, AioductError>> + 'static>>;
+
+/// Boxed `!Send` stream used for endpoint discovery in [`LocalMode`](crate::mode::LocalMode).
 pub(crate) type LocalEndpointAnswers =
     Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + 'static>>;
 
@@ -41,7 +47,7 @@ pub struct ResolvePlan {
 
 enum ResolvePlanKind {
     Ready(Result<Vec<SocketAddr>, AioductError>),
-    Async(ResolveFuture),
+    Async(SendResolveFuture),
     Delegate {
         resolver: Arc<dyn Resolve>,
         request: ResolveRequest,
@@ -114,9 +120,10 @@ impl ResolvePlan {
 
     /// Drive this plan to completion on runtime `R`.
     ///
-    /// The returned [`ResolvePlanFuture`] automatically implements `Send`
-    /// whenever `R::Sleep` is `Send` (such as `TokioRuntime` and `SmolRuntime`),
-    /// while supporting `!Send` runtimes through the exact same API.
+    /// The returned [`ResolvePlanFuture`] implements `Send` whenever `R::Mode`
+    /// is [`SendMode`](crate::mode::SendMode) and `R::Sleep` is `Send` (such
+    /// as `TokioRuntime` and `SmolRuntime`), and is `!Send` when `R::Mode` is
+    /// [`LocalMode`](crate::mode::LocalMode) (such as `CompioRuntime`).
     pub fn drive<R: RuntimeCompletion>(self) -> ResolvePlanFuture<R> {
         ResolvePlanFuture {
             deadline: None,
@@ -134,16 +141,18 @@ struct PendingFallback {
     restore_deadline: Option<Instant>,
 }
 
-enum ResolveState {
+enum ResolveState<M: ExecutionMode> {
     Plan(ResolvePlanKind),
-    Future(ResolveFuture),
+    Future(M::ResolveFuture),
     Done,
 }
 
 pin_project! {
     /// Future produced by [`ResolvePlan::drive`].
     ///
-    /// Automatically implements `Send` whenever `R::Sleep` is `Send`.
+    /// Implements `Send` whenever `R::Mode` is [`SendMode`](crate::mode::SendMode)
+    /// and `R::Sleep` is `Send`, and is `!Send` when `R::Mode` is
+    /// [`LocalMode`](crate::mode::LocalMode).
     #[project = ResolvePlanFutureProj]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub struct ResolvePlanFuture<R: RuntimeCompletion> {
@@ -152,7 +161,7 @@ pin_project! {
         timer: Option<SleepUntil<R>>,
         fallbacks: Vec<PendingFallback>,
         filter_family: Option<AddressFamily>,
-        state: ResolveState,
+        state: ResolveState<R::Mode>,
     }
 }
 
@@ -247,7 +256,7 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                             }
                         }
                         ResolvePlanKind::Async(future) => {
-                            *this.state = ResolveState::Future(future);
+                            *this.state = ResolveState::Future(R::Mode::lift_send_resolve(future));
                         }
                         ResolvePlanKind::Delegate { resolver, request } => {
                             let next = resolver.resolve(request).kind;
@@ -283,7 +292,7 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                         }
                     }
                 }
-                ResolveState::Future(future) => match future.as_mut().poll(cx) {
+                ResolveState::Future(future) => match Pin::new(future).poll(cx) {
                     Poll::Ready(result) => {
                         if let Some(end) = *this.deadline
                             && Instant::now() >= end
@@ -436,10 +445,11 @@ impl EndpointPlan {
 
     /// Drive this endpoint discovery plan on runtime `R`.
     ///
-    /// The returned [`EndpointPlanStream`] is `Unpin` and automatically
-    /// implements `Send` whenever `R::Sleep` is `Send` (such as `TokioRuntime`
-    /// and `SmolRuntime`), while supporting `!Send` runtimes through the exact
-    /// same API.
+    /// The returned [`EndpointPlanStream`] is always `Unpin`, implements `Send`
+    /// whenever `R::Mode` is [`SendMode`](crate::mode::SendMode) and `R::Sleep`
+    /// is `Send` (such as `TokioRuntime` and `SmolRuntime`), and is `!Send`
+    /// when `R::Mode` is [`LocalMode`](crate::mode::LocalMode) (such as
+    /// `CompioRuntime`).
     pub fn drive<R: RuntimeCompletion>(self) -> EndpointPlanStream<R> {
         EndpointPlanStream {
             inner: EndpointStream::new(self.kind, RuntimeClock::new()),
@@ -449,8 +459,9 @@ impl EndpointPlan {
 
 /// Stream of endpoint discovery answers produced by [`EndpointPlan::drive`].
 ///
-/// Always `Unpin`, and automatically implements `Send` whenever `R::Sleep` is
-/// `Send`.
+/// Always `Unpin`; implements `Send` whenever `R::Mode` is
+/// [`SendMode`](crate::mode::SendMode) and `R::Sleep` is `Send`, and is `!Send`
+/// when `R::Mode` is [`LocalMode`](crate::mode::LocalMode).
 #[must_use = "streams do nothing unless polled"]
 pub struct EndpointPlanStream<R: RuntimeCompletion> {
     inner: EndpointStream<RuntimeClock<R>>,
@@ -480,7 +491,7 @@ pin_project! {
     #[project = EndpointStreamNodeProj]
     enum EndpointStreamNode<Cl: Clock> {
         Stream {
-            answers: EndpointAnswers,
+            answers: <Cl::Mode as Sealed>::DiscoveryAnswers,
         },
         Delegate {
             resolver: Option<Arc<dyn Resolve>>,
@@ -503,7 +514,9 @@ impl<Cl: Clock> EndpointStream<Cl> {
     pub(super) fn new(kind: EndpointPlanKind, clock: Cl) -> Self {
         let inner = match kind {
             EndpointPlanKind::Stream(answers) => {
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream { answers }))
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
+                    answers: Cl::Mode::lift_send_answers(answers),
+                }))
             }
             EndpointPlanKind::Delegate { resolver, query } => {
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Delegate {
@@ -544,7 +557,7 @@ impl<Cl: Clock> Stream for EndpointStream<Cl> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match &mut self.inner {
             EndpointStreamInner::Node(node) => match node.as_mut().project() {
-                EndpointStreamNodeProj::Stream { answers } => answers.as_mut().poll_next(cx),
+                EndpointStreamNodeProj::Stream { answers } => Pin::new(answers).poll_next(cx),
                 EndpointStreamNodeProj::Delegate {
                     resolver,
                     query,
@@ -590,6 +603,7 @@ pub(crate) struct TestRuntime;
 
 #[cfg(test)]
 impl RuntimeCompletion for TestRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = TestSleep;
 
     fn sleep(duration: std::time::Duration) -> Self::Sleep {

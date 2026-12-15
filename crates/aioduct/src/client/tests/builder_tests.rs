@@ -657,6 +657,7 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
     struct CustomRuntime;
 
     impl crate::RuntimeCompletion for CustomRuntime {
+        type Mode = crate::mode::SendMode;
         type Sleep = std::future::Ready<()>;
 
         fn sleep(_: std::time::Duration) -> Self::Sleep {

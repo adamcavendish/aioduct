@@ -30,6 +30,7 @@ pub struct CompioBlockingSession(std::rc::Rc<(compio_runtime::Runtime, std::cell
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 
 impl RuntimeCompletion for CompioRuntime {
+    type Mode = crate::mode::LocalMode;
     type Sleep = CompioSleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {
