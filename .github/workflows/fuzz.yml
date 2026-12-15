@@ -6,7 +6,13 @@ on:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
       - "xtask/src/fuzz.rs"
+      - "crates/aioduct/src/alt_svc.rs"
+      - "crates/aioduct/src/content_range.rs"
+      - "crates/aioduct/src/digest_auth.rs"
+      - "crates/aioduct/src/digest_auth/**"
+      - "crates/aioduct/src/digest_fields.rs"
       - "crates/aioduct/src/dns/wire/**"
+      - "crates/aioduct/src/http_field.rs"
       - "crates/aioduct/src/link.rs"
       - "crates/aioduct/src/forwarded.rs"
       - "crates/aioduct/src/message_signatures/**"
@@ -55,6 +61,10 @@ jobs:
           - parse_netrc
           - parse_no_proxy
           - parse_dns_wire
+          - parse_digest_auth
+          - parse_digest_fields
+          - parse_alt_svc
+          - parse_content_range
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

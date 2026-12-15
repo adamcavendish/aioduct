@@ -1,0 +1,1 @@
+Basic realm="simple, Digest realm=\"fake\", nonce=\"fake\"", Bearer, Negotiate YII+abc/def==, Digest realm="real", nonce="n99", algorithm=SHA-256, qop="auth", Basic realm="after"

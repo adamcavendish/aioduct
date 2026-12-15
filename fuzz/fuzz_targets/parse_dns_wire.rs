@@ -18,7 +18,10 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let raw_res = check_raw_packet(data);
-    assert!(raw_res.is_ok(), "raw DNS wire invariant failed: {raw_res:?}");
+    assert!(
+        raw_res.is_ok(),
+        "raw DNS wire invariant failed: {raw_res:?}"
+    );
 
     let tcp_res = check_tcp_framing(data);
     assert!(

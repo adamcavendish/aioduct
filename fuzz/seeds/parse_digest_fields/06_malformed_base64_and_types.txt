@@ -1,0 +1,3 @@
+sha-256=:!!!not-base64!!!:
+sha-256=(:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:)
+sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:trailing
