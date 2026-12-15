@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use http::header::{HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode, Uri};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub(crate) struct DigestAuth {
@@ -11,9 +15,150 @@ pub(crate) struct DigestAuth {
     nonce_counts: Arc<std::sync::Mutex<HashMap<String, u32>>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Md5,
+    Md5Sess,
+    Sha256,
+    Sha256Sess,
+}
+
+impl DigestAlgorithm {
+    fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("MD5") {
+            Some(Self::Md5)
+        } else if value.eq_ignore_ascii_case("MD5-sess") {
+            Some(Self::Md5Sess)
+        } else if value.eq_ignore_ascii_case("SHA-256") {
+            Some(Self::Sha256)
+        } else if value.eq_ignore_ascii_case("SHA-256-sess") {
+            Some(Self::Sha256Sess)
+        } else {
+            None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Md5 => "MD5",
+            Self::Md5Sess => "MD5-sess",
+            Self::Sha256 => "SHA-256",
+            Self::Sha256Sess => "SHA-256-sess",
+        }
+    }
+
+    fn is_sess(self) -> bool {
+        matches!(self, Self::Md5Sess | Self::Sha256Sess)
+    }
+
+    fn strength_rank(self) -> u8 {
+        match self {
+            Self::Sha256 | Self::Sha256Sess => 2,
+            Self::Md5 | Self::Md5Sess => 1,
+        }
+    }
+
+    fn hash_hex(self, input: &str) -> String {
+        match self {
+            Self::Md5 | Self::Md5Sess => md5_hex(input),
+            Self::Sha256 | Self::Sha256Sess => sha256_hex(input),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestQop {
+    None,
+    Auth,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PreparedDigestChallenge {
-    params: HashMap<String, String>,
+    realm: String,
+    nonce: String,
+    opaque: Option<String>,
+    algorithm: DigestAlgorithm,
+    algorithm_specified: bool,
+    qop: DigestQop,
+    userhash: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stale: bool,
+}
+
+impl PreparedDigestChallenge {
+    fn from_raw(mut raw: RawChallenge) -> Option<Self> {
+        if !raw.scheme.eq_ignore_ascii_case("digest") || raw.has_duplicate_param {
+            return None;
+        }
+
+        let realm = raw.params.remove("realm")?;
+        let nonce = raw.params.remove("nonce")?;
+        let opaque = raw.params.remove("opaque");
+
+        if !is_valid_header_text(&realm)
+            || !is_valid_header_text(&nonce)
+            || opaque.as_deref().is_some_and(|o| !is_valid_header_text(o))
+        {
+            return None;
+        }
+
+        // RFC 7616 §3.3 / §4: the only allowed charset value is UTF-8 (case-insensitive).
+        if let Some(charset) = raw.params.get("charset")
+            && !charset.eq_ignore_ascii_case("UTF-8")
+        {
+            return None;
+        }
+
+        // RFC 7616 §3.3: default algorithm is MD5; unknown algorithms MUST be ignored.
+        let (algorithm, algorithm_specified) = match raw.params.get("algorithm") {
+            Some(raw_alg) => (DigestAlgorithm::parse(raw_alg)?, true),
+            None => (DigestAlgorithm::Md5, false),
+        };
+
+        // RFC 7616 §3.3 / §3.4: if qop is present, client MUST select a supported option
+        // offered by the server; never silently downgrade to legacy no-qop.
+        let qop = match raw.params.get("qop") {
+            Some(qop_list) => {
+                if has_qop_auth(qop_list) {
+                    DigestQop::Auth
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                // RFC 7616 §3.4.2 / RFC 2617 §3.2.2: -sess algorithms depend on cnonce,
+                // which cannot be sent without qop.
+                if algorithm.is_sess() {
+                    return None;
+                }
+                DigestQop::None
+            }
+        };
+
+        let userhash = raw
+            .params
+            .get("userhash")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let stale = raw
+            .params
+            .get("stale")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        Some(Self {
+            realm,
+            nonce,
+            opaque,
+            algorithm,
+            algorithm_specified,
+            qop,
+            userhash,
+            stale,
+        })
+    }
+
+    fn preference_rank(&self) -> (u8, bool) {
+        (self.algorithm.strength_rank(), self.qop == DigestQop::Auth)
+    }
 }
 
 impl DigestAuth {
@@ -41,15 +186,29 @@ impl DigestAuth {
     }
 
     pub(crate) fn prepare(&self, headers: &HeaderMap) -> Option<PreparedDigestChallenge> {
-        let challenge = headers.get(WWW_AUTHENTICATE)?.to_str().ok()?;
-        if !challenge.to_ascii_lowercase().starts_with("digest ") {
-            return None;
+        let mut best: Option<PreparedDigestChallenge> = None;
+
+        for header in headers.get_all(WWW_AUTHENTICATE) {
+            let Ok(raw_header) = std::str::from_utf8(header.as_bytes()) else {
+                continue;
+            };
+            let Some(challenges) = parse_challenges(raw_header) else {
+                continue;
+            };
+            for raw in challenges {
+                let Some(candidate) = PreparedDigestChallenge::from_raw(raw) else {
+                    continue;
+                };
+                let is_better = best
+                    .as_ref()
+                    .is_none_or(|current| candidate.preference_rank() > current.preference_rank());
+                if is_better {
+                    best = Some(candidate);
+                }
+            }
         }
 
-        let params = parse_challenge(&challenge[7..]);
-        params.get("realm")?;
-        params.get("nonce")?;
-        Some(PreparedDigestChallenge { params })
+        best
     }
 
     pub(crate) fn authorize_prepared(
@@ -58,8 +217,10 @@ impl DigestAuth {
         uri: &Uri,
         challenge: &PreparedDigestChallenge,
     ) -> Option<HeaderValue> {
-        let params = &challenge.params;
-        let nonce = params.get("nonce")?;
+        if challenge.qop == DigestQop::None {
+            return self.authorization_value(method, uri, challenge, "00000001", "");
+        }
+
         let mut counts = self
             .nonce_counts
             .lock()
@@ -75,12 +236,16 @@ impl DigestAuth {
                 break;
             }
         }
-        let nc = counts.get(nonce).copied().unwrap_or(0).saturating_add(1);
+        let nc = counts
+            .get(&challenge.nonce)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)?;
         let nc_str = format!("{nc:08x}");
         let cnonce = format!("{:016x}", rand_u64());
 
         let value = self.authorization_value(method, uri, challenge, &nc_str, &cnonce)?;
-        counts.insert(nonce.clone(), nc);
+        counts.insert(challenge.nonce.clone(), nc);
         Some(value)
     }
 
@@ -102,106 +267,411 @@ impl DigestAuth {
         nc_str: &str,
         cnonce: &str,
     ) -> Option<HeaderValue> {
-        let params = &challenge.params;
-        let realm = params.get("realm")?;
-        let nonce = params.get("nonce")?;
-        let qop = params.get("qop");
-        let opaque = params.get("opaque");
-        let algorithm = params.get("algorithm").map(|s| s.as_str()).unwrap_or("MD5");
-        let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+        let path = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
 
-        let hash_fn: fn(&str) -> String = match algorithm {
-            "SHA-256" | "SHA-256-sess" => sha256_hex,
-            _ => md5_hex,
-        };
-
-        let mut ha1 = hash_fn(&format!("{}:{}:{}", self.username, realm, self.password));
-        if algorithm.ends_with("-sess") {
-            ha1 = hash_fn(&format!("{ha1}:{nonce}:{cnonce}"));
+        if !is_valid_header_text(&self.username)
+            || !is_valid_header_text(&challenge.realm)
+            || !is_valid_header_text(&challenge.nonce)
+            || !is_valid_header_text(path)
+            || challenge
+                .opaque
+                .as_deref()
+                .is_some_and(|o| !is_valid_header_text(o))
+        {
+            return None;
         }
 
-        let ha2 = hash_fn(&format!("{}:{}", method.as_str(), path));
+        let alg = challenge.algorithm;
+        let mut ha1 = alg.hash_hex(&format!(
+            "{}:{}:{}",
+            self.username, challenge.realm, self.password
+        ));
+        if alg.is_sess() {
+            ha1 = alg.hash_hex(&format!("{ha1}:{}:{cnonce}", challenge.nonce));
+        }
 
-        let response = if qop.is_some_and(|q| has_qop_auth(q)) {
-            hash_fn(&format!("{ha1}:{nonce}:{nc_str}:{cnonce}:auth:{ha2}"))
+        let ha2 = alg.hash_hex(&format!("{}:{path}", method.as_str()));
+
+        let response = match challenge.qop {
+            DigestQop::Auth => alg.hash_hex(&format!(
+                "{ha1}:{}:{nc_str}:{cnonce}:auth:{ha2}",
+                challenge.nonce
+            )),
+            DigestQop::None => alg.hash_hex(&format!("{ha1}:{}:{ha2}", challenge.nonce)),
+        };
+
+        let mut value = String::with_capacity(256);
+        value.push_str("Digest ");
+
+        if challenge.userhash {
+            let hashed_username = alg.hash_hex(&format!("{}:{}", self.username, challenge.realm));
+            let _ = write!(value, "username=\"{hashed_username}\"");
+        } else if self.username.is_ascii() {
+            value.push_str("username=\"");
+            push_escaped_quoted_string(&mut value, &self.username);
+            value.push('"');
         } else {
-            hash_fn(&format!("{ha1}:{nonce}:{ha2}"))
-        };
-
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let mut value = format!(
-            "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", response=\"{}\"",
-            esc(&self.username),
-            esc(realm),
-            esc(nonce),
-            esc(path),
-            response
-        );
-
-        if qop.is_some_and(|q| has_qop_auth(q)) {
-            value.push_str(&format!(", qop=auth, nc={nc_str}, cnonce=\"{cnonce}\""));
+            // RFC 7616 §3.4 / §4: non-ASCII unhashed username uses RFC 5987 username*.
+            value.push_str("username*=UTF-8''");
+            push_rfc5987_value(&mut value, &self.username);
         }
 
-        if let Some(opaque) = opaque {
-            value.push_str(&format!(", opaque=\"{}\"", esc(opaque)));
+        value.push_str(", realm=\"");
+        push_escaped_quoted_string(&mut value, &challenge.realm);
+        value.push_str("\", nonce=\"");
+        push_escaped_quoted_string(&mut value, &challenge.nonce);
+        value.push_str("\", uri=\"");
+        push_escaped_quoted_string(&mut value, path);
+        let _ = write!(value, "\", response=\"{response}\"");
+
+        if challenge.qop == DigestQop::Auth {
+            let _ = write!(value, ", qop=auth, nc={nc_str}, cnonce=\"{cnonce}\"");
         }
 
-        if algorithm != "MD5" {
-            value.push_str(&format!(", algorithm={algorithm}"));
+        if let Some(opaque) = &challenge.opaque {
+            value.push_str(", opaque=\"");
+            push_escaped_quoted_string(&mut value, opaque);
+            value.push('"');
         }
 
-        HeaderValue::from_str(&value).ok()
+        if challenge.algorithm_specified || alg != DigestAlgorithm::Md5 {
+            let _ = write!(value, ", algorithm={}", alg.as_str());
+        }
+
+        if challenge.userhash {
+            value.push_str(", userhash=true");
+        }
+
+        HeaderValue::from_bytes(value.as_bytes()).ok()
     }
 }
 
-fn parse_challenge(s: &str) -> HashMap<String, String> {
-    let mut params = HashMap::new();
-    let mut remaining = s.trim();
+#[derive(Debug)]
+struct RawChallenge {
+    scheme: String,
+    params: HashMap<String, String>,
+    has_duplicate_param: bool,
+}
 
-    while !remaining.is_empty() {
-        remaining = remaining.trim_start_matches([',', ' ']);
-        if remaining.is_empty() {
+#[derive(Clone, Copy)]
+struct Parser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.input.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_ows(&mut self) -> usize {
+        let start = self.pos;
+        while let Some(b' ' | b'\t') = self.peek() {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn skip_empty_list_elements(&mut self) {
+        while let Some(b' ' | b'\t' | b',') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn read_token(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        while self.peek().is_some_and(is_tchar) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(&self.input[start..self.pos])
+        }
+    }
+
+    fn read_token68(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        while self.peek().is_some_and(is_token68_char) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        while self.peek() == Some(b'=') {
+            self.pos += 1;
+        }
+        let end = self.pos;
+        self.skip_ows();
+        if self.is_eof() || self.peek() == Some(b',') {
+            Some(&self.input[start..end])
+        } else {
+            None
+        }
+    }
+
+    /// Parses an RFC 9110 §5.6.4 `quoted-string` with strict `quoted-pair` unescaping
+    /// and CTL rejection, safe for arbitrary UTF-8 input.
+    fn read_quoted_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let after_open = self.rest();
+        let mut out = String::new();
+        let mut chars = after_open.char_indices();
+
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    self.pos += idx + 1;
+                    return Some(out);
+                }
+                '\\' => {
+                    let (_, escaped) = chars.next()?;
+                    if !is_valid_quoted_pair_char(escaped) {
+                        return None;
+                    }
+                    out.push(escaped);
+                }
+                other => {
+                    if !is_valid_qdtext_char(other) {
+                        return None;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn read_param_value(&mut self) -> Option<String> {
+        let value = if self.peek() == Some(b'"') {
+            self.read_quoted_string()?
+        } else {
+            self.read_token()?.to_owned()
+        };
+        self.skip_ows();
+        if self.is_eof() || self.peek() == Some(b',') {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Lookahead without advancing `self.pos` to determine whether the next element is
+    /// an `auth-param` (`token BWS "=" BWS (token / quoted-string)`).
+    ///
+    /// In RFC 9110 §11.2, `token68` only permits `=` as trailing padding before OWS/`,`/EOF,
+    /// and `auth-scheme` is never followed by `=`, so `auth-param` is unambiguous.
+    fn next_is_auth_param(&self) -> bool {
+        let mut probe = *self;
+        if probe.read_token().is_none() {
+            return false;
+        }
+        probe.skip_ows();
+        if probe.peek() != Some(b'=') {
+            return false;
+        }
+        probe.pos += 1;
+        probe.skip_ows();
+        matches!(probe.peek(), Some(b'"')) || probe.peek().is_some_and(is_tchar)
+    }
+
+    fn read_auth_param(&mut self) -> Option<(String, String)> {
+        let name = self.read_token()?.to_ascii_lowercase();
+        self.skip_ows();
+        if self.peek() != Some(b'=') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ows();
+        let value = self.read_param_value()?;
+        Some((name, value))
+    }
+}
+
+/// Parses an RFC 9110 §11.6.1 `WWW-Authenticate = #challenge` field value into
+/// individual challenges. Returns `None` if the header value is syntactically malformed.
+fn parse_challenges(input: &str) -> Option<Vec<RawChallenge>> {
+    let mut parser = Parser::new(input);
+    let mut challenges = Vec::new();
+
+    loop {
+        parser.skip_empty_list_elements();
+        if parser.is_eof() {
             break;
         }
 
-        let eq_pos = match remaining.find('=') {
-            Some(p) => p,
-            None => break,
-        };
+        let scheme = parser.read_token()?.to_ascii_lowercase();
+        let ws = parser.skip_ows();
 
-        let key = remaining[..eq_pos].trim().to_ascii_lowercase();
-        remaining = &remaining[eq_pos + 1..];
+        if parser.is_eof() {
+            challenges.push(RawChallenge {
+                scheme,
+                params: HashMap::new(),
+                has_duplicate_param: false,
+            });
+            break;
+        }
 
-        let value = if remaining.starts_with('"') {
-            remaining = &remaining[1..];
-            match remaining.find('"') {
-                Some(end) => {
-                    let val = &remaining[..end];
-                    remaining = &remaining[end + 1..];
-                    val.to_string()
-                }
-                None => {
-                    let val = remaining.to_string();
-                    remaining = "";
-                    val
-                }
+        if ws == 0 {
+            if parser.peek() == Some(b',') {
+                challenges.push(RawChallenge {
+                    scheme,
+                    params: HashMap::new(),
+                    has_duplicate_param: false,
+                });
+                continue;
             }
-        } else {
-            let end = remaining.find(',').unwrap_or(remaining.len());
-            let val = remaining[..end].trim().to_string();
-            remaining = &remaining[end..];
-            val
-        };
+            return None;
+        }
 
-        params.insert(key, value);
+        if parser.peek() == Some(b',') {
+            parser.skip_empty_list_elements();
+            if parser.is_eof() || !parser.next_is_auth_param() {
+                challenges.push(RawChallenge {
+                    scheme,
+                    params: HashMap::new(),
+                    has_duplicate_param: false,
+                });
+                continue;
+            }
+        } else if !parser.next_is_auth_param() {
+            parser.read_token68()?;
+            challenges.push(RawChallenge {
+                scheme,
+                params: HashMap::new(),
+                has_duplicate_param: false,
+            });
+            continue;
+        }
+
+        let mut params = HashMap::new();
+        let mut has_duplicate_param = false;
+
+        loop {
+            let (name, value) = parser.read_auth_param()?;
+            if params.insert(name, value).is_some() {
+                has_duplicate_param = true;
+            }
+
+            parser.skip_empty_list_elements();
+            if parser.is_eof() || !parser.next_is_auth_param() {
+                break;
+            }
+        }
+
+        challenges.push(RawChallenge {
+            scheme,
+            params,
+            has_duplicate_param,
+        });
     }
 
-    params
+    Some(challenges)
+}
+
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_token68_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+}
+
+fn is_rfc5987_attr_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_valid_header_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
+}
+
+fn is_valid_header_text(s: &str) -> bool {
+    s.bytes().all(is_valid_header_byte)
+}
+
+fn is_valid_qdtext_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        let b = ch as u8;
+        b != b'"' && b != b'\\' && is_valid_header_byte(b)
+    } else {
+        // Non-ASCII UTF-8 bytes are all in 0x80..=0xFF (obs-text).
+        true
+    }
+}
+
+fn is_valid_quoted_pair_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        is_valid_header_byte(ch as u8)
+    } else {
+        true
+    }
+}
+
+fn push_escaped_quoted_string(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn push_rfc5987_value(out: &mut String, s: &str) {
+    for &byte in s.as_bytes() {
+        if is_rfc5987_attr_char(byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+}
+
+fn has_qop_auth(qop: &str) -> bool {
+    qop.split(',')
+        .map(|item| item.trim_matches([' ', '\t']))
+        .any(|token| token.eq_ignore_ascii_case("auth"))
 }
 
 fn md5_hex(input: &str) -> String {
-    use std::fmt::Write;
-
     let digest = md5_compute(input.as_bytes());
     let mut hex = String::with_capacity(32);
     for byte in &digest {
@@ -284,18 +754,12 @@ fn md5_round(state: &mut [u32; 4], m: &[u32; 16]) {
 }
 
 fn sha256_hex(input: &str) -> String {
-    use std::fmt::Write;
-
     let digest = crate::sha256::compute(input.as_bytes());
     let mut hex = String::with_capacity(64);
     for byte in &digest {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
-}
-
-fn has_qop_auth(qop: &str) -> bool {
-    qop.split(',').map(str::trim).any(|t| t == "auth")
 }
 
 fn rand_u64() -> u64 {
@@ -310,418 +774,5 @@ impl std::fmt::Debug for DigestAuth {
             .field("username", &self.username)
             .field("password", &"[redacted]")
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn md5_rfc1321_test_vectors() {
-        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(md5_hex("a"), "0cc175b9c0f1b6a831c399e269772661");
-        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            md5_hex("message digest"),
-            "f96b697d7cb7938d525a2f31aaf161d0"
-        );
-    }
-
-    #[test]
-    fn parse_challenge_basic() {
-        let params = parse_challenge(r#"realm="test", nonce="abc123", qop="auth", opaque="xyz""#);
-        assert_eq!(params.get("realm").unwrap(), "test");
-        assert_eq!(params.get("nonce").unwrap(), "abc123");
-        assert_eq!(params.get("qop").unwrap(), "auth");
-        assert_eq!(params.get("opaque").unwrap(), "xyz");
-    }
-
-    #[test]
-    fn digest_response_generation() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/dir/index.html".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(
-                r#"Digest realm="testrealm@host.com", nonce="dcd98b", qop="auth""#,
-            ),
-        );
-
-        let value = auth.authorize(&Method::GET, &uri, &headers);
-        assert!(value.is_some());
-        let v = value.unwrap().to_str().unwrap().to_string();
-        assert!(v.starts_with("Digest "));
-        assert!(v.contains("username=\"user\""));
-        assert!(v.contains("realm=\"testrealm@host.com\""));
-        assert!(v.contains("qop=auth"));
-    }
-
-    #[test]
-    fn authorization_preflight_does_not_consume_a_nonce_count() {
-        let auth = DigestAuth::new("user".into(), std::any::type_name::<DigestAuth>().into());
-        let uri: Uri = "http://example.com/resource".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="nonce", qop="auth""#),
-        );
-        let challenge = auth.prepare(&headers).unwrap();
-
-        assert!(auth.can_authorize_prepared(&Method::GET, &uri, &challenge));
-        let first = auth
-            .authorize_prepared(&Method::GET, &uri, &challenge)
-            .unwrap();
-        let second = auth
-            .authorize_prepared(&Method::GET, &uri, &challenge)
-            .unwrap();
-
-        assert!(first.to_str().unwrap().contains("nc=00000001"));
-        assert!(second.to_str().unwrap().contains("nc=00000002"));
-    }
-
-    #[test]
-    fn needs_retry_401_with_header() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Digest realm=\"r\""),
-        );
-        assert!(auth.needs_retry(StatusCode::UNAUTHORIZED, &headers));
-    }
-
-    #[test]
-    fn needs_retry_401_without_header() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        assert!(!auth.needs_retry(StatusCode::UNAUTHORIZED, &HeaderMap::new()));
-    }
-
-    #[test]
-    fn needs_retry_200_with_header() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Digest realm=\"r\""),
-        );
-        assert!(!auth.needs_retry(StatusCode::OK, &headers));
-    }
-
-    #[test]
-    fn needs_retry_200_without_header() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        assert!(!auth.needs_retry(StatusCode::OK, &HeaderMap::new()));
-    }
-
-    #[test]
-    fn authorize_no_www_authenticate() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        assert!(
-            auth.authorize(&Method::GET, &uri, &HeaderMap::new())
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn authorize_non_digest_challenge() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"test\""),
-        );
-        assert!(auth.authorize(&Method::GET, &uri, &headers).is_none());
-    }
-
-    #[test]
-    fn authorize_missing_realm() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Digest nonce=\"abc\""),
-        );
-        assert!(auth.authorize(&Method::GET, &uri, &headers).is_none());
-    }
-
-    #[test]
-    fn authorize_missing_nonce() {
-        let auth = DigestAuth::new("u".into(), "p".into());
-        let uri: Uri = "http://example.com/".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Digest realm=\"test\""),
-        );
-        assert!(auth.authorize(&Method::GET, &uri, &headers).is_none());
-    }
-
-    #[test]
-    fn authorize_without_qop() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc""#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(v.starts_with("Digest "));
-        assert!(!v.contains("qop="));
-        assert!(!v.contains("cnonce="));
-    }
-
-    #[test]
-    fn authorize_without_opaque() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc", qop="auth""#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(!v.contains("opaque="));
-    }
-
-    #[test]
-    fn authorize_with_non_md5_algorithm() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc", algorithm=SHA-256"#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(v.contains("algorithm=SHA-256"));
-    }
-
-    #[test]
-    fn authorize_uri_without_path() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc""#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers);
-        assert!(value.is_some());
-    }
-
-    #[test]
-    fn authorize_nonce_count_increments() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc", qop="auth""#),
-        );
-        let v1 = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v2 = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let s1 = v1.to_str().unwrap().to_string();
-        let s2 = v2.to_str().unwrap().to_string();
-        assert!(s1.contains("nc=00000001"));
-        assert!(s2.contains("nc=00000002"));
-    }
-
-    #[test]
-    fn preparing_a_challenge_does_not_reserve_a_nonce_count() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="prepared", qop="auth""#),
-        );
-
-        let _first = auth.prepare(&headers).unwrap();
-        let second = auth.prepare(&headers).unwrap();
-        let value = auth
-            .authorize_prepared(&Method::GET, &uri, &second)
-            .unwrap();
-
-        assert!(value.to_str().unwrap().contains("nc=00000001"));
-    }
-
-    #[test]
-    fn parse_challenge_empty() {
-        let params = parse_challenge("");
-        assert!(params.is_empty());
-    }
-
-    #[test]
-    fn parse_challenge_no_equals() {
-        let params = parse_challenge("just-a-key");
-        assert!(params.is_empty());
-    }
-
-    #[test]
-    fn parse_challenge_unterminated_quote() {
-        let params = parse_challenge(r#"realm="unterminated"#);
-        assert_eq!(params.get("realm").unwrap(), "unterminated");
-    }
-
-    #[test]
-    fn parse_challenge_unquoted_values() {
-        let params = parse_challenge("realm=test, nonce=abc123");
-        assert_eq!(params.get("realm").unwrap(), "test");
-        assert_eq!(params.get("nonce").unwrap(), "abc123");
-    }
-
-    #[test]
-    fn debug_redacts_password() {
-        let auth = DigestAuth::new("myuser".into(), "secret".into());
-        let dbg = format!("{auth:?}");
-        assert!(dbg.contains("myuser"));
-        assert!(dbg.contains("[redacted]"));
-        assert!(!dbg.contains("secret"));
-    }
-
-    #[test]
-    fn sess_algorithm_uses_double_hash() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(
-                r#"Digest realm="test", nonce="abc", qop="auth", algorithm=SHA-256-sess"#,
-            ),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(v.contains("algorithm=SHA-256-sess"));
-
-        // Parse cnonce and nc from the output
-        let cnonce = v
-            .split("cnonce=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-        let nc = v
-            .split("nc=")
-            .nth(1)
-            .unwrap()
-            .split(',')
-            .next()
-            .unwrap()
-            .trim();
-        let response = v
-            .split("response=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-
-        // Independently compute the expected response using -sess double hash
-        let ha1_inner = sha256_hex("user:test:pass");
-        let ha1 = sha256_hex(&format!("{ha1_inner}:abc:{cnonce}"));
-        let ha2 = sha256_hex("GET:/path");
-        let expected = sha256_hex(&format!("{ha1}:abc:{nc}:{cnonce}:auth:{ha2}"));
-        assert_eq!(response, expected);
-    }
-
-    #[test]
-    fn nonce_count_is_per_nonce() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut h1 = HeaderMap::new();
-        h1.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="aaa", qop="auth""#),
-        );
-        let mut h2 = HeaderMap::new();
-        h2.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="bbb", qop="auth""#),
-        );
-        let v1 = auth.authorize(&Method::GET, &uri, &h1).unwrap();
-        assert!(v1.to_str().unwrap().contains("nc=00000001"));
-        let v2 = auth.authorize(&Method::GET, &uri, &h2).unwrap();
-        assert!(v2.to_str().unwrap().contains("nc=00000001"));
-        let v3 = auth.authorize(&Method::GET, &uri, &h1).unwrap();
-        assert!(v3.to_str().unwrap().contains("nc=00000002"));
-    }
-
-    #[test]
-    fn nonce_eviction_preserves_active_nonces() {
-        let auth = DigestAuth::new("user".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-
-        // Use a "hot" nonce many times to give it a high count
-        let mut hot = HeaderMap::new();
-        hot.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="r", nonce="hot", qop="auth""#),
-        );
-        for _ in 0..5 {
-            auth.authorize(&Method::GET, &uri, &hot);
-        }
-
-        // Fill up 65 more nonces to trigger eviction
-        for i in 0..65 {
-            let nonce_val = format!(r#"Digest realm="r", nonce="n{i}", qop="auth""#);
-            let mut h = HeaderMap::new();
-            h.insert(WWW_AUTHENTICATE, HeaderValue::from_str(&nonce_val).unwrap());
-            auth.authorize(&Method::GET, &uri, &h);
-        }
-
-        // The "hot" nonce should still have its count preserved (not reset to 1)
-        let v = auth.authorize(&Method::GET, &uri, &hot).unwrap();
-        let s = v.to_str().unwrap().to_string();
-        assert!(
-            s.contains("nc=00000006"),
-            "hot nonce count should be 6, got: {s}"
-        );
-    }
-
-    #[test]
-    fn md5_long_input() {
-        let input = "a".repeat(100);
-        let hash = md5_hex(&input);
-        assert_eq!(hash.len(), 32);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn authorize_escapes_username_with_quotes() {
-        let auth = DigestAuth::new("user\"name".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc""#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(v.contains(r#"username="user\"name""#));
-    }
-
-    #[test]
-    fn authorize_escapes_backslash_in_username() {
-        let auth = DigestAuth::new("user\\name".into(), "pass".into());
-        let uri: Uri = "http://example.com/path".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Digest realm="test", nonce="abc""#),
-        );
-        let value = auth.authorize(&Method::GET, &uri, &headers).unwrap();
-        let v = value.to_str().unwrap().to_string();
-        assert!(v.contains(r#"username="user\\name""#));
     }
 }
