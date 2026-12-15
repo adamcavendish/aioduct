@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -37,7 +37,7 @@ async fn custom_redirect_policy_infinite_loop_protection() {
     .await;
 
     // Custom policy that always follows — should eventually hit some limit
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::custom(
             |_current, _next, _status, _method| aioduct::RedirectAction::Follow,
         ))
@@ -109,7 +109,7 @@ async fn redirect_cross_origin_preserves_custom_sensitive_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .sensitive_header(http::header::HeaderName::from_static("x-api-key"))
         .build()

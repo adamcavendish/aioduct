@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use bytes::Bytes;
@@ -59,7 +59,7 @@ async fn forward_request_strips_repeated_connection_options_and_orphan_upgrade()
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(leaked))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut request = empty_request();
     request.headers_mut().append(
         CONNECTION,
@@ -96,7 +96,7 @@ async fn forward_request_strips_connection_options_from_non_utf8_values() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(leaked.to_string()))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut request = empty_request();
     request.headers_mut().insert(
         CONNECTION,
@@ -127,7 +127,7 @@ async fn forward_h1_strips_te_trailers() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(te))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut request = empty_request();
     request
         .headers_mut()
@@ -150,7 +150,7 @@ async fn forward_h2c_preserves_canonical_te_trailers() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(te))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut request = empty_request();
     request
         .headers_mut()
@@ -175,7 +175,7 @@ async fn forward_h2c_rejects_invalid_te_before_io() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut request = empty_request();
     request
         .headers_mut()
@@ -205,7 +205,7 @@ async fn forward_exact_h3_preserves_te_trailers() {
         (http::StatusCode::OK, Bytes::from(te))
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -251,7 +251,7 @@ async fn forward_response_sanitizes_upstream_and_hook_connection_options() {
         Ok::<_, Infallible>(response)
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request()))
@@ -291,7 +291,7 @@ async fn forward_h1_response_sanitizes_before_h2_h3_downstream_validation() {
         Ok::<_, Infallible>(response)
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
         let mut request = empty_request();
@@ -330,7 +330,7 @@ async fn forward_response_strips_connection_options_from_non_utf8_values() {
         Ok::<_, Infallible>(response)
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request()))
@@ -356,7 +356,7 @@ async fn rejected_h1_upgrade_response_gets_ordinary_cleanup() {
         Ok::<_, Infallible>(response)
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/upgrade")
@@ -393,7 +393,7 @@ async fn forward_h3_preserves_inbound_early_data_and_returns_425() {
         )
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

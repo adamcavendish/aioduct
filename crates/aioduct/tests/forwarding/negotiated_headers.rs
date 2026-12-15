@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{AioductError, MessageSignatureComponent, MessageSignatureConfig};
@@ -28,8 +28,8 @@ async fn assert_negotiated_te(alpn: &[&[u8]], expected_version: &str, expected_t
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/trailers")
@@ -75,8 +75,8 @@ async fn forward_auto_invalid_te_is_accepted_when_tls_negotiates_http11() {
         .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .uri("/resource")
         .header(TE, "gzip")
@@ -107,8 +107,8 @@ async fn forward_auto_invalid_te_is_rejected_after_tls_negotiates_http2() {
         .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .uri("/resource")
         .header(TE, "gzip")
@@ -140,8 +140,8 @@ async fn forward_auto_rejects_invalid_header_value_after_tls_negotiates_http2() 
         .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .uri("/resource")
         .body(Full::new(Bytes::new()))
@@ -200,7 +200,7 @@ async fn forward_signature_covers_te_after_tls_negotiates_http2() {
         .component(MessageSignatureComponent::header(TE));
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .message_signature(config, signer)
         .build()

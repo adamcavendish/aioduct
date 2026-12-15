@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -40,7 +40,7 @@ async fn user_supplied_transfer_encoding_is_stripped() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .post(&format!("http://{addr}/"))
@@ -82,7 +82,7 @@ async fn duplicate_content_length_request_sent_correctly() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // First set Content-Length via header() (insert — overwrites any existing)
     // Then set another via headers() (extend — appends)
@@ -151,7 +151,7 @@ async fn oversized_header_value_rejected() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Try to set the large header
     let result = client

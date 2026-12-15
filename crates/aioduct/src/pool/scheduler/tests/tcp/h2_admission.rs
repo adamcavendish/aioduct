@@ -40,7 +40,7 @@ use crate::tls::Certificate;
 #[cfg(feature = "rustls")]
 use crate::tls::RustlsConnector;
 #[cfg(feature = "tokio")]
-use crate::{AioductError, HttpEngineSend, Response, TokioClient};
+use crate::{AioductError, HttpEngine, Response, TokioClient};
 
 const BODY_LEN: usize = 128 * 1024;
 
@@ -56,11 +56,11 @@ async fn respond(
     Ok(http::Response::new(Full::new(data)))
 }
 
-fn client_settings<R, C>(
-    builder: crate::HttpEngineBuilder<R, C>,
+fn client_settings<R, C, M: crate::ExecutionMode>(
+    builder: crate::HttpEngineBuilder<R, C, crate::NoopObserver, M>,
     cap: usize,
     wait: Duration,
-) -> crate::HttpEngineBuilder<R, C> {
+) -> crate::HttpEngineBuilder<R, C, crate::NoopObserver, M> {
     builder
         .http2_initial_stream_window_size(1024)
         .http2_adaptive_window(false)
@@ -172,7 +172,7 @@ macro_rules! test_routes {
             let (addr, cert, counter) =
                 server.block_on(aioduct_test_server::tls::tls_h2_server_with(respond));
             let engine = client_settings(
-                crate::$client::<$rt, TcpConnector>::builder(),
+                crate::client::$client::<$rt, TcpConnector>::builder(),
                 0,
                 Duration::ZERO,
             )
@@ -215,7 +215,7 @@ macro_rules! test_routes {
                         }
                     }));
                 $rt::block_on(async {
-                    let mut builder = crate::$client::<$rt, TcpConnector>::builder();
+                    let mut builder = crate::client::$client::<$rt, TcpConnector>::builder();
                     if let Some(max) = configured {
                         builder = builder
                             .pool_max_in_flight_requests_per_connection(max)
@@ -285,10 +285,13 @@ macro_rules! test_routes {
             let (addr, counter) = server.block_on(aioduct_test_server::h2::h2_server_with(respond));
             $rt::block_on(async {
                 for wait in [Duration::from_millis(500), Duration::ZERO] {
-                    let client =
-                        client_settings(crate::$client::<$rt, TcpConnector>::builder(), 1, wait)
-                            .$build()
-                            .unwrap();
+                    let client = client_settings(
+                        crate::client::$client::<$rt, TcpConnector>::builder(),
+                        1,
+                        wait,
+                    )
+                    .$build()
+                    .unwrap();
                     let before = counter.connections();
                     exercise(
                         &client.core.pool,
@@ -326,7 +329,7 @@ macro_rules! test_routes {
             $rt::block_on(async {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let dns = calls.clone();
-                let client = crate::$client::<$rt, TcpConnector>::builder()
+                let client = crate::client::$client::<$rt, TcpConnector>::builder()
                     .resolver(move |_: crate::ResolveRequest| {
                         let addr = if dns.fetch_add(1, Ordering::SeqCst) == 0 {
                             first
@@ -385,14 +388,17 @@ macro_rules! test_routes {
                 server.block_on(aioduct_test_server::tls::tls_h2_server_with(respond));
             $rt::block_on(async {
                 for wait in [Duration::from_millis(500), Duration::ZERO] {
-                    let client =
-                        client_settings(crate::$client::<$rt, TcpConnector>::builder(), 1, wait)
-                            .tls(RustlsConnector::new(
-                                aioduct_test_server::tls::make_client_config(&cert),
-                            ))
-                            .resolve_to_addrs("localhost", &[addr])
-                            .$build()
-                            .unwrap();
+                    let client = client_settings(
+                        crate::client::$client::<$rt, TcpConnector>::builder(),
+                        1,
+                        wait,
+                    )
+                    .tls(RustlsConnector::new(
+                        aioduct_test_server::tls::make_client_config(&cert),
+                    ))
+                    .resolve_to_addrs("localhost", &[addr])
+                    .$build()
+                    .unwrap();
                     let upstream: http::Uri = format!("https://localhost:{}", addr.port())
                         .parse()
                         .unwrap();
@@ -462,8 +468,8 @@ test_routes!(
     CompioRuntime,
     compio_rt,
     HttpEngineLocal,
-    build_local,
-    get_local,
+    build,
+    get,
     forward_local
 );
 
@@ -1021,7 +1027,7 @@ fn compio_adaptive_h2c_h1_fallback_reuses_h1_and_releases_followers() {
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let send = |path: &str| {
             client
@@ -1146,7 +1152,7 @@ async fn tokio_adaptive_follower_reprobes_after_an_unconfirmed_h1_redial() {
 async fn tokio_adaptive_h2c_h1_redial_rejects_queued_and_new_requests_at_capacity() {
     let (upstream, counter, _release) = held_h1_server().await;
     let connector = PausingConnector::new(1);
-    let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector.clone())
+    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector.clone())
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1331,7 +1337,7 @@ async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() 
     // Req 1 negotiates H1, Req 2 starts its H1-only dial and pauses mid-connect;
     // Req 3 arriving while Req 2 is dialing must fail fast instead of hanging.
     let connector = PausingConnector::new(1);
-    let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector.clone())
+    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector.clone())
         .pool_max_connections_per_key(2)
         .timeout(Duration::from_secs(5))
         .tls(RustlsConnector::new(
@@ -1369,7 +1375,7 @@ async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() 
 
     // Subcase B: mixed explicit Http1 dialing at cap = 1 + Auto arrival.
     let connector2 = PausingConnector::new(0);
-    let client2 = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector2.clone())
+    let client2 = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector2.clone())
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .tls(RustlsConnector::new(
@@ -1651,18 +1657,17 @@ async fn tokio_happy_eyeballs_shares_single_h2_negotiation_across_multiple_addre
 
     let (good_addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let client =
-        HttpEngineSend::<TokioRuntime, _>::builder_with_connector(FailFirstAddrConnector {
-            inner: TcpConnector,
-            bad_addr,
-        })
-        .tls(RustlsConnector::new(
-            aioduct_test_server::tls::make_client_config(&cert),
-        ))
-        .resolve_to_addrs("localhost", &[bad_addr, good_addr])
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(FailFirstAddrConnector {
+        inner: TcpConnector,
+        bad_addr,
+    })
+    .tls(RustlsConnector::new(
+        aioduct_test_server::tls::make_client_config(&cert),
+    ))
+    .resolve_to_addrs("localhost", &[bad_addr, good_addr])
+    .timeout(Duration::from_secs(5))
+    .build()
+    .unwrap();
 
     let url = |i| format!("https://localhost:{}/he-{i}", good_addr.port());
     let (r1, r2, r3, r4) = tokio::join!(

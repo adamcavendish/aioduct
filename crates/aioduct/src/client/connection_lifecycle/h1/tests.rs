@@ -478,8 +478,7 @@ async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
 //# message corresponding to this request.
 #[tokio::test]
 async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_alive() {
-    let client =
-        crate::HttpEngineSend::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let client = crate::HttpEngine::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
     let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
     )
@@ -520,8 +519,7 @@ async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_al
 //# client SHOULD NOT assume that they will be processed by the server.
 #[tokio::test]
 async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished() {
-    let client =
-        crate::HttpEngineSend::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let client = crate::HttpEngine::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
     let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
     )

@@ -1,5 +1,5 @@
 use super::{
-    Arc, Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
+    Arc, Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime,
     h1_server_with,
 };
 
@@ -50,7 +50,7 @@ async fn chunk_download_with_range_support() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -85,7 +85,7 @@ async fn chunk_download_fallback_no_ranges() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -115,7 +115,7 @@ async fn chunk_download_not_found_returns_status_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

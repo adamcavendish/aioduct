@@ -23,7 +23,7 @@ async fn smol_cancel_after_driver_returns_the_unread_post() {
 async fn cancel_returned<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>() {
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
-    let client = crate::HttpEngineSend::<R, C>::builder()
+    let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

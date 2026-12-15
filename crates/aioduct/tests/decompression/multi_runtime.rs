@@ -470,7 +470,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let client = aioduct::CompioClient::builder()
                         .no_decompression()
-                        .build_local()
+                        .build()
                         .unwrap();
                     super::super::super::assert_client_no_decompression_passthrough(client).await;
                 })
@@ -497,7 +497,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let client = aioduct::CompioClient::builder()
                         .max_decoded_size(Some(1024))
-                        .build_local()
+                        .build()
                         .unwrap();
                     super::super::super::assert_gzip_max_decoded_size_rejected(client).await;
                 })

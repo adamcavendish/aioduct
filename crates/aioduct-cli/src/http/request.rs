@@ -1,6 +1,6 @@
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{RequestBuilderSend, Response};
+use aioduct::{RequestBuilder, Response};
 use http::{HeaderName, HeaderValue, Method};
 
 use super::cli::HttpArgs;
@@ -26,8 +26,8 @@ pub async fn execute(
 
 fn apply_headers<'a, O>(
     cli: &HttpArgs,
-    mut req: RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>,
-) -> RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>
+    mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
+) -> RequestBuilder<'a, TokioRuntime, TcpConnector, O>
 where
     O: aioduct::Observer + Send + Sync,
     O::Context: Send,
@@ -63,8 +63,8 @@ where
 
 fn apply_auth<'a, O>(
     cli: &HttpArgs,
-    mut req: RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>,
-) -> RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>
+    mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
+) -> RequestBuilder<'a, TokioRuntime, TcpConnector, O>
 where
     O: aioduct::Observer + Send + Sync,
     O::Context: Send,
@@ -88,8 +88,8 @@ where
 
 fn apply_body<'a, O>(
     cli: &HttpArgs,
-    mut req: RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>,
-) -> Result<RequestBuilderSend<'a, TokioRuntime, TcpConnector, O>, aioduct::AioductError>
+    mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
+) -> Result<RequestBuilder<'a, TokioRuntime, TcpConnector, O>, aioduct::AioductError>
 where
     O: aioduct::Observer + Send + Sync,
     O::Context: Send,

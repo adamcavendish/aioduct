@@ -9,7 +9,7 @@ use std::time::Duration;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 use aioduct::{
-    AioductError, CONTENT_DIGEST, HttpEngineSend, MessageSignatureBase, MessageSignatureComponent,
+    AioductError, CONTENT_DIGEST, HttpEngine, MessageSignatureBase, MessageSignatureComponent,
     MessageSignatureConfig, MessageSignatureError, sha256_content_digest_value,
 };
 use bytes::Bytes;
@@ -71,15 +71,14 @@ impl ConnectorSend for RejectingConnector {
 }
 
 fn rejecting_client() -> (
-    HttpEngineSend<TokioRuntime, RejectingConnector>,
+    HttpEngine<TokioRuntime, RejectingConnector>,
     RejectingConnector,
 ) {
     let connector = RejectingConnector::default();
-    let client = HttpEngineSend::<TokioRuntime, RejectingConnector>::builder_with_connector(
-        connector.clone(),
-    )
-    .build()
-    .unwrap();
+    let client =
+        HttpEngine::<TokioRuntime, RejectingConnector>::builder_with_connector(connector.clone())
+            .build()
+            .unwrap();
     (client, connector)
 }
 
@@ -125,7 +124,7 @@ async fn forward_response_signature_covers_response_hook_and_strips_hop_by_hop()
             "x-gateway",
         )));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -207,7 +206,7 @@ async fn forward_response_content_digest_is_signed_and_preserves_body() {
             CONTENT_DIGEST,
         )));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/digest")
@@ -263,7 +262,7 @@ async fn forward_response_content_digest_rejects_body_over_limit() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/too-large")
@@ -334,7 +333,7 @@ async fn forward_response_content_digest_preserves_existing_field() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/existing")
@@ -385,7 +384,7 @@ async fn forward_response_content_digest_skips_head_response() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method(http::Method::HEAD)
         .uri("/head")
@@ -432,7 +431,7 @@ async fn forward_response_content_digest_skips_not_modified_response() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method(http::Method::GET)
         .uri("/cached")
@@ -493,7 +492,7 @@ async fn forward_response_signature_related_request_uses_inbound_request() {
         .component(MessageSignatureComponent::request_target().related_request())
         .component(MessageSignatureComponent::header(http::header::HOST).related_request());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/public/items?x=1")
@@ -564,7 +563,7 @@ async fn forward_response_signature_uses_semantic_h2_options_target() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(incoming_request))
         .upstream(
             format!("http://{upstream_addr}/proxy/base")
@@ -627,7 +626,7 @@ async fn forward_response_signature_accepts_absolute_inbound_target_uri() {
         .component(MessageSignatureComponent::scheme().related_request())
         .component(MessageSignatureComponent::authority().related_request());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("https://downstream.example/full?x=1")
@@ -752,7 +751,7 @@ async fn forward_response_signature_replaces_owned_label_and_preserves_others() 
         .component(MessageSignatureComponent::header(HeaderName::from_static(
             "signature",
         )));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/labels")
@@ -850,7 +849,7 @@ async fn forward_response_async_signing_is_included_in_timeout() {
     let config = MessageSignatureConfig::new("sig1")
         .unwrap()
         .component(MessageSignatureComponent::status());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/timeout")
@@ -895,7 +894,7 @@ async fn forward_response_signing_failure_returns_error() {
     let config = MessageSignatureConfig::new("sig1")
         .unwrap()
         .component(MessageSignatureComponent::status());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/fail")

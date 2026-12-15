@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::{h1_server, h1_server_with};
@@ -38,7 +38,7 @@ async fn redirect_cross_origin_strips_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{redirect_addr}/start"))
         .unwrap()
@@ -77,7 +77,7 @@ async fn redirect_same_origin_preserves_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/start"))
         .unwrap()
@@ -125,7 +125,7 @@ async fn redirect_chain_url_reflects_final() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{redirect_addr}/start"))
         .unwrap()
@@ -154,7 +154,7 @@ async fn redirect_stop_policy_allows_invalid_location() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::none())
         .build()
         .unwrap();
@@ -195,7 +195,7 @@ async fn redirect_same_host_different_port_representation_strips_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -254,7 +254,7 @@ async fn redirect_cross_origin_strips_auth_and_cookie() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

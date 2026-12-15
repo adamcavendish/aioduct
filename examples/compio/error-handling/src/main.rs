@@ -2,7 +2,7 @@ use aioduct::{AioductError, CompioClient};
 
 fn main() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // error_for_status() converts 4xx/5xx into errors
         match fetch_with_status_check(&client).await {
@@ -26,7 +26,7 @@ fn main() {
 
         // error_for_status_ref() checks without consuming the response
         let resp = client
-            .get_local("https://httpbin.org/status/200")
+            .get("https://httpbin.org/status/200")
             .unwrap()
             .send()
             .await
@@ -42,7 +42,7 @@ fn main() {
 
 async fn fetch_with_status_check(client: &CompioClient) -> Result<String, AioductError> {
     let resp = client
-        .get_local("https://httpbin.org/status/404")?
+        .get("https://httpbin.org/status/404")?
         .send()
         .await?
         .error_for_status()?;
@@ -51,7 +51,7 @@ async fn fetch_with_status_check(client: &CompioClient) -> Result<String, Aioduc
 
 async fn fetch_nonexistent(client: &CompioClient) -> Result<String, AioductError> {
     client
-        .get_local("https://httpbin.org/status/503")?
+        .get("https://httpbin.org/status/503")?
         .send()
         .await?
         .error_for_status()?

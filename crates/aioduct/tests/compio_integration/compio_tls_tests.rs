@@ -9,8 +9,7 @@ use hyper::Response;
 use hyper::service::service_fn;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use aioduct::HttpEngineLocal;
-use aioduct::runtime::compio_rt::{CompioRuntime, TcpConnector};
+use aioduct::CompioClient;
 use aioduct::tls::TlsVersion;
 
 use aioduct_test_server::tls::{crypto_provider, install_crypto_provider as install_crypto};
@@ -259,17 +258,12 @@ fn test_compio_unknown_selected_alpn_is_rejected_before_http_bytes() {
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_config));
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let error = client
-            .get_local(&url(addr))
-            .unwrap()
-            .send()
-            .await
-            .unwrap_err();
+        let error = client.get(&url(addr)).unwrap().send().await.unwrap_err();
         assert!(
             error.to_string().contains("custom-proto"),
             "unexpected unknown-ALPN error: {error}"
@@ -300,12 +294,12 @@ fn test_compio_tls_prebuilt_connector() {
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_config));
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hello compio tls");
@@ -320,12 +314,12 @@ fn test_compio_tls_extra_root_certs() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hello compio tls");
@@ -341,13 +335,13 @@ fn test_compio_tls_version_constraint_ok() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .min_tls_version(TlsVersion::Tls1_3)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
     });
@@ -362,13 +356,13 @@ fn test_compio_tls_version_constraint_mismatch() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .max_tls_version(TlsVersion::Tls1_2)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let result = client.get_local(&url(addr)).unwrap().send().await;
+        let result = client.get(&url(addr)).unwrap().send().await;
 
         assert!(result.is_err(), "TLS version mismatch should cause error");
     });
@@ -382,13 +376,13 @@ fn test_compio_tls_sni_disabled() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .tls_sni(false)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hello compio tls");
@@ -407,13 +401,13 @@ fn test_compio_tls_invalid_hostnames() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .danger_accept_invalid_hostnames(true)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hello compio tls");
@@ -432,13 +426,13 @@ fn test_compio_tls_identity_mtls() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let ca_cert = aioduct::tls::Certificate::from_der(ca.cert_der.to_vec());
         let identity = aioduct::tls::Identity::from_pem(&client_pem).unwrap();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[ca_cert])
             .identity(identity)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
-        let resp = client.get_local(&url(addr)).unwrap().send().await.unwrap();
+        let resp = client.get(&url(addr)).unwrap().send().await.unwrap();
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "hello compio mtls");
@@ -499,15 +493,15 @@ fn test_compio_tls_hsts_store_from_https_response() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let root_cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
         let hsts = aioduct::hsts::HstsStore::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[root_cert])
             .hsts(hsts.clone())
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local(&format!("https://localhost:{}/", addr.port()))
+            .get(&format!("https://localhost:{}/", addr.port()))
             .unwrap()
             .force_addr(addr)
             .send()

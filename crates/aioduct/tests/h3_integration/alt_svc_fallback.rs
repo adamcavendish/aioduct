@@ -13,7 +13,7 @@ use http_body_util::{BodyExt as _, Full};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{HttpEngineSend, Resolve, ResolvePlan, ResolveRequest};
+use aioduct::{HttpEngine, Resolve, ResolvePlan, ResolveRequest};
 
 struct H3AttemptResolver {
     h3_port: u16,
@@ -67,7 +67,7 @@ async fn alt_svc_tcp_server(
 }
 
 fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
@@ -79,7 +79,7 @@ fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
 async fn equivalent_default_ports_share_an_alt_svc_origin() {
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
     let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
@@ -213,7 +213,7 @@ async fn closing_h3_server(code: u32) -> (SocketAddr, aioduct_test_server::Conne
     (addr, counter)
 }
 
-async fn seed_alt_svc(client: &HttpEngineSend<TokioRuntime, TcpConnector>, url: &str) {
+async fn seed_alt_svc(client: &HttpEngine<TokioRuntime, TcpConnector>, url: &str) {
     let response = client.get(url).unwrap().send().await.unwrap();
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert_eq!(response.text().await.unwrap(), "tcp");
@@ -508,7 +508,7 @@ async fn check_one_shot_fallback(capped: bool) {
     let h3_port = held_udp.local_addr().unwrap().port();
     let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_port, &[b"http/1.1"]).await;
     let h3_attempts = Arc::new(AtomicUsize::new(0));
-    let builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let builder = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3_config(super::loopback_quic_config())
         .resolver(H3AttemptResolver {
@@ -1191,7 +1191,7 @@ async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_re
 #[tokio::test]
 async fn explicit_h3_without_a_quic_endpoint_returns_unsupported_before_dialing() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .build()
         .unwrap();
@@ -1283,7 +1283,7 @@ async fn explicit_h3_respects_the_configured_route_before_dialing() {
 #[tokio::test]
 async fn version_fallback_is_terminal_when_http3_is_required() {
     let (quic, h3, _) = version_fallback_h3_server(FallbackScope::Stream).await;
-    let always = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let always = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -1496,7 +1496,7 @@ async fn always_h3_connect_failure_does_not_fall_back_to_tcp() {
             Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(b"tcp"))))
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

@@ -1,7 +1,4 @@
-use super::{
-    BodyExt, Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    start_server_with_tokio,
-};
+use super::{BodyExt, Bytes, CompioClient, Full, Infallible, Response, start_server_with_tokio};
 
 // ── Forwarding tests ────────────────────────────────────────────────
 
@@ -15,7 +12,7 @@ fn test_compio_forward_basic_get() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/hello/world")
@@ -46,7 +43,7 @@ fn test_compio_forward_strip_prefix() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/api/v1/users")
@@ -82,7 +79,7 @@ fn test_compio_forward_preserve_host() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -121,7 +118,7 @@ fn test_compio_forward_preserve_host_uses_uri_authority_without_host() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("http://original.example.com/resource")
@@ -149,7 +146,7 @@ fn test_compio_forward_invalid_te_is_protocol_dependent() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .uri("/resource")
             .header(http::header::TE, "gzip")
@@ -182,7 +179,7 @@ fn test_compio_forward_strips_hop_by_hop_request_trailers() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let mut trailers = http::HeaderMap::new();
         trailers.insert("x-checksum", http::HeaderValue::from_static("preserved"));
         trailers.insert("x-hop-secret", http::HeaderValue::from_static("remove"));
@@ -218,7 +215,7 @@ fn test_compio_forward_unknown_length_get_body_uses_h11_framing() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let body =
             http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<_, Infallible>(
                 http_body::Frame::data(Bytes::from_static(b"get-body")),
@@ -268,7 +265,7 @@ fn test_compio_forward_strips_hop_by_hop_response_trailers() {
     let upstream_addr = addr_rx.recv().unwrap();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .uri("/response-trailers")
             .header(http::header::CONNECTION, "te")
@@ -307,7 +304,7 @@ fn test_compio_forward_extra_header() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")

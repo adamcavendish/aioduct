@@ -1,7 +1,7 @@
 #[cfg(feature = "rustls")]
 use super::install_crypto;
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TokioRuntime, h1_server_with,
 };
 
@@ -22,7 +22,7 @@ async fn hsts_upgrade_prevents_http_request() {
     );
     store.store_from_response("hsts-host.example.com", &sts_headers);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .hsts(store)
         .timeout(Duration::from_secs(2))
         .build()
@@ -79,7 +79,7 @@ async fn hsts_stores_sts_header_from_response() {
         .await;
 
     let cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[cert])
         .hsts(store.clone())
         .timeout(Duration::from_secs(5))
@@ -145,7 +145,7 @@ async fn digest_auth_retry_with_http_version() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .timeout(Duration::from_secs(5))
         .build()
@@ -208,7 +208,7 @@ async fn digest_auth_preserves_configured_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-request"),
@@ -316,7 +316,7 @@ async fn digest_and_configured_retries_share_attempts_and_callbacks() {
     let recorder = DigestRetryRecorder {
         observer_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .observer(recorder.clone())
         .build()
@@ -369,7 +369,7 @@ async fn assert_denied_digest_retry_does_not_advance_nonce(denied_retry: aioduct
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -431,7 +431,7 @@ async fn digest_header_failure_refunds_the_undispatched_retry_budget() {
     })
     .await;
     let budget = aioduct::RetryBudget::new(1, 0);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("invalid\nusername", "password")
         .build()
         .unwrap();

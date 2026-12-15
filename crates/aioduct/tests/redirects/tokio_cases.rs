@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -31,7 +31,7 @@ async fn test_redirect_307_preserves_method() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/redirect"))
         .unwrap()
@@ -63,7 +63,7 @@ async fn test_redirect_303_changes_to_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/redirect"))
         .unwrap()
@@ -101,7 +101,7 @@ async fn test_redirect_301_and_302_and_303_changes_post_to_get() {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let url = format!("http://{addr}/{code}");
         let resp = client.post(&url).unwrap().send().await.unwrap();
 
@@ -138,7 +138,7 @@ async fn test_redirect_307_and_308_replays_post_body() {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let url = format!("http://{addr}/{code}");
         let resp = client
             .post(&url)
@@ -183,7 +183,7 @@ async fn test_redirect_removes_sensitive_headers_cross_origin() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{redirect_addr}/sensitive"))
         .unwrap()
@@ -243,7 +243,7 @@ async fn test_redirect_301_302_303_strips_content_headers() {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let url = format!("http://{addr}/{code}");
         let resp = client
             .post(&url)
@@ -275,7 +275,7 @@ async fn test_redirect_invalid_location_stops() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .get(&format!("http://{addr}/yikes"))
         .unwrap()
@@ -301,7 +301,7 @@ async fn test_redirect_loop_returns_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .get(&format!("http://{addr}/loop"))
         .unwrap()
@@ -338,7 +338,7 @@ async fn test_redirect_limit_to_1_ported() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_redirects(1)
         .build()
         .unwrap();
@@ -378,7 +378,7 @@ async fn test_redirect_302_with_set_cookies() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(aioduct::CookieJar::new())
         .build()
         .unwrap();
@@ -417,7 +417,7 @@ async fn test_redirect_referer_is_set_when_enabled() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .referer(true)
         .build()
         .unwrap();
@@ -455,7 +455,7 @@ async fn test_redirect_referer_not_set_by_default() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/start"))
         .unwrap()
@@ -499,7 +499,7 @@ async fn redirect_302_clears_body_and_content_length() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -565,7 +565,7 @@ async fn redirect_limited_exact_boundary() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::Limited(3))
         .timeout(Duration::from_secs(5))
         .build()
@@ -598,7 +598,7 @@ async fn redirect_limited_exact_boundary() {
     }
 
     // Limited(4) should succeed (exactly 4 redirects to reach /final)
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::Limited(4))
         .timeout(Duration::from_secs(5))
         .build()
@@ -639,7 +639,7 @@ async fn redirect_308_preserves_method_and_body_buffered() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -688,7 +688,7 @@ async fn redirect_303_put_becomes_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -739,7 +739,7 @@ async fn redirect_preserves_custom_headers_same_origin() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -784,7 +784,7 @@ async fn redirect_location_with_spaces() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -833,7 +833,7 @@ async fn redirect_relative_location_path_edge() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -883,7 +883,7 @@ async fn timeout_covers_entire_redirect_chain() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(300))
         .build()
         .unwrap();
@@ -930,7 +930,7 @@ async fn redirect_multi_hop_chain_completes() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -974,7 +974,7 @@ async fn redirect_no_default_headers_removes_user_agent_on_final_hop() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_default_headers()
         .timeout(Duration::from_secs(5))
         .build()
@@ -1018,7 +1018,7 @@ async fn redirect_referer_set_on_same_origin_when_enabled() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .referer(true)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1069,7 +1069,7 @@ async fn redirect_referer_set_cross_origin_when_enabled() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .referer(true)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1107,7 +1107,7 @@ async fn redirect_empty_location_header() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1144,7 +1144,7 @@ async fn redirect_custom_policy_stop_returns_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::custom(
             |_current, _next, _status, _method| aioduct::RedirectAction::Stop,
         ))
@@ -1198,7 +1198,7 @@ async fn redirect_target_is_hsts_upgraded() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .hsts(hsts_store)
         .timeout(Duration::from_secs(2))
         .build()
@@ -1248,7 +1248,7 @@ async fn redirect_308_preserves_multipart_post_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

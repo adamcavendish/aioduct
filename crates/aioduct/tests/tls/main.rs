@@ -12,7 +12,7 @@ use hyper::Response;
 use hyper::service::service_fn;
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -37,7 +37,7 @@ async fn https_connection_not_reused_for_http() {
     // Start a plain HTTP server
     let (http_addr, http_counter) = aioduct_test_server::h1::h1_server().await;
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
@@ -108,7 +108,7 @@ async fn hsts_upgrades_redirect_targets() {
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
     let hsts_store = aioduct::hsts::HstsStore::new();
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .hsts(hsts_store.clone())
         .timeout(Duration::from_secs(5))
@@ -191,7 +191,7 @@ async fn referer_not_leaked_on_https_to_http_downgrade() {
 
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .referer(true)
         .timeout(Duration::from_secs(5))
@@ -259,7 +259,7 @@ async fn unknown_selected_alpn_is_rejected_before_http_bytes() {
         .with_no_client_auth();
     client_config.alpn_protocols = vec![b"custom-proto".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_config));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -361,7 +361,7 @@ async fn custom_ca_trusts_end_to_end() {
     let extra_cert = aioduct::Certificate::from_der(ca_cert_der.to_vec());
     let connector = aioduct::tls::RustlsConnector::with_extra_roots(&[extra_cert]);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -442,7 +442,7 @@ async fn tls13_client_rejects_tls12_server() {
         &[&rustls::version::TLS13],
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -559,7 +559,7 @@ async fn mutual_tls_client_no_identity_server_requires() {
     let ca_cert_aioduct = aioduct::Certificate::from_der(ca_cert_der.to_vec());
     let connector = aioduct::tls::RustlsConnector::with_extra_roots(&[ca_cert_aioduct]);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -662,7 +662,7 @@ async fn tls_sni_disabled_server_does_not_receive_sni() {
     // Connection 1: SNI disabled
     {
         let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_tls_config.clone()));
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .tls_sni(false)
             .timeout(Duration::from_secs(5))
@@ -689,7 +689,7 @@ async fn tls_sni_disabled_server_does_not_receive_sni() {
     // Connection 2: SNI enabled (default behavior)
     {
         let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_tls_config));
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -776,7 +776,7 @@ async fn alpn_h2_only_client_rejects_h1_server() {
     let mut connector = aioduct::tls::RustlsConnector::danger_accept_invalid_certs();
     connector.config_mut().alpn_protocols = vec![b"h2".to_vec()];
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -857,7 +857,7 @@ async fn danger_accept_invalid_certs_allows_self_signed() {
 
     let connector = aioduct::tls::RustlsConnector::danger_accept_invalid_certs();
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -936,7 +936,7 @@ async fn sensitive_headers_stripped_on_https_to_http_downgrade() {
 
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()

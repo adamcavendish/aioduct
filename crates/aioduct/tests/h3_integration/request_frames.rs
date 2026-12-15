@@ -5,12 +5,12 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::BodyExt as _;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
-fn h3_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn h3_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

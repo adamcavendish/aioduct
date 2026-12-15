@@ -1,6 +1,6 @@
 use std::ops::Deref;
 
-pub(crate) enum EngineRef<'a, E: Clone> {
+pub(crate) enum EngineRef<'a, E> {
     Borrowed(&'a E),
     Owned(Box<E>),
 }
@@ -14,7 +14,7 @@ impl<'a, E: Clone> EngineRef<'a, E> {
     }
 }
 
-impl<E: Clone> Deref for EngineRef<'_, E> {
+impl<E> Deref for EngineRef<'_, E> {
     type Target = E;
 
     fn deref(&self) -> &E {

@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -36,7 +36,7 @@ async fn redirect_301_302_303_changes_post_to_get() {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .post(&format!("http://{addr}/{code}"))
             .unwrap()
@@ -77,7 +77,7 @@ async fn redirect_307_preserves_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/start"))
         .unwrap()
@@ -105,7 +105,7 @@ async fn redirect_uses_configured_method() {
 
     let policy_method = std::sync::Arc::new(std::sync::Mutex::new(None));
     let seen_method = policy_method.clone();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::custom(move |_, _, _, method| {
             *seen_method.lock().unwrap() = Some(method.clone());
             aioduct::RedirectAction::Stop
@@ -145,7 +145,7 @@ async fn redirect_308_preserves_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/start"))
         .unwrap()
@@ -185,7 +185,7 @@ async fn redirect_307_preserves_post_with_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/start"))
         .unwrap()
@@ -222,7 +222,7 @@ async fn redirect_307_preserves_buffered_body_with_configured_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-request"),
             http::HeaderValue::from_static("applied"),
@@ -269,7 +269,7 @@ async fn redirect_308_preserves_post_with_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/start"))
         .unwrap()

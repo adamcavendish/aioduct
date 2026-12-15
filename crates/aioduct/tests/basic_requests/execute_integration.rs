@@ -5,12 +5,12 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
-fn client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
@@ -246,7 +246,7 @@ async fn redirect_policy_none_returns_redirect_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::None)
         .timeout(Duration::from_secs(5))
         .build()
@@ -283,7 +283,7 @@ async fn redirect_limited_policy_stops_at_limit() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::Limited(2))
         .timeout(Duration::from_secs(5))
         .build()
@@ -336,7 +336,7 @@ async fn cookie_jar_stores_and_sends_cookies() {
     .await;
 
     let jar = aioduct::cookie::CookieJar::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(jar)
         .timeout(Duration::from_secs(5))
         .build()
@@ -372,7 +372,7 @@ async fn read_timeout_on_slow_body() {
     let (addr, _) =
         aioduct_test_server::h1::h1_slow_body_server(100, Duration::from_millis(500)).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(200))
         .timeout(Duration::from_secs(5))
         .build()

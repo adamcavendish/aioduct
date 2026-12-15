@@ -195,10 +195,10 @@ directory contains runnable Tokio, smol, and compio host examples.
 
 ## Runtime Line
 
-The adapter forwards through native `HttpEngineSend<R, C>` transports where
+The adapter forwards through native `HttpEngine<R, C, O, SendMode>` transports where
 `R: RuntimePoll` and `C: ConnectorSend`. That covers the current Send-capable
 native runtimes. Compio is supported through a separate local-runtime worker
-bridge because its `HttpEngineLocal` body and connection state are not `Send`:
+bridge because its `HttpEngine<..., LocalMode>` body and connection state are not `Send`:
 
 | Host transport | Supported by `aioduct::wasmtime` | Notes |
 |----------------|----------------------------------|-------|

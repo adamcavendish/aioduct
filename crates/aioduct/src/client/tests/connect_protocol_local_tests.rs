@@ -12,7 +12,7 @@ mod compio_tests {
     /// Helper: build an HttpEngineLocal with h2c enabled.
     fn make_h2_local_engine() -> HttpEngineLocal<CompioRuntime, TcpConnector> {
         HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .build_local()
+            .build()
             .unwrap()
     }
 
@@ -288,7 +288,7 @@ mod compio_tests {
             crate::tls::install_default_crypto_provider();
             let engine = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
                 .tls(crate::tls::RustlsConnector::with_webpki_roots())
-                .build_local()
+                .build()
                 .unwrap();
             let connector = TcpConnector;
             let stream = crate::runtime::ConnectorLocal::connect(

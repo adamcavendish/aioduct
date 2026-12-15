@@ -189,11 +189,12 @@ macro_rules! public_client_case {
                         calls: calls.clone(),
                         cleanup: Arc::new(Mutex::new(Some(send))),
                     };
-                    let client = crate::$client::<$runtime, _>::builder_with_connector(connector)
-                        .resolve_to_addrs("pool.test", &[first, second])
-                        .pool_max_connections_per_key(limit)
-                        .$build()
-                        .unwrap();
+                    let client =
+                        crate::client::$client::<$runtime, _>::builder_with_connector(connector)
+                            .resolve_to_addrs("pool.test", &[first, second])
+                            .pool_max_connections_per_key(limit)
+                            .$build()
+                            .unwrap();
                     let test = exercise::<$runtime, _>(
                         &client.core.pool,
                         limit,
@@ -237,8 +238,8 @@ public_client_case!(
     compio_rt,
     CompioRuntime,
     HttpEngineLocal,
-    build_local,
-    get_local
+    build,
+    get
 );
 
 #[cfg(feature = "tokio")]
@@ -273,9 +274,9 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             &[hyper::OK]
         });
         let (send, cleanup) = oneshot::channel();
-        let client = crate::HttpEngineSend::<TokioRuntime, _>::builder_with_connector(
-            RetainSocket(Arc::new(Mutex::new(Some(send)))),
-        )
+        let client = crate::HttpEngine::<TokioRuntime, _>::builder_with_connector(RetainSocket(
+            Arc::new(Mutex::new(Some(send))),
+        ))
         .resolve_to_addrs("pool.test", &[address])
         .pool_max_connections_per_key(1)
         .build()

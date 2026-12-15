@@ -10,7 +10,7 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -20,7 +20,7 @@ use aioduct_test_server::h2::h2_server_with;
 #[tokio::test]
 async fn test_tcp_keepalive() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tcp_keepalive(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -38,7 +38,7 @@ async fn test_tcp_keepalive() {
 #[tokio::test]
 async fn test_local_address_binding() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         .build()
         .unwrap();
@@ -56,7 +56,7 @@ async fn test_local_address_binding() {
 #[tokio::test]
 async fn test_http2_config_accepted() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .http2(
             aioduct::Http2Config::new()
                 .initial_stream_window_size(1024 * 1024)
@@ -88,7 +88,7 @@ async fn test_http2_config_accepted() {
 async fn test_tcp_fast_open_works() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tcp_fast_open(true)
         .build()
         .unwrap();
@@ -110,7 +110,7 @@ async fn test_h2_prior_knowledge() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -139,7 +139,7 @@ async fn test_h2_prior_knowledge_multiple_requests() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -173,7 +173,7 @@ async fn test_happy_eyeballs_single_addr() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
         .build()
         .unwrap();
@@ -191,7 +191,7 @@ async fn test_happy_eyeballs_single_addr() {
 async fn test_tcp_keepalive_with_interval_and_retries() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tcp_keepalive(Duration::from_secs(60))
         .tcp_keepalive_interval(Duration::from_secs(10))
         .tcp_keepalive_retries(3)
@@ -232,7 +232,7 @@ async fn test_unix_socket_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .unix_socket(&sock_path)
         .build()
         .unwrap();
@@ -269,7 +269,7 @@ async fn test_happy_eyeballs_multi_addrs_integration() {
         }
     }
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(MultiResolver {
             addrs: vec![bad_addr, good_addr],
         })
@@ -301,7 +301,7 @@ async fn h2_concurrent_requests() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -340,7 +340,7 @@ async fn h2_basic_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -370,7 +370,7 @@ async fn h2_post_with_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -401,7 +401,7 @@ async fn h2_connection_reuse() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -429,7 +429,7 @@ async fn h2_connect_guard_cleans_up_on_failure() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -472,7 +472,7 @@ async fn happy_eyeballs_works_with_local_address() {
         }
     }
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         .resolver(MultiResolver {
             addrs: vec![bad_addr, good_addr],

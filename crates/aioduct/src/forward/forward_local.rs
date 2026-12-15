@@ -31,7 +31,7 @@ type ResponseHook = Box<dyn FnOnce(&mut Response)>;
 
 /// Builder for forwarding an incoming HTTP request on a `!Send` runtime.
 ///
-/// Created via [`HttpEngineLocal::forward_local`]. Mirrors [`super::ForwardBuilderSend`]
+/// Created via [`HttpEngine::forward_local`](crate::HttpEngine::forward_local). Mirrors [`super::ForwardBuilderSend`]
 /// for completion-based runtimes.
 #[must_use = "call .send() to send the request"]
 pub struct ForwardBuilderLocal<

@@ -1,19 +1,16 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::mode::LocalMode;
 use crate::pool::ConnectionPool;
 use crate::runtime::{ConnectorLocal, EndpointPlan, RuntimeLocal};
-#[cfg(feature = "rustls")]
-use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
 use super::discovery::Discovery;
-use super::{HttpEngineCore, HttpEngineLocal, precompute_default_headers};
+use super::{HttpEngine, HttpEngineCore, precompute_default_headers};
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
-    HttpEngineBuilder<R, C, O>
-{
-    /// Enable async automatic RFC 9421 request signing for native local requests.
+impl<R, C, O> HttpEngineBuilder<R, C, O, LocalMode> {
+    /// Enable async automatic RFC 9421 request signing for [`LocalMode`] requests.
     ///
     /// The signer runs after default headers, cookies, cache validators,
     /// automatic `Content-Digest`, and digest-auth retry headers
@@ -21,7 +18,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     /// so request and header borrows do not cross the signer await boundary.
     ///
     /// The returned signing future does not need to be [`Send`].
-    pub fn message_signature_async_local(
+    pub fn message_signature_async(
         mut self,
         config: crate::message_signatures::MessageSignatureConfig,
         signer: impl crate::message_signatures::MessageSignatureLocalAsyncSigner,
@@ -34,14 +31,16 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         );
         self
     }
+}
 
-    #[cfg(feature = "tower")]
+#[cfg(feature = "tower")]
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineBuilder<R, C, O, LocalMode> {
     /// Wrap the TCP connector with a tower `Layer`.
     ///
     /// The layer wraps the default runtime connector, which connects to a
     /// resolved `SocketAddr`. Use this to add cross-cutting transport concerns
     /// like metrics, tracing, or connection-level rate limiting.
-    pub fn connector_layer_local<L>(mut self, layer: L) -> Self
+    pub fn connector_layer<L>(mut self, layer: L) -> Self
     where
         L: tower_layer::Layer<crate::connector::ConnectorServiceLocal<C, R>>,
         L::Service: tower_service::Service<
@@ -51,23 +50,21 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             > + Clone
             + 'static,
     {
-        self.tower_connector_local = Some(crate::connector::TowerConnectorLocalSlot::new(
+        self.tower_connector = Some(crate::connector::TowerConnectorLocalSlot::new(
             crate::connector::apply_layer_local::<R, _, _>(self.connector.clone(), layer),
         ));
         self
     }
+}
 
-    /// Build the configured [`HttpEngineLocal`] for a completion-based runtime.
-    pub fn build_local(mut self) -> Result<HttpEngineLocal<R, C, O>, crate::error::AioductError> {
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
+    HttpEngineBuilder<R, C, O, LocalMode>
+{
+    pub(crate) fn build_local_inner(
+        mut self,
+    ) -> Result<HttpEngine<R, C, O, LocalMode>, crate::error::AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
-        }
-
-        #[cfg(unix)]
-        if self.unix_socket.is_some() {
-            return Err(crate::AioductError::Unsupported(
-                "Unix domain sockets require a Tokio or smol Send client".into(),
-            ));
         }
 
         let resolver = self.build_resolver()?;
@@ -94,89 +91,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
         )?;
 
         #[cfg(feature = "rustls")]
-        let tls = {
-            let has_version_constraints =
-                self.min_tls_version.is_some() || self.max_tls_version.is_some();
-            let has_extra_config =
-                !self.extra_root_certs.is_empty() || self.client_identity.is_some();
-            let has_crls = !self.crls.is_empty();
-            let needs_configured = has_crls || self.danger_accept_invalid_hostnames;
-            let needs_sni_update = self.tls_sni == Some(false);
-
-            let mut connector = if self.tls.is_some()
-                && !has_version_constraints
-                && !has_extra_config
-                && !needs_configured
-            {
-                self.tls
-            } else if needs_configured || has_extra_config || has_version_constraints {
-                let versions: Vec<&'static rustls::SupportedProtocolVersion> =
-                    if has_version_constraints {
-                        TlsVersion::filter_versions(self.min_tls_version, self.max_tls_version)?
-                    } else {
-                        vec![&rustls::version::TLS12, &rustls::version::TLS13]
-                    };
-
-                if needs_configured {
-                    let mut root_store = rustls::RootCertStore::from_iter(
-                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                    );
-                    for cert in &self.extra_root_certs {
-                        #[allow(clippy::expect_used)]
-                        root_store
-                            .add(cert.der.clone())
-                            .expect("invalid extra root certificate");
-                    }
-                    let crls: Vec<_> = self.crls.into_iter().map(|c| c.der).collect();
-                    let identity = self.client_identity.map(|id| (id.certs, id.key));
-                    Some(Arc::new(
-                        #[allow(clippy::expect_used)]
-                        crate::tls::RustlsConnector::build_configured(
-                            root_store,
-                            &versions,
-                            crls,
-                            self.danger_accept_invalid_hostnames,
-                            identity,
-                        )
-                        .expect(
-                            "failed to build TLS configuration — check CRLs and client identity",
-                        ),
-                    ))
-                } else if let Some(identity) = self.client_identity {
-                    Some(Arc::new(
-                        #[allow(clippy::expect_used)]
-                        crate::tls::RustlsConnector::with_identity_versioned(
-                            &self.extra_root_certs,
-                            identity,
-                            &versions,
-                        )
-                        .expect("failed to build TLS configuration — check client identity (cert/key pair)"),
-                    ))
-                } else if !self.extra_root_certs.is_empty() {
-                    Some(Arc::new(
-                        crate::tls::RustlsConnector::with_extra_roots_versioned(
-                            &self.extra_root_certs,
-                            &versions,
-                        ),
-                    ))
-                } else {
-                    Some(Arc::new(
-                        crate::tls::RustlsConnector::with_webpki_roots_versioned(&versions),
-                    ))
-                }
-            } else {
-                Some(Arc::new(crate::tls::RustlsConnector::with_webpki_roots()))
-            };
-
-            if needs_sni_update {
-                let c = connector.get_or_insert_with(|| {
-                    Arc::new(crate::tls::RustlsConnector::with_webpki_roots())
-                });
-                Arc::make_mut(c).config_mut().enable_sni = false;
-            }
-
-            connector
-        };
+        let tls = self.build_tls()?;
 
         let accept_encoding_header = self.accept_encoding.header_value();
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
@@ -193,7 +108,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
 
         let has_discovery = discovery.is_some();
 
-        Ok(HttpEngineLocal {
+        Ok(HttpEngine {
             discovery,
             h1_returns: Default::default(),
             core: HttpEngineCore {
@@ -212,7 +127,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                 #[cfg(target_os = "linux")]
                 interface: self.interface,
                 #[cfg(unix)]
-                unix_socket: self.unix_socket,
+                unix_socket: None,
                 https_only: self.https_only,
                 referer: self.referer,
                 no_connection_reuse: self.no_connection_reuse,
@@ -242,7 +157,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
                     .h2c_probe_ttl
                     .map(crate::h2c_probe::H2cProbeCache::with_ttl)
                     .unwrap_or_else(crate::h2c_probe::H2cProbeCache::new),
-                connection_coalescing: self.connection_coalescing,
+                connection_coalescing: false,
                 sensitive_headers: self.sensitive_headers,
                 #[cfg(feature = "rustls")]
                 tls,
@@ -256,7 +171,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
             connector: self.connector,
             observer: std::rc::Rc::new(self.observer),
             #[cfg(feature = "tower")]
-            tower_connector_local: self.tower_connector_local,
+            tower_connector: self.tower_connector,
             _phantom: PhantomData,
         })
     }

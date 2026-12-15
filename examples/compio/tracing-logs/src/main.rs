@@ -11,30 +11,24 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let client = CompioClient::builder()
             .observer(TraceObserver)
-            .build_local()
+            .build()
             .unwrap();
 
         // The observer emits request events; the tracing feature adds
         // transport diagnostics.
-        let resp = client.get_local("https://httpbin.org/get")?.send().await?;
+        let resp = client.get("https://httpbin.org/get")?.send().await?;
 
         tracing::info!(status = %resp.status(), "received response");
 
         let _body = resp.text().await?;
 
         // Request that triggers a redirect — visible in traces
-        let resp = client
-            .get_local("https://httpbin.org/redirect/1")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/redirect/1")?.send().await?;
 
         tracing::info!(final_url = %resp.url(), "redirect completed");
 
         // Request that will fail — error event emitted
-        let result = client
-            .get_local("https://httpbin.org/status/500")?
-            .send()
-            .await;
+        let result = client.get("https://httpbin.org/status/500")?.send().await;
 
         match result {
             Ok(resp) => tracing::warn!(status = %resp.status(), "got error status"),

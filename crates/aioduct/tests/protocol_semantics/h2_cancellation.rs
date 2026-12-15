@@ -19,7 +19,7 @@ use rustls::pki_types::CertificateDer;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::TokioExec;
@@ -32,8 +32,8 @@ fn install_provider() {
 }
 
 /// Plaintext H2-prior-knowledge client (used by the GOAWAY test).
-fn h2_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn h2_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -43,10 +43,10 @@ fn h2_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
 /// Build a TLS-enabled client that trusts the given self-signed certificate.
 fn tls_h2_client_with_cert(
     cert_der: &CertificateDer<'static>,
-) -> HttpEngineSend<TokioRuntime, TcpConnector> {
+) -> HttpEngine<TokioRuntime, TcpConnector> {
     let client_config = aioduct_test_server::tls::make_client_config(cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    HttpEngineSend::builder()
+    HttpEngine::builder()
         .tls(connector)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{AioductError, HttpEngineSend, MessageSignatureComponent, MessageSignatureConfig};
+use aioduct::{AioductError, HttpEngine, MessageSignatureComponent, MessageSignatureConfig};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, Response};
@@ -122,7 +122,7 @@ async fn forward_http1_connect_uses_preserved_wire_authority_and_signing_target(
     });
 
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(
             connect_signature_config(),
             connect_recording_signer(bases.clone()),
@@ -175,7 +175,7 @@ async fn forward_http11_connect_rejects_host_without_target_port_before_io() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -207,7 +207,7 @@ async fn forward_http2_connect_uses_preserved_wire_authority_and_signing_target(
     })
     .await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(
             connect_signature_config(),
             connect_recording_signer(bases.clone()),
@@ -256,7 +256,7 @@ async fn forward_http2_connect_rejects_mismatched_host_before_io() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -305,7 +305,7 @@ async fn forward_http1_server_wide_options_preserves_wire_target() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(crate::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .on_request(move |parts| {
@@ -332,7 +332,7 @@ async fn forward_explicit_h2c_options_preserves_wire_target_provenance() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let upstream_authority = addr.to_string();
     let pathless_absolute = h2_asterisk_uri("http", "downstream.test");
     for (target, version, expected_authority, expected_path) in [
@@ -418,7 +418,7 @@ async fn forward_explicit_h2c_hooks_rewrite_options_target_provenance() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let hook = hook.clone();
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(crate::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -448,7 +448,7 @@ async fn forward_h2c_options_signature_uses_asterisk_semantics() {
     })
     .await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(
             options_signature_config(),
             connect_recording_signer(bases.clone()),
@@ -488,7 +488,7 @@ async fn forward_h2c_signature_uses_semantic_origin_request_target() {
     })
     .await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(
             options_signature_config(),
             connect_recording_signer(bases.clone()),
@@ -550,7 +550,7 @@ async fn forward_negotiated_https_uses_h1_for_authority_omitted_options() {
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .message_signature(
             options_signature_config(),
@@ -596,7 +596,7 @@ async fn forward_negotiated_https_hooks_rewrite_options_target_provenance() {
             )))))
         })
         .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&cert),
         ))
@@ -678,7 +678,7 @@ async fn forward_exact_h2_rejects_authority_omitted_https_options_before_io() {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
         })
         .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&cert),
         ))
@@ -738,7 +738,7 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
         )
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -812,7 +812,7 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
 async fn forward_http3_authority_free_options_fails_before_signing() {
     let (addr, _, counter) = aioduct_test_server::h3::h3_server().await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -859,7 +859,7 @@ async fn absolute_targets_preserve_explicit_path_and_query() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for (method, target, expected) in [
         (http::Method::GET, "http://downstream.test/", "GET /"),
@@ -903,7 +903,7 @@ async fn ordinary_on_request_method_rewrite_remains_allowed() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.method = http::Method::POST)
@@ -935,7 +935,7 @@ async fn on_request_rejects_head_and_connect_semantic_class_rewrites_before_io()
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(crate::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .on_request(move |parts| parts.method = upstream.clone())
@@ -975,7 +975,7 @@ async fn ordinary_connect_hook_can_retarget_with_authority_form() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::CONNECT)
         .uri("original.example:443")
@@ -1008,7 +1008,7 @@ async fn ordinary_connect_hook_rejects_ambiguous_absolute_target_before_io() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::CONNECT)
         .uri("original.example:443")
@@ -1044,7 +1044,7 @@ async fn ordinary_connect_hook_rejects_portless_authority_before_io() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.uri = "retarget.example".parse().unwrap())
@@ -1076,7 +1076,7 @@ async fn malformed_inbound_request_targets_are_rejected_before_upstream_io() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -1109,7 +1109,7 @@ async fn malformed_on_request_targets_are_rejected_before_upstream_io() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .on_request(move |parts| parts.uri = hook_uri.clone())
@@ -1133,7 +1133,7 @@ async fn http11_missing_host_is_rejected_before_upstream_io() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/missing-host")
@@ -1180,7 +1180,7 @@ async fn http11_present_empty_host_is_forwarded_with_upstream_authority() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -1209,7 +1209,7 @@ async fn http11_duplicate_or_invalid_host_is_rejected_before_upstream_io() {
             );
         }
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -1237,7 +1237,7 @@ async fn http10_without_host_remains_valid() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/legacy")
@@ -1260,7 +1260,7 @@ async fn non_connect_authority_form_is_rejected_before_upstream_io() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let authority_uri = http::Uri::builder()
         .authority("target.example:80")
         .build()
@@ -1295,7 +1295,7 @@ async fn ordinary_connect_requires_an_explicit_port_before_upstream_io() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let authority_uri = http::Uri::builder().authority(authority).build().unwrap();
         let request = Request::builder()
             .method(http::Method::CONNECT)

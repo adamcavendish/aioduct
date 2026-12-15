@@ -2,9 +2,23 @@ mod engine_ref;
 mod request_local;
 mod request_send;
 
+use std::fmt::Write as _;
+use std::future::Future;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Uri, Version};
+
+use crate::body::{RequestBody, RequestBodySend};
+use crate::client::HttpEngine;
+use crate::error::{AioductError, BuilderError};
+use crate::mode::{EngineMode, ExecutionMode, SendMode};
+use crate::pool::ProtocolHint;
+use crate::response::{Response, ResponseBody};
+use crate::retry::RetryConfig;
+
 pub(crate) use engine_ref::EngineRef;
-pub use request_local::RequestBuilderLocal;
-pub use request_send::RequestBuilderSend;
 
 fn generate_websocket_key() -> String {
     use base64::Engine;
@@ -16,4 +30,611 @@ fn generate_websocket_key() -> String {
         chunk.copy_from_slice(&val.to_le_bytes());
     }
     base64::engine::general_purpose::STANDARD.encode(key)
+}
+
+/// Builder for configuring and sending an HTTP request.
+///
+/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), and uses
+/// [`LocalMode`](crate::LocalMode) for completion-based runtimes (`compio`).
+#[must_use = "a RequestBuilder does nothing unless you call `.send()` or `.build()`"]
+pub struct RequestBuilder<
+    'a,
+    R,
+    C,
+    O: crate::observer::Observer = crate::observer::NoopObserver,
+    M: ExecutionMode = SendMode,
+> {
+    pub(super) client: EngineRef<'a, HttpEngine<R, C, O, M>>,
+    pub(super) observation_disabled: bool,
+    pub(super) observation_context: Option<O::Context>,
+    pub(super) method: Method,
+    pub(super) uri: Uri,
+    pub(super) headers: HeaderMap,
+    pub(super) body: Option<RequestBody>,
+    pub(super) version: Option<Version>,
+    pub(super) timeout: Option<Duration>,
+    pub(super) connect_timeout: Option<Duration>,
+    pub(super) read_timeout: Option<Duration>,
+    pub(super) write_timeout: Option<Duration>,
+    pub(super) no_decompression: bool,
+    pub(super) bypass_cache: bool,
+    pub(super) max_download_bytes: Option<u64>,
+    pub(super) force_no_timeout: bool,
+    pub(super) retry: Option<RetryConfig>,
+    pub(super) force_addr: Option<std::net::SocketAddr>,
+    pub(super) protocol_hint: ProtocolHint,
+    pub(super) automatic_content_digest: Option<bool>,
+    pub(super) builder_error: Option<BuilderError>,
+    /// Original URL fragment from the user-provided URL string.
+    /// Preserved across redirects per RFC 7231 Section 7.1.2.
+    pub(super) fragment: Option<String>,
+}
+
+impl<R, C, O: crate::observer::Observer, M: ExecutionMode> std::fmt::Debug
+    for RequestBuilder<'_, R, C, O, M>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestBuilder")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a, R, C, O, M> {
+    pub(crate) fn new(
+        client: &'a HttpEngine<R, C, O, M>,
+        method: Method,
+        uri: Uri,
+        fragment: Option<String>,
+    ) -> Self {
+        Self {
+            client: EngineRef::Borrowed(client),
+            observation_disabled: false,
+            observation_context: None,
+            method,
+            uri,
+            headers: HeaderMap::new(),
+            body: None,
+            version: None,
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
+            force_no_timeout: false,
+            retry: None,
+            force_addr: None,
+            protocol_hint: ProtocolHint::Auto,
+            automatic_content_digest: None,
+            builder_error: None,
+            fragment,
+        }
+    }
+
+    pub(crate) fn new_owned(
+        client: HttpEngine<R, C, O, M>,
+        method: Method,
+        uri: Uri,
+        fragment: Option<String>,
+    ) -> Self {
+        Self {
+            client: EngineRef::Owned(Box::new(client)),
+            observation_disabled: false,
+            observation_context: None,
+            method,
+            uri,
+            headers: HeaderMap::new(),
+            body: None,
+            version: None,
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            no_decompression: false,
+            bypass_cache: false,
+            max_download_bytes: None,
+            force_no_timeout: false,
+            retry: None,
+            force_addr: None,
+            protocol_hint: ProtocolHint::Auto,
+            automatic_content_digest: None,
+            builder_error: None,
+            fragment,
+        }
+    }
+
+    /// Disable observation for this logical request, including retries and redirects.
+    /// The observer's `begin` method is not called.
+    pub fn disable_observation(mut self) -> Self {
+        self.observation_disabled = true;
+        self
+    }
+
+    /// Supply the observer's associated context before this request executes.
+    /// Omitting context does not disable observation.
+    pub fn observation_context(mut self, context: O::Context) -> Self {
+        self.observation_context = Some(context);
+        self
+    }
+
+    /// Add a typed header to the request.
+    pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+
+    /// Add multiple headers to the request.
+    pub fn headers(mut self, headers: HeaderMap) -> Self {
+        self.headers.extend(headers);
+        self
+    }
+
+    /// Add a header from string name and value.
+    pub fn header_str(mut self, name: &str, value: &str) -> Result<Self, AioductError> {
+        let name: HeaderName = name.parse().map_err(|e: http::header::InvalidHeaderName| {
+            AioductError::InvalidHeader(e.to_string())
+        })?;
+        let value: HeaderValue = value
+            .parse()
+            .map_err(|e: http::header::InvalidHeaderValue| {
+                AioductError::InvalidHeader(e.to_string())
+            })?;
+        self.headers.insert(name, value);
+        Ok(self)
+    }
+
+    /// Set a Bearer token Authorization header.
+    ///
+    /// If the token contains invalid header characters, the builder records an
+    /// error returned by [`build`](Self::build) or [`send`](Self::send).
+    pub fn bearer_auth(mut self, token: &str) -> Self {
+        let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header("invalid bearer token header value"),
+            );
+            return self;
+        };
+        self.headers.insert(AUTHORIZATION, value);
+        self
+    }
+
+    /// Set a Basic Authorization header.
+    ///
+    /// If the username or password produce an invalid header value, the builder
+    /// records an error returned by [`build`](Self::build) or [`send`](Self::send).
+    pub fn basic_auth(mut self, username: &str, password: Option<&str>) -> Self {
+        use base64::engine::{Engine, general_purpose::STANDARD};
+        let credentials = match password {
+            Some(pw) => format!("{username}:{pw}"),
+            None => format!("{username}:"),
+        };
+        let encoded = STANDARD.encode(credentials);
+        let Ok(value) = HeaderValue::from_str(&format!("Basic {encoded}")) else {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header("invalid basic authorization header value"),
+            );
+            return self;
+        };
+        self.headers.insert(AUTHORIZATION, value);
+        self
+    }
+
+    /// Append URL query parameters from string pairs.
+    pub fn query(mut self, params: &[(&str, &str)]) -> Self {
+        use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+        const QUERY_ENCODE: &AsciiSet = &CONTROLS
+            .add(b' ')
+            .add(b'"')
+            .add(b'#')
+            .add(b'<')
+            .add(b'>')
+            .add(b'&')
+            .add(b'=')
+            .add(b'+')
+            .add(b'%');
+
+        let mut uri_str = self.uri.to_string();
+        let has_query = self.uri.query().is_some();
+        for (i, (key, val)) in params.iter().enumerate() {
+            let sep = if i == 0 && !has_query { '?' } else { '&' };
+            let key = utf8_percent_encode(key, QUERY_ENCODE);
+            let val = utf8_percent_encode(val, QUERY_ENCODE);
+            let _ = write!(uri_str, "{sep}{key}={val}");
+        }
+        match uri_str.parse() {
+            Ok(new_uri) => self.uri = new_uri,
+            Err(e) => BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_url(format!("failed to append query parameters: {e}")),
+            ),
+        }
+        self
+    }
+
+    #[cfg(feature = "json")]
+    /// Append URL query parameters from a serializable value.
+    pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let query_string =
+            serde_urlencoded::to_string(params).map_err(|e| AioductError::Other(Box::new(e)))?;
+        if !query_string.is_empty() {
+            let mut uri_str = self.uri.to_string();
+            let sep = if self.uri.query().is_some() { '&' } else { '?' };
+            let _ = write!(uri_str, "{sep}{query_string}");
+            let new_uri = uri_str.parse().map_err(|e| {
+                AioductError::InvalidUrl(format!("failed to append query parameters: {e}"))
+            })?;
+            self.uri = new_uri;
+        }
+        Ok(self)
+    }
+
+    /// Set a buffered request body.
+    ///
+    /// If another body-setter method (`json()`, `form()`, `multipart()`, etc.)
+    /// is called after this, the body will be silently replaced.
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = Some(RequestBody::Buffered(body.into()));
+        self
+    }
+
+    /// Set a streaming request body.
+    ///
+    /// If another body-setter method (`body()`, `json()`, `form()`, etc.)
+    /// is called after this, the body will be silently replaced.
+    pub fn body_stream(mut self, body: RequestBodySend) -> Self {
+        self.body = Some(RequestBody::Streaming(body));
+        self
+    }
+
+    /// Override automatic `Content-Digest` generation for this request.
+    ///
+    /// When enabled, dispatch inserts a SHA-256 `Content-Digest` header for a
+    /// buffered body that does not already have one. Streaming
+    /// bodies are not buffered; set `Content-Digest`
+    /// explicitly for those requests.
+    pub fn automatic_content_digest(mut self, enable: bool) -> Self {
+        self.automatic_content_digest = Some(enable);
+        self
+    }
+
+    #[cfg(feature = "json")]
+    /// Serialize a value as JSON and set it as the request body.
+    ///
+    /// If another body-setter method is called after this, the body will be
+    /// silently replaced.
+    pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
+        self.headers
+            .entry(http::header::CONTENT_TYPE)
+            .or_insert_with(|| HeaderValue::from_static("application/json"));
+        self.body = Some(RequestBody::Buffered(bytes.into()));
+        Ok(self)
+    }
+
+    /// Set a URL-encoded form body from string pairs.
+    ///
+    /// If another body-setter method is called after this, the body will be
+    /// silently replaced.
+    pub fn form(mut self, params: &[(&str, &str)]) -> Self {
+        use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+        const FORM_ENCODE: &AsciiSet = &CONTROLS
+            .add(b' ')
+            .add(b'"')
+            .add(b'#')
+            .add(b'<')
+            .add(b'>')
+            .add(b'&')
+            .add(b'=')
+            .add(b'+')
+            .add(b'%');
+
+        let mut encoded = String::new();
+        for (i, (key, val)) in params.iter().enumerate() {
+            if i > 0 {
+                encoded.push('&');
+            }
+            let k = utf8_percent_encode(key, FORM_ENCODE);
+            let v = utf8_percent_encode(val, FORM_ENCODE);
+            let _ = write!(encoded, "{k}={v}");
+        }
+        let encoded = encoded.replace("%20", "+");
+        self.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        self.body = Some(RequestBody::Buffered(encoded.into()));
+        self
+    }
+
+    #[cfg(feature = "json")]
+    /// Set a URL-encoded form body from a serializable value.
+    ///
+    /// If another body-setter method is called after this, the body will be
+    /// silently replaced.
+    pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
+        let encoded =
+            serde_urlencoded::to_string(value).map_err(|e| AioductError::Other(Box::new(e)))?;
+        self.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        self.body = Some(RequestBody::Buffered(encoded.into()));
+        Ok(self)
+    }
+
+    /// Set a multipart/form-data body.
+    ///
+    /// If another body-setter method is called after this, the body will be
+    /// silently replaced.
+    pub fn multipart(mut self, multipart: crate::multipart::Multipart) -> Self {
+        if let Err(err) = multipart.validate() {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header(err.to_string()),
+            );
+            return self;
+        }
+        let ct = multipart.content_type();
+        // Content-type is constructed from valid parts
+        let Ok(value) = HeaderValue::from_str(&ct) else {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header("invalid multipart content-type header value"),
+            );
+            return self;
+        };
+        self.headers.insert(http::header::CONTENT_TYPE, value);
+        if multipart.has_streaming_parts() {
+            self.body = Some(RequestBody::Streaming(multipart.into_streaming_body()));
+        } else {
+            self.body = Some(RequestBody::Buffered(multipart.into_bytes()));
+        }
+        self
+    }
+
+    /// Force a specific HTTP version.
+    ///
+    /// On an HTTP/3-enabled client, `Version::HTTP_3` uses an eligible
+    /// Alt-Svc endpoint or dials the HTTPS origin over QUIC. DNS and QUIC
+    /// setup errors propagate to the caller for that attempt.
+    pub fn version(mut self, version: Version) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// Returns the request method.
+    pub fn method_ref(&self) -> &Method {
+        &self.method
+    }
+
+    /// Returns the request URL, after any base-URL resolution.
+    pub fn url(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// Returns the headers configured on this builder so far.
+    ///
+    /// This reflects headers added via [`header`](Self::header) and friends, not
+    /// the client's default headers (those are merged at send time).
+    pub fn headers_ref(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Returns the request body configured on this builder, if any.
+    ///
+    /// Returns `None` if no body-setter method has been called.
+    pub fn body_ref(&self) -> Option<&RequestBody> {
+        self.body.as_ref()
+    }
+
+    /// Set a timeout for this request, overriding the client default.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set a timeout for establishing this request's connection.
+    ///
+    /// This overrides the client's default connect timeout. The request or
+    /// client overall timeout still bounds the whole request.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a timeout for writing (uploading) the request body.
+    ///
+    /// This overrides the client's default write timeout.
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a timeout for gaps between response body data chunks.
+    ///
+    /// This overrides the client's default read timeout for this request only.
+    /// It applies to response body reads, not to waiting for response headers.
+    /// If no body data arrives within this duration the request fails with
+    /// [`AioductError::ReadTimeout`].
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    /// Disable automatic response decompression for this request.
+    ///
+    /// Overrides the client default: the `Accept-Encoding` request header is not
+    /// added and the response body is returned exactly as received (no gzip /
+    /// brotli / zstd / deflate decoding). Useful for proxying or inspecting raw
+    /// compressed bytes.
+    pub fn no_decompression(mut self) -> Self {
+        self.no_decompression = true;
+        self
+    }
+
+    pub(crate) fn max_download_bytes(mut self, limit: u64) -> Self {
+        self.max_download_bytes = Some(limit);
+        self
+    }
+
+    pub(crate) fn bypass_cache(mut self) -> Self {
+        self.bypass_cache = true;
+        self
+    }
+
+    /// Disable the overall request timeout for this specific request.
+    ///
+    /// Use when the client has a default timeout but this request
+    /// (e.g., a long-running upload) should not be bounded.
+    pub fn no_timeout(mut self) -> Self {
+        self.force_no_timeout = true;
+        self
+    }
+
+    /// Force this request to connect to a specific address, bypassing DNS
+    /// resolution and Happy Eyeballs.
+    ///
+    /// The `Host` header and TLS server name are still taken from the request
+    /// URL. When a proxy route is selected, the proxy hops are resolved
+    /// normally and this address overrides only the final tunnel destination.
+    /// With client-side load balancing configured, a cross-origin redirect
+    /// clears the override and a proxy route to a named origin is unsupported.
+    /// Use this with [`HttpEngine::resolve_all`] to implement custom
+    /// load-balancing:
+    ///
+    /// ```ignore
+    /// let addrs = client.resolve_all("my-svc.local", 8080).await?;
+    /// let chosen = my_selector.select(&addrs);
+    /// let resp = client.get("http://my-svc.local/api")?
+    ///     .force_addr(chosen)
+    ///     .send().await?;
+    /// ```
+    pub fn force_addr(mut self, addr: std::net::SocketAddr) -> Self {
+        self.force_addr = Some(addr);
+        self
+    }
+
+    /// Use HTTP/2 prior knowledge (h2c) for this request.
+    pub fn h2c_prior_knowledge(mut self) -> Self {
+        self.protocol_hint = ProtocolHint::H2c;
+        self
+    }
+
+    /// Set a retry configuration for this request.
+    pub fn retry(mut self, config: RetryConfig) -> Self {
+        self.retry = Some(config);
+        self
+    }
+
+    /// Set upgrade headers for a WebSocket handshake.
+    ///
+    /// This sets `Connection: Upgrade`, `Upgrade: websocket`,
+    /// `Sec-WebSocket-Version: 13`, a random `Sec-WebSocket-Key`, and forces HTTP/1.1.
+    /// After calling `send()`, check for status 101 and call `response.upgrade()`.
+    pub fn upgrade(mut self) -> Self {
+        self.headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        self.headers
+            .insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+        self.headers.insert(
+            http::header::SEC_WEBSOCKET_VERSION,
+            HeaderValue::from_static("13"),
+        );
+        let key = generate_websocket_key();
+        match HeaderValue::from_str(&key) {
+            Ok(val) => {
+                self.headers.insert(http::header::SEC_WEBSOCKET_KEY, val);
+            }
+            Err(e) => BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header(format!("invalid websocket key header value: {e}")),
+            ),
+        }
+        self.version = Some(Version::HTTP_11);
+        self
+    }
+
+    /// Build the request without sending it.
+    ///
+    /// Returns the configured `http::Request` for inspection or manual sending.
+    pub fn build(mut self) -> Result<http::Request<RequestBody>, AioductError> {
+        if let Some(error) = self.builder_error.take() {
+            return Err(error.into_error());
+        }
+        let body = self
+            .body
+            .take()
+            .unwrap_or(RequestBody::Buffered(Bytes::new()));
+        let mut builder = http::Request::builder().method(self.method).uri(self.uri);
+        if let Some(ver) = self.version {
+            builder = builder.version(ver);
+        }
+        for (name, value) in &self.headers {
+            builder = builder.header(name, value);
+        }
+        let mut req = builder.body(body).map_err(AioductError::Http)?;
+        if self.protocol_hint != ProtocolHint::Auto {
+            req.extensions_mut().insert(self.protocol_hint);
+        }
+        Ok(req)
+    }
+
+    /// Clone this request builder if the body is cloneable (buffered).
+    /// Returns `None` if the body is a non-cloneable stream.
+    pub fn try_clone(&self) -> Option<Self>
+    where
+        C: Clone,
+        O::Context: Clone,
+    {
+        let cloned_body = match &self.body {
+            Some(b) => Some(b.try_clone()?),
+            None => None,
+        };
+        Some(Self {
+            client: self.client.try_clone_for_lifetime(),
+            observation_disabled: self.observation_disabled,
+            observation_context: self.observation_context.clone(),
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+            headers: self.headers.clone(),
+            body: cloned_body,
+            version: self.version,
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+            write_timeout: self.write_timeout,
+            no_decompression: self.no_decompression,
+            bypass_cache: self.bypass_cache,
+            max_download_bytes: self.max_download_bytes,
+            force_no_timeout: self.force_no_timeout,
+            retry: self.retry.clone(),
+            force_addr: self.force_addr,
+            protocol_hint: self.protocol_hint,
+            automatic_content_digest: self.automatic_content_digest,
+            builder_error: self.builder_error.clone(),
+            fragment: self.fragment.clone(),
+        })
+    }
+
+    /// Send the request and return the response.
+    ///
+    /// On failure, returns [`AioductError`] with the URL that was being
+    /// requested. Read it with [`AioductError::url()`], or call classifiers
+    /// such as [`AioductError::is_timeout()`] directly.
+    pub fn send(self) -> impl Future<Output = Result<Response<ResponseBody<M>>, AioductError>>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        // Return the dispatch future directly so an outer async block does
+        // not retain another builder-sized slot in every request future.
+        M::send_request(self)
+    }
 }

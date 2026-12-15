@@ -2,11 +2,11 @@ use aioduct::CompioClient;
 
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         println!("Connecting to SSE stream...");
         let resp = client
-            .get_local("https://httpbin.org/sse")?
+            .get("https://httpbin.org/sse")?
             .header(
                 http::header::ACCEPT,
                 http::HeaderValue::from_static("text/event-stream"),

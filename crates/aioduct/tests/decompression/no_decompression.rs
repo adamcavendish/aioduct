@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -43,7 +43,7 @@ async fn per_request_no_decompression_returns_raw_bytes() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -91,7 +91,7 @@ async fn no_decompression_is_per_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Default request: decompressed.
     let resp = client
@@ -127,7 +127,7 @@ async fn accept_encoding_omits_br_without_brotli_feature() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(accept))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let accept = client
         .get(&format!("http://{addr}/"))
         .unwrap()

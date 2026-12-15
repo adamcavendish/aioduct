@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_support::observation::TestObserver as RecordingObserver;
@@ -16,7 +16,7 @@ use aioduct_test_server::h1::{h1_server, h1_server_with};
 
 #[tokio::test]
 async fn test_connect_timeout() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -44,7 +44,7 @@ async fn client_timeout_triggers_on_slow_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -63,7 +63,7 @@ async fn per_request_timeout_triggers_on_slow_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let result = client
         .get(&format!("http://{addr}/"))
@@ -78,7 +78,7 @@ async fn per_request_timeout_triggers_on_slow_response() {
 
 #[tokio::test]
 async fn connect_timeout_with_unreachable_ip() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -107,7 +107,7 @@ async fn read_timeout_does_not_apply_to_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(5))
         .build()
@@ -132,7 +132,7 @@ async fn request_timeout_overrides_client_timeout() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(50))
         .build()
         .unwrap();
@@ -153,7 +153,7 @@ async fn request_timeout_overrides_client_timeout() {
 async fn timeout_fast_response_succeeds() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -175,7 +175,7 @@ async fn timeout_fast_response_succeeds() {
 async fn connect_timeout_does_not_affect_fast_connects() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -196,7 +196,7 @@ async fn connect_timeout_does_not_affect_fast_connects() {
 #[tokio::test]
 async fn connect_timeout_per_request() {
     // Use TEST-NET-1 (RFC 5737) — guaranteed unroutable, TCP connect will time out.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let result = client
         .get("http://192.0.2.1:81/unreachable")
@@ -248,7 +248,7 @@ async fn timeout_during_body_upload() {
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(500))
         .build()
         .unwrap();
@@ -299,7 +299,7 @@ async fn timeout_cancellation_does_not_pool_broken_connection() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
         .timeout(Duration::from_millis(200))
@@ -362,7 +362,7 @@ async fn timeout_during_redirect_chain() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(200))
         .build()
         .unwrap();
@@ -400,7 +400,7 @@ async fn timeout_during_redirect_chain() {
 // 5a. connect_timeout fires independently from overall timeout.
 #[tokio::test]
 async fn connect_timeout_independent_of_overall_timeout() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(10))
         .build()
@@ -419,7 +419,7 @@ async fn connect_timeout_independent_of_overall_timeout() {
 // 5b. Overall timeout does not interfere with fast successful requests.
 #[tokio::test]
 async fn overall_timeout_allows_fast_requests() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -441,7 +441,7 @@ async fn overall_timeout_allows_fast_requests() {
 async fn read_timeout_independent_of_overall_timeout() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(10))
         .build()
@@ -522,7 +522,7 @@ async fn stalling_body_server() -> std::net::SocketAddr {
 async fn per_request_read_timeout_overrides_client_default() {
     let addr = stalling_body_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
@@ -555,7 +555,7 @@ async fn per_request_read_timeout_overrides_client_default() {
 async fn per_request_read_timeout_inherits_client_default() {
     let addr = stalling_body_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(30))
         .build()
@@ -607,7 +607,7 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
         stream.flush().await.unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(150))
         .timeout(Duration::from_secs(30))
         .build()
@@ -634,7 +634,7 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
 async fn read_timeout_bounds_stalled_text_read() {
     let addr = stalling_body_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -671,7 +671,7 @@ async fn per_request_timeout_vs_read_timeout_distinguished_by_elapsed() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -764,7 +764,7 @@ async fn read_timeout_evicts_pooled_connection() {
 
     let obs = RecordingObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
         .read_timeout(Duration::from_millis(100))
@@ -874,7 +874,7 @@ async fn upload_timeout_no_response_received() {
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -931,7 +931,7 @@ async fn timeout_between_retry_attempts_is_per_attempt() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let start = tokio::time::Instant::now();
     let resp = client
@@ -977,7 +977,7 @@ async fn no_timeout_bypasses_client_default() {
     .await;
 
     // Client default timeout 50ms — would fire before the 500ms server delay.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(50))
         .build()
         .unwrap();

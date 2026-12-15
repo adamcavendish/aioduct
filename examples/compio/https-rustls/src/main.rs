@@ -1,12 +1,9 @@
 use aioduct::CompioClient;
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
-        let resp = client
-            .get_local("https://www.rust-lang.org/")?
-            .send()
-            .await?;
+        let resp = client.get("https://www.rust-lang.org/")?.send().await?;
 
         println!("Status: {}", resp.status());
         println!("Version: {:?}", resp.version());

@@ -1,6 +1,6 @@
 #![cfg(feature = "tokio")]
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server;
@@ -11,7 +11,7 @@ use aioduct_test_support::observation::TestObserver;
 async fn typed_observer_reports_selected_headers_and_one_body_finish() {
     let (addr, _) = h1_server().await;
     let observer = TestObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(observer.clone())
         .build()
         .unwrap();
@@ -69,7 +69,7 @@ async fn typed_observer_reports_selected_headers_and_one_body_finish() {
 #[tokio::test]
 async fn pool_stats_report_hit_miss_and_inventory() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .build()
         .unwrap();
@@ -115,7 +115,7 @@ async fn observer_no_events_when_not_configured() {
     let (addr, _counter) = h1_server().await;
 
     // Client without observer — should not panic or error
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 

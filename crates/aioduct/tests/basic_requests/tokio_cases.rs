@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -18,7 +18,7 @@ use http_body_util::BodyExt;
 #[tokio::test]
 async fn test_host_header_and_path() {
     let (addr, _counter) = h1_server_with(echo_headers).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/some/path?key=value"))
@@ -41,7 +41,7 @@ async fn test_host_header_and_path() {
 
 #[tokio::test]
 async fn test_missing_scheme() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     assert!(client.get("127.0.0.1/path").is_err());
 }
 #[tokio::test]
@@ -52,7 +52,7 @@ async fn test_query_params() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/search"))
         .unwrap()
@@ -77,7 +77,7 @@ async fn test_default_user_agent() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -104,7 +104,7 @@ async fn test_request_headers_override_defaults() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -128,7 +128,7 @@ async fn test_put_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .put(&format!("http://{addr}/"))
         .unwrap()
@@ -153,7 +153,7 @@ async fn test_patch_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .patch(&format!("http://{addr}/"))
         .unwrap()
@@ -172,7 +172,7 @@ async fn test_delete_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .delete(&format!("http://{addr}/"))
         .unwrap()
@@ -197,7 +197,7 @@ async fn test_head_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .head(&format!("http://{addr}/"))
         .unwrap()
@@ -221,7 +221,7 @@ async fn test_query_params_with_existing_query() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/?existing=1"))
         .unwrap()
@@ -250,7 +250,7 @@ async fn test_no_default_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_default_headers()
         .build()
         .unwrap();
@@ -274,7 +274,7 @@ async fn test_custom_method() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .request(http::Method::OPTIONS, &format!("http://{addr}/"))
         .unwrap()
@@ -301,7 +301,7 @@ async fn auto_headers_no_accept_by_default() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -333,7 +333,7 @@ async fn donot_set_content_length_0_if_have_no_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -350,7 +350,7 @@ async fn response_text_and_content_length() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -370,7 +370,7 @@ async fn response_bytes_and_content_length() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -391,7 +391,7 @@ async fn response_json_string() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -416,7 +416,7 @@ async fn json_content_type_default() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -443,7 +443,7 @@ async fn json_content_type_not_overridden_if_set() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -475,7 +475,7 @@ async fn body_pipe_response_to_post() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let res1 = client
         .get(&format!("http://{addr}/get"))
@@ -507,7 +507,7 @@ async fn raw_server_custom_response() {
         raw_server(|_req| async { b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nraw".to_vec() })
             .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -545,7 +545,7 @@ async fn text_part() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/multipart/1"))
         .unwrap()
@@ -586,7 +586,7 @@ async fn multipart_custom_boundary_and_subtype() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/multipart/custom"))
         .unwrap()
@@ -630,7 +630,7 @@ async fn stream_part() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/multipart/stream"))
         .unwrap()
@@ -675,7 +675,7 @@ async fn file_part() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/multipart/file"))
         .unwrap()
@@ -694,7 +694,7 @@ async fn raw_server_chunked_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -714,7 +714,7 @@ async fn custom_method_propfind() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .request(
             http::Method::from_bytes(b"PROPFIND").unwrap(),
@@ -731,7 +731,7 @@ async fn custom_method_propfind() {
 #[tokio::test]
 async fn response_headers_accessible_after_bytes() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -759,7 +759,7 @@ async fn response_headers_accessible_after_bytes() {
 #[tokio::test]
 async fn response_extensions_round_trip() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let mut resp = client
         .get(&format!("http://{addr}/"))
@@ -796,7 +796,7 @@ async fn response_metadata_after_decompression() {
         Ok::<_, Infallible>(resp)
     };
     let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -836,7 +836,7 @@ async fn response_metadata_on_cached_hit() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -880,7 +880,7 @@ async fn base_url_resolves_relative_request_path() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .base_url(&format!("http://{addr}/v1/"))
         .unwrap()
         .build()
@@ -909,7 +909,7 @@ async fn base_url_absolute_request_overrides_base() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .base_url(&format!("http://{base_addr}/v1/"))
         .unwrap()
         .build()
@@ -929,7 +929,7 @@ async fn base_url_absolute_request_overrides_base() {
 /// An invalid base URL is rejected at build time.
 #[tokio::test]
 async fn base_url_invalid_is_rejected() {
-    let result = HttpEngineSend::<TokioRuntime, TcpConnector>::builder().base_url("not a url");
+    let result = HttpEngine::<TokioRuntime, TcpConnector>::builder().base_url("not a url");
     assert!(result.is_err());
 }
 
@@ -945,7 +945,7 @@ async fn base_url_applies_through_httpclient_trait() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .base_url(&format!("http://{addr}/v1/"))
         .unwrap()
         .build()
@@ -964,7 +964,7 @@ async fn base_url_applies_through_httpclient_trait() {
 /// rather than being dispatched as cleartext HTTP.
 #[tokio::test]
 async fn base_url_rejects_non_http_absolute_override() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .base_url("https://api.example.com/")
         .unwrap()
         .build()

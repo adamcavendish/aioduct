@@ -26,10 +26,8 @@ fn main() -> Result<(), aioduct::AioductError> {
             .https(parse_proxy(&args[1])?)
             .no_proxy(NoProxy::new(no_proxy))
             .proxy_credential_resolver(EnvCredentialResolver);
-        let client = CompioClient::builder()
-            .proxy_settings(settings)
-            .build_local()?;
-        let response = client.get_local(&args[2])?.send().await?;
+        let client = CompioClient::builder().proxy_settings(settings).build()?;
+        let response = client.get(&args[2])?.send().await?;
 
         println!("{:?} {}", response.version(), response.status());
         Ok(())

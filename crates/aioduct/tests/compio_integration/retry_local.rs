@@ -1,6 +1,6 @@
 use super::{
-    BodyExt, Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Response,
-    TcpConnector, start_server_tokio, start_server_with_tokio,
+    BodyExt, Bytes, CompioClient, Duration, Full, Infallible, Response, start_server_tokio,
+    start_server_with_tokio,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -68,12 +68,12 @@ fn local_reset_before_first_h2_response_removes_the_published_sender() {
     });
     let addr = addr_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
         let error = client
-            .get_local(&format!("http://{addr}/reset"))
+            .get(&format!("http://{addr}/reset"))
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -140,7 +140,7 @@ fn local_digest_response_drain_failure_does_not_commit_retry_state() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "password")
             .observer(recorder.clone())
             .retry(
@@ -149,14 +149,11 @@ fn local_digest_response_drain_failure_does_not_commit_retry_state() {
                     .budget(budget.clone())
                     .classify(|_| aioduct::RetryDecision::DoNotRetry),
             )
-            .build_local()
+            .build()
             .unwrap();
         let error = compio_runtime::time::timeout(
             Duration::from_secs(2),
-            client
-                .get_local(&format!("http://{addr}/digest"))
-                .unwrap()
-                .send(),
+            client.get(&format!("http://{addr}/digest")).unwrap().send(),
         )
         .await
         .expect("Local Digest response drain stalled")
@@ -198,16 +195,16 @@ fn client_default_retry_applies_to_local_requests() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .retry(
                 aioduct::RetryConfig::default()
                     .max_retries(1)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -246,17 +243,17 @@ fn local_status_retry_refreshes_cookie_jar_headers() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .cookie_jar(aioduct::CookieJar::new())
             .retry(
                 aioduct::RetryConfig::default()
                     .max_retries(1)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/cookie"))
+            .get(&format!("http://{addr}/cookie"))
             .unwrap()
             .send()
             .await
@@ -283,7 +280,7 @@ fn local_configured_retry_recovers_from_connection_error() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .resolver(move |_request: aioduct::ResolveRequest| {
                 let attempt = resolver_calls.fetch_add(1, Ordering::SeqCst);
                 let addr = if attempt == 0 { dead_addr } else { live_addr };
@@ -295,10 +292,10 @@ fn local_configured_retry_recovers_from_connection_error() {
                     .max_retries(1)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://retry-local.test:{}/", live_addr.port()))
+            .get(&format!("http://retry-local.test:{}/", live_addr.port()))
             .unwrap()
             .send()
             .await
@@ -338,7 +335,7 @@ fn local_configured_headers_preserves_buffered_body_replay() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .default_headers(http::HeaderMap::from_iter([(
                 http::header::HeaderName::from_static("x-local-request"),
                 http::HeaderValue::from_static("applied"),
@@ -349,10 +346,10 @@ fn local_configured_headers_preserves_buffered_body_replay() {
                     .initial_backoff(Duration::ZERO)
                     .classify(|_| aioduct::RetryDecision::Retry),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .body("local buffered payload")
             .send()
@@ -395,7 +392,7 @@ fn local_configured_retry_preserves_configured_request() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .default_headers(http::HeaderMap::from_iter([(
                 http::header::HeaderName::from_static("x-finalized-request"),
                 http::HeaderValue::from_static("first"),
@@ -405,10 +402,10 @@ fn local_configured_retry_preserves_configured_request() {
                     .max_retries(1)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .request_local(http::Method::PUT, &format!("http://{addr}/"))
+            .request(http::Method::PUT, &format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -457,16 +454,16 @@ fn local_digest_retry_preserves_configured_request() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
             .default_headers(http::HeaderMap::from_iter([(
                 http::header::HeaderName::from_static("x-finalized-request"),
                 http::HeaderValue::from_static("first"),
             )]))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -501,7 +498,7 @@ fn local_unsupported_digest_challenge_preserves_finalized_retry_state() {
     let observed_method = classified_method.clone();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
             .retry(
                 aioduct::RetryConfig::default()
@@ -512,10 +509,10 @@ fn local_unsupported_digest_challenge_preserves_finalized_retry_state() {
                         aioduct::RetryDecision::DoNotRetry
                     }),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -550,13 +547,13 @@ fn local_digest_retry_respects_configured_retry_count() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
             .retry(aioduct::RetryConfig::default().max_retries(0))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -590,17 +587,17 @@ fn local_digest_retry_respects_configured_retry_budget() {
     let budget = aioduct::RetryBudget::new(0, 0);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
             .retry(
                 aioduct::RetryConfig::default()
                     .max_retries(3)
                     .budget(budget.clone()),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -657,7 +654,7 @@ fn local_digest_and_configured_retries_share_attempts_and_callbacks() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
             .observer(recorder.clone())
             .retry(
@@ -665,10 +662,10 @@ fn local_digest_and_configured_retries_share_attempts_and_callbacks() {
                     .max_retries(3)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{addr}/digest-events"))
+            .get(&format!("http://{addr}/digest-events"))
             .unwrap()
             .send()
             .await
@@ -724,16 +721,16 @@ fn local_netrc_and_no_decompression_survive_redirects() {
         }
     });
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .netrc(aioduct::Netrc::parse(
                 "machine 127.0.0.1 login user password pass",
             ))
-            .build_local()
+            .build()
             .unwrap();
         let url = format!("http://{addr}/start");
         let raw = client
             .clone()
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .no_decompression()
             .send()
@@ -742,11 +739,11 @@ fn local_netrc_and_no_decompression_survive_redirects() {
         assert_eq!(raw.headers()["content-encoding"], "gzip");
         assert_eq!(raw.headers()["content-length"], expected.len().to_string());
         assert_eq!(raw.bytes().await.unwrap(), expected);
-        let decoded = client.get_local(&url).unwrap().send().await.unwrap();
+        let decoded = client.get(&url).unwrap().send().await.unwrap();
         assert!(!decoded.headers().contains_key("content-encoding"));
         assert_eq!(decoded.text().await.unwrap(), "local decoded payload");
         let raw = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .header_str("accept-encoding", "gzip")
             .unwrap()

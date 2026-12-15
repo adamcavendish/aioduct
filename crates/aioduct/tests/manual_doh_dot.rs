@@ -8,12 +8,12 @@
     feature = "rustls"
 ))]
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
 fn builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
         .timeout(std::time::Duration::from_secs(15))
 }

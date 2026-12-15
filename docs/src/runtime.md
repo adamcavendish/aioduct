@@ -141,7 +141,7 @@ let client = TokioClient::builder()
 For example, to limit stale use to one minute, pass
 `ClientSideLoadBalancingConfig::default().max_stale(Duration::from_secs(60))`
 with `std::time::Duration` in scope. Calling `client_side_load_balancing` again
-replaces the entire configuration. `build()` and `build_local()` validate the final
+replaces the entire configuration. `build()` validates the final
 intervals and reject incompatible `local_address` and `address_family`
 settings. Clones and blocking wrappers share the policy.
 
@@ -417,11 +417,11 @@ pub trait ConnectorLocal: 'static {
 
 ### ConnectorSend
 
-For use with `HttpEngineSend<R, C>`. Must be `Clone + Send + Sync` so it can be shared across tasks on a work-stealing scheduler. The returned stream must be `Send`.
+For use with `HttpEngine<R, C, O, SendMode>`. Must be `Clone + Send + Sync` so it can be shared across tasks on a work-stealing scheduler. The returned stream must be `Send`.
 
 ### ConnectorLocal
 
-For use with `HttpEngineLocal<R, C>`. No `Send` bounds — the connector and its streams live on a single thread.
+For use with `HttpEngine<R, C, O, LocalMode>`. No `Send` bounds — the connector and its streams live on a single thread.
 
 Both traits receive a non-cloneable `aioduct::runtime::TransportLifetime` for
 each physical dial, including `connect_bound` and each Happy Eyeballs candidate.
@@ -506,7 +506,7 @@ Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) wi
   shared runtime sleep contract.
 - `compio_rt::TcpConnector` implements `ConnectorLocal`. Streams are `!Send` since they are bound to the completion ring of the current thread.
 
-**Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngineLocal`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
+**Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngine<..., LocalMode>`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
 
 The smol and compio adapters use Hyper’s `ReadBufCursor::initialize_unfilled`
 before handing a `&mut [u8]` to a reader. Only a successful read advances

@@ -1,5 +1,5 @@
 use super::{
-    Duration, HttpEngineSend, ProxyChain, ProxyConfig, TcpConnector, TokioRuntime,
+    Duration, HttpEngine, ProxyChain, ProxyConfig, TcpConnector, TokioRuntime,
     assert_connect_timeout, start_delayed_two_hop_chain, start_stalled_tcp_server,
 };
 #[cfg(feature = "rustls")]
@@ -10,7 +10,7 @@ use aioduct_test_support::observation::TestObserver as RecordingObserver;
 #[tokio::test]
 async fn https_proxy_tls_handshake_uses_the_connection_deadline() {
     let (proxy_addr, task) = start_stalled_tcp_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .proxy(ProxyConfig::https(&format!("https://{proxy_addr}")).unwrap())
         .connect_timeout(Duration::from_millis(80))
@@ -37,7 +37,7 @@ async fn completed_https_proxy_phases_survive_connection_deadline_cancellation()
     let connector = aioduct::tls::RustlsConnector::new(
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port())).unwrap())
         .observer(observer.clone())
@@ -74,7 +74,7 @@ async fn completed_https_proxy_phases_survive_connection_deadline_cancellation()
 #[tokio::test]
 async fn proxied_origin_tls_handshake_uses_the_connection_deadline() {
     let (proxy_addr, task) = start_connect_then_stall().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .proxy(ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .connect_timeout(Duration::from_millis(80))
@@ -97,7 +97,7 @@ async fn proxied_origin_tls_handshake_uses_the_connection_deadline() {
 async fn connect_response_uses_the_connection_deadline() {
     let (proxy_addr, task) = start_stalled_tcp_server().await;
     let observer = RecordingObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
         .connect_timeout(Duration::from_millis(80))
@@ -126,7 +126,7 @@ async fn connect_response_uses_the_connection_deadline() {
 #[tokio::test]
 async fn socks4_negotiation_uses_the_connection_deadline() {
     let (proxy_addr, task) = start_stalled_tcp_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(ProxyConfig::socks4(&format!("socks4a://{proxy_addr}")).unwrap())
         .connect_timeout(Duration::from_millis(80))
         .timeout(Duration::from_secs(1))
@@ -147,7 +147,7 @@ async fn socks4_negotiation_uses_the_connection_deadline() {
 #[tokio::test]
 async fn socks5_negotiation_uses_the_connection_deadline() {
     let (proxy_addr, task) = start_stalled_tcp_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(ProxyConfig::socks5h(&format!("socks5h://{proxy_addr}")).unwrap())
         .connect_timeout(Duration::from_millis(80))
         .timeout(Duration::from_secs(1))
@@ -174,7 +174,7 @@ async fn chained_proxy_hops_share_one_connection_budget() {
         ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
         ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .connect_timeout(Duration::from_millis(300))
         .timeout(Duration::from_secs(2))

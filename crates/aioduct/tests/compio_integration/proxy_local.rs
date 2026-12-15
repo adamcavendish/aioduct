@@ -1,6 +1,9 @@
-use super::{
-    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, TcpConnector, start_server_tokio,
-};
+use super::{Bytes, CompioClient, Duration, Full, start_server_tokio};
+
+#[cfg(all(feature = "rustls", feature = "rustls-aws-lc-rs"))]
+use aioduct::HttpEngine;
+#[cfg(all(feature = "rustls", feature = "rustls-aws-lc-rs"))]
+use aioduct::runtime::compio_rt::{CompioRuntime, TcpConnector};
 
 #[cfg(feature = "rustls")]
 mod incoming_multipart;
@@ -930,14 +933,14 @@ fn test_compio_socks5_proxy_local() {
     let socks5_addr = start_socks5_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;
@@ -958,29 +961,29 @@ fn test_compio_overlong_socks5h_targets_fail_before_one_or_two_hop_proxy_io_loca
     let long_host = format!("{}.test", "a".repeat(256));
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let one_hop = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let one_hop = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap(),
             )
-            .build_local()
+            .build()
             .unwrap();
         let error = one_hop
-            .get_local(&format!("http://{long_host}/one-hop"))
+            .get(&format!("http://{long_host}/one-hop"))
             .unwrap()
             .send()
             .await
             .unwrap_err();
         assert!(error.to_string().contains("255 bytes"), "{error}");
 
-        let two_hop = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let two_hop = CompioClient::builder()
             .proxy_chain(aioduct::proxy::ProxyChain::new(vec![
                 aioduct::proxy::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap(),
                 aioduct::proxy::ProxyConfig::http(&format!("http://{long_host}:8080")).unwrap(),
             ]))
-            .build_local()
+            .build()
             .unwrap();
         let error = two_hop
-            .get_local("http://origin.test/two-hop")
+            .get("http://origin.test/two-hop")
             .unwrap()
             .send()
             .await
@@ -1000,16 +1003,16 @@ fn test_compio_socks5h_ip_literal_uses_ip_address_type_local() {
     let (socks5_addr, atyp_rx) = start_socks5_ip_literal_proxy_tokio(target_addr);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::socks5h(&format!("socks5h://{socks5_addr}")).unwrap(),
             )
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await
@@ -1038,14 +1041,14 @@ fn test_compio_socks5_target_address_fallback_local() {
     let (socks5_addr, captured) = start_socks5_fallback_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
             .resolve_to_addrs("compio-socks-target.test", &[unavailable, target_addr])
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!(
+            .get(&format!(
                 "http://compio-socks-target.test:{}/fallback",
                 request_port
             ))
@@ -1069,15 +1072,15 @@ fn compio_socks5_proxy_endpoint_falls_back_after_negotiation_transport_failure()
     let proxy_addr = start_socks5_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::socks5("socks5://proxy.test:1080").unwrap())
             .resolve_to_addrs("proxy.test", &[closing_addr, proxy_addr])
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/post-tcp-socks-fallback"))
+            .get(&format!("http://{target_addr}/post-tcp-socks-fallback"))
             .unwrap()
             .send()
             .await
@@ -1103,17 +1106,17 @@ fn test_compio_socks5_origin_tls_io_fallback_local() {
         let connector = aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&healthy_cert),
         );
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
             .resolve_to_addrs("localhost", &[closing_addr, healthy_addr])
             .no_connection_reuse()
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local("https://localhost/post-tunnel-io-fallback")
+            .get("https://localhost/post-tunnel-io-fallback")
             .unwrap()
             .send()
             .await
@@ -1141,17 +1144,17 @@ fn test_compio_socks5_second_proxy_tls_io_fallback_local() {
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", second_proxy_addr.port()))
                 .unwrap(),
         ]);
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy_chain(chain)
             .resolve_to_addrs("localhost", &[closing_addr, second_proxy_addr])
             .no_connection_reuse()
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{origin_addr}/second-proxy-tls-fallback"))
+            .get(&format!("http://{origin_addr}/second-proxy-tls-fallback"))
             .unwrap()
             .send()
             .await
@@ -1168,14 +1171,14 @@ fn test_compio_proxy_tcp_observer_fires_before_socks_auth_failure_local() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}"))
                     .unwrap()
                     .basic_auth("proxyuser", "wrong"),
             )
             .observer(observer.clone())
-            .build_local()
+            .build()
             .unwrap();
 
         client
@@ -1207,7 +1210,7 @@ fn compio_socks5_auth_negotiation_failure_survives_configured_retry() {
     let second = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
             .resolve_to_addrs("auth-target.test", &[first, second])
             .retry(
@@ -1216,7 +1219,7 @@ fn compio_socks5_auth_negotiation_failure_survives_configured_retry() {
                     .initial_backoff(Duration::from_millis(10))
                     .max_backoff(Duration::from_millis(10)),
             )
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
@@ -1256,14 +1259,14 @@ fn test_compio_proxy_selector_is_snapshotted_once_per_dispatch() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy_settings(settings)
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/snapshot"))
+            .get(&format!("http://{target_addr}/snapshot"))
             .unwrap()
             .send()
             .await
@@ -1280,18 +1283,18 @@ fn test_compio_socks5_proxy_with_auth_local() {
     let socks5_addr = start_socks5_auth_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}"))
                     .unwrap()
                     .basic_auth("proxyuser", "proxypass"),
             )
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;
@@ -1310,14 +1313,14 @@ fn test_compio_socks4_proxy_local() {
     let socks4_addr = start_socks4_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks4(&format!("socks4://{socks4_addr}")).unwrap())
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;
@@ -1337,26 +1340,21 @@ fn compio_ipv4_force_addr_is_the_effective_socks4_destination_for_an_ipv6_origin
     for scheme in ["socks4", "socks4a"] {
         let (proxy_addr, captured_target) = start_forced_socks4_proxy_tokio();
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            let client = CompioClient::builder()
                 .proxy(
                     aioduct::proxy::ProxyConfig::socks4(&format!("{scheme}://{proxy_addr}"))
                         .unwrap(),
                 )
                 .timeout(Duration::from_secs(2))
-                .build_local()
+                .build()
                 .unwrap();
             let logical_url = "http://[2001:db8::1]:8080/forced";
 
-            let no_override = client
-                .get_local(logical_url)
-                .unwrap()
-                .send()
-                .await
-                .unwrap_err();
+            let no_override = client.get(logical_url).unwrap().send().await.unwrap_err();
             assert!(no_override.to_string().contains("IPv6"), "{no_override}");
 
             let ipv6_override = client
-                .get_local(logical_url)
+                .get(logical_url)
                 .unwrap()
                 .force_addr("[::1]:8080".parse().unwrap())
                 .send()
@@ -1368,7 +1366,7 @@ fn compio_ipv4_force_addr_is_the_effective_socks4_destination_for_an_ipv6_origin
             );
 
             let response = client
-                .get_local(logical_url)
+                .get(logical_url)
                 .unwrap()
                 .force_addr(target_addr)
                 .send()
@@ -1392,13 +1390,13 @@ fn test_compio_http_proxy_local() {
     let http_proxy_addr = start_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{http_proxy_addr}")).unwrap())
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local(&format!("http://{target_addr}/test-path"))
+            .get(&format!("http://{target_addr}/test-path"))
             .unwrap()
             .send()
             .await
@@ -1420,14 +1418,14 @@ fn test_compio_h2_origin_reports_http1_proxy_tcp_protocol_local() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .observer(observer.clone())
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/h2-through-proxy"))
+            .get(&format!("http://{target_addr}/h2-through-proxy"))
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -1446,9 +1444,9 @@ fn compio_adaptive_h2c_probes_h2_through_proxy_and_caches_route() {
     let (proxy_addr, proxy_connections) = start_counting_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-            .build_local()
+            .build()
             .unwrap();
         let upstream = format!("http://{target_addr}")
             .parse::<http::Uri>()
@@ -1484,10 +1482,10 @@ fn compio_adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
     let (proxy_addr, proxy_connections) = start_counting_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_max_connections_per_key(1)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-            .build_local()
+            .build()
             .unwrap();
         let upstream = format!("http://{target_addr}")
             .parse::<http::Uri>()
@@ -1525,9 +1523,9 @@ fn compio_adaptive_h2c_times_out_silent_settings_through_proxy() {
 
     std::thread::spawn(move || {
         let result = compio_runtime::Runtime::new().unwrap().block_on(async {
-            let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            let client = CompioClient::builder()
                 .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-                .build_local()
+                .build()
                 .unwrap();
             let request = hyper::Request::builder()
                 .uri("/silent-settings")
@@ -1571,14 +1569,14 @@ fn compio_unknown_origin_alpn_is_rejected_inside_connect_tunnel_before_http_byte
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector = aioduct::tls::RustlsConnector::new(client_config);
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let error = client
-            .get_local(&format!(
+            .get(&format!(
                 "https://localhost:{}/unknown-alpn",
                 target_addr.port()
             ))
@@ -1609,10 +1607,10 @@ fn compio_adaptive_h2c_uses_normal_alpn_for_proxied_https_h1_origin() {
         let connector = aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&target_cert),
         );
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-            .build_local()
+            .build()
             .unwrap();
         let response = client
             .forward_local(super::valid_forward_request(
@@ -1654,11 +1652,11 @@ fn compio_adaptive_h2c_uses_normal_alpn_for_proxied_https_h2_origin() {
             aioduct_test_server::tls::make_client_config(&target_cert),
         );
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .observer(observer.clone())
-            .build_local()
+            .build()
             .unwrap();
         let response = client
             .forward_local(super::valid_forward_request(
@@ -1700,7 +1698,7 @@ fn compio_adaptive_h2c_cache_distinguishes_locally_resolved_socks5_targets() {
     let resolver_count = std::sync::Arc::clone(&resolution_count);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
             .resolver(move |request: aioduct::ResolveRequest| {
                 assert_eq!(request.host, "adaptive-socks-target.test");
@@ -1712,7 +1710,7 @@ fn compio_adaptive_h2c_cache_distinguishes_locally_resolved_socks5_targets() {
             })
             .no_connection_reuse()
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let upstream = "http://adaptive-socks-target.test"
             .parse::<http::Uri>()
@@ -1764,12 +1762,12 @@ fn compio_force_addr_overrides_http_proxy_tunnel_destination() {
     let proxy_addr = start_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local("http://unresolvable-force-addr.invalid:1/forced")
+            .get("http://unresolvable-force-addr.invalid:1/forced")
             .unwrap()
             .force_addr(target_addr)
             .send()
@@ -1789,15 +1787,15 @@ fn test_compio_proxy_endpoint_falls_back_to_second_resolved_address() {
     drop(unavailable_listener);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
             .resolve_to_addrs("proxy.test", &[unavailable_addr, proxy_addr])
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/proxy-address-fallback"))
+            .get(&format!("http://{target_addr}/proxy-address-fallback"))
             .unwrap()
             .send()
             .await
@@ -1815,15 +1813,15 @@ fn compio_http_proxy_endpoint_falls_back_after_connect_transport_failure() {
     let (proxy_addr, proxy_connections) = start_counting_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
             .resolve_to_addrs("proxy.test", &[closing_addr, proxy_addr])
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/post-tcp-connect-fallback"))
+            .get(&format!("http://{target_addr}/post-tcp-connect-fallback"))
             .unwrap()
             .send()
             .await
@@ -1850,16 +1848,16 @@ fn compio_failed_socks5_proxy_endpoint_is_not_retried_for_next_target() {
     let proxy_addr = start_socks5_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::ProxyConfig::socks5("socks5://proxy.test:1080").unwrap())
             .resolve_to_addrs("proxy.test", &[closing_addr, proxy_addr])
             .resolve_to_addrs("target.test", &[rejected_target, target_addr])
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!(
+            .get(&format!(
                 "http://target.test:{}/persistent-proxy-fallback",
                 target_addr.port()
             ))
@@ -1889,16 +1887,16 @@ fn compio_https_proxy_endpoint_falls_back_after_tls_transport_failure() {
         let connector = aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&proxy_cert),
         );
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::https("https://localhost:8443").unwrap())
             .resolve_to_addrs("localhost", &[closing_addr, proxy_addr])
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/post-tcp-tls-fallback"))
+            .get(&format!("http://{target_addr}/post-tcp-tls-fallback"))
             .unwrap()
             .send()
             .await
@@ -1928,13 +1926,13 @@ fn test_compio_custom_proxy_is_resolved_once_per_dispatch_attempt() {
             observed_resolutions.fetch_add(1, Ordering::SeqCst);
             Some(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         });
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy_settings(settings)
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/custom-proxy"))
+            .get(&format!("http://{target_addr}/custom-proxy"))
             .unwrap()
             .send()
             .await
@@ -1953,13 +1951,13 @@ fn test_compio_http10_connect_response_local() {
     let proxy_addr = start_http10_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{target_addr}/http10-connect"))
+            .get(&format!("http://{target_addr}/http10-connect"))
             .unwrap()
             .send()
             .await
@@ -1981,13 +1979,13 @@ fn test_compio_two_http_proxy_hops_local() {
     ]);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy_chain(chain)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{target_addr}/two-http-proxies"))
+            .get(&format!("http://{target_addr}/two-http-proxies"))
             .unwrap()
             .send()
             .await
@@ -2008,7 +2006,7 @@ fn test_compio_https_proxy_negotiates_http1_local() {
         let connector = aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&proxy_cert),
         );
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(
                 aioduct::proxy::ProxyConfig::https(&format!(
@@ -2018,11 +2016,11 @@ fn test_compio_https_proxy_negotiates_http1_local() {
                 .unwrap(),
             )
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/https-proxy"))
+            .get(&format!("http://{target_addr}/https-proxy"))
             .unwrap()
             .send()
             .await
@@ -2049,7 +2047,7 @@ fn compio_https_proxy_uses_configured_client_identity_local() {
         start_https_proxy_tokio_observing_client_certificate(client_certificate_der);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .add_root_certificates(&[aioduct::tls::Certificate::from_der(
                 proxy_certificate.to_vec(),
             )])
@@ -2059,11 +2057,11 @@ fn compio_https_proxy_uses_configured_client_identity_local() {
                     .unwrap(),
             )
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/proxy-client-identity"))
+            .get(&format!("http://{target_addr}/proxy-client-identity"))
             .unwrap()
             .send()
             .await
@@ -2087,7 +2085,7 @@ fn test_compio_https_proxy_without_alpn_defaults_to_http1_local() {
         let connector = aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&proxy_cert),
         );
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(
                 aioduct::proxy::ProxyConfig::https(&format!(
@@ -2097,11 +2095,11 @@ fn test_compio_https_proxy_without_alpn_defaults_to_http1_local() {
                 .unwrap(),
             )
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!("http://{target_addr}/https-proxy-no-alpn"))
+            .get(&format!("http://{target_addr}/https-proxy-no-alpn"))
             .unwrap()
             .send()
             .await
@@ -2123,16 +2121,16 @@ fn test_compio_proxied_origin_tls_observer_preserves_missing_alpn_local() {
             aioduct_test_server::tls::make_client_config(&target_cert),
         );
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .observer(observer.clone())
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         let response = client
-            .get_local(&format!(
+            .get(&format!(
                 "https://localhost:{}/missing-alpn",
                 target_addr.port()
             ))
@@ -2160,16 +2158,16 @@ fn test_compio_proxied_origin_tls_observer_fires_before_http_handshake_failure_l
             aioduct_test_server::tls::make_client_config(&target_cert),
         );
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .observer(observer.clone())
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
 
         client
-            .get_local(&format!(
+            .get(&format!(
                 "https://localhost:{}/http-handshake-abort",
                 target_addr.port()
             ))
@@ -2193,16 +2191,16 @@ fn test_compio_https_proxy_tcp_observer_fires_before_proxy_tls_timeout_local() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .proxy(aioduct::proxy::ProxyConfig::https(&format!("https://{proxy_addr}")).unwrap())
             .observer(observer.clone())
             .connect_timeout(Duration::from_millis(100))
-            .build_local()
+            .build()
             .unwrap();
 
         client
-            .get_local("http://origin.test/proxy-tls-timeout")
+            .get("http://origin.test/proxy-tls-timeout")
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -2228,7 +2226,7 @@ fn test_compio_https_proxy_observer_fires_before_origin_tls_failure_local() {
             aioduct_test_server::tls::make_client_config(&proxy_cert),
         );
         let observer = LocalProxyDetailObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy(
                 aioduct::proxy::ProxyConfig::https(&format!(
@@ -2239,11 +2237,11 @@ fn test_compio_https_proxy_observer_fires_before_origin_tls_failure_local() {
             )
             .observer(observer.clone())
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         client
-            .get_local(&format!("https://{target_addr}/fails-during-origin-tls"))
+            .get(&format!("https://{target_addr}/fails-during-origin-tls"))
             .unwrap()
             .send()
             .await
@@ -2286,14 +2284,14 @@ fn test_compio_two_https_proxy_hops_local() {
     ]);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(connector)
             .proxy_chain(chain)
             .timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
-            .get_local(&format!("http://{target_addr}/two-https-proxies"))
+            .get(&format!("http://{target_addr}/two-https-proxies"))
             .unwrap()
             .send()
             .await
@@ -2326,17 +2324,17 @@ fn assert_mixed_chain_local(
     compio_runtime::Runtime::new()
         .unwrap()
         .block_on(Box::pin(async move {
-            let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+            let client = CompioClient::builder()
                 .tls(connector)
                 .proxy_chain(aioduct::ProxyChain::new(vec![first_proxy, second_proxy]))
                 .resolve(FIRST_PROXY_HOST, first_addr)
                 .resolve(SECOND_PROXY_HOST, second_addr)
                 .resolve(ORIGIN_HOST, origin_addr)
                 .timeout(Duration::from_secs(5))
-                .build_local()
+                .build()
                 .unwrap();
             let response = client
-                .get_local(&origin_url)
+                .get(&origin_url)
                 .unwrap()
                 .send()
                 .await
@@ -2397,20 +2395,23 @@ fn test_compio_ech_https_proxy_hops_fail_before_dns_or_connector_io_local() {
             ]
         };
         let error = compio_runtime::Runtime::new().unwrap().block_on(async {
-            let client = HttpEngineLocal::<CompioRuntime, EchPreflightLocalConnector>::builder_with_connector(
-                connector.clone(),
-            )
+            let client = HttpEngine::<
+                CompioRuntime,
+                EchPreflightLocalConnector,
+                aioduct::NoopObserver,
+                aioduct::LocalMode,
+            >::builder_with_connector(connector.clone())
             .tls(ech_grease_connector())
             .proxy_chain(aioduct::ProxyChain::new(proxies))
             .resolver(move |_request: aioduct::ResolveRequest| {
                 resolver_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
             })
-            .build_local()
+            .build()
             .unwrap();
 
             client
-                .get_local("http://origin.test/ech-preflight")
+                .get("http://origin.test/ech-preflight")
                 .unwrap()
                 .send()
                 .await
@@ -2495,17 +2496,17 @@ fn test_compio_http_proxy_with_auth_local() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::http(&format!("http://{proxy_addr}"))
                     .unwrap()
                     .basic_auth("Aladdin", "open sesame"),
             )
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local(&format!("http://{target_addr}/auth-test"))
+            .get(&format!("http://{target_addr}/auth-test"))
             .unwrap()
             .send()
             .await
@@ -2529,18 +2530,18 @@ fn test_compio_socks5_proxy_with_keepalive_and_fast_open() {
     let socks5_addr = start_socks5_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_keepalive_interval(Duration::from_secs(10))
             .tcp_keepalive_retries(3)
             .tcp_fast_open(true)
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;
@@ -2568,15 +2569,15 @@ fn test_compio_observer_tcp_connected_on_plain_http() {
             events: phases_clone, ..Default::default()
         };
 
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .observer(observer)
             .no_connection_reuse()
-            .build_local()
+            .build()
             .unwrap();
 
         // First request -- new connection, should fire AcquisitionComplete(Dns) and EstablishmentComplete(TcpConnect)
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -2638,15 +2639,15 @@ fn test_compio_observer_pool_hit_vs_miss() {
             events: phases_clone, ..Default::default()
         };
 
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .observer(observer)
-            .build_local()
+            .build()
             .unwrap();
 
         let url = format!("http://{addr}/");
 
         // First request: pool miss, fires EstablishmentComplete(TcpConnect) + AcquisitionComplete(Dns)
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         let _ = resp1.text().await.unwrap();
 
@@ -2660,7 +2661,7 @@ fn test_compio_observer_pool_hit_vs_miss() {
         phases.lock().unwrap().clear();
 
         // Second request: pool hit, should NOT fire AcquisitionComplete(Dns)/EstablishmentComplete(TcpConnect)
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.status(), http::StatusCode::OK);
         let _ = resp2.text().await.unwrap();
 
@@ -2692,12 +2693,9 @@ fn test_compio_observer_pool_hit_vs_miss() {
 fn test_compio_tcp_fast_open_direct() {
     let addr = start_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .tcp_fast_open(true)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().tcp_fast_open(true).build().unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -2715,15 +2713,15 @@ fn test_compio_socks5_proxy_with_tcp_keepalive() {
     let socks5_addr = start_socks5_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
             .tcp_keepalive(Duration::from_secs(60))
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;
@@ -2744,16 +2742,16 @@ fn test_compio_http_proxy_connection_reuse_local() {
     let http_proxy_addr = start_http_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{http_proxy_addr}")).unwrap())
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .pool_max_idle_connections_per_key(5)
-            .build_local()
+            .build()
             .unwrap();
 
         // First request
         let resp1 = client
-            .get_local(&format!("http://{target_addr}/first"))
+            .get(&format!("http://{target_addr}/first"))
             .unwrap()
             .send()
             .await
@@ -2767,7 +2765,7 @@ fn test_compio_http_proxy_connection_reuse_local() {
 
         // Second request -- should reuse the connection
         let resp2 = client
-            .get_local(&format!("http://{target_addr}/second"))
+            .get(&format!("http://{target_addr}/second"))
             .unwrap()
             .send()
             .await
@@ -2789,16 +2787,16 @@ fn test_compio_socks4_proxy_with_tcp_options() {
     let socks4_addr = start_socks4_proxy_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::socks4(&format!("socks4://{socks4_addr}")).unwrap())
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_fast_open(true)
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local(&format!("http://127.0.0.1:{}/", target_addr.port()))
+            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
             .unwrap()
             .send()
             .await;

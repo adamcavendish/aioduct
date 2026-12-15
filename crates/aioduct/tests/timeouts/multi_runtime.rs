@@ -345,10 +345,10 @@ mod contract {
                     let server = spawn_delayed_server(Duration::from_millis(500), "slow");
                     let client = Client::builder()
                         .timeout(Duration::from_millis(80))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let error = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -364,10 +364,10 @@ mod contract {
                     let server = spawn_delayed_server(Duration::from_millis(120), "delayed");
                     let client = Client::builder()
                         .timeout(Duration::from_millis(30))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .timeout(Duration::from_secs(2))
                         .send()
@@ -385,10 +385,10 @@ mod contract {
                     let server = spawn_delayed_server(Duration::from_millis(120), "unbounded");
                     let client = Client::builder()
                         .timeout(Duration::from_millis(30))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .no_timeout()
                         .send()
@@ -407,14 +407,9 @@ mod contract {
                     let client = Client::builder()
                         .read_timeout(Duration::from_millis(80))
                         .timeout(Duration::from_secs(2))
-                        .build_local()
+                        .build()
                         .unwrap();
-                    let response = client
-                        .get_local(&server.url())
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
+                    let response = client.get(&server.url()).unwrap().send().await.unwrap();
                     assert_stalled_body_read_timeout(response).await;
                 })
                 .unwrap();
@@ -427,10 +422,10 @@ mod contract {
                     let client = Client::builder()
                         .read_timeout(Duration::from_millis(40))
                         .timeout(Duration::from_secs(2))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -448,10 +443,10 @@ mod contract {
                     let client = Client::builder()
                         .read_timeout(Duration::from_millis(20))
                         .timeout(Duration::from_secs(2))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let response = client
-                        .get_local(&server.url())
+                        .get(&server.url())
                         .unwrap()
                         .read_timeout(Duration::from_millis(500))
                         .send()

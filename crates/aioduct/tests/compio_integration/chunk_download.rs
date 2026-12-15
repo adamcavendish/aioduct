@@ -6,15 +6,12 @@ use aioduct::{AioductError, HttpCache, Probe, RetryBudget, RetryConfig, Validato
 use aioduct_test_server::raw::{raw_server, raw_streaming_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{
-    Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    start_server_with_tokio,
-};
+use super::{Bytes, CompioClient, Full, Infallible, Response, start_server_with_tokio};
 
 #[test]
 fn compio_zero_download_limits_fail_before_url_parsing() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let download = || client.chunk_download_local("invalid url").probe(Probe::Get);
         for (builder, expected) in [
             (download().chunks(0), "chunks"),
@@ -65,7 +62,7 @@ fn test_compio_chunk_download_with_ranges() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/"))
             .chunks(2)
@@ -93,7 +90,7 @@ fn test_compio_chunk_download_fallback_no_ranges() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/"))
             .download()
@@ -122,7 +119,7 @@ fn test_compio_chunk_download_local_fallback_no_ranges() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
             .chunks(4)
@@ -180,7 +177,7 @@ fn test_compio_chunk_download_local_with_ranges() {
 
     let body_data_check = body_data.clone();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
             .chunks(4)
@@ -206,7 +203,7 @@ fn test_compio_chunk_download_not_found_returns_status_error() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/missing");
         let err = client
             .chunk_download_local(&url)
@@ -241,7 +238,7 @@ fn compio_chunk_download_head_403_falls_back_to_get() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
 
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
@@ -273,7 +270,7 @@ fn compio_chunk_download_fallback_get_500_returns_status_error() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/broken");
         let err = client
             .chunk_download_local(&url)
@@ -339,11 +336,11 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/file");
 
         let control = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .send()
             .await
@@ -375,7 +372,7 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
         // Manual Range request on Local engine preserves 206 fragment and headers.
         let mid = encoded.len() / 2;
         let partial = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .header(
                 http::header::RANGE,
@@ -447,7 +444,7 @@ fn compio_chunk_download_decodes_content_encoded_206_zstd() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
             .chunk_download_local(&format!("http://{addr}/file"))
             .chunks(2)
@@ -483,7 +480,7 @@ fn compio_chunk_download_rejects_mismatched_content_range() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/file");
         let err = client
             .chunk_download_local(&url)
@@ -530,7 +527,7 @@ fn compio_chunk_download_rejects_short_chunk_body_without_content_length() {
 
     let addr = rx.recv().unwrap();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/short");
         let err = client
             .chunk_download_local(&url)
@@ -608,7 +605,7 @@ fn compio_chunk_download_probe_get_retry_download_into_and_max_bytes() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/blob");
 
         let mut buf = b"PREFIX:".to_vec();
@@ -685,10 +682,10 @@ fn compio_get_probe_digest_replay_counts_towards_the_first_part_retry_limit() {
     });
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let budget = RetryBudget::new(2, 1);
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", aioduct_test_support::random_password())
             .retry(RetryConfig::default().max_retries(1).budget(budget.clone()))
-            .build_local()
+            .build()
             .unwrap();
         let mut buf = b"keep".to_vec();
         let err = client
@@ -761,7 +758,7 @@ fn compio_chunk_download_local_cancellation_closes_in_flight_parts() {
 
     let addr = rx.recv().unwrap();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let mut buf = b"KEEP:".to_vec();
         {
             let mut dl = std::pin::pin!(
@@ -820,9 +817,9 @@ fn compio_request_builder_local_per_request_retry() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/retry"))
+            .get(&format!("http://{addr}/retry"))
             .unwrap()
             .retry(
                 RetryConfig::default()
@@ -904,7 +901,7 @@ fn compio_chunk_download_local_streaming_max_bytes_and_if_range_omitted_encoding
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
 
         let res = client
             .chunk_download_local(&format!("http://{addr}/omit-ce"))
@@ -954,9 +951,9 @@ fn compio_chunk_download_local_with_http_cache_enforces_max_bytes() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .cache(HttpCache::new())
-            .build_local()
+            .build()
             .unwrap();
         let mut buf = b"KEEP:".to_vec();
         let err = client

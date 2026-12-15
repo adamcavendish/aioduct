@@ -8,7 +8,7 @@ use std::time::Duration;
 use aioduct::runtime::ConnectorSend;
 use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime, TcpConnector};
 use aioduct::{
-    AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
+    AioductError, HttpEngine, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
 };
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -177,7 +177,7 @@ async fn start_delayed_chain_proxy(
 #[test]
 fn dns_resolution_uses_the_connection_deadline() {
     smol::block_on(async {
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .resolver(PendingResolver)
             .connect_timeout(Duration::from_millis(60))
             .timeout(Duration::from_secs(1))
@@ -199,13 +199,12 @@ fn dns_resolution_uses_the_connection_deadline() {
 fn tcp_connect_uses_the_connection_deadline() {
     smol::block_on(async {
         let connector = PendingConnector::default();
-        let client = HttpEngineSend::<SmolRuntime, PendingConnector>::builder_with_connector(
-            connector.clone(),
-        )
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
+        let client =
+            HttpEngine::<SmolRuntime, PendingConnector>::builder_with_connector(connector.clone())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
 
         let error = client
             .get("http://127.0.0.1:9/")
@@ -223,12 +222,11 @@ fn tcp_connect_uses_the_connection_deadline() {
 fn pool_coordination_uses_the_connection_deadline() {
     smol::block_on(async {
         let connector = PendingConnector::default();
-        let client = HttpEngineSend::<SmolRuntime, PendingConnector>::builder_with_connector(
-            connector.clone(),
-        )
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
+        let client =
+            HttpEngine::<SmolRuntime, PendingConnector>::builder_with_connector(connector.clone())
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
         let url = "http://127.0.0.1:9/";
 
         let first_client = client.clone();
@@ -267,7 +265,7 @@ fn pool_coordination_uses_the_connection_deadline() {
 fn origin_tls_handshake_uses_the_connection_deadline() {
     smol::block_on(async {
         let (addr, received, server) = start_stalled_server().await;
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
@@ -295,7 +293,7 @@ fn origin_tls_handshake_uses_the_connection_deadline() {
 fn connect_response_uses_the_connection_deadline() {
     smol::block_on(async {
         let (proxy_addr, received, server) = start_stalled_server().await;
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .proxy(ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
@@ -325,7 +323,7 @@ fn connect_response_uses_the_connection_deadline() {
 fn socks4_negotiation_uses_the_connection_deadline() {
     smol::block_on(async {
         let (proxy_addr, received, server) = start_stalled_server().await;
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .proxy(ProxyConfig::socks4(&format!("socks4a://{proxy_addr}")).unwrap())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
@@ -353,7 +351,7 @@ fn socks4_negotiation_uses_the_connection_deadline() {
 fn socks5_negotiation_uses_the_connection_deadline() {
     smol::block_on(async {
         let (proxy_addr, received, server) = start_stalled_server().await;
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .proxy(ProxyConfig::socks5h(&format!("socks5h://{proxy_addr}")).unwrap())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
@@ -387,7 +385,7 @@ fn chained_proxy_hops_share_one_connection_budget() {
             ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
             ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
         ]);
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
             .proxy_chain(chain)
             .connect_timeout(Duration::from_millis(300))
             .timeout(Duration::from_secs(1))

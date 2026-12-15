@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::{h1_server, h1_server_with};
@@ -21,7 +21,7 @@ async fn test_redirect_policy_none() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::none())
         .build()
         .unwrap();
@@ -63,7 +63,7 @@ async fn test_redirect_policy_custom() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::custom(
             |_current, next, _status, _method| {
                 if next.host() == Some("127.0.0.1") {
@@ -101,7 +101,7 @@ async fn test_redirect_stop_returns_redirect_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::custom(
             |_current, _next, _status, _method| aioduct::RedirectAction::Stop,
         ))
@@ -131,7 +131,7 @@ async fn redirect_max_redirects_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_redirects(5)
         .build()
         .unwrap();

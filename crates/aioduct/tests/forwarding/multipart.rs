@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::TokioExec;
@@ -831,14 +831,14 @@ enum ForwardProtocol {
 }
 
 async fn start_forwarding_broker(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
 ) -> SocketAddr {
     start_forwarding_broker_with_protocol(client, upstream, ForwardProtocol::Auto).await
 }
 
 async fn start_forwarding_broker_with_protocol(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
     protocol: ForwardProtocol,
 ) -> SocketAddr {
@@ -934,7 +934,7 @@ Connection: close\r\n\r\n",
 #[tokio::test]
 async fn forward_real_incoming_multipart_http11_to_http1_upstream() {
     let upstream_addr = start_http_multipart_upstream("multipart-ok:http").await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -955,7 +955,7 @@ async fn forward_real_incoming_multipart_http11_to_http1_upstream() {
 #[tokio::test]
 async fn forward_real_incoming_multipart_http10_to_http1_upstream() {
     let upstream_addr = start_http_multipart_upstream("multipart-ok:http10").await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -977,7 +977,7 @@ async fn forward_real_incoming_multipart_http10_to_http1_upstream() {
 async fn forward_real_incoming_multipart_to_http1_upstream_succeeds_after_closed_pool_connection() {
     let (upstream_addr, observations, first_unusable) =
         start_http1_stale_multipart_upstream("multipart-ok:http1-stale").await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -1010,7 +1010,7 @@ async fn forward_real_incoming_multipart_to_http1_upstream_succeeds_after_closed
 async fn forward_real_incoming_multipart_to_http11_upstream_uses_and_pools_fresh_connection() {
     let (upstream_addr, counter) =
         start_identified_http1_multipart_upstream("multipart-ok:http1-healthy").await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -1065,7 +1065,7 @@ async fn forward_real_incoming_multipart_to_h2c_upstream() {
         multipart_validation_response(req, "multipart-ok:h2c", http::Version::HTTP_2)
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1088,7 +1088,7 @@ async fn forward_real_incoming_multipart_to_h2c_upstream() {
 async fn forward_real_incoming_multipart_to_h2c_upstream_uses_and_pools_fresh_connection() {
     let (upstream_addr, counter) =
         start_identified_h2c_multipart_upstream("multipart-ok:h2c-healthy").await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -1154,7 +1154,7 @@ async fn forward_real_incoming_multipart_to_https_http11_upstream() {
         .await;
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1184,7 +1184,7 @@ async fn forward_real_incoming_multipart_to_https_h2_upstream() {
     .await;
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1212,7 +1212,7 @@ async fn forward_real_incoming_multipart_to_https_h2_upstream_uses_and_pools_fre
         start_identified_tls_h2_multipart_upstream("multipart-ok:h2-healthy").await;
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
@@ -1273,7 +1273,7 @@ async fn forward_real_incoming_multipart_to_https_h2_upstream_succeeds_after_goa
         start_tls_h2_goaway_multipart_upstream("multipart-ok:h2-goaway").await;
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
@@ -1311,7 +1311,7 @@ async fn forward_real_incoming_multipart_to_h3_upstream() {
             multipart_validation_h3_response(req, body, "multipart-ok:h3")
         })
         .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -1337,7 +1337,7 @@ async fn forward_real_incoming_multipart_to_h3_upstream() {
 async fn forward_real_incoming_multipart_to_h3_upstream_succeeds_after_closed_pool_connection() {
     let (upstream_addr, _cert_der, observations, close_first, first_unusable) =
         start_h3_closed_after_warm_multipart_upstream("multipart-ok:h3-closed").await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

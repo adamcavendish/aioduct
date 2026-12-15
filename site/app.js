@@ -30,8 +30,6 @@ function updateExample(runtime) {
     for (const name of document.querySelectorAll('[data-client]')) {
         name.textContent = runtime[0].toUpperCase() + runtime.slice(1) + 'Client';
     }
-    document.getElementById('build-method').textContent = runtime === 'compio' ? 'build_local' : 'build';
-    document.getElementById('get-method').textContent = runtime === 'compio' ? 'get_local' : 'get';
     document.getElementById('runtime-name').textContent = runtime;
     document.querySelector('.install button').textContent = 'Copy';
 }

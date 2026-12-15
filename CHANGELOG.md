@@ -28,14 +28,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rollback on future drop. Size limits cover both encoded and decoded data.
   A `GET` probe and any prefix continuations share the first part's retry
   limit. Each subsequent part gets its own retry limit.
-- Add `RequestBuilderLocal::retry(RetryConfig)` for parity with
-  `RequestBuilderSend::retry`.
+- Support `RequestBuilder::retry(RetryConfig)` uniformly across `SendMode`
+  and `LocalMode` clients.
 - Add `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }`
   (`is_download_too_large()`) and
   `AioductError::ValidatorMismatch { expected, actual }`
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Unify native HTTP engines and request builders behind
+  `ExecutionMode` and the sealed `EngineMode<R, C, O>` capability trait,
+  replacing `HttpEngineSend`/`HttpEngineLocal` with
+  `HttpEngine<R, C, O = NoopObserver, M = SendMode>`,
+  `RequestBuilderSend`/`RequestBuilderLocal` with
+  `RequestBuilder<'a, R, C, O = NoopObserver, M = SendMode>`, and
+  `OwnedRequestBuilderSend`/`OwnedRequestBuilderLocal` with
+  `OwnedRequestBuilder<R, C, O = NoopObserver, M = SendMode>`. Parameterize
+  `HttpEngineBuilder<R, C, O = NoopObserver, M = SendMode>` by mode, unify
+  `build()`, `get()`, `head()`, `post()`, `put()`, `patch()`, `delete()`,
+  `request()`, `message_signature_async()`, `connector_layer()`,
+  `bandwidth_limiter()`, `with_native_roots()`, `with_native_roots_connector()`,
+  and `BlockingRequestBuilder` observation setters across `SendMode` and
+  `LocalMode` (removing `build_local`, `get_local`, `post_local`,
+  `request_local`, `message_signature_async_local`, and
+  `connector_layer_local`), attach URL context (`AioductError::with_url`) on
+  `LocalMode` `RequestBuilder::send()` failures to match `SendMode`, and
+  restrict `SendMode`-only capabilities (`unix_socket`, `connection_coalescing`,
+  `http3`, `alt_svc_h3`, `h3_zero_rtt`, `http3_config`, `h3_udp_socket_factory`
+  on `HttpEngineBuilder`, plus `with_http3`, `with_alt_svc_h3`,
+  `with_http3_connector`, and `with_alt_svc_h3_connector` on `HttpEngine`) to
+  `SendMode` at compile time.
 - **Breaking** Unify native response, streaming, SSE, and upgrade carriers
   behind the sealed `ExecutionMode` marker (`SendMode` default, `LocalMode` for
   completion-based runtimes), removing `ResponseBodySend`/`ResponseBodyLocal`,
@@ -91,8 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single complete representation instead of returning an error.
 - A fixed Unix socket takes precedence over HTTP/3 preference and Alt-Svc
   throughout redirects. A smol client can dial that socket when its caller
-  runs inside Tokio. A Local client configured with `unix_socket` now returns
-  `Error::Unsupported` from `build_local()`.
+  runs inside Tokio. `unix_socket()` is restricted to `SendMode` builders at
+  compile time.
 - HTTP/1.0 connections close after the response unless keep-alive was
   negotiated. A waiter whose assigned H1 connection expires has first claim
   on a spare sender for the same key. The idle-eviction counter also covers
@@ -113,7 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Zero disables idle retention. Ready connections can still pass to waiting requests.
 - **Breaking** Replace `pool_max_active_streams_per_connection(n)` with
   `pool_max_in_flight_requests_per_connection(n)`. The setter takes a `usize`.
-  `build()` and `build_local()` return `AioductError::ZeroLimit { field }`
+  `build()` returns `AioductError::ZeroLimit { field }`
   if the final value is zero.
   The local budget defaults to 256 for HTTP/2 and 1,024 for HTTP/3.
   An explicit value applies to both protocols. On HTTP/3 the current Quinn pin

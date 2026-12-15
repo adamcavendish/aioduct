@@ -15,6 +15,7 @@ use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
 use crate::error::{AioductError, BuilderError};
 use crate::http2::Http2Config;
+use crate::mode::{EngineMode, ExecutionMode, SendMode};
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
@@ -26,9 +27,9 @@ use crate::tls::TlsVersion;
 
 use super::DEFAULT_USER_AGENT;
 
-/// Builder for configuring an [`HttpEngineSend`](super::HttpEngineSend).
-#[must_use = "a HttpEngineBuilder does nothing unless you call `.build()` or `.build_local()`"]
-pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
+/// Builder for configuring an [`HttpEngine`](super::HttpEngine).
+#[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
+pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
     pub(super) connector: C,
     pub(super) base_url: Option<Arc<url::Url>>,
     pub(super) address_family: crate::address_family::AddressFamily,
@@ -82,9 +83,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     pub(super) sensitive_headers: HashSet<HeaderName>,
     pub(super) observer: O,
     #[cfg(feature = "tower")]
-    pub(super) tower_connector: Option<crate::connector::TowerConnectorSendSlot>,
-    #[cfg(feature = "tower")]
-    pub(super) tower_connector_local: Option<crate::connector::TowerConnectorLocalSlot>,
+    pub(super) tower_connector: Option<M::TowerConnectorSlot>,
     #[cfg(feature = "rustls")]
     pub(super) tls: Option<Arc<crate::tls::RustlsConnector>>,
     #[cfg(feature = "rustls")]
@@ -112,10 +111,10 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
     pub(super) builder_error: Option<BuilderError>,
-    pub(super) _phantom: PhantomData<(R, C)>,
+    pub(super) _phantom: PhantomData<(R, C, M::ObserverHandle<()>)>,
 }
 
-impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
+impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
     /// Create a new builder with the given connector and default settings.
     pub fn new(connector: C) -> Self {
         let mut default_headers = HeaderMap::new();
@@ -175,8 +174,6 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
             observer: crate::observer::NoopObserver,
             #[cfg(feature = "tower")]
             tower_connector: None,
-            #[cfg(feature = "tower")]
-            tower_connector_local: None,
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(feature = "rustls")]
@@ -209,7 +206,7 @@ impl<R, C> HttpEngineBuilder<R, C, crate::observer::NoopObserver> {
     }
 }
 
-impl<R, C, O> HttpEngineBuilder<R, C, O> {
+impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     pub(super) fn build_resolver(&mut self) -> Result<Option<Arc<dyn Resolve>>, AioductError>
     where
         R: RuntimeCompletion,
@@ -252,11 +249,100 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             .transpose()
     }
 
+    #[cfg(feature = "rustls")]
+    pub(super) fn build_tls(
+        &mut self,
+    ) -> Result<Option<Arc<crate::tls::RustlsConnector>>, AioductError> {
+        let has_version_constraints =
+            self.min_tls_version.is_some() || self.max_tls_version.is_some();
+        let has_extra_config = !self.extra_root_certs.is_empty() || self.client_identity.is_some();
+        let has_crls = !self.crls.is_empty();
+        let needs_configured = has_crls || self.danger_accept_invalid_hostnames;
+        let needs_sni_update = self.tls_sni == Some(false);
+
+        let mut connector = if self.tls.is_some()
+            && !has_version_constraints
+            && !has_extra_config
+            && !needs_configured
+        {
+            self.tls.take()
+        } else if needs_configured || has_extra_config || has_version_constraints {
+            let versions: Vec<&'static rustls::SupportedProtocolVersion> =
+                if has_version_constraints {
+                    TlsVersion::filter_versions(self.min_tls_version, self.max_tls_version)?
+                } else {
+                    vec![&rustls::version::TLS12, &rustls::version::TLS13]
+                };
+
+            if needs_configured {
+                let mut root_store = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                for cert in &self.extra_root_certs {
+                    // Caller-provided root certificate must be valid DER for TLS setup.
+                    #[allow(clippy::expect_used)]
+                    root_store
+                        .add(cert.der.clone())
+                        .expect("invalid extra root certificate");
+                }
+                let crls: Vec<_> = std::mem::take(&mut self.crls)
+                    .into_iter()
+                    .map(|c| c.der)
+                    .collect();
+                let identity = self.client_identity.take().map(|id| (id.certs, id.key));
+                Some(Arc::new(
+                    #[allow(clippy::expect_used)]
+                    crate::tls::RustlsConnector::build_configured(
+                        root_store,
+                        &versions,
+                        crls,
+                        self.danger_accept_invalid_hostnames,
+                        identity,
+                    )
+                    .expect("failed to build TLS configuration — check CRLs and client identity"),
+                ))
+            } else if let Some(identity) = self.client_identity.take() {
+                Some(Arc::new(
+                    #[allow(clippy::expect_used)]
+                    crate::tls::RustlsConnector::with_identity_versioned(
+                        &self.extra_root_certs,
+                        identity,
+                        &versions,
+                    )
+                    .expect(
+                        "failed to build TLS configuration — check client identity (cert/key pair)",
+                    ),
+                ))
+            } else if !self.extra_root_certs.is_empty() {
+                Some(Arc::new(
+                    crate::tls::RustlsConnector::with_extra_roots_versioned(
+                        &self.extra_root_certs,
+                        &versions,
+                    ),
+                ))
+            } else {
+                Some(Arc::new(
+                    crate::tls::RustlsConnector::with_webpki_roots_versioned(&versions),
+                ))
+            }
+        } else {
+            Some(Arc::new(crate::tls::RustlsConnector::with_webpki_roots()))
+        };
+
+        if needs_sni_update {
+            let c = connector
+                .get_or_insert_with(|| Arc::new(crate::tls::RustlsConnector::with_webpki_roots()));
+            Arc::make_mut(c).config_mut().enable_sni = false;
+        }
+
+        Ok(connector)
+    }
+
     /// Replace the request-level observer used by subsequently built clients.
     ///
     /// The observer type is selected at the builder boundary. It is not
     /// propagated into responses, body streams, SSE streams, or upgrades.
-    pub fn observer<O2>(self, observer: O2) -> HttpEngineBuilder<R, C, O2> {
+    pub fn observer<O2>(self, observer: O2) -> HttpEngineBuilder<R, C, O2, M> {
         HttpEngineBuilder {
             connector: self.connector,
             base_url: self.base_url,
@@ -312,8 +398,6 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             observer,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
-            #[cfg(feature = "tower")]
-            tower_connector_local: self.tower_connector_local,
             #[cfg(feature = "rustls")]
             tls: self.tls,
             #[cfg(feature = "rustls")]
@@ -344,9 +428,16 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
             _phantom: PhantomData,
         }
     }
+    /// Build the configured [`HttpEngine`](super::HttpEngine).
+    pub fn build(self) -> Result<super::HttpEngine<R, C, O, M>, AioductError>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        M::build_engine(self)
+    }
 }
 
-impl<R, C, O> std::fmt::Debug for HttpEngineBuilder<R, C, O> {
+impl<R, C, O, M: ExecutionMode> std::fmt::Debug for HttpEngineBuilder<R, C, O, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpEngineBuilder").finish()
     }

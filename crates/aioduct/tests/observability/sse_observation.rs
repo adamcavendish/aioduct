@@ -430,10 +430,10 @@ fn local_sse_accepts_rc_observation_and_generic_non_send_next() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = aioduct::CompioClient::builder()
             .observer(Local(events.clone()))
-            .build_local()
+            .build()
             .unwrap();
         let stream: aioduct::SseStream<aioduct::LocalMode> = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .observation_context(Rc::new(()))
             .send()
@@ -506,7 +506,7 @@ fn blocking_compio_reuses_associated_local_sse_stream() {
     let records = Arc::new(Records::default());
     let engine = aioduct::CompioClient::builder()
         .observer(Recorder(records.clone(), Interest::SSE_STATISTICS))
-        .build_local()
+        .build()
         .unwrap();
     let client: aioduct::BlockingCompioClient<Recorder> =
         aioduct::blocking::BlockingClient::new(engine).unwrap();

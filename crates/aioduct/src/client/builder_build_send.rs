@@ -1,33 +1,49 @@
 use std::marker::PhantomData;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::mode::SendMode;
 use crate::pool::ConnectionPool;
 use crate::runtime::{ConnectorSend, EndpointPlan, RuntimePoll};
-#[cfg(feature = "rustls")]
-use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
 use super::discovery::Discovery;
-use super::{HttpEngineCore, HttpEngineSend, precompute_default_headers};
+use super::{HttpEngine, HttpEngineCore, precompute_default_headers};
 
-// ── Send path only (tower, h3, build) ────────────────────────────────────────
+// ── SendMode-only capabilities (unix socket, coalescing, tower, h3, async signing) ─
 
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O>
-where
-    O: crate::observer::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-{
-    /// Enable async automatic RFC 9421 request signing for native send requests.
+impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
+    #[cfg(unix)]
+    /// Route all requests through a Unix domain socket (e.g. Docker socket).
+    ///
+    /// The URI host is still sent in the `Host` header, while the TCP
+    /// connection is replaced by a connection to the given socket path.
+    /// Available only on [`SendMode`] clients (`tokio`, `smol`).
+    pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.unix_socket = Some(path.into());
+        self
+    }
+
+    /// Enable or disable HTTP/2 and HTTP/3 connection coalescing (default: enabled).
+    ///
+    /// A direct [`SendMode`] connection can serve another HTTPS origin after
+    /// its peer certificate chain validates for that origin and its remote
+    /// address matches DNS. HTTP/3 also checks the selected alternative service.
+    /// A coalesced 421 excludes the rejected origin on that connection.
+    pub fn connection_coalescing(mut self, enabled: bool) -> Self {
+        self.connection_coalescing = enabled;
+        self
+    }
+
+    /// Enable async automatic RFC 9421 request signing for [`SendMode`] requests.
     ///
     /// The signer runs after default headers, cookies, cache validators,
     /// automatic `Content-Digest`, and digest-auth retry headers
     /// have finalized each request attempt. It receives an owned signature base,
     /// so request and header borrows do not cross the signer await boundary.
     ///
-    /// The returned signing future must be [`Send`]. Use
-    /// [`message_signature_async_local`](Self::message_signature_async_local) for
-    /// local-runtime signing futures that are not `Send`.
+    /// The returned signing future must be [`Send`].
     pub fn message_signature_async(
         mut self,
         config: crate::message_signatures::MessageSignatureConfig,
@@ -39,32 +55,6 @@ where
                 Arc::new(signer),
             ),
         );
-        self
-    }
-
-    #[cfg(feature = "tower")]
-    /// Wrap the TCP connector with a tower `Layer`.
-    ///
-    /// The layer wraps the default runtime connector, which connects to a
-    /// resolved `SocketAddr`. Use this to add cross-cutting transport concerns
-    /// like metrics, tracing, or connection-level rate limiting.
-    pub fn connector_layer<L>(mut self, layer: L) -> Self
-    where
-        L: tower_layer::Layer<crate::connector::ConnectorServiceSend<C, R>>,
-        L::Service: tower_service::Service<
-                crate::connector::ConnectInfo,
-                Response = C::Stream,
-                Error = std::io::Error,
-            > + Send
-            + Sync
-            + Clone
-            + 'static,
-        <L::Service as tower_service::Service<crate::connector::ConnectInfo>>::Future:
-            Send + 'static,
-    {
-        self.tower_connector = Some(crate::connector::TowerConnectorSendSlot::new(
-            crate::connector::apply_layer_send::<R, _, _>(self.connector.clone(), layer),
-        ));
         self
     }
 
@@ -137,136 +127,83 @@ where
         self.h3_enabled = true;
         Ok(())
     }
+}
 
-    /// Build the configured [`HttpEngineSend`].
-    pub fn build(self) -> Result<HttpEngineSend<R, C, O>, crate::error::AioductError> {
-        let mut this = self;
-        if let Some(error) = this.builder_error.take() {
+#[cfg(feature = "tower")]
+impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode> {
+    /// Wrap the TCP connector with a tower `Layer`.
+    ///
+    /// The layer wraps the default runtime connector, which connects to a
+    /// resolved `SocketAddr`. Use this to add cross-cutting transport concerns
+    /// like metrics, tracing, or connection-level rate limiting.
+    pub fn connector_layer<L>(mut self, layer: L) -> Self
+    where
+        L: tower_layer::Layer<crate::connector::ConnectorServiceSend<C, R>>,
+        L::Service: tower_service::Service<
+                crate::connector::ConnectInfo,
+                Response = C::Stream,
+                Error = std::io::Error,
+            > + Send
+            + Sync
+            + Clone
+            + 'static,
+        <L::Service as tower_service::Service<crate::connector::ConnectInfo>>::Future:
+            Send + 'static,
+    {
+        self.tower_connector = Some(crate::connector::TowerConnectorSendSlot::new(
+            crate::connector::apply_layer_send::<R, _, _>(self.connector.clone(), layer),
+        ));
+        self
+    }
+}
+
+impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode>
+where
+    O: crate::observer::Observer + Send + Sync,
+    O::Context: Send,
+    O::Observation: Send + Sync,
+    O::ConnectionObservation: Send + Sync,
+{
+    pub(crate) fn build_send_inner(
+        mut self,
+    ) -> Result<HttpEngine<R, C, O, SendMode>, crate::error::AioductError> {
+        if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        if this.h3_zero_rtt {
+        if self.h3_zero_rtt {
             return Err(crate::error::AioductError::Unsupported(
                 "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
                     .to_owned(),
             ));
         }
-        let resolver = this.build_resolver()?;
-        let self_ = this;
+        let resolver = self.build_resolver()?;
 
-        let exchange_limit = self_.pool_exchange_limit()?;
-        let pool = if self_.no_connection_reuse {
+        let exchange_limit = self.pool_exchange_limit()?;
+        let pool = if self.no_connection_reuse {
             ConnectionPool::new().without_connection_reuse()
         } else {
             let pool = ConnectionPool::new()
-                .with_max_idle_per_host(self_.pool_max_idle_connections_per_key)
-                .with_idle_timeout(self_.pool_idle_timeout);
-            if let Some(max_lifetime) = self_.pool_max_lifetime {
+                .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
+                .with_idle_timeout(self.pool_idle_timeout);
+            if let Some(max_lifetime) = self.pool_max_lifetime {
                 pool.with_max_lifetime(max_lifetime)
             } else {
                 pool
             }
         }
         .with_max_active_streams_per_connection(exchange_limit)
-        .with_max_active_per_host(self_.pool_max_connections_per_key)
+        .with_max_active_per_host(self.pool_max_connections_per_key)
         .with_tcp_wait(
-            self_.pool_wait_timeout,
-            self_.pool_http2_expand_to,
-            self_.pool_max_waiters,
+            self.pool_wait_timeout,
+            self.pool_http2_expand_to,
+            self.pool_max_waiters,
             ConnectionPool::ensure_reaper::<R>,
         )?;
 
         #[cfg(feature = "rustls")]
-        let tls = {
-            let has_version_constraints =
-                self_.min_tls_version.is_some() || self_.max_tls_version.is_some();
-            let has_extra_config =
-                !self_.extra_root_certs.is_empty() || self_.client_identity.is_some();
-            let has_crls = !self_.crls.is_empty();
-            let needs_configured = has_crls || self_.danger_accept_invalid_hostnames;
-            let needs_sni_update = self_.tls_sni == Some(false);
-
-            let mut connector = if self_.tls.is_some()
-                && !has_version_constraints
-                && !has_extra_config
-                && !needs_configured
-            {
-                self_.tls
-            } else if needs_configured || has_extra_config || has_version_constraints {
-                let versions: Vec<&'static rustls::SupportedProtocolVersion> =
-                    if has_version_constraints {
-                        TlsVersion::filter_versions(self_.min_tls_version, self_.max_tls_version)?
-                    } else {
-                        vec![&rustls::version::TLS12, &rustls::version::TLS13]
-                    };
-
-                if needs_configured {
-                    let mut root_store = rustls::RootCertStore::from_iter(
-                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                    );
-                    for cert in &self_.extra_root_certs {
-                        // SAFETY: extra root certs are caller-provided; if they
-                        // are malformed the builder cannot continue.
-                        #[allow(clippy::expect_used)]
-                        root_store
-                            .add(cert.der.clone())
-                            .expect("invalid extra root certificate");
-                    }
-                    let crls: Vec<_> = self_.crls.into_iter().map(|c| c.der).collect();
-                    let identity = self_.client_identity.map(|id| (id.certs, id.key));
-                    Some(Arc::new(
-                        // SAFETY: build_configured can only fail with invalid
-                        // CRLs or client identity — caller-provided inputs that
-                        // must be correct for the client to function.
-                        #[allow(clippy::expect_used)]
-                        crate::tls::RustlsConnector::build_configured(
-                            root_store,
-                            &versions,
-                            crls,
-                            self_.danger_accept_invalid_hostnames,
-                            identity,
-                        )
-                        .expect(
-                            "failed to build TLS configuration — check CRLs and client identity",
-                        ),
-                    ))
-                } else if let Some(identity) = self_.client_identity {
-                    Some(Arc::new(
-                        // SAFETY: with_identity_versioned can only fail with an
-                        // invalid client cert/key pair — caller-provided input.
-                        #[allow(clippy::expect_used)]
-                        crate::tls::RustlsConnector::with_identity_versioned(
-                            &self_.extra_root_certs,
-                            identity,
-                            &versions,
-                        )
-                        .expect("failed to build TLS configuration — check client identity (cert/key pair)"),
-                    ))
-                } else if !self_.extra_root_certs.is_empty() {
-                    Some(Arc::new(
-                        crate::tls::RustlsConnector::with_extra_roots_versioned(
-                            &self_.extra_root_certs,
-                            &versions,
-                        ),
-                    ))
-                } else {
-                    Some(Arc::new(
-                        crate::tls::RustlsConnector::with_webpki_roots_versioned(&versions),
-                    ))
-                }
-            } else {
-                Some(Arc::new(crate::tls::RustlsConnector::with_webpki_roots()))
-            };
-
-            if needs_sni_update {
-                let c = connector.get_or_insert_with(|| {
-                    Arc::new(crate::tls::RustlsConnector::with_webpki_roots())
-                });
-                Arc::make_mut(c).config_mut().enable_sni = false;
-            }
-
-            connector
-        };
+        let tls = self.build_tls()?;
+        let self_ = self;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_endpoint = if self_.h3_enabled {
@@ -288,7 +225,7 @@ where
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
             precompute_default_headers(self_.default_headers, accept_encoding_header.as_ref());
 
-        Ok(HttpEngineSend {
+        Ok(HttpEngine {
             core: HttpEngineCore {
                 pool,
                 base_url: self_.base_url,

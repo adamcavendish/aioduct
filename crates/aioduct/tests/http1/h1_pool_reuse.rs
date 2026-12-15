@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
 /// The key reproduction:
@@ -79,7 +79,7 @@ async fn h1_delayed_body_causes_connection_churn() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(10)
         .build()
@@ -165,7 +165,7 @@ async fn h1_concurrent_waves_with_delayed_body() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(10)
         .build()
@@ -247,7 +247,7 @@ async fn h1_sequential_requests_reuse_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -319,7 +319,7 @@ async fn h1_head_reuses_connection_despite_content_length() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -383,7 +383,7 @@ async fn h1_204_no_content_reuses_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -450,7 +450,7 @@ async fn h1_304_not_modified_reuses_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -519,7 +519,7 @@ async fn h1_options_reuses_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(5))
         .build()
         .unwrap();

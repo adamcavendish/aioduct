@@ -35,18 +35,18 @@ fn main() -> Result<(), aioduct::AioductError> {
                     .initial_backoff(Duration::from_millis(100))
                     .max_backoff(Duration::from_secs(2)),
             )
-            .build_local()
+            .build()
             .unwrap();
 
         // This will retry up to 3 times on failure
-        let resp = client.get_local("https://httpbin.org/get")?.send().await?;
+        let resp = client.get("https://httpbin.org/get")?.send().await?;
 
         println!("Status: {}", resp.status());
         println!("Body:\n{}", resp.text().await?);
 
         // Per-request timeout override
         let result = client
-            .get_local("https://httpbin.org/delay/10")?
+            .get("https://httpbin.org/delay/10")?
             .timeout(Duration::from_secs(2))
             .send()
             .await;
@@ -61,9 +61,9 @@ fn main() -> Result<(), aioduct::AioductError> {
         let buffered_attempts = Arc::new(AtomicU32::new(0));
         let buffered_client = CompioClient::builder()
             .retry(observed_retries(Arc::clone(&buffered_attempts)))
-            .build_local()?;
+            .build()?;
         let buffered = buffered_client
-            .request_local(http::Method::PUT, "https://httpbin.org/status/503")?
+            .request(http::Method::PUT, "https://httpbin.org/status/503")?
             .body("buffered upload")
             .send()
             .await?;
@@ -78,12 +78,12 @@ fn main() -> Result<(), aioduct::AioductError> {
         let one_shot_attempts = Arc::new(AtomicU32::new(0));
         let one_shot_client = CompioClient::builder()
             .retry(observed_retries(Arc::clone(&one_shot_attempts)))
-            .build_local()?;
+            .build()?;
         let body = Full::new(Bytes::from_static(b"one-shot upload"))
             .map_err(|never| match never {})
             .boxed_unsync();
         let one_shot = one_shot_client
-            .request_local(http::Method::PUT, "https://httpbin.org/status/503")?
+            .request(http::Method::PUT, "https://httpbin.org/status/503")?
             .body_stream(body)
             .send()
             .await?;

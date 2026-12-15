@@ -478,7 +478,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let client = aioduct::CompioClient::builder()
                         .max_redirects(3)
-                        .build_local()
+                        .build()
                         .unwrap();
                     super::super::super::rejects_loop(client).await;
                 })
@@ -488,7 +488,7 @@ mod contract {
             async fn assert_streaming_post_rejects_non_replayable(status: StatusCode) {
                 let recorder = HopRecorder::spawn_non_replayable(status);
                 let error = aioduct::CompioClient::new()
-                    .post_local(&recorder.start_url())
+                    .post(&recorder.start_url())
                     .unwrap()
                     .body_stream(one_shot_body(b"hello"))
                     .send()
@@ -518,7 +518,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let recorder = HopRecorder::spawn_303_then_307();
                     let response = aioduct::CompioClient::new()
-                        .post_local(&recorder.start_url())
+                        .post(&recorder.start_url())
                         .unwrap()
                         .body_stream(one_shot_body(b"hello"))
                         .send()
@@ -542,7 +542,7 @@ mod contract {
                         .tls(fixture.tls_connector())
                         .https_only(true)
                         .address_family(aioduct::AddressFamily::Ipv4Only)
-                        .build_local()
+                        .build()
                         .unwrap();
                     fixture.assert_rejected(client).await;
                 })

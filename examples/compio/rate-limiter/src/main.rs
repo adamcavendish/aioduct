@@ -8,7 +8,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         let client = CompioClient::builder()
             .rate_limiter(RateLimiter::new(5, Duration::from_secs(1)))
             .timeout(Duration::from_secs(10))
-            .build_local()
+            .build()
             .unwrap();
 
         println!("Sending 5 requests with rate limit of 5/sec...");
@@ -16,7 +16,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         let start = std::time::Instant::now();
 
         for i in 1..=5 {
-            let resp = client.get_local("https://httpbin.org/get")?.send().await?;
+            let resp = client.get("https://httpbin.org/get")?.send().await?;
 
             println!(
                 "[{:.1}s] Request {i}: {}",

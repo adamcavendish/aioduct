@@ -1,31 +1,32 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::Method;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use std::time::Duration;
 
 use super::{HttpClient, RequestBuilderExt};
-use crate::client::HttpEngineLocal;
+use crate::client::HttpEngine;
 use crate::error::AioductError;
-use crate::mode::LocalMode;
+use crate::mode::{EngineMode, ExecutionMode, SendMode};
 use crate::response::{Response, ResponseBody};
-use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
-/// An owned request builder that does not borrow the [`HttpEngineLocal`].
+/// An owned request builder that does not borrow its [`HttpEngine`].
 ///
-/// Returned by [`HttpClient::request()`] on [`HttpEngineLocal`]. Internally wraps
-/// a standard [`RequestBuilderLocal`](crate::request::RequestBuilderLocal) with an
-/// owned client reference.
+/// Returned by [`HttpClient::request()`] on [`HttpEngine`]. Internally wraps
+/// a [`RequestBuilder`](crate::request::RequestBuilder) with an owned engine
+/// reference.
 #[must_use = "call .send() to send the request"]
-pub struct OwnedRequestBuilderLocal<
-    R: RuntimeLocal,
-    C: ConnectorLocal + Clone,
+pub struct OwnedRequestBuilder<
+    R: 'static,
+    C: 'static,
     O: crate::observer::Observer = crate::observer::NoopObserver,
+    M: ExecutionMode = SendMode,
 > {
-    inner: crate::request::RequestBuilderLocal<'static, R, C, O>,
+    inner: crate::request::RequestBuilder<'static, R, C, O, M>,
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
-    OwnedRequestBuilderLocal<R, C, O>
+impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
+    OwnedRequestBuilder<R, C, O, M>
 {
     /// Skip observation for this logical request, before `Observer::begin`.
     pub fn disable_observation(mut self) -> Self {
@@ -40,29 +41,32 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> HttpClient
-    for HttpEngineLocal<R, C, O>
+impl<R, C, O, M> HttpClient for HttpEngine<R, C, O, M>
+where
+    R: 'static,
+    C: Clone + 'static,
+    O: crate::observer::Observer,
+    M: EngineMode<R, C, O>,
 {
-    type RequestBuilder = OwnedRequestBuilderLocal<R, C, O>;
+    type RequestBuilder = OwnedRequestBuilder<R, C, O, M>;
 
     fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         let (uri, fragment) =
             crate::client::resolve_request_url(self.core.base_url.as_deref(), uri)?;
-        Ok(OwnedRequestBuilderLocal {
-            inner: crate::request::RequestBuilderLocal::new_owned(
-                self.clone(),
-                method,
-                uri,
-                fragment,
-            ),
+        Ok(OwnedRequestBuilder {
+            inner: crate::request::RequestBuilder::new_owned(self.clone(), method, uri, fragment),
         })
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> RequestBuilderExt
-    for OwnedRequestBuilderLocal<R, C, O>
+impl<R, C, O, M> RequestBuilderExt for OwnedRequestBuilder<R, C, O, M>
+where
+    R: 'static,
+    C: 'static,
+    O: crate::observer::Observer,
+    M: EngineMode<R, C, O>,
 {
-    type Response = Response<ResponseBody<LocalMode>>;
+    type Response = Response<ResponseBody<M>>;
 
     fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.inner = self.inner.header(name, value);
@@ -124,8 +128,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer> R
         self
     }
 
-    async fn send(self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        let url = self.inner.uri().clone();
-        self.inner.send().await.map_err(|e| e.with_url(url))
+    fn send(
+        self,
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody<M>>, AioductError>> {
+        self.inner.send()
     }
 }

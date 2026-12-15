@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 
@@ -90,7 +90,7 @@ fn tokio_client_and_engine_are_same_type() {
 #[tokio::test]
 async fn builder_auto_wires_default_resolver() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
     // Use localhost (not 127.0.0.1) to exercise the resolver
@@ -108,11 +108,10 @@ async fn custom_connector_send_integration() {
     let (addr, _counter) = h1_server().await;
     let connector = CountingConnector::new();
     let count = connector.count.clone();
-    let client =
-        HttpEngineSend::<TokioRuntime, CountingConnector>::builder_with_connector(connector)
-            .no_connection_reuse()
-            .build()
-            .unwrap();
+    let client = HttpEngine::<TokioRuntime, CountingConnector>::builder_with_connector(connector)
+        .no_connection_reuse()
+        .build()
+        .unwrap();
     for _ in 0..3 {
         let resp = client
             .get(&format!("http://{addr}/"))
@@ -132,11 +131,11 @@ async fn custom_connector_two_clients_isolated() {
     let c2 = CountingConnector::new();
     let count1 = c1.count.clone();
     let count2 = c2.count.clone();
-    let client1 = HttpEngineSend::<TokioRuntime, CountingConnector>::builder_with_connector(c1)
+    let client1 = HttpEngine::<TokioRuntime, CountingConnector>::builder_with_connector(c1)
         .no_connection_reuse()
         .build()
         .unwrap();
-    let client2 = HttpEngineSend::<TokioRuntime, CountingConnector>::builder_with_connector(c2)
+    let client2 = HttpEngine::<TokioRuntime, CountingConnector>::builder_with_connector(c2)
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -165,7 +164,7 @@ async fn custom_connector_two_clients_isolated() {
 #[tokio::test]
 async fn http_engine_default_works() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::default();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::default();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -186,7 +185,7 @@ async fn forward_preserves_method_and_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let req = http::Request::builder()
         .method(http::Method::POST)
         .uri(format!("http://{upstream_addr}/"))
@@ -220,7 +219,7 @@ async fn forward_strips_connection_header() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let req = http::Request::builder()
         .method(http::Method::GET)
         .uri("/test")
@@ -251,11 +250,10 @@ async fn forward_with_custom_connector() {
 
     let connector = CountingConnector::new();
     let count = connector.count.clone();
-    let client =
-        HttpEngineSend::<TokioRuntime, CountingConnector>::builder_with_connector(connector)
-            .no_connection_reuse()
-            .build()
-            .unwrap();
+    let client = HttpEngine::<TokioRuntime, CountingConnector>::builder_with_connector(connector)
+        .no_connection_reuse()
+        .build()
+        .unwrap();
 
     let req = http::Request::builder()
         .method(http::Method::GET)

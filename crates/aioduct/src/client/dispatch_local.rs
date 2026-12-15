@@ -753,7 +753,7 @@ where
     ) -> std::io::Result<C::Stream> {
         #[cfg(feature = "tower")]
         if local.is_none()
-            && let Some(slot) = &self.tower_connector_local
+            && let Some(slot) = &self.tower_connector
         {
             return slot
                 .get::<C>()

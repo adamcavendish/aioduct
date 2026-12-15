@@ -301,12 +301,7 @@ async fn compio_reuses_the_connection_with_a_live_sibling() {
     let peer = Peer::start().await;
     tokio::task::spawn_blocking(move || {
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            with_live_sibling!(
-                client!(aioduct::CompioClient, build_local),
-                peer,
-                get_local,
-                post_local
-            );
+            with_live_sibling!(client!(aioduct::CompioClient, build), peer, get, post);
         })
     })
     .await
@@ -871,8 +866,8 @@ async fn compio_goaway_replay_respects_the_original_deadline() {
                     late,
                     warm,
                     aioduct::CompioClient,
-                    build_local,
-                    get_local,
+                    build,
+                    get,
                     aioduct::runtime::CompioRuntime
                 );
             })

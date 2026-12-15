@@ -7,13 +7,10 @@ fn main() -> Result<(), aioduct::AioductError> {
         // Default: follow up to 10 redirects
         let client = CompioClient::builder()
             .timeout(Duration::from_secs(10))
-            .build_local()
+            .build()
             .unwrap();
 
-        let resp = client
-            .get_local("https://httpbin.org/redirect/3")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/redirect/3")?.send().await?;
 
         println!("Final URL after redirects: {}", resp.url());
         println!("Status: {}", resp.status());
@@ -22,10 +19,10 @@ fn main() -> Result<(), aioduct::AioductError> {
         let client = CompioClient::builder()
             .redirect_policy(RedirectPolicy::Limited(1))
             .timeout(Duration::from_secs(10))
-            .build_local()
+            .build()
             .unwrap();
 
-        let req = client.get_local("https://httpbin.org/redirect/3")?;
+        let req = client.get("https://httpbin.org/redirect/3")?;
         match req.send().await {
             Ok(resp) => {
                 println!("\nLimited (1): final URL = {}", resp.url());
@@ -42,13 +39,10 @@ fn main() -> Result<(), aioduct::AioductError> {
         let client = CompioClient::builder()
             .redirect_policy(RedirectPolicy::None)
             .timeout(Duration::from_secs(10))
-            .build_local()
+            .build()
             .unwrap();
 
-        let resp = client
-            .get_local("https://httpbin.org/redirect/1")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/redirect/1")?.send().await?;
 
         println!("\nNo redirect: status = {}", resp.status());
         println!("Location: {:?}", resp.headers().get("location"));
@@ -64,11 +58,11 @@ fn main() -> Result<(), aioduct::AioductError> {
                 }
             }))
             .timeout(Duration::from_secs(10))
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local("https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com")?
+            .get("https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com")?
             .send()
             .await?;
 

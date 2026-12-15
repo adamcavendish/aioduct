@@ -1,7 +1,4 @@
-use super::{
-    Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    start_server_with_tokio,
-};
+use super::{Bytes, CompioClient, Full, Infallible, Response, start_server_with_tokio};
 
 #[test]
 fn test_compio_sse_stream() {
@@ -16,9 +13,9 @@ fn test_compio_sse_stream() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await

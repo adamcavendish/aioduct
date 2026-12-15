@@ -8,7 +8,7 @@ use aioduct::runtime::ConnectorLocal;
 use aioduct::runtime::compio_rt::CompioTcpStream;
 use aioduct::{AioductError, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest};
 
-use super::{CompioRuntime, Duration, HttpEngineLocal, TcpConnector};
+use super::{CompioClient, CompioRuntime, Duration, HttpEngine};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -205,22 +205,22 @@ fn start_delayed_chain_proxy_tokio(
 #[test]
 fn local_dns_resolution_uses_the_connection_deadline() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .resolver(PendingResolver)
             .connect_timeout(Duration::from_millis(60))
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local("http://pending.test/")
+            .get("http://pending.test/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -230,23 +230,26 @@ fn local_dns_resolution_uses_the_connection_deadline() {
 fn local_tcp_connect_uses_the_connection_deadline() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector = PendingConnector::default();
-        let client = HttpEngineLocal::<CompioRuntime, PendingConnector>::builder_with_connector(
-            connector.clone(),
-        )
+        let client = HttpEngine::<
+            CompioRuntime,
+            PendingConnector,
+            aioduct::NoopObserver,
+            aioduct::LocalMode,
+        >::builder_with_connector(connector.clone())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(1))
-        .build_local()
+        .build()
         .unwrap();
 
         let error = client
-            .get_local("http://127.0.0.1:9/")
+            .get("http://127.0.0.1:9/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(connector.attempts(), 1);
@@ -257,18 +260,21 @@ fn local_tcp_connect_uses_the_connection_deadline() {
 fn local_pool_coordination_uses_the_connection_deadline() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector = PendingConnector::default();
-        let client = HttpEngineLocal::<CompioRuntime, PendingConnector>::builder_with_connector(
-            connector.clone(),
-        )
+        let client = HttpEngine::<
+            CompioRuntime,
+            PendingConnector,
+            aioduct::NoopObserver,
+            aioduct::LocalMode,
+        >::builder_with_connector(connector.clone())
         .timeout(Duration::from_secs(1))
-        .build_local()
+        .build()
         .unwrap();
         let url = "http://127.0.0.1:9/";
 
         let first_client = client.clone();
         let first = compio_runtime::spawn(async move {
             first_client
-                .get_local(url)
+                .get(url)
                 .unwrap()
                 .h2c_prior_knowledge()
                 .connect_timeout(Duration::from_millis(400))
@@ -278,7 +284,7 @@ fn local_pool_coordination_uses_the_connection_deadline() {
         wait_for_connection_attempt(&connector).await;
 
         let error = client
-            .get_local(url)
+            .get(url)
             .unwrap()
             .h2c_prior_knowledge()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -287,7 +293,7 @@ fn local_pool_coordination_uses_the_connection_deadline() {
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(
@@ -297,7 +303,7 @@ fn local_pool_coordination_uses_the_connection_deadline() {
         );
         let first_error = first.await.unwrap().unwrap_err();
         assert!(
-            matches!(first_error, AioductError::ConnectTimeout),
+            matches!(first_error.inner(), Some(AioductError::ConnectTimeout)),
             "expected first request to time out, got: {first_error:?}"
         );
     });
@@ -308,22 +314,22 @@ fn local_pool_coordination_uses_the_connection_deadline() {
 fn local_origin_tls_handshake_uses_the_connection_deadline() {
     let (addr, received, server) = start_stalled_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local(&format!("https://127.0.0.1:{}/", addr.port()))
+            .get(&format!("https://127.0.0.1:{}/", addr.port()))
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -340,23 +346,23 @@ fn local_connect_response_uses_the_connection_deadline() {
     let (proxy_addr, received, server) = start_stalled_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let observer = DeadlineProxyObserver::default();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .observer(observer.clone())
             .connect_timeout(Duration::from_millis(80))
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local("http://origin.test/")
+            .get("http://origin.test/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(
@@ -379,22 +385,22 @@ fn local_connect_response_uses_the_connection_deadline() {
 fn local_socks4_negotiation_uses_the_connection_deadline() {
     let (proxy_addr, received, server) = start_stalled_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(ProxyConfig::socks4(&format!("socks4a://{proxy_addr}")).unwrap())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local("http://origin.test/")
+            .get("http://origin.test/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -410,22 +416,22 @@ fn local_socks4_negotiation_uses_the_connection_deadline() {
 fn local_socks5_negotiation_uses_the_connection_deadline() {
     let (proxy_addr, received, server) = start_stalled_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(ProxyConfig::socks5h(&format!("socks5h://{proxy_addr}")).unwrap())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local("http://origin.test/")
+            .get("http://origin.test/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
     });
@@ -446,22 +452,22 @@ fn local_chained_proxy_hops_share_one_connection_budget() {
             ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
             ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
         ]);
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy_chain(chain)
             .connect_timeout(Duration::from_millis(300))
             .timeout(Duration::from_secs(1))
-            .build_local()
+            .build()
             .unwrap();
 
         let error = client
-            .get_local("http://origin.test/")
+            .get("http://origin.test/")
             .unwrap()
             .send()
             .await
             .unwrap_err();
 
         assert!(
-            matches!(error, AioductError::ConnectTimeout),
+            matches!(error.inner(), Some(AioductError::ConnectTimeout)),
             "expected ConnectTimeout, got: {error:?}"
         );
         assert_eq!(

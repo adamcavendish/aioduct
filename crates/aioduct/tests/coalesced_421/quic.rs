@@ -1,8 +1,8 @@
 use std::io;
 
 use super::{
-    A, Arc, B, Bytes, Duration, HttpEngineSend, Peer, StatusCode, TcpConnector, TokioRuntime,
-    Trace, Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer, one_shot,
+    A, Arc, B, Bytes, Duration, HttpEngine, Peer, StatusCode, TcpConnector, TokioRuntime, Trace,
+    Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer, one_shot,
     pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls, verify_tls_policy,
     zero_wait_alias,
 };
@@ -411,7 +411,7 @@ async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
     let quic = peer(false).await;
     let tcp_addr = tcp.addr;
     let quic_addr = quic.addr;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
             tcp.root.clone(),
             quic.root.clone(),

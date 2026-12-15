@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{
-    AioductError, HttpCache, HttpEngineSend, Probe, RetryBudget, RetryConfig, Validator,
-};
+use aioduct::{AioductError, HttpCache, HttpEngine, Probe, RetryBudget, RetryConfig, Validator};
 use aioduct_test_server::h1::{h1_server, h1_server_with};
 use aioduct_test_server::raw::raw_streaming_server;
 use bytes::Bytes;
@@ -38,7 +36,7 @@ fn parse_range_header(headers: &hyper::HeaderMap) -> Option<(usize, usize)> {
 #[tokio::test]
 async fn zero_download_limits_fail_before_either_probe_or_buffer_changes() {
     let (addr, counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
     let mut out = b"keep".to_vec();
 
@@ -60,7 +58,7 @@ async fn zero_download_limits_fail_before_either_probe_or_buffer_changes() {
 #[tokio::test]
 async fn download_checks_only_the_final_sizing_and_concurrency() {
     let (addr, _) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
     for builder in [
         client.chunk_download(&url).chunks(0).chunk_bytes(8),
@@ -127,7 +125,7 @@ async fn probe_get_avoids_head_and_sends_if_range_on_remaining_parts() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/signed"))
         .probe(Probe::Get)
@@ -173,7 +171,7 @@ async fn probe_get_single_206_covers_whole_object_without_validator_or_second_re
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/small"))
         .probe(Probe::Get)
@@ -255,7 +253,7 @@ async fn probe_get_handles_416_empty_200_ignore_range_wildcard_and_404() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // 416 bytes */0 succeeds with 0 bytes even when max_bytes(0).
     let empty = client
@@ -351,7 +349,7 @@ async fn chunk_bytes_and_concurrency_cap_in_flight_parts() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunk_bytes(4096)
@@ -424,7 +422,7 @@ async fn max_bytes_enforced_on_probe_head_probe_get_and_chunked_fallback() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // 1. HEAD probe rejects > max_bytes before issuing any GET.
     let err = client
@@ -563,7 +561,7 @@ async fn max_bytes_rejects_gzip_expansion_on_ranged_206() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/bomb"))
         .chunks(2)
@@ -679,7 +677,7 @@ async fn validator_if_range_200_replacement_and_mismatch_detection() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // 1. If-Range mismatch -> 200 OK replacement returns complete v2 cleanly.
     let replaced = client
@@ -819,7 +817,7 @@ async fn validator_policies_weak_etag_strong_last_modified_and_none() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Weak ETag MUST NOT fall back to Last-Modified (RFC 9110 §13.1.5) -> single GET fallback.
     let res = client
@@ -906,7 +904,7 @@ async fn prefix_subrange_continuation_completes_parts_per_rfc9110() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/capped"))
         .chunks(2)
@@ -989,7 +987,7 @@ async fn per_part_retry_recovers_503_and_mid_body_reset_without_retrying_healthy
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/retry"))
         .chunks(3)
@@ -1051,7 +1049,7 @@ async fn download_into_reuses_caller_buffer_without_reallocation_and_rolls_back_
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Preallocate enough capacity for prefix + body; verify direct writes keep same pointer.
     let mut buf = Vec::with_capacity(64);
@@ -1125,7 +1123,7 @@ async fn cancellation_drops_in_flight_parts_synchronously_and_rolls_back_buffer(
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let mut buf = b"KEEP:".to_vec();
     {
         let mut dl = std::pin::pin!(
@@ -1223,7 +1221,7 @@ async fn if_range_206_allows_omitted_content_encoding_per_rfc9110_15_3_7() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Probe::Head establishes Content-Encoding: gzip; If-Range 206 parts + subranges omit it.
     let res = client
@@ -1329,7 +1327,7 @@ async fn max_bytes_bounds_streaming_decompression_on_200_fallback_probe_and_repl
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for (path, probe) in [
         ("/fallback", Probe::Head),
@@ -1426,7 +1424,7 @@ async fn probe_get_single_206_retries_mid_body_failure_with_and_without_validato
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let retry = RetryConfig::default()
         .max_retries(2)
         .initial_backoff(Duration::from_millis(5));
@@ -1516,7 +1514,7 @@ async fn cached_client_enforces_max_bytes_without_eager_buffering_and_isolates_2
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(HttpCache::new())
         .build()
         .unwrap();
@@ -1605,7 +1603,7 @@ async fn probe_get_enforces_single_retry_cap_and_200_replacement_budget_accounti
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // max_retries(2) => at most 1 initial + 2 retries = 3 total attempts across 503 + mid-body drops.
     let err = client
@@ -1682,7 +1680,7 @@ async fn fallback_get_rejects_unsolicited_206_partial_content() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/broken-206"))
         .download()
@@ -1730,7 +1728,7 @@ async fn if_range_formats_obs_date_last_modified_as_imf_fixdate() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let res = client
         .chunk_download(&format!("http://{addr}/obs-date"))
         .chunks(2)
@@ -1772,7 +1770,7 @@ async fn redirects_cannot_combine_distinct_resources_with_the_same_etag() {
             .unwrap())
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let download = |path| {
         client
             .chunk_download(&format!("http://{addr}/{path}"))
@@ -1810,7 +1808,7 @@ async fn get_probe_uses_the_first_logical_chunk_and_preserves_equal_boundaries()
         }
     })
     .await;
-    let res = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let res = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .chunk_download(&format!("http://{addr}/"))
         .probe(Probe::Get)
         .chunks(3)
@@ -1849,7 +1847,7 @@ async fn prefix_continuation_does_not_refresh_the_part_retry_limit() {
     })
     .await;
     let mut buf = b"safe".to_vec();
-    let err = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let err = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .chunk_download(&format!("http://{addr}/"))
         .probe(Probe::Get)
         .chunk_bytes(4)
@@ -1887,7 +1885,7 @@ async fn digest_challenge_obeys_the_download_retry_limit_and_budget() {
         }
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", aioduct_test_support::random_password())
         .build()
         .unwrap();
@@ -1923,7 +1921,7 @@ async fn cancelling_status_or_body_backoff_refunds_an_unsent_download_retry() {
         stream.write_all(response).await.unwrap();
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     for path in ["status", "body"] {
         let budget = RetryBudget::new(1, 0);
         let mut buf = b"safe".to_vec();
@@ -1990,7 +1988,7 @@ async fn max_bytes_checks_encoded_size_before_streaming_decompression() {
         }
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     for path in ["fixed", "chunked"] {
         let url = format!("http://{addr}/{path}");
         let mut out = b"safe".to_vec();

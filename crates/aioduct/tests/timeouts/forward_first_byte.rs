@@ -108,7 +108,7 @@ async fn check_send<R: RuntimePoll, C: ConnectorSend + Default>(h2: bool) {
     check_timeout(h2, async |origin, request, gate| {
         let (done, checked) = oneshot::channel();
         R::spawn_send(async move {
-            let client = aioduct::HttpEngineSend::<R, C>::new();
+            let client = aioduct::HttpEngine::<R, C>::new();
             let post = client
                 .forward(request)
                 .upstream(origin)

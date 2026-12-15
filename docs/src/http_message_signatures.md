@@ -140,15 +140,16 @@ represented as ASCII header fields return an `AioductError::MessageSignature` pa
 
 Native tokio, smol, and compio clients can sign requests automatically with
 `HttpEngineBuilder::message_signature(config, signer)` for synchronous signers,
-`message_signature_async(config, signer)` for send-runtime async signers, or
-`message_signature_async_local(config, signer)` for local-runtime async signing
-futures. The signer runs after default headers, cookies, cache validators,
+or `HttpEngineBuilder::message_signature_async(config, signer)` for async
+signers (`MessageSignatureAsyncSigner` with `Send` futures on `SendMode`, or
+`MessageSignatureLocalAsyncSigner` with `!Send` futures on `LocalMode`). The
+signer runs after default headers, cookies, cache validators,
 digest-auth retry headers, forwarding request rewrites, and request
 framing cleanup have finalized each native dispatch attempt. Stale
 pooled-connection replays are re-signed before retrying.
 
 ```rust,no_run
-use aioduct::{HttpEngineSend, MessageSignatureComponent, MessageSignatureConfig};
+use aioduct::{HttpEngine, MessageSignatureComponent, MessageSignatureConfig};
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -159,7 +160,7 @@ let config = MessageSignatureConfig::new("sig1")?
     .component(MessageSignatureComponent::path())
     .key_id("test-key");
 
-let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
     .message_signature(config, |base: &[u8]| {
         Ok(sign_with_your_key(base))
     })
@@ -174,7 +175,7 @@ Async automatic signers receive an owned `MessageSignatureBase`, so request and
 header borrows do not cross the signer await boundary:
 
 ```rust,no_run
-use aioduct::{HttpEngineSend, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig};
+use aioduct::{HttpEngine, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig};
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -184,7 +185,7 @@ let config = MessageSignatureConfig::new("sig1")?
     .component(MessageSignatureComponent::authority())
     .key_id("test-key");
 
-let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
     .message_signature_async(config, |base: MessageSignatureBase| async move {
         Ok(sign_with_remote_key(base.as_bytes()).await)
     })
@@ -225,8 +226,7 @@ are not assigned synthesized digest fields.
 
 Native clients can opt in to SHA-256 `Content-Digest` generation with
 `HttpEngineBuilder::automatic_content_digest(true)` or override it per request
-with `RequestBuilderSend::automatic_content_digest(...)` /
-`RequestBuilderLocal::automatic_content_digest(...)`. When enabled, aioduct
+with `RequestBuilder::automatic_content_digest(...)`. When enabled, aioduct
 inserts `Content-Digest: sha-256=:...:` for buffered request bodies that do not
 already have a `Content-Digest` header. Requests without a configured body are
 left unchanged; use an explicitly empty buffered body to sign an empty-body
@@ -642,7 +642,7 @@ work lands.
 | SHA-256 `Content-Digest` value helpers | Supported | `formats_sha256_content_digest`, `formats_precomputed_sha256_content_digest`, `inserts_sha256_content_digest` | Current | Builds explicit `Content-Digest` field values from complete body bytes or a precomputed 32-byte SHA-256 digest. |
 | Buffered automatic `Content-Digest` generation | Supported | `automatic_content_digest_is_inserted_before_signing`, `automatic_content_digest_preserves_manual_header`, `automatic_content_digest_rejects_streaming_body_without_manual_digest` | Current | Native dispatch can insert SHA-256 `Content-Digest` for buffered bodies before automatic signing. Existing digest fields are preserved; streaming bodies need explicit digest fields. |
 | Bounded forward response `Content-Digest` generation | Supported | `forward_response_content_digest_is_signed_and_preserves_body`, `forward_response_content_digest_rejects_body_over_limit`, `forward_response_content_digest_rejects_connect_before_upstream`, `forward_response_content_digest_preserves_existing_field`, `forward_response_content_digest_skips_head_response`, `forward_response_content_digest_skips_not_modified_response`, `test_compio_forward_response_content_digest_is_signed`, `test_compio_forward_response_content_digest_skips_not_modified_response` | Current | Native forward builders can buffer downstream response bodies up to a caller cap, insert SHA-256 `Content-Digest` before response signing, preserve existing digest fields, skip synthesized digests for bodyless responses, and fail closed over the cap. |
-| Async automatic signing | Supported | `async_automatic_signing_covers_configured_headers`, `async_signer_error_aborts_request_before_dispatch`, `test_compio_async_local_message_signature` | Current | Send-runtime signing uses `message_signature_async` with a `Send` future; local-runtime signing uses `message_signature_async_local` and can await a non-`Send` future. Sync automatic signing remains supported. |
+| Async automatic signing | Supported | `async_automatic_signing_covers_configured_headers`, `async_signer_error_aborts_request_before_dispatch`, `test_compio_async_local_message_signature` | Current | `message_signature_async` takes `MessageSignatureAsyncSigner` (`Send` future) on `SendMode` and `MessageSignatureLocalAsyncSigner` (non-`Send` future) on `LocalMode`. Sync automatic signing remains supported. |
 | Automatic trailer-based digest/signature generation | Future follow-up | Matrix only | Post first pass | Trailer fields are standards-valid, but automatic trailer generation needs common request and response trailer semantics across native HTTP/1, HTTP/2, HTTP/3, WASI, and forwarding paths first. |
 | Cryptographic algorithm validation | Not in scope | Matrix only | Caller-owned | aioduct builds bases and header values; callers own keys, algorithms, signing, and verification cryptography. |
 

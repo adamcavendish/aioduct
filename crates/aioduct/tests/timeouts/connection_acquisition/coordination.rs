@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtomicUsize, DelayAfterFirstConnector, Duration, HttpEngineSend, PendingConnector,
+    Arc, AtomicUsize, DelayAfterFirstConnector, Duration, HttpEngine, PendingConnector,
     TcpConnector, TokioRuntime, assert_connect_timeout, start_delayed_stale_h1_server,
 };
 
@@ -13,7 +13,7 @@ async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
         delay: phase_delay,
     };
     let client =
-        HttpEngineSend::<TokioRuntime, DelayAfterFirstConnector>::builder_with_connector(connector)
+        HttpEngine::<TokioRuntime, DelayAfterFirstConnector>::builder_with_connector(connector)
             .connect_timeout(Duration::from_millis(300))
             .timeout(Duration::from_secs(2))
             .build()
@@ -32,7 +32,7 @@ async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
 async fn h2_coordination_wait_uses_the_connection_deadline() {
     let connector = PendingConnector::default();
     let client =
-        HttpEngineSend::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
+        HttpEngine::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -83,7 +83,7 @@ async fn cancelling_the_leader_promotes_only_the_oldest_with_its_remaining_budge
 
 async fn check_leader_promotion() {
     let connector = PendingConnector::default();
-    let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector.clone())
+    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector.clone())
         .pool_http2_expand_to(4)
         .build()
         .unwrap();

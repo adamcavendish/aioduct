@@ -5,13 +5,13 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt as _;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h3::H3RequestStream;
 
-fn client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -41,7 +41,7 @@ async fn respond_ok(stream: &mut H3RequestStream) {
     stream.finish().await.unwrap();
 }
 
-async fn warm(client: &HttpEngineSend<TokioRuntime, TcpConnector>, base: &str) {
+async fn warm(client: &HttpEngine<TokioRuntime, TcpConnector>, base: &str) {
     let response = client
         .get(&format!("{base}/warm"))
         .unwrap()

@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::TokioExec;
@@ -73,7 +73,7 @@ pub(super) async fn start_broker(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (bridge_tx, bridge_rx) = mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
         .build()
         .unwrap();
@@ -111,7 +111,7 @@ pub(super) async fn start_broker(
 }
 
 async fn forward_incoming_tunnel(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
     mut request: Request<hyper::body::Incoming>,
     upstream_protocol: UpstreamProtocol,

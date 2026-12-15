@@ -1,11 +1,11 @@
 use aioduct::CompioClient;
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // Streaming response — read body as an async byte stream
         let resp = client
-            .get_local("https://httpbin.org/stream-bytes/1024")?
+            .get("https://httpbin.org/stream-bytes/1024")?
             .send()
             .await?;
 
@@ -15,7 +15,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         // Poll the returned BodyStream<LocalMode> with stream.next().await to consume chunks incrementally.
         // For simplicity, we just collect all bytes at once here:
         let resp = client
-            .get_local("https://httpbin.org/stream-bytes/2048")?
+            .get("https://httpbin.org/stream-bytes/2048")?
             .send()
             .await?;
 
@@ -24,7 +24,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Streaming upload from a byte vector
         let resp = client
-            .post_local("https://httpbin.org/post")?
+            .post("https://httpbin.org/post")?
             .body(vec![0u8; 4096])
             .send()
             .await?;

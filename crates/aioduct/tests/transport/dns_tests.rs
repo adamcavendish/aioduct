@@ -300,7 +300,7 @@ mod contract {
                     let client = CompioClient::builder()
                         .address_family(AddressFamily::Ipv4Only)
                         .timeout(Duration::from_secs(3))
-                        .build_local()
+                        .build()
                         .unwrap();
                     fetch_localhost(client).await;
                 })
@@ -313,7 +313,7 @@ mod contract {
                     let client = CompioClient::builder()
                         .resolve("other.test", "127.0.0.1:1".parse().unwrap())
                         .address_family(AddressFamily::Ipv4Only)
-                        .build_local()
+                        .build()
                         .unwrap();
                     fetch_localhost(client).await;
                 })
@@ -326,7 +326,7 @@ mod contract {
                     let client = CompioClient::builder()
                         .resolver(SystemResolver)
                         .address_family(AddressFamily::Ipv4Only)
-                        .build_local()
+                        .build()
                         .unwrap();
                     fetch_localhost(client).await;
                 })
@@ -343,7 +343,7 @@ mod contract {
                     let client = CompioClient::builder()
                         .resolver(resolver)
                         .address_family(AddressFamily::Ipv4Only)
-                        .build_local()
+                        .build()
                         .unwrap();
                     fetch_localhost(client).await;
                 })
@@ -355,19 +355,16 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let server = H1Server::spawn(hello);
                     let (resolver, calls) = counting_resolver(server.addr);
-                    let client = CompioClient::builder()
-                        .resolver(resolver)
-                        .build_local()
-                        .unwrap();
+                    let client = CompioClient::builder().resolver(resolver).build().unwrap();
                     let literal = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
                         .unwrap();
                     assert_eq!(literal.text().await.unwrap(), "hello aioduct");
                     let forced = client
-                        .get_local("http://forced.test/")
+                        .get("http://forced.test/")
                         .unwrap()
                         .force_addr(server.addr)
                         .send()
@@ -386,7 +383,7 @@ mod contract {
                     let server = H1Server::spawn(hello);
                     let client = CompioClient::builder()
                         .address_family(AddressFamily::Ipv4Only)
-                        .build_local()
+                        .build()
                         .unwrap();
                     let addresses = client
                         .resolve_all("localhost", server.addr.port())
@@ -394,7 +391,7 @@ mod contract {
                         .unwrap();
                     assert!(addresses.contains(&server.addr));
                     let response = client
-                        .get_local(&localhost(&server))
+                        .get(&localhost(&server))
                         .unwrap()
                         .force_addr(addresses[0])
                         .send()
@@ -414,11 +411,11 @@ mod contract {
                     let client = CompioClient::builder()
                         .resolver(resolver)
                         .resolve("static.test", server.addr)
-                        .build_local()
+                        .build()
                         .unwrap();
                     for (host, expected) in [("static.test", 0), ("custom.test", 1)] {
                         let response = client
-                            .get_local(&format!("http://{host}/"))
+                            .get(&format!("http://{host}/"))
                             .unwrap()
                             .send()
                             .await
@@ -438,18 +435,18 @@ mod contract {
                     let resolved = H1Server::spawn(hello);
                     let client = CompioClient::builder()
                         .resolve("pool-route.test", resolved.addr)
-                        .build_local()
+                        .build()
                         .unwrap();
                     let url = format!("http://pool-route.test:{}/", resolved.addr.port());
                     let first = client
-                        .get_local(&url)
+                        .get(&url)
                         .unwrap()
                         .force_addr(forced.addr)
                         .send()
                         .await
                         .unwrap();
                     assert_eq!(first.text().await.unwrap(), "forced");
-                    let next = client.get_local(&url).unwrap().send().await.unwrap();
+                    let next = client.get(&url).unwrap().send().await.unwrap();
                     assert_eq!(next.text().await.unwrap(), "hello aioduct");
                 })
                 .unwrap();
@@ -474,10 +471,10 @@ mod contract {
                             ));
                             async move { Ok(vec![addr]) }
                         })
-                        .build_local()
+                        .build()
                         .unwrap();
                     let url = format!("http://metadata.test:{}/", addr.port());
-                    let response = client.get_local(&url).unwrap().send().await.unwrap();
+                    let response = client.get(&url).unwrap().send().await.unwrap();
                     assert_eq!(response.status(), http::StatusCode::OK);
                     assert_eq!(response.text().await.unwrap(), "hello aioduct");
                     assert_eq!(
@@ -505,7 +502,7 @@ mod contract {
                 let client = CompioClient::builder()
                     .address_family(AddressFamily::Ipv4Only)
                     .timeout(Duration::from_secs(3))
-                    .build_local()
+                    .build()
                     .unwrap();
                 let client = aioduct::BlockingCompioClient::new(client).unwrap();
                 let response = client.get(&localhost(&server)).unwrap().send().unwrap();

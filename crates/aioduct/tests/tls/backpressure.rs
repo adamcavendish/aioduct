@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, SocketConfig, TokioRuntime};
 
@@ -71,7 +71,7 @@ async fn https_h1_multipart_upload_preserves_exact_body() {
 
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(10))
         .build()
@@ -210,15 +210,14 @@ async fn https_deferred_write_error_evicts_pooled_connection() {
     let connector = DeferredWriteErrorConnector::new();
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let tls = aioduct::tls::RustlsConnector::new(client_config);
-    let client =
-        HttpEngineSend::<TokioRuntime, DeferredWriteErrorConnector>::builder_with_connector(
-            connector.clone(),
-        )
-        .tls(tls)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = HttpEngine::<TokioRuntime, DeferredWriteErrorConnector>::builder_with_connector(
+        connector.clone(),
+    )
+    .tls(tls)
+    .pool_idle_timeout(Duration::from_secs(60))
+    .timeout(Duration::from_secs(5))
+    .build()
+    .unwrap();
     let url = format!("https://localhost:{}/", addr.port());
 
     let response = client.get(&url).unwrap().send().await.unwrap();

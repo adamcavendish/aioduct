@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use tokio::net::UnixListener;
 
-use crate::HttpEngineSend;
+use crate::HttpEngine;
 use crate::runtime::tokio_rt::TokioIo;
 
 struct UnixPeer {
@@ -67,7 +67,7 @@ impl Drop for UnixPeer {
 async fn smol_unix_dial_inside_tokio_releases_the_only_connection_slot() {
     use crate::runtime::{SmolRuntime, smol_rt::TcpConnector};
     let mut peer = UnixPeer::start(&["/first", "/second"]);
-    let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
         .unix_socket(&peer.path)
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(3))
@@ -103,7 +103,7 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     let dns = Arc::new(AtomicUsize::new(0));
     let builder = || {
         let lookups = dns.clone();
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
                 cert.to_vec(),
             )]))

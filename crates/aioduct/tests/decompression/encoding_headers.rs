@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::raw::raw_streaming_server;
@@ -38,7 +38,7 @@ async fn stacked_content_encoding_not_handled() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -65,7 +65,7 @@ mod case_insensitive_encoding {
     use flate2::write::GzEncoder;
     use tokio::io::AsyncWriteExt;
 
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime, raw_streaming_server};
 
     fn gzip_compress(input: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -95,7 +95,7 @@ mod case_insensitive_encoding {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -130,7 +130,7 @@ mod case_insensitive_encoding {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -165,7 +165,7 @@ mod case_insensitive_encoding {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -209,7 +209,7 @@ async fn uppercase_deflate_decompressed() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -252,7 +252,7 @@ async fn uppercase_brotli_decompressed() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -290,7 +290,7 @@ async fn uppercase_zstd_decompressed() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

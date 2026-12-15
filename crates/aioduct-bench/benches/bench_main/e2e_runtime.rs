@@ -42,7 +42,7 @@ fn bench_runtime_get_small(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 client
-                    .get_local(&url)
+                    .get(&url)
                     .unwrap()
                     .send()
                     .await
@@ -96,7 +96,7 @@ fn bench_runtime_get_64k(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 client
-                    .get_local(&url)
+                    .get(&url)
                     .unwrap()
                     .send()
                     .await
@@ -150,7 +150,7 @@ fn bench_runtime_get_1m(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 client
-                    .get_local(&url)
+                    .get(&url)
                     .unwrap()
                     .send()
                     .await

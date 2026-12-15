@@ -2,7 +2,7 @@ use aioduct::BlockingCompioClient;
 use aioduct::CompioClient;
 
 fn main() -> Result<(), aioduct::AioductError> {
-    let engine = CompioClient::builder().build_local().unwrap();
+    let engine = CompioClient::builder().build().unwrap();
     let client = BlockingCompioClient::new(engine).unwrap();
 
     // Synchronous GET

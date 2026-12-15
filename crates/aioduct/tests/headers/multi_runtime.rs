@@ -422,11 +422,11 @@ mod contract {
                     let origin = HeaderOrigin::spawn_cookie_flow();
                     let client = Client::builder()
                         .cookie_jar(CookieJar::new())
-                        .build_local()
+                        .build()
                         .unwrap();
 
                     let first = client
-                        .get_local(&origin.url("/set"))
+                        .get(&origin.url("/set"))
                         .unwrap()
                         .send()
                         .await
@@ -434,7 +434,7 @@ mod contract {
                     assert_ok_body(first, "cookie-set").await;
 
                     let second = client
-                        .get_local(&origin.url("/check"))
+                        .get(&origin.url("/check"))
                         .unwrap()
                         .send()
                         .await
@@ -453,7 +453,7 @@ mod contract {
                     let client = Client::new();
 
                     let response = client
-                        .get_local(&fixture.start_url())
+                        .get(&fixture.start_url())
                         .unwrap()
                         .header(
                             AUTHORIZATION,
@@ -477,11 +477,11 @@ mod contract {
                     let client = Client::builder()
                         .user_agent("aioduct-contract/1.0")
                         .default_headers(default_contract_headers())
-                        .build_local()
+                        .build()
                         .unwrap();
 
                     let defaults_resp = client
-                        .get_local(&origin.url("/defaults"))
+                        .get(&origin.url("/defaults"))
                         .unwrap()
                         .send()
                         .await
@@ -489,7 +489,7 @@ mod contract {
                     assert_ok_body(defaults_resp, "ok").await;
 
                     let override_resp = client
-                        .get_local(&origin.url("/override"))
+                        .get(&origin.url("/override"))
                         .unwrap()
                         .header(USER_AGENT, HeaderValue::from_static("override-agent/2.0"))
                         .header(X_OVERRIDE, HeaderValue::from_static("per-request"))
@@ -508,7 +508,7 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let origin = HeaderOrigin::spawn_echo_ok(b"ok");
                     let response = Client::new()
-                        .get_local(&origin.url("/basic"))
+                        .get(&origin.url("/basic"))
                         .unwrap()
                         .basic_auth("user", Some("pass"))
                         .send()
@@ -527,11 +527,11 @@ mod contract {
                     let origin = HeaderOrigin::spawn_digest_challenge();
                     let client = Client::builder()
                         .digest_auth("alice", "s3cr3t")
-                        .build_local()
+                        .build()
                         .unwrap();
 
                     let response = client
-                        .get_local(&origin.url("/protected"))
+                        .get(&origin.url("/protected"))
                         .unwrap()
                         .send()
                         .await

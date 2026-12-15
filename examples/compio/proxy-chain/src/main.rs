@@ -16,8 +16,8 @@ fn main() -> Result<(), aioduct::AioductError> {
         }
 
         let chain = ProxyChain::new(vec![parse_proxy(&args[0])?, parse_proxy(&args[1])?]);
-        let client = CompioClient::builder().proxy_chain(chain).build_local()?;
-        let response = client.get_local(&args[2])?.send().await?;
+        let client = CompioClient::builder().proxy_chain(chain).build()?;
+        let response = client.get(&args[2])?.send().await?;
 
         println!("{:?} {}", response.version(), response.status());
         Ok(())

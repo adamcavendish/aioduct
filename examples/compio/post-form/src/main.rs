@@ -1,11 +1,11 @@
 use aioduct::CompioClient;
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // POST a URL-encoded form body
         let resp = client
-            .post_local("https://httpbin.org/post")?
+            .post("https://httpbin.org/post")?
             .form(&[("username", "alice"), ("password", "s3cret")])
             .send()
             .await?;

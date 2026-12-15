@@ -25,11 +25,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .initial_backoff(Duration::from_millis(25))
                     .max_backoff(Duration::from_millis(25)),
             )
-            .build_local()?;
+            .build()?;
 
         observer.section(1, "ordinary GET · start, headers, body, finish");
         let body = client
-            .get_local(&fixture.url("/ok"))?
+            .get(&fixture.url("/ok"))?
             .observation_context(1)
             .send()
             .await?
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(2, "pool hit · reuse without a new physical connection");
         let body = client
-            .get_local(&fixture.url("/ok"))?
+            .get(&fixture.url("/ok"))?
             .observation_context(2)
             .send()
             .await?
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(3, "redirect · one logical request, multiple attempts");
         let response = client
-            .get_local(&fixture.url("/redirect"))?
+            .get(&fixture.url("/redirect"))?
             .observation_context(3)
             .send()
             .await?;
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(4, "retry · 503, cleanup, backoff, then 200");
         let response = client
-            .get_local(&fixture.url("/retry"))?
+            .get(&fixture.url("/retry"))?
             .observation_context(4)
             .send()
             .await?;
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(5, "upload · request-body terminal observation");
         let response = client
-            .post_local(&fixture.url("/upload"))?
+            .post(&fixture.url("/upload"))?
             .observation_context(5)
             .body("request body observed once")
             .send()
@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )]))
         .boxed_unsync();
         let result = client
-            .post_local(&fixture.url("/upload"))?
+            .post(&fixture.url("/upload"))?
             .observation_context(6)
             .body_stream(request_body)
             .send()
@@ -110,9 +110,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let body_error_client = CompioClient::builder()
             .observer(observer)
             .retry(RetryConfig::default().max_retries(0))
-            .build_local()?;
+            .build()?;
         let response = body_error_client
-            .get_local(&fixture.url("/body-error"))?
+            .get(&fixture.url("/body-error"))?
             .observation_context(7)
             .send()
             .await?;
@@ -135,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(8, "SSE · lifecycle and selected statistics");
         let response = client
-            .get_local(&fixture.url("/sse"))?
+            .get(&fixture.url("/sse"))?
             .observation_context(8)
             .header(
                 http::header::ACCEPT,
@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "SSE abandonment · HTTP and SSE lifetimes stay independent",
         );
         let response = client
-            .get_local(&fixture.url("/sse"))?
+            .get(&fixture.url("/sse"))?
             .observation_context(9)
             .send()
             .await?;
@@ -163,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(10, "SSE decoder error · original error is reported");
         let response = client
-            .get_local(&fixture.url("/sse"))?
+            .get(&fixture.url("/sse"))?
             .observation_context(10)
             .send()
             .await?;
@@ -179,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(11, "cancelled execution · no response is selected");
         let _ = compio_runtime::time::timeout(Duration::from_millis(20), async {
-            if let Ok(request) = client.get_local(&fixture.url("/hang")) {
+            if let Ok(request) = client.get(&fixture.url("/hang")) {
                 let _ = request.observation_context(11).send().await;
             }
         })
@@ -188,7 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(12, "per-request opt-out · begin is not called");
         let response = client
-            .get_local(&fixture.url("/status/204"))?
+            .get(&fixture.url("/status/204"))?
             .disable_observation()
             .send()
             .await?;
@@ -200,7 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "HTTP/1 Upgrade · response handoff and channel lifecycle",
         );
         let response = client
-            .get_local(&fixture.url("/upgrade"))?
+            .get(&fixture.url("/upgrade"))?
             .observation_context(13)
             .upgrade()
             .send()
@@ -216,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(14, "raw extraction · explicit channel detachment");
         let response = client
-            .get_local(&fixture.url("/upgrade"))?
+            .get(&fixture.url("/upgrade"))?
             .observation_context(14)
             .upgrade()
             .send()
@@ -226,7 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         observer.section(15, "HTTP/1 CONNECT · distinct handoff mode");
         let response = client
-            .request_local(http::Method::CONNECT, &fixture.url(""))?
+            .request(http::Method::CONNECT, &fixture.url(""))?
             .observation_context(15)
             .send()
             .await?;

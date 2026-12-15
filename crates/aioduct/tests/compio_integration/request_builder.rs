@@ -1,7 +1,4 @@
-use super::{
-    Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    start_server_with_tokio,
-};
+use super::{Bytes, CompioClient, Full, Infallible, Response, start_server_with_tokio};
 
 #[test]
 fn test_compio_query_params() {
@@ -11,9 +8,9 @@ fn test_compio_query_params() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .query(&[("key", "val"), ("a", "b")])
             .send()
@@ -45,9 +42,9 @@ fn test_compio_json_body() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .json(&serde_json::json!({"key": "value"}))
             .unwrap()
@@ -80,9 +77,9 @@ fn test_compio_form_body() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .form(&[("user", "alice"), ("pass", "secret")])
             .send()
@@ -108,9 +105,9 @@ fn test_compio_basic_auth() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .basic_auth("user", Some("pass"))
             .send()
@@ -125,9 +122,9 @@ fn test_compio_basic_auth() {
 #[test]
 fn test_compio_try_clone() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let builder = client
-            .get_local("http://example.com/")
+            .get("http://example.com/")
             .unwrap()
             .header_str("x-test", "value")
             .unwrap()
@@ -154,12 +151,12 @@ fn test_compio_headers_bulk() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let mut headers = http::HeaderMap::new();
         headers.insert("x-one", "1".parse().unwrap());
         headers.insert("x-two", "2".parse().unwrap());
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .headers(headers)
             .send()
@@ -175,16 +172,17 @@ fn explicit_h3_on_local_returns_unsupported_before_dialing() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let error = client
-            .get_local(&format!("https://{}/", listener.local_addr().unwrap()))
+            .get(&format!("https://{}/", listener.local_addr().unwrap()))
             .unwrap()
             .version(http::Version::HTTP_3)
             .send()
             .await
             .unwrap_err();
+        assert!(error.url().is_some(), "expected URL context on {error:?}");
         assert!(
-            matches!(error, aioduct::AioductError::Unsupported(_)),
+            matches!(error.inner(), Some(aioduct::AioductError::Unsupported(_))),
             "{error:?}"
         );
     });

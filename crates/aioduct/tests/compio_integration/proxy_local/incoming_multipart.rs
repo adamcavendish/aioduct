@@ -11,9 +11,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use super::{
-    CompioRuntime, Duration, HttpEngineLocal, TcpConnector, start_counting_http_proxy_tokio,
-};
+use super::{CompioClient, Duration, start_counting_http_proxy_tokio};
 
 use aioduct_test_support::proxy_incoming_multipart as support;
 
@@ -46,16 +44,16 @@ impl CompioProxyForwardingBroker {
                 .block_on(async move {
                     phase.set("warming Compio forwarding broker client");
                     let connector = aioduct::tls::RustlsConnector::new(tls_config);
-                    let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+                    let client = CompioClient::builder()
                         .tls(connector)
                         .proxy(proxy)
                         .pool_idle_timeout(Duration::from_secs(60))
                         .timeout(support::TEST_TIMEOUT)
-                        .build_local()
+                        .build()
                         .unwrap();
 
                     let warm = client
-                        .get_local(&support::upstream_url(&upstream, "/warm"))
+                        .get(&support::upstream_url(&upstream, "/warm"))
                         .unwrap()
                         .send()
                         .await
@@ -88,7 +86,7 @@ impl CompioProxyForwardingBroker {
                                 {
                                     drop(request);
                                     match client
-                                        .get_local(&support::upstream_url(&upstream, "/follow-up"))
+                                        .get(&support::upstream_url(&upstream, "/follow-up"))
                                     {
                                         Ok(request) => request.send().await,
                                         Err(error) => Err(error),

@@ -283,8 +283,8 @@ retained_upgrade_case!(
     compio_h1_unsolicited_bytes_report_driver_error,
     CompioRuntime,
     CompioClient,
-    build_local,
-    request_local,
+    build,
+    request,
     crate::Upgraded::into_inner
 );
 
@@ -332,11 +332,11 @@ fn compio_idle_h1_peer_eof_releases_capacity() {
         let client = crate::CompioClient::builder()
             .observer(observer.clone())
             .pool_max_connections_per_key(1)
-            .build_local()
+            .build()
             .unwrap();
         let pool = &client.core.pool;
         let url = format!("http://{address}/");
-        let response = client.get_local(&url).unwrap().send().await.unwrap();
+        let response = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
         assert!(response.bytes().await.unwrap().is_empty());
         crate::timeout::race_deadline(
@@ -364,7 +364,7 @@ fn compio_idle_h1_peer_eof_releases_capacity() {
             *observer.terminal_events.lock().unwrap(),
             [Terminal::Closed]
         );
-        let next = client.get_local(&url).unwrap().send();
+        let next = client.get(&url).unwrap().send();
         let next = crate::timeout::race_deadline(next, CompioRuntime::sleep(timeout))
             .await
             .expect("a new request could not use the released slot")

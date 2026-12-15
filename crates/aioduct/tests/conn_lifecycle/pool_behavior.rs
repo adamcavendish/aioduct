@@ -1,4 +1,4 @@
-use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, client, client_with_timeout};
+use super::{Duration, HttpEngine, TcpConnector, TokioRuntime, client, client_with_timeout};
 // ── Pool Reuse ─────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -84,7 +84,7 @@ async fn h1_large_body_then_reuse() {
 #[tokio::test]
 async fn h2_reuse_across_sequential() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -112,7 +112,7 @@ async fn h2_reuse_across_sequential() {
 #[tokio::test]
 async fn h2_multiplex_concurrent() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -177,7 +177,7 @@ async fn h2_large_body_then_reuse() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -217,7 +217,7 @@ async fn h2_large_body_then_reuse() {
 #[tokio::test]
 async fn no_connection_reuse_opens_fresh_each_time() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -239,7 +239,7 @@ async fn no_connection_reuse_opens_fresh_each_time() {
 #[tokio::test]
 async fn no_connection_reuse_skips_checkin() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -265,7 +265,7 @@ async fn no_connection_reuse_skips_checkin() {
 #[tokio::test]
 async fn idle_timeout_evicts_connection() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -291,7 +291,7 @@ async fn idle_timeout_evicts_connection() {
 #[tokio::test]
 async fn max_idle_per_host_limits_pool() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_idle_connections_per_key(1)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -317,7 +317,7 @@ async fn max_idle_per_host_limits_pool() {
 #[tokio::test]
 async fn pool_max_idle_zero_disables_reuse() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_idle_connections_per_key(0)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -458,7 +458,7 @@ async fn h1_keepalive_reuse_multiple() {
 #[tokio::test]
 async fn h2_connection_reuse_verified() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();

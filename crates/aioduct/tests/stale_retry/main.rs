@@ -16,7 +16,7 @@ use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -26,23 +26,23 @@ mod h2_refusal;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn make_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
 }
 
-fn make_client_no_timeout() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn make_client_no_timeout() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap()
 }
 
-fn make_h2_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn make_h2_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -233,7 +233,7 @@ async fn h2_refused_stream_retries_reproducible_post() {
 #[tokio::test]
 async fn fresh_connection_refused_not_stale() {
     let (addr, counter) = aioduct_test_server::stale::h1_always_rst().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(2))
         .build()
@@ -277,7 +277,7 @@ async fn timeout_error_not_stale() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_millis(500))
         .build()
@@ -523,7 +523,7 @@ async fn no_retry_streaming_body() {
 #[tokio::test]
 async fn no_retry_when_no_connection_reuse() {
     let (addr, counter) = aioduct_test_server::stale::h1_rst_on_reuse().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
         .build()
@@ -719,7 +719,7 @@ async fn retry_preserves_method_uri_headers_body() {
 #[tokio::test]
 async fn retry_does_not_infinite_loop() {
     let (addr, counter) = aioduct_test_server::stale::h1_always_rst().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(2))
         .build()
@@ -1025,7 +1025,7 @@ async fn concurrent_put_with_body_stale_retry() {
 #[tokio::test]
 async fn stale_retry_preserves_content_type_for_json() {
     let (echo_addr, _) = aioduct_test_server::h1::h1_echo_server().await;
-    let client = aioduct::HttpEngineSend::<
+    let client = aioduct::HttpEngine::<
         aioduct::runtime::TokioRuntime,
         aioduct::runtime::tokio_rt::TcpConnector,
     >::builder()

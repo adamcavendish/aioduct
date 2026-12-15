@@ -396,7 +396,7 @@ mod contract {
                     let default_headers = HeaderMap::from_iter(explicit_content_header_pairs());
                     let client = aioduct::CompioClient::builder()
                         .default_headers(default_headers)
-                        .build_local()
+                        .build()
                         .unwrap();
                     assert_post_303_strips_default_content_headers(client).await;
                 })
@@ -408,7 +408,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let client = aioduct::CompioClient::builder()
                         .redirect_policy(RedirectPolicy::none())
-                        .build_local()
+                        .build()
                         .unwrap();
                     assert_post_303_with_redirect_policy_none(client).await;
                 })

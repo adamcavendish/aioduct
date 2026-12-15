@@ -8,12 +8,12 @@ fn main() -> Result<(), aioduct::AioductError> {
         let client = CompioClient::builder()
             .user_agent("my-app/1.0")
             .default_headers(default_headers)
-            .build_local()
+            .build()
             .unwrap();
 
         // Per-request headers
         let resp = client
-            .get_local("https://httpbin.org/headers")?
+            .get("https://httpbin.org/headers")?
             .header(
                 http::header::ACCEPT,
                 http::HeaderValue::from_static("application/json"),
@@ -29,7 +29,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Bearer auth
         let resp = client
-            .get_local("https://httpbin.org/bearer")?
+            .get("https://httpbin.org/bearer")?
             .bearer_auth("my-token-here")
             .send()
             .await?;
@@ -38,7 +38,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Basic auth
         let resp = client
-            .get_local("https://httpbin.org/basic-auth/user/pass")?
+            .get("https://httpbin.org/basic-auth/user/pass")?
             .basic_auth("user", Some("pass"))
             .send()
             .await?;

@@ -146,11 +146,11 @@ async fn local_client_does_not_reuse_send_clients_host_variant() {
                     )))
                     .cache(cache)
                     .timeout(Duration::from_secs(5))
-                    .build_local()
+                    .build()
                     .unwrap();
                 for _ in 0..2 {
                     assert_eq!(
-                        h2.get_local(&local_url)
+                        h2.get(&local_url)
                             .unwrap()
                             .send()
                             .await

@@ -1,4 +1,4 @@
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use bytes::Bytes;
@@ -176,7 +176,7 @@ async fn forward_send_on_response_cannot_promote_failed_connect_to_success() {
         )
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let replacement = client
         .get(&format!("http://{addr}/replacement"))
         .unwrap()
@@ -218,7 +218,7 @@ async fn forward_send_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
         )
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let replacement = client
         .get(&format!("http://{replacement_addr}/replacement"))
         .unwrap()
@@ -276,7 +276,7 @@ async fn forward_send_on_response_cannot_demote_h2_connect_or_interrupt_a_siblin
         )
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(CLEANUP_TIMEOUT)
         .pool_max_in_flight_requests_per_connection(2)
@@ -363,7 +363,7 @@ async fn forward_h2_connect_rejects_success_statuses_without_upgrade_support() {
 
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+            HttpEngine::<TokioRuntime, TcpConnector>::new()
                 .forward(crate::valid_forward_request(request))
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
@@ -482,7 +482,7 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
             tokio::time::timeout(std::time::Duration::from_millis(200), connection.accept()).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let warm_request = Request::builder()
         .uri("/warm")
         .body(Full::new(Bytes::new()))
@@ -566,7 +566,7 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
     let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

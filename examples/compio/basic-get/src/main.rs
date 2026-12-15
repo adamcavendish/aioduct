@@ -1,10 +1,10 @@
 use aioduct::CompioClient;
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // Simple GET request
-        let resp = client.get_local("https://httpbin.org/get")?.send().await?;
+        let resp = client.get("https://httpbin.org/get")?.send().await?;
 
         println!("Status: {}", resp.status());
         println!("URL: {}", resp.url());

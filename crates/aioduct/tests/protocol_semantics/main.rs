@@ -10,20 +10,20 @@ mod upgrade;
 
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
-fn h1_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn h1_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
 }
 
-fn h2_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn h2_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -507,7 +507,7 @@ async fn h1_response_version_is_h11() {
 
 #[cfg(feature = "rustls")]
 mod tls_tests {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime};
 
     fn install_provider() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -522,7 +522,7 @@ mod tls_tests {
         let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
         let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -558,7 +558,7 @@ mod tls_tests {
         let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
         let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -592,7 +592,7 @@ mod tls_tests {
         let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
         let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -639,7 +639,7 @@ mod tls_tests {
         // Use WebPKI roots only — does NOT trust the self-signed cert
         let connector = aioduct::tls::RustlsConnector::with_webpki_roots();
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -667,7 +667,7 @@ mod tls_tests {
         let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
         let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .timeout(Duration::from_secs(5))
             .build()
@@ -698,7 +698,7 @@ mod tls_tests {
         let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
         let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(connector)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(5))
@@ -791,7 +791,7 @@ async fn h2_goaway_with_retry() {
 
     let (addr, counter) = aioduct_test_server::h2::h2_goaway_after(1).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .retry(
             RetryConfig::default()
@@ -858,7 +858,7 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
     .await;
 
     // Build a client with a short h2c probe TTL to exercise the config path
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .h2c_probe_ttl(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -923,7 +923,7 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 mod h3_edge_case_tests {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime};
 
     fn install_provider() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -944,7 +944,7 @@ mod h3_edge_case_tests {
     async fn h3_connection_refused_is_connect_error() {
         install_provider();
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
             .unwrap()

@@ -244,7 +244,7 @@ macro_rules! mixed {
             use crate::runtime::{$rt, $module::TcpConnector};
             let (addr, tls, count, stop, peer) = super::fifo::tls_peer(true);
             $rt::block_on(async {
-                let client = crate::$client::<$rt, TcpConnector>::builder().tls(tls)
+                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr])
                     .pool_max_connections_per_key(2).pool_max_idle_connections_per_key(0)
                     .pool_max_in_flight_requests_per_connection(3)
@@ -291,7 +291,7 @@ macro_rules! mixed {
             use crate::runtime::{$rt, $module::TcpConnector};
             let (addr, tls, count, stop, peer) = alternating_peer();
             $rt::block_on(async {
-                let client = crate::$client::<$rt, TcpConnector>::builder().tls(tls)
+                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr]).pool_max_connections_per_key(1)
                     .pool_max_in_flight_requests_per_connection(2)
                     .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
@@ -337,7 +337,7 @@ macro_rules! mixed {
             use crate::runtime::{$rt, $module::TcpConnector};
             let peer = window_peer();
             $rt::block_on(async {
-                let client = crate::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
+                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
                     .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(3)
                     .pool_connection_wait_timeout(Duration::from_secs(2)).$build().unwrap();
@@ -381,7 +381,7 @@ macro_rules! mixed {
                 let peer = window_peer();
                 $rt::block_on(async {
                     let work = async {
-                        let client = crate::$client::<$rt, TcpConnector>::builder()
+                        let client = crate::client::$client::<$rt, TcpConnector>::builder()
                             .tls(peer.tls)
                             .resolve_to_addrs("localhost", &[peer.addr])
                             .pool_max_connections_per_key(1)
@@ -445,7 +445,7 @@ macro_rules! mixed {
             use crate::runtime::{$rt, $module::TcpConnector};
             let peer = window_peer();
             $rt::block_on(async {
-                let client = crate::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
+                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
                     .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(1)
                     .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
@@ -513,10 +513,10 @@ mixed!(
     CompioRuntime,
     compio_rt,
     HttpEngineLocal,
-    build_local,
-    get_local,
-    post_local,
-    request_local
+    build,
+    get,
+    post,
+    request
 );
 
 #[cfg(feature = "tokio")]
@@ -551,7 +551,7 @@ async fn tokio_h2_connect_claim_or_convert() {
         (Duration::from_secs(2), true),
         (Duration::from_secs(2), false),
     ] {
-        let builder = crate::HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let builder = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::new(make_client_config(&cert)))
             .resolve_to_addrs("localhost", &[addr])
             .pool_max_connections_per_key(1)

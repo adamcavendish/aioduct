@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{AioductError, HttpEngineSend, MessageSignatureComponent, MessageSignatureConfig};
+use aioduct::{AioductError, HttpEngine, MessageSignatureComponent, MessageSignatureConfig};
 use bytes::Bytes;
 use http::header::HOST;
 use http_body_util::Full;
@@ -70,8 +70,8 @@ async fn forward_preserve_host_sets_http2_authority() {
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/resource")
@@ -111,8 +111,8 @@ async fn forward_preserve_host_uses_inbound_http2_authority_without_host() {
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(format!("https://{ORIGINAL_AUTHORITY}/resource"))
@@ -149,7 +149,7 @@ async fn forward_http2_normalizes_equivalent_default_port_host() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("http://original.example/resource")
@@ -185,7 +185,7 @@ async fn forward_h1_absolute_form_ignores_mismatched_host() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(format!("https://{ORIGINAL_AUTHORITY}/resource"))
@@ -225,8 +225,8 @@ async fn forward_preserve_host_sets_negotiated_http2_authority() {
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/resource")
@@ -266,8 +266,8 @@ async fn forward_hook_host_sets_negotiated_http2_authority() {
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/resource")
@@ -317,7 +317,7 @@ async fn forward_preserve_host_sets_http3_authority() {
         )
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -361,7 +361,7 @@ async fn forward_preserve_host_uses_inbound_http3_authority_without_host() {
         )
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -406,7 +406,7 @@ async fn forward_hook_host_sets_http3_authority() {
         )
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -446,7 +446,7 @@ async fn forward_hook_host_sets_http3_authority() {
 async fn forward_preserve_host_signature_covers_http1_wire_authority() {
     let (addr, _) = aioduct_test_server::h1::h1_server().await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .message_signature(
             authority_signature_config(),
             recording_signer(bases.clone()),
@@ -476,7 +476,7 @@ async fn forward_preserve_host_signature_covers_negotiated_http2_wire_authority(
     let bases = Arc::new(Mutex::new(Vec::new()));
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .message_signature(
             authority_signature_config(),
@@ -511,7 +511,7 @@ async fn forward_preserve_host_signature_covers_exact_http2_wire_authority() {
     let bases = Arc::new(Mutex::new(Vec::new()));
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .message_signature(
             authority_signature_config(),
@@ -546,7 +546,7 @@ async fn forward_preserve_host_signature_covers_exact_http2_wire_authority() {
 async fn forward_preserve_host_signature_covers_http3_wire_authority() {
     let (addr, _, _) = aioduct_test_server::h3::h3_server().await;
     let bases = Arc::new(Mutex::new(Vec::new()));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

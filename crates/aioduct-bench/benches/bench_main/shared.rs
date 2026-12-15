@@ -13,10 +13,8 @@ use aioduct_bench::{
 
 // ── Type aliases ────────────────────────────────────────────────────────────
 
-pub type AioductClient = aioduct::HttpEngineSend<
-    aioduct::runtime::TokioRuntime,
-    aioduct::runtime::tokio_rt::TcpConnector,
->;
+pub type AioductClient =
+    aioduct::HttpEngine<aioduct::runtime::TokioRuntime, aioduct::runtime::tokio_rt::TcpConnector>;
 
 pub type HyperUtilH1Client = hyper_util::client::legacy::Client<
     hyper_util::client::legacy::connect::HttpConnector,
@@ -34,10 +32,10 @@ pub static RT: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
 // ── Shared clients ──────────────────────────────────────────────────────────
 
-pub static AIODUCT_H1: LazyLock<AioductClient> = LazyLock::new(aioduct::HttpEngineSend::new);
+pub static AIODUCT_H1: LazyLock<AioductClient> = LazyLock::new(aioduct::HttpEngine::new);
 
 pub static AIODUCT_H2: LazyLock<AioductClient> = LazyLock::new(|| {
-    aioduct::HttpEngineSend::builder()
+    aioduct::HttpEngine::builder()
         .http2(
             aioduct::Http2Config::new()
                 .initial_stream_window_size(2 * 1024 * 1024)
@@ -49,7 +47,7 @@ pub static AIODUCT_H2: LazyLock<AioductClient> = LazyLock::new(|| {
 });
 
 pub static AIODUCT_H1_LARGE_POOL: LazyLock<AioductClient> = LazyLock::new(|| {
-    aioduct::HttpEngineSend::builder()
+    aioduct::HttpEngine::builder()
         .pool_max_idle_connections_per_key(100)
         .build()
         .unwrap()

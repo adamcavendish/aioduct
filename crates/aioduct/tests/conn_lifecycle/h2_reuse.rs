@@ -1,11 +1,9 @@
-use super::{
-    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-};
+use super::{Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime};
 
 #[tokio::test]
 async fn h2_lifetime_at_publication_with_zero_idle_retention() {
     let (addr, peer) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_idle_connections_per_key(0)
         .pool_max_lifetime(Duration::ZERO)
         .timeout(Duration::from_secs(3))
@@ -31,7 +29,7 @@ async fn h2_lifetime_at_publication_with_zero_idle_retention() {
 #[tokio::test]
 async fn h2_concurrent_should_multiplex_single_connection() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -87,7 +85,7 @@ async fn h2_slow_body_concurrent_should_still_multiplex() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -136,7 +134,7 @@ async fn h2_slow_body_concurrent_should_still_multiplex() {
 #[tokio::test]
 async fn h2_parallel_downloads_single_connection() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -176,7 +174,7 @@ async fn h2_parallel_downloads_single_connection() {
 #[tokio::test]
 async fn h2_pool_eviction_should_not_discard_active_connections() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(2)
         .timeout(Duration::from_secs(10))
@@ -207,7 +205,7 @@ async fn h2_pool_eviction_should_not_discard_active_connections() {
 #[tokio::test]
 async fn h2_goaway_after_n_forces_new_connection() {
     let (addr, counter) = aioduct_test_server::h2::h2_goaway_after(1).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -248,7 +246,7 @@ async fn h2_goaway_after_n_forces_new_connection() {
 #[tokio::test]
 async fn h2_sequential_200_requests_reuse_one_connection() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(30))
         .build()

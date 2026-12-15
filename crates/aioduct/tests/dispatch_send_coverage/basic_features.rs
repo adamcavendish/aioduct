@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TestObserver, TokioRuntime, echo, h1_server, h1_server_with,
 };
 
@@ -7,7 +7,7 @@ use super::{
 async fn https_only_rejects_http_url() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .https_only(true)
         .build()
         .unwrap();
@@ -44,7 +44,7 @@ async fn cookie_jar_stores_and_sends() {
     .await;
 
     let jar = aioduct::CookieJar::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(jar)
         .build()
         .unwrap();
@@ -79,7 +79,7 @@ async fn observer_receives_lifecycle_events() {
     let (addr, _counter) = h1_server().await;
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .build()
         .unwrap();
@@ -132,7 +132,7 @@ async fn read_timeout_fires_on_stalled_body() {
         tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(50))
         .build()
         .unwrap();
@@ -157,7 +157,7 @@ async fn read_timeout_fires_on_stalled_body() {
 async fn bandwidth_limiter_allows_request() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_download_speed(1024 * 1024)
         .build()
         .unwrap();
@@ -179,7 +179,7 @@ async fn bandwidth_limiter_allows_request() {
 async fn rate_limiter_allows_request() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_requests_per_sec(100)
         .build()
         .unwrap();
@@ -217,7 +217,7 @@ async fn cache_serves_second_request_from_store() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -254,7 +254,7 @@ async fn hsts_store_basic_request_works() {
     let (addr, _counter) = h1_server().await;
 
     let hsts = aioduct::HstsStore::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .hsts(hsts)
         .build()
         .unwrap();
@@ -283,7 +283,7 @@ async fn no_decompression_omits_accept_encoding() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_decompression()
         .build()
         .unwrap();
@@ -308,7 +308,7 @@ async fn no_decompression_omits_accept_encoding() {
 async fn resolve_override_routes_to_target() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolve("custom.local", addr)
         .build()
         .unwrap();
@@ -339,7 +339,7 @@ async fn too_many_redirects_returns_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_redirects(3)
         .build()
         .unwrap();
@@ -378,7 +378,7 @@ async fn redirect_303_changes_post_to_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -403,7 +403,7 @@ async fn redirect_303_changes_post_to_get() {
 
 #[tokio::test]
 async fn connect_timeout_fires_on_unreachable() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(Duration::from_millis(1))
         .build()
         .unwrap();
@@ -434,7 +434,7 @@ async fn error_for_status_on_500() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -457,7 +457,7 @@ async fn error_for_status_on_500() {
 async fn json_post_sets_content_type() {
     let (addr, _counter) = h1_server_with(echo).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .post(&format!("http://{addr}/"))
@@ -481,7 +481,7 @@ async fn json_post_sets_content_type() {
 async fn form_post_sets_content_type() {
     let (addr, _counter) = h1_server_with(echo).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .post(&format!("http://{addr}/"))

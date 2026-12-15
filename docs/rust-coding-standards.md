@@ -60,8 +60,7 @@ See [Google's Rust ownership and borrowing guidance](https://google.github.io/st
   directly, as in `.chunk_bytes(1024).concurrency(4)`. Keep `NonZero*` types
   internal to represent validated values.
 - **Validate the final builder settings.** Check positive counts and sizes in
-  `build()` or `build_local()`, or before I/O if there is no separate build
-  step. Report invalid zero limits with `AioductError::ZeroLimit { field }`.
+  `build()`, or before I/O if there is no separate build step. Report invalid zero limits with `AioductError::ZeroLimit { field }`.
   Preserve documented uses of zero, such as `pool_max_connections_per_key(0)`
   for unlimited connections.
 - **Use a named enum for an ambiguous `bool` parameter.** Retain `bool` only
@@ -153,11 +152,11 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
 - **Treat multi-runtime support as first-class.** Every change must consider
   `tokio`, `smol`, `compio`, `blocking`, `wasi-p2`, `wasmtime`, and the
   feature combinations defined in `Justfile`.
-- **Preserve the `Send` vs `!Send` engine boundary.** `HttpEngineSend` serves
-  poll-based runtimes (`tokio`, `smol`); `HttpEngineLocal` serves
-  completion-based runtimes (`compio`). Do not add `Send` bounds to shared
-  helpers to simplify an internal call, and do not wrap `Send` and `Local` into
-  a synthetic unified abstraction that hides their real APIs.
+- **Preserve the `SendMode` vs `LocalMode` engine boundary.**
+  `HttpEngine<..., SendMode>` serves poll-based runtimes (`tokio`, `smol`);
+  `HttpEngine<..., LocalMode>` serves completion-based runtimes (`compio`). Do
+  not add `Send` bounds to shared helpers to simplify an internal call, and do
+  not wrap `Send` and `!Send` runtimes behind a synthetic dynamic abstraction.
 - **Route runtime differences through runtime and connector traits**
   (`runtime::{RuntimeCompletion, RuntimePoll, RuntimeLocal}`,
   `connector::{ConnectorSend, ConnectorLocal}`). Shared request, pool, and
@@ -200,8 +199,8 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
   feature gates (`core`, `tls`, `blocking`, `http3`, `hickory_dns`, `json`,
   `gzip`, `brotli`, `zstd`, `deflate`, `tower`, `wasmtime`).
   - Share server fixtures, wire recorders, and protocol assertions across
-    runtimes while letting `HttpEngineSend` (`tokio`/`smol`) and
-    `HttpEngineLocal` (`compio`) exercise their real public APIs.
+    runtimes while letting `TokioClient` / `SmolClient` (`SendMode`) and
+    `CompioClient` (`LocalMode`) exercise their real public APIs.
   - Keep runtime-specific tests outside `contract::` with an explicit runtime
     prefix (`tokio_`, `smol_`, `compio_`).
   - Never silence a `contract::` test with `#[ignore]`.

@@ -9,7 +9,7 @@ const NO_POOL_MAX_ITERS: u64 = 200;
 fn bench_h1_pool_vs_no_pool(c: &mut Criterion) {
     let url = h1_small_url();
 
-    let no_pool = aioduct::HttpEngineSend::<
+    let no_pool = aioduct::HttpEngine::<
         aioduct::runtime::TokioRuntime,
         aioduct::runtime::tokio_rt::TcpConnector,
     >::builder()
@@ -63,7 +63,7 @@ fn bench_h1_pool_vs_no_pool(c: &mut Criterion) {
 fn bench_h2_pool_vs_no_pool(c: &mut Criterion) {
     let url = h2c_small_url();
 
-    let no_pool = aioduct::HttpEngineSend::<
+    let no_pool = aioduct::HttpEngine::<
         aioduct::runtime::TokioRuntime,
         aioduct::runtime::tokio_rt::TcpConnector,
     >::builder()

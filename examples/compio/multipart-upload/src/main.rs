@@ -2,7 +2,7 @@ use aioduct::{CompioClient, Multipart, Part};
 
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // Build a multipart form with text and file parts
         let form = Multipart::new()
@@ -15,7 +15,7 @@ fn main() -> Result<(), aioduct::AioductError> {
             );
 
         let resp = client
-            .post_local("https://httpbin.org/post")?
+            .post("https://httpbin.org/post")?
             .multipart(form)
             .send()
             .await?;
@@ -32,7 +32,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         );
 
         let resp = client
-            .post_local("https://httpbin.org/post")?
+            .post("https://httpbin.org/post")?
             .multipart(form)
             .send()
             .await?;

@@ -1,12 +1,10 @@
 //! Consumer-facing client trait and extension traits.
 //!
-//! These traits provide a unified interface across `HttpEngineSend`,
-//! `HttpEngineLocal`, and `WasiClient`.
+//! These traits provide a unified interface across `HttpEngine` and
+//! `WasiClient`.
 
 #[cfg(not(target_arch = "wasm32"))]
-mod native_local;
-#[cfg(not(target_arch = "wasm32"))]
-mod native_send;
+mod native;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(feature = "wasi-p2")]
@@ -255,8 +253,6 @@ impl<M: crate::mode::ExecutionMode> SseResponseExt
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_local::OwnedRequestBuilderLocal;
-#[cfg(not(target_arch = "wasm32"))]
-pub use native_send::OwnedRequestBuilderSend;
+pub use native::OwnedRequestBuilder;
 #[cfg(feature = "wasi-p2")]
 pub use wasi::OwnedWasiRequestBuilder;

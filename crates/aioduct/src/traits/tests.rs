@@ -135,18 +135,18 @@ mod compio_local_tests {
     #[test]
     fn local_client_all_methods() {
         let engine = HttpEngineLocal::<CompioRuntime, CompioTcpConnector>::new();
-        assert!(engine.get("http://example.com").is_ok());
-        assert!(engine.head("http://example.com").is_ok());
-        assert!(engine.post("http://example.com").is_ok());
-        assert!(engine.put("http://example.com").is_ok());
-        assert!(engine.patch("http://example.com").is_ok());
-        assert!(engine.delete("http://example.com").is_ok());
+        assert!(HttpClient::get(&engine, "http://example.com").is_ok());
+        assert!(HttpClient::head(&engine, "http://example.com").is_ok());
+        assert!(HttpClient::post(&engine, "http://example.com").is_ok());
+        assert!(HttpClient::put(&engine, "http://example.com").is_ok());
+        assert!(HttpClient::patch(&engine, "http://example.com").is_ok());
+        assert!(HttpClient::delete(&engine, "http://example.com").is_ok());
     }
 
     #[test]
     fn local_client_invalid_url() {
         let engine = HttpEngineLocal::<CompioRuntime, CompioTcpConnector>::new();
-        assert!(engine.get("not a valid url\n").is_err());
+        assert!(HttpClient::get(&engine, "not a valid url\n").is_err());
     }
 
     /// Helper to construct a `Response<ResponseBody<LocalMode>>` for trait tests.

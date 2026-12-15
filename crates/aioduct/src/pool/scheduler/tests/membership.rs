@@ -468,7 +468,7 @@ mod contract {
     #[cfg(feature = "smol")]
     runtime_cases!(smol, SmolRuntime, SmolClient, build);
     #[cfg(feature = "compio")]
-    runtime_cases!(compio, CompioRuntime, CompioClient, build_local);
+    runtime_cases!(compio, CompioRuntime, CompioClient, build);
 }
 
 #[cfg(feature = "tokio")]

@@ -342,19 +342,17 @@ fn compio_build_local_honors_load_balancing_and_bind_family() {
             .local_address("::1".parse().unwrap())
     };
     assert!(matches!(
-        builder()
-            .address_family(AddressFamily::Ipv4Only)
-            .build_local(),
+        builder().address_family(AddressFamily::Ipv4Only).build(),
         Err(AioductError::IncompatibleAddressFamily)
     ));
     let client = builder()
         .address_family(AddressFamily::PreferIpv4)
-        .build_local()
+        .build()
         .unwrap();
     let copy = client.clone();
     let error = compio_runtime::Runtime::new()
         .unwrap()
-        .block_on(copy.get_local("http://infer.test/path").unwrap().send())
+        .block_on(copy.get("http://infer.test/path").unwrap().send())
         .unwrap_err();
     check_route_error(error, "client-side load balancing");
 }
@@ -383,11 +381,11 @@ fn compio_load_balancing_retry_does_not_restore_a_pin_after_redirect() {
                 .max_retries(1)
                 .initial_backoff(Duration::ZERO),
         )
-        .build_local()
+        .build()
         .unwrap();
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let response = client
-            .get_local("http://infer.test/start")
+            .get("http://infer.test/start")
             .unwrap()
             .force_addr(origin.addr)
             .send()
@@ -437,7 +435,7 @@ fn blocking_clones_honor_load_balancing() {
         crate::BlockingCompioClient::new(
             crate::CompioClient::builder()
                 .client_side_load_balancing(Default::default())
-                .build_local()
+                .build()
                 .unwrap(),
         )
         .unwrap(),

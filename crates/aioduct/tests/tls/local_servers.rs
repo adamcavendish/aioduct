@@ -1,6 +1,6 @@
 use super::{
-    Bytes, Duration, Full, HttpEngineSend, Infallible, Response, TcpConnector, TcpListener,
-    TokioExec, TokioRuntime, crypto_provider, install_crypto_provider, service_fn,
+    Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TcpListener, TokioExec,
+    TokioRuntime, crypto_provider, install_crypto_provider, service_fn,
 };
 
 #[cfg(feature = "rustls")]
@@ -64,7 +64,7 @@ async fn test_https_local_tls_server() {
     client_tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_tls_config));
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -152,7 +152,7 @@ async fn test_https_h1_local_tls_server() {
     client_tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_tls_config));
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -239,7 +239,7 @@ async fn test_https_no_alpn_server() {
     client_tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(Arc::new(client_tls_config));
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -320,7 +320,7 @@ async fn test_https_with_webpki_roots_local() {
     // (default ALPN) but against self-signed cert
     let connector = aioduct::tls::RustlsConnector::danger_accept_invalid_certs();
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()

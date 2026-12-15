@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
 use aioduct::{
-    HttpEngineSend, Interest, NoopConnectionObservation, Observer, RequestFinish,
-    RequestFinishReason, RequestInfo, RequestObservation, ResponseHeaders,
+    HttpEngine, Interest, NoopConnectionObservation, Observer, RequestFinish, RequestFinishReason,
+    RequestInfo, RequestObservation, ResponseHeaders,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -157,7 +157,7 @@ fn incoming_request_with_body() -> http::Request<Full<Bytes>> {
 #[tokio::test]
 async fn forward_reports_headers_before_successful_body_completion() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::RESPONSE_HEADERS | Interest::REQUEST_FINISH,
@@ -178,7 +178,7 @@ async fn forward_reports_headers_before_successful_body_completion() {
 #[tokio::test]
 async fn forward_processing_failure_keeps_headers_and_finishes_failed() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::RESPONSE_HEADERS | Interest::REQUEST_FINISH,
@@ -200,7 +200,7 @@ async fn forward_processing_failure_keeps_headers_and_finishes_failed() {
 #[tokio::test]
 async fn forward_reports_request_body_source_completion_without_frame_callbacks() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::REQUEST_BODY | Interest::REQUEST_FINISH,
@@ -230,7 +230,7 @@ async fn forward_reports_request_body_source_completion_without_frame_callbacks(
 #[tokio::test]
 async fn direct_buffered_request_reports_source_completion_with_attempt() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::REQUEST_BODY | Interest::REQUEST_FINISH,
@@ -252,7 +252,7 @@ async fn direct_buffered_request_reports_source_completion_with_attempt() {
 #[tokio::test]
 async fn direct_streaming_request_reports_source_completion_once() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::REQUEST_BODY | Interest::REQUEST_FINISH,
@@ -277,7 +277,7 @@ async fn direct_streaming_request_reports_source_completion_once() {
 #[tokio::test]
 async fn direct_retried_request_attributes_source_completion_to_each_attempt() {
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::REQUEST_BODY | Interest::REQUEST_FINISH,
@@ -324,7 +324,7 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
     }
 
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: Interest::REQUEST_BODY | Interest::REQUEST_FINISH,

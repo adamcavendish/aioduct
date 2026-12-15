@@ -14,10 +14,8 @@ fn main() -> Result<(), aioduct::AioductError> {
         let proxy = ProxyConfig::detect_from_url(&args[0])
             .ok_or_else(|| aioduct::AioductError::InvalidUrl("invalid proxy URL".into()))?;
         let settings = ProxySettings::all(proxy).proxy_credential_resolver(EnvCredentialResolver);
-        let client = CompioClient::builder()
-            .proxy_settings(settings)
-            .build_local()?;
-        let response = client.get_local(&args[1])?.send().await?;
+        let client = CompioClient::builder().proxy_settings(settings).build()?;
+        let response = client.get(&args[1])?.send().await?;
 
         println!("{:?} {}", response.version(), response.status());
         Ok(())

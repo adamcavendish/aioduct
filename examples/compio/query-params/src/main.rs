@@ -10,11 +10,11 @@ struct SearchParams {
 
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // Simple query parameters via tuples
         let resp = client
-            .get_local("https://httpbin.org/get")?
+            .get("https://httpbin.org/get")?
             .query(&[("key1", "value1"), ("key2", "value with spaces")])
             .send()
             .await?;
@@ -30,7 +30,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         };
 
         let resp = client
-            .get_local("https://httpbin.org/get")?
+            .get("https://httpbin.org/get")?
             .query_serde(&params)?
             .send()
             .await?;
@@ -39,7 +39,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Combine both — tuple params + serde params
         let resp = client
-            .get_local("https://httpbin.org/get")?
+            .get("https://httpbin.org/get")?
             .query(&[("extra", "param")])
             .query_serde(&params)?
             .send()

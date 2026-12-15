@@ -79,7 +79,7 @@ macro_rules! streaming_case {
             $runtime::block_on(async {
                 let work = async {
                     let (addr, resume, server) = streaming_peer();
-                    let client = crate::$client::<$runtime, TcpConnector>::builder()
+                    let client = crate::client::$client::<$runtime, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
                         .pool_idle_timeout(Duration::from_millis(40))
                         .read_timeout(Duration::from_secs(3))
@@ -122,7 +122,7 @@ macro_rules! streaming_case {
             $runtime::block_on(async {
                 let work = async {
                     let (addr, server) = hyper::peer(&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx"]);
-                    let client = crate::$client::<$runtime, TcpConnector>::builder()
+                    let client = crate::client::$client::<$runtime, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
                         .read_timeout(Duration::from_millis(100))
                         .$build().unwrap();
@@ -166,6 +166,6 @@ streaming_case!(
     compio_rt,
     CompioRuntime,
     HttpEngineLocal,
-    build_local,
-    get_local
+    build,
+    get
 );

@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use bytes::Bytes;
@@ -175,7 +175,7 @@ async fn forward_h1_request_preserves_trailer_declaration_and_frames() {
         ))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::POST)
         .uri("/upload")
@@ -225,7 +225,7 @@ async fn forward_h1_request_drops_undeclared_trailer_frames() {
         ))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -264,7 +264,7 @@ async fn forward_h1_response_preserves_trailer_declaration_and_frames() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/result")
@@ -352,7 +352,7 @@ async fn forward_h1_response_to_h2_uses_directional_trailer_policy() {
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap();
 
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -399,7 +399,7 @@ async fn forward_h1_response_trailers_to_h3_fail_closed() {
         .body(http_body_util::Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -420,7 +420,7 @@ async fn forward_native_h2_response_uses_directional_trailer_policy() {
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap();
 
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -465,7 +465,7 @@ async fn forward_h1_request_to_h2_strips_forbidden_trailer_fields() {
         )))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::POST)
         .uri("/upload")
@@ -517,7 +517,7 @@ async fn forward_h1_request_to_h2_uses_directional_trailer_policy() {
             .body(body_with_single_trailer(case.name))
             .unwrap();
 
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(crate::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -560,7 +560,7 @@ async fn forward_native_h2_and_h3_requests_reject_connection_specific_trailers()
             ))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -614,7 +614,7 @@ async fn forward_native_h2_request_trailer_policy_is_direction_aware() {
             .body(body_with_single_trailer(case.name))
             .unwrap();
 
-        let result = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let result = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -672,7 +672,7 @@ async fn forward_native_h3_request_trailers_fail_closed() {
             .body(body_with_single_trailer(name))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -699,7 +699,7 @@ async fn forward_native_h2_and_h3_reject_http2_settings_before_upstream_io() {
             .header("http2-settings", "settings")
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap();
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -742,7 +742,7 @@ async fn forward_h2_request_preserves_safe_undeclared_trailers() {
         ))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
@@ -762,7 +762,7 @@ async fn forward_request_trailers_to_h3_fail_closed() {
             let _ = stream.recv_trailers().await;
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -816,7 +816,7 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
         }
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -860,7 +860,7 @@ async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_saniti
             while matches!(stream.recv_data().await, Ok(Some(_))) {}
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -907,7 +907,7 @@ async fn forward_response_trailers_from_h3_fail_closed() {
             stream.send_trailers(trailers).await.unwrap();
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

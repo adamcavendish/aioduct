@@ -1,5 +1,5 @@
 use super::{
-    Bytes, DelayedConnector, DelayedResolver, Duration, Full, HttpEngineSend, PendingConnector,
+    Bytes, DelayedConnector, DelayedResolver, Duration, Full, HttpEngine, PendingConnector,
     PendingResolver, TcpConnector, TokioRuntime, assert_connect_timeout,
 };
 #[cfg(feature = "rustls")]
@@ -9,7 +9,7 @@ use aioduct_test_support::observation::TestObserver as RecordingObserver;
 
 #[tokio::test]
 async fn dns_resolution_uses_the_connection_deadline() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(PendingResolver)
         .connect_timeout(Duration::from_millis(60))
         .timeout(Duration::from_secs(1))
@@ -31,7 +31,7 @@ async fn dns_resolution_uses_the_connection_deadline() {
 async fn coalescing_dns_uses_the_connection_deadline() {
     let (addr, der, peer) = aioduct_test_server::tls::tls_h2_server().await;
     let observer = RecordingObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(der.to_vec())])
         .resolver(move |request: aioduct::ResolveRequest| async move {
             if request.port == addr.port() {
@@ -84,7 +84,7 @@ async fn coalescing_dns_uses_the_connection_deadline() {
 async fn tcp_connect_uses_the_connection_deadline() {
     let connector = PendingConnector::default();
     let client =
-        HttpEngineSend::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
+        HttpEngine::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
             .connect_timeout(Duration::from_millis(60))
             .timeout(Duration::from_secs(1))
             .build()
@@ -109,16 +109,15 @@ async fn dns_and_tcp_share_one_connection_budget() {
         inner: TcpConnector,
         delay: phase_delay,
     };
-    let client =
-        HttpEngineSend::<TokioRuntime, DelayedConnector>::builder_with_connector(connector)
-            .resolver(DelayedResolver {
-                addr: server_addr,
-                delay: phase_delay,
-            })
-            .connect_timeout(Duration::from_millis(300))
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
+    let client = HttpEngine::<TokioRuntime, DelayedConnector>::builder_with_connector(connector)
+        .resolver(DelayedResolver {
+            addr: server_addr,
+            delay: phase_delay,
+        })
+        .connect_timeout(Duration::from_millis(300))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
 
     let error = client
         .get(&format!("http://delayed.test:{}/", server_addr.port()))
@@ -141,7 +140,7 @@ async fn connection_deadline_ends_before_response_waiting() {
         ))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(3))
         .build()
@@ -162,7 +161,7 @@ async fn connection_deadline_ends_before_response_waiting() {
 #[tokio::test]
 async fn tls_handshake_uses_the_connection_deadline() {
     let (addr, task) = start_stalled_tcp_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .connect_timeout(Duration::from_millis(80))
         .timeout(Duration::from_secs(1))
@@ -186,7 +185,7 @@ async fn h3_handshake_uses_the_connection_deadline() {
     aioduct_test_server::tls::install_crypto_provider();
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = blackhole.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -210,7 +209,7 @@ async fn h3_handshake_uses_the_connection_deadline() {
 #[tokio::test]
 async fn h3_force_addr_uses_the_connection_deadline_path() {
     let (addr, _cert, _counter) = aioduct_test_server::h3::h3_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
