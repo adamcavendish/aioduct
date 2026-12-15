@@ -1,0 +1,496 @@
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
+
+use super::error::WireError;
+use super::header::HEADER_LEN;
+
+/// Maximum length of a single DNS label in octets (RFC 1035 §2.3.4).
+pub(crate) const MAX_LABEL_LEN: usize = 63;
+
+/// Maximum uncompressed wire length of a DNS domain name, including length
+/// octets and the terminating root octet (RFC 1035 §2.3.4).
+pub(crate) const MAX_NAME_WIRE_LEN: usize = 255;
+
+/// Upper bound on compression pointer hops followed while decoding one name.
+pub(crate) const MAX_COMPRESSION_HOPS: usize = 128;
+
+const LABEL_TYPE_MASK: u8 = 0b1100_0000;
+const LABEL_TYPE_NORMAL: u8 = 0b0000_0000;
+const LABEL_TYPE_POINTER: u8 = 0b1100_0000;
+
+/// Validated DNS domain name stored in uncompressed wire format.
+///
+/// Preserves the exact label octets and original ASCII letter case (required
+/// for DNS 0x20 query/response matching and RFC 4343 §4 preservation), while
+/// [`PartialEq`], [`Eq`], and [`Hash`] compare names canonically using
+/// ASCII-only case folding (RFC 1035 §3.1, RFC 4343 §3).
+#[derive(Clone)]
+pub(crate) struct Name {
+    wire: Box<[u8]>,
+}
+
+impl Name {
+    /// Return the DNS root domain name (`.`).
+    pub(crate) fn root() -> Self {
+        Self {
+            wire: Box::new([0]),
+        }
+    }
+
+    /// Parse an ASCII dotted domain name (with optional trailing `.`).
+    ///
+    /// Preserves original ASCII letter case for 0x20 query encoding. Rejects
+    /// empty input, non-ASCII characters, empty labels (`..`, leading `.`),
+    /// labels exceeding 63 octets, and total wire names exceeding 255 octets.
+    pub(crate) fn from_ascii(input: &str) -> Result<Self, WireError> {
+        if input.is_empty() {
+            return Err(WireError::EmptyName);
+        }
+        if !input
+            .bytes()
+            .all(|byte| (0x21..=0x7E).contains(&byte) && byte != b'\\')
+        {
+            return Err(WireError::InvalidAsciiName);
+        }
+        if input == "." {
+            return Ok(Self::root());
+        }
+
+        let trimmed = input.strip_suffix('.').unwrap_or(input);
+        if trimmed.is_empty() {
+            return Err(WireError::EmptyLabel);
+        }
+
+        let mut buf = [0u8; MAX_NAME_WIRE_LEN];
+        let mut len = 0usize;
+        for label in trimmed.split('.') {
+            let bytes = label.as_bytes();
+            if bytes.is_empty() {
+                return Err(WireError::EmptyLabel);
+            }
+            len = push_wire_label(&mut buf, len, bytes)?;
+        }
+
+        finalize_wire_name(&mut buf, len)
+    }
+
+    /// Construct a domain name from arbitrary binary label octets (RFC 2181 §11).
+    ///
+    /// An empty iterator produces the root domain (`.`). Each label must have
+    /// length `1..=63` and the full wire encoding must not exceed 255 octets.
+    pub(crate) fn from_labels<'a>(
+        labels: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, WireError> {
+        let mut buf = [0u8; MAX_NAME_WIRE_LEN];
+        let mut len = 0usize;
+        for label in labels {
+            if label.is_empty() {
+                return Err(WireError::EmptyLabel);
+            }
+            len = push_wire_label(&mut buf, len, label)?;
+        }
+        finalize_wire_name(&mut buf, len)
+    }
+
+    /// Decode a possibly compressed DNS wire name starting at `offset` within
+    /// `packet`, restricting unjumped bytes to `offset..max_end`.
+    ///
+    /// Returns `(decoded_name, next_offset)` where `next_offset` points to the
+    /// byte immediately following the name in the outer stream (after the first
+    /// compression pointer if compressed, or after the terminating `0x00` root
+    /// octet if uncompressed).
+    ///
+    /// Enforces strictly decreasing backward-only compression pointer targets
+    /// (`HEADER_LEN <= target < current_run_start`) plus a hop cap so pointer
+    /// loops and overlapping jumps are impossible, with zero heap allocation on
+    /// malformed input.
+    pub(crate) fn decode_wire(
+        packet: &[u8],
+        offset: usize,
+        max_end: usize,
+    ) -> Result<(Self, usize), WireError> {
+        let max_end = max_end.min(packet.len());
+        if offset >= max_end {
+            return Err(WireError::UnexpectedEof);
+        }
+
+        let mut buf = [0u8; MAX_NAME_WIRE_LEN];
+        let mut out_len = 0usize;
+
+        let mut cursor = offset;
+        let mut upper_bound = max_end;
+        let mut ptr_limit = offset;
+        let mut consumed_end: Option<usize> = None;
+        let mut hops = 0usize;
+
+        loop {
+            if cursor >= upper_bound {
+                return Err(WireError::UnexpectedEof);
+            }
+            let len_byte = packet[cursor];
+            match len_byte & LABEL_TYPE_MASK {
+                LABEL_TYPE_NORMAL => {
+                    if len_byte == 0 {
+                        let next_offset = consumed_end.unwrap_or(cursor + 1);
+                        let name = finalize_wire_name(&mut buf, out_len)?;
+                        return Ok((name, next_offset));
+                    }
+
+                    let label_len = usize::from(len_byte);
+                    let data_start = cursor + 1;
+                    let data_end = data_start
+                        .checked_add(label_len)
+                        .ok_or(WireError::UnexpectedEof)?;
+                    if data_end > upper_bound {
+                        return Err(WireError::UnexpectedEof);
+                    }
+
+                    out_len = push_wire_label(&mut buf, out_len, &packet[data_start..data_end])?;
+                    cursor = data_end;
+                }
+                LABEL_TYPE_POINTER => {
+                    //= references/rfc/rfc1035.txt#section-4.1.4
+                    //# Programs are free to avoid using pointers in messages they generate,
+                    //# although this will reduce datagram capacity, and may cause truncation.
+                    //# However all programs are required to understand arriving messages that
+                    //# contain pointers.
+                    let ptr_end = cursor.checked_add(2).ok_or(WireError::UnexpectedEof)?;
+                    if ptr_end > upper_bound {
+                        return Err(WireError::UnexpectedEof);
+                    }
+                    let second = packet[cursor + 1];
+                    let target =
+                        (usize::from(len_byte & !LABEL_TYPE_MASK) << 8) | usize::from(second);
+
+                    if target >= packet.len() {
+                        return Err(WireError::CompressionPointerOutOfBounds {
+                            from: cursor,
+                            target,
+                            packet_len: packet.len(),
+                        });
+                    }
+                    if target < HEADER_LEN || target >= ptr_limit {
+                        return Err(WireError::InvalidCompressionPointer {
+                            from: cursor,
+                            target,
+                        });
+                    }
+
+                    hops += 1;
+                    if hops > MAX_COMPRESSION_HOPS {
+                        return Err(WireError::CompressionDepthExceeded {
+                            max_hops: MAX_COMPRESSION_HOPS,
+                        });
+                    }
+
+                    if consumed_end.is_none() {
+                        consumed_end = Some(ptr_end);
+                    }
+                    upper_bound = ptr_limit;
+                    ptr_limit = target;
+                    cursor = target;
+                }
+                _ => {
+                    return Err(WireError::InvalidLabelType {
+                        byte: len_byte,
+                        offset: cursor,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Append this domain name in uncompressed wire format (preserving ASCII
+    /// case) to `out`.
+    pub(crate) fn encode_uncompressed(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.wire);
+    }
+
+    /// Return the underlying uncompressed wire bytes ending with `0x00`.
+    pub(crate) fn as_wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    /// Return `true` if this name is the root domain (`.`).
+    pub(crate) fn is_root(&self) -> bool {
+        self.wire.len() == 1 && self.wire[0] == 0
+    }
+
+    /// Iterate over each non-root label octet slice from leftmost to rightmost.
+    pub(crate) fn labels(&self) -> Labels<'_> {
+        Labels {
+            wire: &self.wire,
+            pos: 0,
+        }
+    }
+
+    /// Count the number of non-root labels in this domain name.
+    pub(crate) fn label_count(&self) -> usize {
+        self.labels().count()
+    }
+
+    /// Return an ASCII-lowercased copy of this domain name (RFC 4343 §3).
+    pub(crate) fn to_lowercase(&self) -> Self {
+        let mut lowered = self.wire.clone();
+        let mut pos = 0usize;
+        while pos < lowered.len() {
+            let label_len = usize::from(lowered[pos]);
+            if label_len == 0 {
+                break;
+            }
+            let start = pos + 1;
+            let end = start + label_len;
+            for byte in &mut lowered[start..end] {
+                *byte = byte.to_ascii_lowercase();
+            }
+            pos = end;
+        }
+        Self { wire: lowered }
+    }
+
+    /// Apply deterministic DNS 0x20 case randomization to ASCII alphabetic octets
+    /// using successive bits from `entropy`.
+    ///
+    /// Non-alphabetic bytes and label lengths are left untouched. When
+    /// `entropy` has fewer bits than ASCII letters, the bit index wraps cleanly
+    /// across `entropy` (or preserves the original case if `entropy` is empty).
+    pub(crate) fn apply_0x20_bits(&self, entropy: &[u8]) -> Self {
+        if entropy.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.wire.clone();
+        let mut pos = 0usize;
+        let mut bit_idx = 0usize;
+        let total_bits = entropy.len().saturating_mul(8);
+
+        while pos < out.len() {
+            let label_len = usize::from(out[pos]);
+            if label_len == 0 {
+                break;
+            }
+            let start = pos + 1;
+            let end = start + label_len;
+            for byte in &mut out[start..end] {
+                if byte.is_ascii_alphabetic() {
+                    let wrapped = bit_idx % total_bits;
+                    let upper = ((entropy[wrapped / 8] >> (wrapped % 8)) & 1) != 0;
+                    *byte = if upper {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        byte.to_ascii_lowercase()
+                    };
+                    bit_idx = bit_idx.wrapping_add(1);
+                }
+            }
+            pos = end;
+        }
+        Self { wire: out }
+    }
+
+    /// Compare two domain names canonically using ASCII-only case folding
+    /// (RFC 1035 §3.1, RFC 4343 §3).
+    pub(crate) fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
+        //= references/rfc/rfc4343.txt#section-3
+        //# According to the original DNS design decision, comparisons on name
+        //# lookup for DNS queries should be case insensitive [STD13].  That is
+        //# to say, a lookup string octet with a value in the inclusive range
+        //# from 0x41 to 0x5A, the uppercase ASCII letters, MUST match the
+        //# identical value and also match the corresponding value in the
+        //# inclusive range from 0x61 to 0x7A, the lowercase ASCII letters.  A
+        //# lookup string octet with a lowercase ASCII letter value MUST
+        //# similarly match the identical value and also match the corresponding
+        //# value in the uppercase ASCII letter range.
+        wire_eq_ignore_ascii_case(&self.wire, &other.wire)
+    }
+
+    /// Compare two domain names byte-for-byte, preserving exact ASCII letter
+    /// case for DNS 0x20 response matching.
+    pub(crate) fn eq_exact_case(&self, other: &Self) -> bool {
+        self.wire == other.wire
+    }
+
+    /// Return `true` when `self` is an enclosing zone of (or equal to)
+    /// `target`, matching whole labels ASCII case-insensitively (RFC 1034 §3.1,
+    /// RFC 2308 §5).
+    pub(crate) fn zone_of(&self, target: &Self) -> bool {
+        if self.is_root() {
+            return true;
+        }
+        if self.wire.len() > target.wire.len() {
+            return false;
+        }
+
+        let mut pos = 0usize;
+        while pos < target.wire.len() {
+            let remaining = target.wire.len() - pos;
+            if remaining == self.wire.len() {
+                return wire_eq_ignore_ascii_case(&target.wire[pos..], &self.wire);
+            }
+            if remaining < self.wire.len() {
+                return false;
+            }
+            let label_len = usize::from(target.wire[pos]);
+            if label_len == 0 {
+                return false;
+            }
+            pos += 1 + label_len;
+        }
+        false
+    }
+
+    /// Return `true` when `self` lies within `zone` (`zone.zone_of(self)`).
+    pub(crate) fn is_subdomain_of(&self, zone: &Self) -> bool {
+        zone.zone_of(self)
+    }
+
+    /// Format this domain name as an FQDN with trailing `.`, preserving ASCII
+    /// case.
+    pub(crate) fn to_fqdn(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_ignore_ascii_case(other)
+    }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for label in self.labels() {
+            state.write_u8(label.len() as u8);
+            for &byte in label {
+                state.write_u8(byte.to_ascii_lowercase());
+            }
+        }
+        state.write_u8(0);
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_root() {
+            return f.write_str(".");
+        }
+        for label in self.labels() {
+            for &byte in label {
+                match byte {
+                    b'.' => f.write_str("\\.")?,
+                    b'\\' => f.write_str("\\\\")?,
+                    0x21..=0x7E => f.write_char(char::from(byte))?,
+                    other => write!(f, "\\{other:03}")?,
+                }
+            }
+            f.write_str(".")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Name(\"{self}\")")
+    }
+}
+
+/// Iterator over non-root label octet slices of a [`Name`].
+#[derive(Clone, Debug)]
+pub(crate) struct Labels<'a> {
+    wire: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for Labels<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let &len_byte = self.wire.get(self.pos)?;
+        if len_byte == 0 {
+            return None;
+        }
+        let len = usize::from(len_byte);
+        let start = self.pos + 1;
+        let end = start + len;
+        let label = self.wire.get(start..end)?;
+        self.pos = end;
+        Some(label)
+    }
+}
+
+fn push_wire_label(
+    buf: &mut [u8; MAX_NAME_WIRE_LEN],
+    current_len: usize,
+    label: &[u8],
+) -> Result<usize, WireError> {
+    //= references/rfc/rfc1035.txt#section-3.1
+    //# The
+    //# high order two bits of every length octet must be zero, and the
+    //# remaining six bits of the length field limit the label to 63 octets or
+    //# less.
+    if label.len() > MAX_LABEL_LEN {
+        return Err(WireError::LabelTooLong { len: label.len() });
+    }
+
+    //= references/rfc/rfc1035.txt#section-3.1
+    //# To simplify implementations, the total length of a domain name (i.e.,
+    //# label octets and label length octets) is restricted to 255 octets or
+    //# less.
+    let needed_with_root =
+        current_len
+            .checked_add(1 + label.len() + 1)
+            .ok_or(WireError::NameTooLong {
+                len: MAX_NAME_WIRE_LEN + 1,
+            })?;
+    if needed_with_root > MAX_NAME_WIRE_LEN {
+        return Err(WireError::NameTooLong {
+            len: needed_with_root,
+        });
+    }
+
+    buf[current_len] = label.len() as u8;
+    let data_start = current_len + 1;
+    let data_end = data_start + label.len();
+    buf[data_start..data_end].copy_from_slice(label);
+    Ok(data_end)
+}
+
+fn finalize_wire_name(buf: &mut [u8; MAX_NAME_WIRE_LEN], len: usize) -> Result<Name, WireError> {
+    if len >= MAX_NAME_WIRE_LEN {
+        return Err(WireError::NameTooLong { len: len + 1 });
+    }
+    buf[len] = 0;
+    let total = len + 1;
+    Ok(Name {
+        wire: Box::from(&buf[..total]),
+    })
+}
+
+fn wire_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < a.len() {
+        let len_a = usize::from(a[pos]);
+        let len_b = usize::from(b[pos]);
+        if len_a != len_b {
+            return false;
+        }
+        if len_a == 0 {
+            return pos + 1 == a.len();
+        }
+        let start = pos + 1;
+        let end = start + len_a;
+        if end > a.len() {
+            return false;
+        }
+        if !a[start..end].eq_ignore_ascii_case(&b[start..end]) {
+            return false;
+        }
+        pos = end;
+    }
+    false
+}

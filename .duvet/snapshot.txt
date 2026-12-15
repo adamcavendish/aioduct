@@ -1,3 +1,76 @@
+SPECIFICATION: references/rfc/rfc1035.txt
+  SECTION: [Name space definitions](#section-3.1)
+    TEXT[!MUST,implementation,test]: The
+    TEXT[!MUST,implementation,test]: high order two bits of every length octet must be zero, and the
+    TEXT[!MUST,implementation,test]: remaining six bits of the length field limit the label to 63 octets or
+    TEXT[!MUST,implementation,test]: less.
+    TEXT[implementation,test]: To simplify implementations, the total length of a domain name (i.e.,
+    TEXT[implementation,test]: label octets and label length octets) is restricted to 255 octets or
+    TEXT[implementation,test]: less.
+
+  SECTION: [Message compression](#section-4.1.4)
+    TEXT[!MUST,implementation,test]: Programs are free to avoid using pointers in messages they generate,
+    TEXT[!MUST,implementation,test]: although this will reduce datagram capacity, and may cause truncation.
+    TEXT[!MUST,implementation,test]: However all programs are required to understand arriving messages that
+    TEXT[!MUST,implementation,test]: contain pointers.
+
+SPECIFICATION: references/rfc/rfc2181.txt
+  SECTION: [Time to Live (TTL)](#section-8)
+    TEXT[!SHOULD,implementation,test]:    Implementations should treat TTL values received with the most
+    TEXT[!SHOULD,implementation,test]:    significant bit set as if the entire value received was zero.
+
+SPECIFICATION: references/rfc/rfc2308.txt
+  SECTION: [- Caching Negative Answers](#section-5)
+    TEXT[implementation,test]: When the authoritative server creates this record its TTL
+    TEXT[implementation,test]:    is taken from the minimum of the SOA.MINIMUM field and SOA's TTL.
+
+SPECIFICATION: references/rfc/rfc3597.txt
+  SECTION: [Transparency](#section-3)
+    TEXT[!MUST,implementation,test]:    To enable new RR types to be deployed without server changes, name
+    TEXT[!MUST,implementation,test]:    servers and resolvers MUST handle RRs of unknown type transparently.
+    TEXT[!MUST,implementation,test]:    That is, they must treat the RDATA section of such RRs as
+    TEXT[!MUST,implementation,test]:    unstructured binary data, storing and transmitting it without change
+    TEXT[!MUST,implementation,test]:    [RFC1123].
+
+  SECTION: [Domain Name Compression](#section-4)
+    TEXT[!MUST,implementation,test]:    To avoid such corruption, servers MUST NOT compress domain names
+    TEXT[!MUST,implementation,test]:    embedded in the RDATA of types that are class-specific or not well-
+    TEXT[!MUST,implementation,test]:    known.
+
+SPECIFICATION: references/rfc/rfc4343.txt
+  SECTION: [Name Lookup, Label Types, and CLASS](#section-3)
+    TEXT[!MUST,implementation,test]:    According to the original DNS design decision, comparisons on name
+    TEXT[!MUST,implementation,test]:    lookup for DNS queries should be case insensitive [STD13].  That is
+    TEXT[!MUST,implementation,test]:    to say, a lookup string octet with a value in the inclusive range
+    TEXT[!MUST,implementation,test]:    from 0x41 to 0x5A, the uppercase ASCII letters, MUST match the
+    TEXT[!MUST,implementation,test]:    identical value and also match the corresponding value in the
+    TEXT[!MUST,implementation,test]:    inclusive range from 0x61 to 0x7A, the lowercase ASCII letters.  A
+    TEXT[!MUST,implementation,test]:    lookup string octet with a lowercase ASCII letter value MUST
+    TEXT[!MUST,implementation,test]:    similarly match the identical value and also match the corresponding
+    TEXT[!MUST,implementation,test]:    value in the uppercase ASCII letter range.
+
+SPECIFICATION: references/rfc/rfc5452.txt
+  SECTION: [Query Matching Rules](#section-9.1)
+    TEXT[!MUST,implementation,test,todo]:    A resolver implementation MUST match responses to all of the
+    TEXT[!MUST,implementation,test,todo]:    following attributes of the query:
+    TEXT[!MUST,implementation,test,todo]:    o  Source address against query destination address
+    TEXT[!MUST,implementation,test,todo]:    o  Destination address against query source address
+    TEXT[!MUST,implementation,test,todo]:    o  Destination port against query source port
+    TEXT[!MUST,implementation,test,todo]:    o  Query ID
+    TEXT[!MUST,implementation,test,todo]:    o  Query name
+    TEXT[!MUST,implementation,test,todo]:    o  Query class and type
+    TEXT[!MUST,implementation,test,todo]:    before applying DNS trustworthiness rules (see Section 5.4.1 of
+    TEXT[!MUST,implementation,test,todo]:    [RFC2181]).
+    TEXT[!MUST,implementation,test,todo]:    A mismatch and the response MUST be considered invalid.
+
+SPECIFICATION: references/rfc/rfc6891.txt
+  SECTION: [Basic Elements](#section-6.1.1)
+    TEXT[!MUST,implementation,test]:    When an OPT RR is included within any DNS message, it MUST be the
+    TEXT[!MUST,implementation,test]:    only OPT RR in that message.
+
+  SECTION: [Requestor's Payload Size](#section-6.2.3)
+    TEXT[!MUST,implementation,test]:    Values lower than 512 MUST be treated as equal to 512.
+
 SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [The WWW-Authenticate Response Header Field](#section-3.3)
     TEXT[!SHOULD,implementation,test]:       A string of data, specified by the server, that SHOULD be returned
@@ -50,6 +123,13 @@ SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [Internationalization Considerations](#section-4)
     TEXT[implementation,test]:    The only allowed value is "UTF-8", to be matched case-insensitively
     TEXT[implementation,test]:    (see Section 2.3 in [RFC2978]).
+
+SPECIFICATION: references/rfc/rfc7766.txt
+  SECTION: [TCP Message Length Field](#section-8)
+    TEXT[!SHOULD,implementation,test]:    DNS clients and servers SHOULD pass the two-octet length field, and
+    TEXT[!SHOULD,implementation,test]:    the message described by that length field, to the TCP layer at the
+    TEXT[!SHOULD,implementation,test]:    same time (e.g., in a single "write" system call) to make it more
+    TEXT[!SHOULD,implementation,test]:    likely that all the data will be transmitted in a single TCP segment.
 
 SPECIFICATION: references/rfc/rfc7838.txt
   SECTION: [The Alt-Svc HTTP Header Field](#section-3)

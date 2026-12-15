@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime"] }
+aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime", "__fuzz"] }
 arbitrary = "1"
 bytes = "1"
 http = "1"
@@ -75,6 +75,13 @@ bench = false
 [[bin]]
 name = "parse_no_proxy"
 path = "fuzz_targets/parse_no_proxy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_dns_wire"
+path = "fuzz_targets/parse_dns_wire.rs"
 test = false
 doc = false
 bench = false

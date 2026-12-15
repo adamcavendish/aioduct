@@ -1,0 +1,131 @@
+# Curated DNS wire codec, compression, TTL, negative caching, EDNS0, response
+# matching, and TCP framing requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1035.txt#section-3.1"
+level = "MUST"
+quote = '''
+The
+high order two bits of every length octet must be zero, and the
+remaining six bits of the length field limit the label to 63 octets or
+less.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1035.txt#section-3.1"
+quote = '''
+To simplify implementations, the total length of a domain name (i.e.,
+label octets and label length octets) is restricted to 255 octets or
+less.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1035.txt#section-4.1.4"
+level = "MUST"
+quote = '''
+Programs are free to avoid using pointers in messages they generate,
+although this will reduce datagram capacity, and may cause truncation.
+However all programs are required to understand arriving messages that
+contain pointers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2181.txt#section-8"
+level = "SHOULD"
+quote = '''
+Implementations should treat TTL values received with the most
+significant bit set as if the entire value received was zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2308.txt#section-5"
+quote = '''
+When the authoritative server creates this record its TTL
+is taken from the minimum of the SOA.MINIMUM field and SOA's TTL.
+'''
+
+[[spec]]
+target = "references/rfc/rfc3597.txt#section-3"
+level = "MUST"
+quote = '''
+To enable new RR types to be deployed without server changes, name
+servers and resolvers MUST handle RRs of unknown type transparently.
+That is, they must treat the RDATA section of such RRs as
+unstructured binary data, storing and transmitting it without change
+[RFC1123].
+'''
+
+[[spec]]
+target = "references/rfc/rfc3597.txt#section-4"
+level = "MUST"
+quote = '''
+To avoid such corruption, servers MUST NOT compress domain names
+embedded in the RDATA of types that are class-specific or not well-
+known.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4343.txt#section-3"
+level = "MUST"
+quote = '''
+According to the original DNS design decision, comparisons on name
+lookup for DNS queries should be case insensitive [STD13].  That is
+to say, a lookup string octet with a value in the inclusive range
+from 0x41 to 0x5A, the uppercase ASCII letters, MUST match the
+identical value and also match the corresponding value in the
+inclusive range from 0x61 to 0x7A, the lowercase ASCII letters.  A
+lookup string octet with a lowercase ASCII letter value MUST
+similarly match the identical value and also match the corresponding
+value in the uppercase ASCII letter range.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5452.txt#section-9.1"
+level = "MUST"
+quote = '''
+A resolver implementation MUST match responses to all of the
+following attributes of the query:
+
+o  Source address against query destination address
+
+o  Destination address against query source address
+
+o  Destination port against query source port
+
+o  Query ID
+
+o  Query name
+
+o  Query class and type
+
+before applying DNS trustworthiness rules (see Section 5.4.1 of
+[RFC2181]).
+
+A mismatch and the response MUST be considered invalid.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6891.txt#section-6.1.1"
+level = "MUST"
+quote = '''
+When an OPT RR is included within any DNS message, it MUST be the
+only OPT RR in that message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6891.txt#section-6.2.3"
+level = "MUST"
+quote = '''
+Values lower than 512 MUST be treated as equal to 512.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7766.txt#section-8"
+level = "SHOULD"
+quote = '''
+DNS clients and servers SHOULD pass the two-octet length field, and
+the message described by that length field, to the TCP layer at the
+same time (e.g., in a single "write" system call) to make it more
+likely that all the data will be transmitted in a single TCP segment.
+'''

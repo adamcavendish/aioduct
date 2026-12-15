@@ -1,0 +1,129 @@
+#![no_main]
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use aioduct::__fuzz::dns_wire::{
+    StructuredWireInput, check_name_from_ascii, check_raw_packet, check_structured_roundtrip,
+    check_tcp_framing,
+};
+use arbitrary::Unstructured;
+use libfuzzer_sys::fuzz_target;
+
+const MAX_INPUT_LEN: usize = 8192;
+const LABEL_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT_LEN {
+        return;
+    }
+
+    let raw_res = check_raw_packet(data);
+    assert!(raw_res.is_ok(), "raw DNS wire invariant failed: {raw_res:?}");
+
+    let tcp_res = check_tcp_framing(data);
+    assert!(
+        tcp_res.is_ok(),
+        "DNS TCP framing invariant failed: {tcp_res:?}"
+    );
+
+    if let Ok(text) = std::str::from_utf8(data) {
+        let res = check_name_from_ascii(text);
+        assert!(res.is_ok(), "DNS name ASCII invariant failed: {res:?}");
+    }
+
+    fuzz_structured(data);
+});
+
+fn fuzz_structured(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let Ok(input) = build_structured_input(&mut u) else {
+        return;
+    };
+    let res = check_structured_roundtrip(input);
+    assert!(
+        res.is_ok(),
+        "structured DNS wire round-trip invariant failed: {res:?}"
+    );
+}
+
+fn build_structured_input(u: &mut Unstructured<'_>) -> arbitrary::Result<StructuredWireInput> {
+    let base_zone = gen_domain(u, 1..=2)?;
+    let q_prefix = gen_label(u, 1..=10)?;
+    let qname = format!("{q_prefix}.{base_zone}.");
+    let cname_target = format!("{}.{base_zone}.", gen_label(u, 1..=8)?);
+
+    let soa_owner = if u.arbitrary::<bool>()? {
+        format!("{base_zone}.")
+    } else {
+        gen_domain(u, 1..=2)?
+    };
+    let soa_mname = format!("ns1.{base_zone}.");
+    let soa_rname = format!("hostmaster.{base_zone}.");
+
+    let unknown_len = u.int_in_range(0usize..=64)?;
+    let mut unknown_rdata = vec![0u8; unknown_len];
+    u.fill_buffer(&mut unknown_rdata)?;
+
+    let edns_opt_len = u.int_in_range(0usize..=32)?;
+    let mut edns_opt_data = vec![0u8; edns_opt_len];
+    u.fill_buffer(&mut edns_opt_data)?;
+
+    let ipv4_bytes: [u8; 4] = u.arbitrary()?;
+    let ipv6_bytes: [u8; 16] = u.arbitrary()?;
+
+    Ok(StructuredWireInput {
+        id: u.arbitrary()?,
+        multicast: u.arbitrary()?,
+        unicast_response: u.arbitrary()?,
+        cache_flush: u.arbitrary()?,
+        rd: u.arbitrary()?,
+        cd: u.arbitrary()?,
+        ad: u.arbitrary()?,
+        aa: u.arbitrary()?,
+        ra: u.arbitrary()?,
+        qname,
+        qtype: u.arbitrary()?,
+        cname_target,
+        ipv4: Ipv4Addr::from(ipv4_bytes),
+        ipv6: Ipv6Addr::from(ipv6_bytes),
+        soa_owner,
+        soa_mname,
+        soa_rname,
+        soa_ttl: u.arbitrary()?,
+        soa_minimum: u.arbitrary()?,
+        answer_ttl: u.arbitrary()?,
+        unknown_rtype: u.arbitrary()?,
+        unknown_rdata,
+        include_edns: u.arbitrary()?,
+        udp_payload_size: u.arbitrary()?,
+        extended_rcode: u.arbitrary()?,
+        dnssec_ok: u.arbitrary()?,
+        edns_opt_code: u.arbitrary()?,
+        edns_opt_data,
+    })
+}
+
+fn gen_domain(
+    u: &mut Unstructured<'_>,
+    label_count: std::ops::RangeInclusive<usize>,
+) -> arbitrary::Result<String> {
+    let count = u.int_in_range(label_count)?;
+    let mut labels = Vec::with_capacity(count);
+    for _ in 0..count {
+        labels.push(gen_label(u, 1..=12)?);
+    }
+    Ok(labels.join("."))
+}
+
+fn gen_label(
+    u: &mut Unstructured<'_>,
+    len_range: std::ops::RangeInclusive<usize>,
+) -> arbitrary::Result<String> {
+    let len = u.int_in_range(len_range)?;
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        let idx = u.int_in_range(0..=LABEL_ALPHABET.len() - 1)?;
+        out.push(char::from(LABEL_ALPHABET[idx]));
+    }
+    Ok(out)
+}

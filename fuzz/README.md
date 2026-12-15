@@ -48,6 +48,12 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rule strings and structure-aware domain, wildcard, and IPv4/IPv6 CIDR
   generators verifying strict port/CIDR validation, bracketed IPv6 CIDRs,
   label-boundary and IP-suffix isolation, and ASCII case-insensitivity.
+- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire` (RFC 1035/2181/2308/3596/3597/4343/5452/6762/6891/7766)
+  with raw wire packets, TCP 2-byte framed streams, ASCII names, and
+  structure-aware query/response generators verifying compression pointer safety,
+  uncompressed/compressed round-trips, 0x20 case preservation, `Unicast` vs
+  `Multicast` bit-15 isolation, EDNS0 OPT constraints, RFC 5452 response
+  matching, and RFC 2308 negative TTL zone ownership.
 
 ## Common commands
 
@@ -64,6 +70,7 @@ just fuzz-check parse_cookies
 just fuzz-check parse_hsts
 just fuzz-check parse_netrc
 just fuzz-check parse_no_proxy
+just fuzz-check parse_dns_wire
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -75,6 +82,7 @@ just fuzz-explore parse_cookies 30
 just fuzz-explore parse_hsts 30
 just fuzz-explore parse_netrc 30
 just fuzz-explore parse_no_proxy 30
+just fuzz-explore parse_dns_wire 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz
