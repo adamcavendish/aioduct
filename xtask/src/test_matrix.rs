@@ -13,6 +13,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "conn_lifecycle",
     "decompression",
     "headers",
+    "observability",
     "proxy",
     "redirects",
     "retry",
