@@ -153,6 +153,13 @@ pub(crate) fn known_h1_content_length(headers: &HeaderMap) -> Option<u64> {
     parse_content_length(headers, "request").ok().flatten()
 }
 
+pub(crate) fn response_content_length(headers: &HeaderMap) -> Option<u64> {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return None;
+    }
+    parse_content_length(headers, "response").ok().flatten()
+}
+
 pub(crate) fn validate_response_content_length(
     request_method: &http::Method,
     status: http::StatusCode,

@@ -1489,28 +1489,63 @@ async fn peer_close_codes_reach_the_caller_and_preserve_the_advertisement() {
     }
 }
 
+async fn bind_tcp_and_silent_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
+    let mut busy = Vec::new();
+    for _ in 0..64 {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        match tokio::net::UdpSocket::bind(addr).await {
+            Ok(udp) => return (tcp, udp),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => busy.push(tcp),
+            Err(err) => panic!("failed to bind silent UDP socket on {addr}: {err}"),
+        }
+    }
+    panic!("failed to bind a matching TCP/UDP loopback port pair after 64 attempts");
+}
+
 #[tokio::test]
 async fn always_h3_connect_failure_does_not_fall_back_to_tcp() {
-    let (tcp_addr, _, tcp_counter) =
-        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], |_request| async {
+    let (tcp_listener, silent_udp) = bind_tcp_and_silent_udp().await;
+    let (tcp_addr, _, tcp_counter) = aioduct_test_server::tls::tls_server_on_listener(
+        tcp_listener,
+        &[b"http/1.1"],
+        |_request| async {
             Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(b"tcp"))))
-        })
-        .await;
+        },
+    )
+    .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .connect_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
 
-    let result = client
+    let error = client
         .get(&format!("https://127.0.0.1:{}/strict", tcp_addr.port()))
         .unwrap()
         .send()
-        .await;
+        .await
+        .unwrap_err();
 
-    assert!(result.is_err());
-    assert_eq!(tcp_counter.requests(), 0);
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            aioduct::AioductError::ConnectTimeout
+        ),
+        "{error:?}"
+    );
+    let mut packet = [0; 1500];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), silent_udp.recv(&mut packet))
+            .await
+            .expect("QUIC did not send an initial packet to the reserved UDP port")
+            .unwrap()
+            > 0
+    );
+    assert_eq!((tcp_counter.connections(), tcp_counter.requests()), (0, 0));
+    drop(silent_udp);
 }
