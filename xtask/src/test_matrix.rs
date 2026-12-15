@@ -16,6 +16,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "headers",
     "http1",
     "observability",
+    "protocol_semantics",
     "proxy",
     "redirects",
     "retry",
