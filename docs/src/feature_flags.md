@@ -9,7 +9,6 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `tokio`               | tokio, async-io, blocking                   | Stable       | Tokio async runtime                                                                                                |
 | `smol`                | smol, async-io, futures-io, blocking        | Stable       | Smol async runtime                                                                                                 |
 | `compio`              | compio-runtime, async-io, blocking          | Experimental | Compio runtime (io_uring / IOCP)                                                                                   |
-| `wasm`                | wasm-bindgen, web-sys, js-sys               | Experimental | Compatible browser/worker Fetch runtime                                                                            |
 | `wasi-p2`             | wasi                                        | Experimental | WASI Preview 2 guest HTTP client                                                                                   |
 | `wasmtime`            | wasmtime, wasmtime-wasi, wasmtime-wasi-http | Experimental | Wasmtime host-side WASI HTTP adapter                                                                               |
 | `rustls`              | rustls, webpki-roots, rustls-pemfile        | Stable       | TLS backend via rustls; requires exactly one rustls provider                                                       |
@@ -40,10 +39,10 @@ Native builds use `async-io` for [endpoint discovery deadlines](runtime.md#prima
 workers and `scoped-tls` to track the client's limit across resolver calls.
 The timer and system discovery work on any native executor. Hickory and
 ordinary lookups through Tokio's default resolver require a Tokio context.
-Browser and WASI targets use host-managed resolution.
+WASI guests use host-managed resolution.
 
 [Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-requires no additional native feature. Fetch and WASI HTTP reject this option
+requires no additional native feature. WASI HTTP rejects this option
 at build time.
 
 ## TLS Provider Features
@@ -55,7 +54,7 @@ Use `rustls` for the HTTPS backend and choose exactly one rustls crypto provider
 If no runtime feature is selected, aioduct emits a compile error:
 
 ```text
-error: aioduct: enable at least one runtime feature: tokio, smol, compio, wasm, or wasi-p2
+error: aioduct: enable at least one runtime feature: tokio, smol, compio, or wasi-p2
 ```
 
 ## Common Feature Combinations
@@ -128,8 +127,7 @@ aioduct = { version = "0.2.6", features = ["wasmtime", "compio", "rustls", "rust
 
 `aioduct::wasmtime` accepts native `RuntimePoll` transports such as
 `TokioClient` and `SmolClient`. It also provides `CompioHostTransport`, which
-owns a local-runtime worker bridge for `CompioClient` builders. It does not
-enable browser `wasm`, because browser Fetch has no Wasmtime host hook. See
+owns a local-runtime worker bridge for `CompioClient` builders. See
 `examples/wasmtime-host` for runnable host examples for each native forwarding
 transport.
 

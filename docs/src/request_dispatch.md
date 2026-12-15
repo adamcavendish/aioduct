@@ -6,9 +6,8 @@ page defines when a request may be sent again, how the outbound protocol is
 selected, and which timeout owns connection establishment.
 
 These guarantees apply to the native Tokio, smol, and compio clients. Blocking
-clients inherit them from the wrapped native client. Browser Fetch and wasi-p2
-use platform-managed transports, so their pooling, proxy, and protocol retry
-decisions remain host-controlled.
+clients inherit them from the wrapped native client. The WASI host controls pooling,
+proxy routing, and protocol retries for `wasi-p2` guest requests.
 
 ## Replay Safety
 
@@ -158,7 +157,6 @@ forward-proxy dispatch is also separate from the transparent CONNECT mode.
 | smol | Shared Send path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, TLS, and proxies |
 | compio | Local path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, TLS, and proxies |
 | blocking | Guarantees inherited from the wrapped native client |
-| wasm | Browser-managed Fetch transport |
 | wasi-p2 | Host-managed WASI HTTP transport |
 
 Every dispatch change requires focused policy tests and a representative real

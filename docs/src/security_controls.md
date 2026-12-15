@@ -34,9 +34,10 @@ unsupported trailer components, response digest bodies over the configured cap,
 responses. Synthesized response digest fields are skipped for bodyless responses
 such as `HEAD`, `204`, `205`, and `304`. Automatic trailer generation remains
 Future Work because request and response trailer transport semantics are not yet
-consistent across native HTTP/1, HTTP/2, HTTP/3, browser Fetch, WASI, and
+consistent across native HTTP/1, HTTP/2, HTTP/3, WASI, and
 forwarding paths.
 
-## Platform-Managed Runtimes
+## WASI Preview 2
 
-Browser `wasm` and `wasi-p2` transports delegate parts of caching, TLS verification, and network policy to the host. aioduct still applies API-level request construction and header validation where those runtimes expose the necessary controls.
+The `wasi-p2` guest delegates TLS verification and network policy to the host.
+The guest validates the request and headers before submitting them to the host.

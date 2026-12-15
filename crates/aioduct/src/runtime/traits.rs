@@ -55,7 +55,7 @@ pub trait BlockingRuntime: RuntimeCompletion {
     ) -> Result<F::Output, crate::error::AioductError>;
 }
 
-/// Thread-local spawning for completion-based runtimes (compio, wasm).
+/// Thread-local spawning for completion-based runtimes (compio).
 ///
 /// The spawned future does **not** need to be `Send` — it will never migrate
 /// between threads. This is the natural model for io_uring/IOCP and

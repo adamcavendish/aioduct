@@ -28,7 +28,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 ## Features
 
 - **No hyper-util** — custom IO adapters and executor directly against `hyper::rt` traits
-- **Multi-runtime** — tokio, smol, and compio (io_uring) via feature flags; compatible WASM browser/worker and WASI Preview 2 support
+- **Multi-runtime** — tokio, smol, and compio (io_uring) via feature flags, plus a WASI Preview 2 guest client
 - **rustls TLS** — async handshake with ALPN-based HTTP/1.1 and HTTP/2 negotiation
 - **Connection pooling** — keyed by scheme, authority, protocol hint, proxy route, forced transport address, and effective HTTP/3 endpoint, with idle timeout and per-host limits plus `pool_stats()` diagnostics (hit/miss/eviction counters and per-host idle/active inventory)
 - **Redirect following** — RFC-compliant handling of 301/302/303/307/308 with sensitive header stripping and content header removal
@@ -130,7 +130,6 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `tokio`   | Tokio async runtime                    | Stable       |
 | `smol`    | Smol async runtime                     | Stable       |
 | `compio`  | Compio runtime (io_uring / IOCP)       | Experimental |
-| `wasm`    | Compatible browser/worker WASM via host Fetch API | Experimental |
 | `wasi-p2` | WASI Preview 2 guest HTTP client       | Experimental |
 | `wasmtime` | Host-side Wasmtime WASI HTTP adapter  | Experimental |
 | `rustls`  | TLS via rustls; requires exactly one rustls provider | Stable |
@@ -518,7 +517,7 @@ pub trait Resolve: Send + Sync + 'static {
 |---|---|---|
 | hyper | 1.x via hyper-util legacy | 1.x direct |
 | hyper-util | Required | Not used |
-| Runtime | tokio only | tokio / smol / compio / wasm / wasi |
+| Native async runtimes | tokio | tokio / smol / compio |
 | TLS | rustls or native-tls | rustls (`native-tls` reserved for future support) |
 | HTTP/3 | Experimental | Experimental |
 | io_uring | No | Via compio |
@@ -545,8 +544,8 @@ pub trait Resolve: Send + Sync + 'static {
 
 Run `just build` to build only the aioduct library with Tokio, smol, compio,
 and their blocking wrappers. Use `just build-workspace` to include the CLI,
-companion crates, and examples. Browser WASM and WASI-P2 have separate test
-commands, `just test-wasm` and `just test-wasi-p2`.
+companion crates, and examples. Run WASI-P2 guest tests separately with
+`just test-wasi-p2`.
 
 `just test-all` runs the three native runtimes together with each rustls
 provider. It also runs the full Wasmtime suites with smol and compio

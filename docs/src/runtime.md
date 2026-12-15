@@ -155,7 +155,7 @@ Use a separate client for destinations that need ordinary routing.
 IP literals follow ordinary routing. A direct request with `force_addr`
 stays pinned for same-origin redirects. A cross-origin redirect clears the
 override, including on retries of the new target. A proxy route to a named
-origin returns `Unsupported` even with `force_addr`. Unix sockets, Fetch and
+origin returns `Unsupported` even with `force_addr`. Unix sockets and
 WASI HTTP reject the option at build time.
 
 A cache hit needs no endpoint selection. With this option enabled,

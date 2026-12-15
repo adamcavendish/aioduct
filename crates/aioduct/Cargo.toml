@@ -36,7 +36,6 @@ zstd = ["dep:zstd"]
 deflate = ["dep:flate2"]
 tower = ["dep:tower-service", "dep:tower-layer"]
 tracing = ["dep:tracing"]
-wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
 wasi-p2 = ["dep:wasi"]
 wasmtime = [
     "dep:wasmtime",
@@ -74,7 +73,6 @@ httpdate = { workspace = true, optional = true }
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 lru = { workspace = true, optional = true }
-js-sys = { workspace = true, optional = true }
 memchr.workspace = true
 mime = { workspace = true, optional = true }
 percent-encoding.workspace = true
@@ -94,13 +92,6 @@ tower-service = { workspace = true, optional = true }
 tracing = { workspace = true, features = ["std"], optional = true }
 url.workspace = true
 wasi = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = [
-    "Headers", "Request", "RequestInit", "RequestMode",
-    "Response", "ReadableStream", "ReadableStreamDefaultReader",
-    "AbortController", "AbortSignal",
-] }
 webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
@@ -129,7 +120,6 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Networking
 http.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-wasm-bindgen-test.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 aioduct-test-server = { workspace = true, features = ["http3"] }
@@ -174,7 +164,6 @@ features = [
     "deflate",
     "tower",
     "tracing",
-    "wasm",
     "wasi-p2",
     "wasmtime",
 ]

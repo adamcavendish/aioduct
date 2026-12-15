@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `ContentRange` with strict RFC 9110 §§14.4, 15.3.7, and 15.5.17 byte-range
   parsing, invariant-preserving formatting, and accessors (`byte_range()`,
   `byte_len()`, `complete_length()`, `is_unsatisfied()`), exposed via
-  `content_range()` on `Response`, `BlockingResponse`, `WasmResponse`,
+  `content_range()` on `Response`, `BlockingResponse`,
   `WasiResponse`, and `ResponseExt` for single-part `206 Partial Content` and
   unsatisfied `416 Range Not Satisfiable` responses.
 - Add parallel chunk-download controls on both `ChunkDownloadSend` and
@@ -259,8 +259,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refresh the HTTP transports, compression libraries, synchronization
   primitives, and telemetry examples. The workspace uses Hyper 1.13, h2
   0.4.21, Tokio 1.54.1, and the Compio 0.20.0-beta.2 component releases.
-  The Cloudflare Worker fixture uses worker-rs and worker-build 0.9.0 with
-  Wrangler 4.171.0.
 - **BREAKING CHANGE**: Raise the minimum supported Rust version from 1.95 to 1.97.
 - **BREAKING CHANGE**: Upgrade the optional Wasmtime host integration from
   Wasmtime 46 to 51. Hosts enabling `wasmtime` must use matching Wasmtime 51
@@ -362,6 +360,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rust 1.99 Clippy compatibility.
 
 ### Removed
+- **Breaking** Remove the `wasm` feature, `aioduct::wasm`, `WasmClient`, and
+  `OwnedWasmRequestBuilder`. Browser and Worker applications should use their
+  host's Fetch API or a Fetch-based client. The `wasi-p2` guest client and
+  the native `wasmtime` host adapter remain available.
 - **Breaking** Remove `RawUpgraded::downcast<T>()` and `RawUpgradedParts<T>`.
   Use `response.upgrade().await?` for a bidirectional stream. Calling
   `into_inner()` detaches channel observation and returns a `RawUpgraded<M>`

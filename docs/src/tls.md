@@ -87,13 +87,11 @@ The backend/provider split keeps room for future TLS backends. A `native-tls` ba
 | smol | rustls | Same TLS configuration as Tokio |
 | compio | rustls | Same TLS configuration through the local client path |
 | blocking | Wrapped native client | Inherits the configured async client TLS behavior |
-| wasm | Browser-managed | Certificate verification, SNI, ALPN, and roots are controlled by the browser |
 | wasi-p2 | Host-managed | Certificate verification, SNI, ALPN, and roots are controlled by the WASI host |
 
 Native clients expose TLS version bounds, SNI enablement, extra root certificates,
 client identity, CRLs, hostname-verification bypass for tests, and a fully custom
-rustls configuration. Browser and WASI clients intentionally do not duplicate
-host-managed TLS policy knobs.
+rustls configuration. The WASI host owns these settings for guest requests.
 
 For operator-provided CA bundles, use the fallible PEM bundle path:
 

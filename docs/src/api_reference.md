@@ -41,8 +41,8 @@ let client = TokioClient::builder()
 Tokio, smol, and compio share the same native client builder surface. Blocking
 clients wrap an already-configured async or local client, so pool, timeout,
 TLS, proxy, retry, and HTTP/2 keep-alive settings are preserved by the wrapper.
-Wasm and wasi-p2 clients use platform-managed transports, so connection
-pooling, DNS, proxy, and TLS details are controlled by the browser or WASI host.
+The [WASI guest](wasi_p2.md) delegates pooling, DNS, proxy routing, and TLS
+to the host.
 
 ### HTTP Methods
 
@@ -109,8 +109,8 @@ HTTP/1.1. Unknown-length
 streaming bodies and smaller bodies retain the normal `Auto` protocol choice;
 explicit request protocol settings take precedence. The policy does not buffer,
 split, retry, or duplicate request bodies. CONNECT and Upgrade requests bypass
-this rule. It applies to native request execution; `forward()` and platform-managed
-Wasm/WASI transports retain their existing protocol behavior. The endpoint must
+this rule. It applies to native request execution; `forward()` and the
+WASI guest transport retain their existing protocol behavior. The endpoint must
 accept HTTP/1.1: a protocol rejection is returned without an auto-tune fallback.
 
 To change the threshold, use
@@ -649,8 +649,8 @@ let url = resp.url();                 // &Uri — final URL after redirects
 # }
 ```
 
-`content_range()` is available on `Response`, `BlockingResponse`, `WasmResponse`,
-`WasiResponse`, and `ResponseExt`. Following RFC 9110 §§14.4, 15.3.7, and
+`content_range()` is available on `Response`, `BlockingResponse`, `WasiResponse`,
+and `ResponseExt`. Following RFC 9110 §§14.4, 15.3.7, and
 15.5.17, it returns `Some(ContentRange)` only for a single-part
 `206 Partial Content` response with a satisfied byte range (excluding
 `multipart/byteranges` / `multipart/x-byteranges`) or a
@@ -827,8 +827,8 @@ selected headers, typed attempt and acquisition facts, upload/body terminal
 facts, independent channel handoff/I/O, connection establishment/lifecycle,
 finish summaries, original DATA summaries, and independent SSE
 lifecycle/statistics callbacks. The response, body-stream, SSE, and upgraded
-channel types do not carry the observer type. Host-managed browser/WASI paths
-remain subject to their documented transport visibility limits. See the
+channel types do not carry the observer type. WASI guests observe requests and
+response bodies while the host observes the underlying connections. See the
 complete runtime-specific references for local executables that exercise the
 native callback families together: [Tokio](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/observability),
 [smol](https://github.com/adamcavendish/aioduct/tree/main/examples/smol/observability),
@@ -859,9 +859,8 @@ Generic async code can use `SseResponseExt::into_sse_stream` and `SseStreamExt`.
 Its named `Next<'a>` future supports an optional `for<'a> S::Next<'a>: Send`
 bound, without imposing it on Local consumers. Blocking SSE reuses this associated
 stream and its persistent runtime session; it has no second parser or observer.
-Browser/WASI implement these extension traits too, but their new Observer integration
-is still pending. Browser pending reads remain owned by each `next` future; WASI's
-trait future still drives the existing synchronous host read.
+The WASI guest implements these extension traits. Polling its `next` future
+drives a synchronous host read.
 
 
 ## Trailers

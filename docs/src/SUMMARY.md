@@ -5,7 +5,7 @@
 - [Feature Flags](feature_flags.md)
 - [Architecture](architecture.md)
 - [Runtime Trait](runtime.md)
-- [WASM/WASI Parity](wasm_parity.md)
+- [WASI Preview 2 Guest](wasi_p2.md)
 - [Wasmtime Host Adapter](wasmtime_host.md)
 - [TLS & HTTPS](tls.md)
 - [Connection Pool](connection_pool.md)

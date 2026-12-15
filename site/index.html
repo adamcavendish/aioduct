@@ -3,103 +3,89 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>aioduct — The HTTP client that runs everywhere</title>
-    <meta name="description" content="Async-native Rust HTTP client with HTTP/3, WASM, multi-runtime support, and more. Built on hyper 1.x.">
+    <title>aioduct — An HTTP client for Tokio, smol, and compio</title>
+    <meta name="description" content="Rust HTTP client for Tokio, smol, and compio with connection pooling, retries, streaming, caching, and request forwarding.">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cpath fill='none' stroke='%237683ed' stroke-width='4' d='M3 31V18C3 1 33 1 33 18V31M11 31V18C11 11 25 11 25 18V31M0 25H14M22 25H36'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <!-- Hero Section -->
     <header class="hero">
         <div class="container">
-            <h1>aioduct</h1>
-            <p class="tagline">The HTTP client that runs everywhere — even right here.</p>
-            <p class="subtitle">Async-native Rust HTTP client built on hyper 1.x. Multi-runtime, HTTP/3, WASM, bandwidth limiting, connection coalescing, and more.</p>
-
-            <nav class="hero-links">
-                <a href="docs/" class="btn btn-primary">Documentation</a>
-                <a href="dev/bench/" class="btn">Benchmarks</a>
-                <a href="https://docs.rs/aioduct" class="btn">API Reference</a>
-                <a href="https://github.com/adamcavendish/aioduct" class="btn">GitHub</a>
-                <a href="https://crates.io/crates/aioduct" class="btn">crates.io</a>
+            <nav class="topbar" aria-label="Main">
+                <a class="brand" href="#" aria-label="aioduct home">
+                    <svg aria-hidden="true" width="32" height="32" viewBox="0 0 36 36" stroke="currentColor" fill="none" stroke-width="4">
+                        <path d="M3 31V18C3 1 33 1 33 18V31M11 31V18C11 11 25 11 25 18V31M0 25H14M22 25H36"/>
+                    </svg>
+                    aioduct
+                </a>
+                <a href="docs/">Docs</a>
+                <a href="https://docs.rs/aioduct" class="api-link">API</a>
+                <a href="dev/bench/">Benchmarks</a>
+                <a href="https://github.com/adamcavendish/aioduct">GitHub<span aria-hidden="true"> ↗</span></a>
             </nav>
 
-            <div class="demo-panel">
-                <div class="demo-header">
-                    <span class="demo-title">Live WASM Demo</span>
-                    <span class="demo-status" id="wasm-status">Loading WASM…</span>
-                </div>
-                <div class="demo-code">
-                    <pre><code id="demo-code">let client = WasmClient::new();
-let resp = client.get("https://httpbin.org/get")?
-    .send().await?;
-let data: serde_json::Value = resp.json()?;</code></pre>
-                </div>
-                <div class="demo-controls">
-                    <button id="run-btn" class="btn btn-primary" disabled>Run</button>
-                    <select id="demo-select">
-                        <optgroup label="GET Requests">
-                            <option value="fetch_json" data-url="https://httpbin.org/get">GET JSON</option>
-                            <option value="fetch_url" data-url="https://httpbin.org/ip">GET plain text (IP)</option>
-                            <option value="fetch_ip_info" data-url="https://httpbin.org/ip">Your IP address</option>
-                            <option value="fetch_html" data-url="https://httpbin.org/html">GET HTML content</option>
-                            <option value="fetch_utf8" data-url="https://httpbin.org/encoding/utf8">GET UTF-8 content</option>
-                            <option value="fetch_large_response" data-url="https://httpbin.org/bytes/10000">Large response (10KB)</option>
-                            <option value="fetch_query_params" data-url="https://httpbin.org/get">GET with query params</option>
-                            <option value="fetch_typed_query" data-url="https://httpbin.org/get">Typed query (serde)</option>
-                        </optgroup>
-                        <optgroup label="Headers &amp; Auth">
-                            <option value="fetch_with_headers" data-url="https://httpbin.org/headers">Custom headers</option>
-                            <option value="fetch_with_bearer" data-url="https://httpbin.org/bearer">Bearer auth</option>
-                            <option value="fetch_basic_auth" data-url="https://httpbin.org/basic-auth/demo/secret">Basic auth</option>
-                            <option value="fetch_user_agent" data-url="https://httpbin.org/user-agent">Custom User-Agent</option>
-                            <option value="fetch_cookies" data-url="https://httpbin.org/anything">Send cookies</option>
-                            <option value="fetch_cookie_session" data-url="https://httpbin.org">CookieJar session</option>
-                            <option value="fetch_response_headers" data-url="https://httpbin.org/response-headers?X-Custom=hello&X-Powered-By=aioduct">Response headers</option>
-                        </optgroup>
-                        <optgroup label="Other Methods">
-                            <option value="post_json" data-url="https://httpbin.org/post">POST JSON body</option>
-                            <option value="put_json" data-url="https://httpbin.org/put">PUT JSON body</option>
-                            <option value="patch_json" data-url="https://httpbin.org/patch">PATCH JSON body</option>
-                            <option value="delete_request" data-url="https://httpbin.org/delete">DELETE</option>
-                            <option value="head_request" data-url="https://httpbin.org/get">HEAD (no body)</option>
-                            <option value="post_form" data-url="https://httpbin.org/post">POST form-urlencoded</option>
-                            <option value="post_binary" data-url="https://httpbin.org/post">POST binary data</option>
-                            <option value="fetch_anything" data-url="https://httpbin.org/anything">Custom method (OPTIONS)</option>
-                        </optgroup>
-                        <optgroup label="Advanced">
-                            <option value="fetch_with_timeout" data-url="https://httpbin.org/delay/1">Timeout (3s limit, 1s delay)</option>
-                            <option value="fetch_timeout_fail" data-url="https://httpbin.org/delay/10">Timeout (triggers error)</option>
-                            <option value="error_handling" data-url="https://httpbin.org/status/404">Error handling (404)</option>
-                            <option value="error_handling_500" data-url="https://httpbin.org/status/500">Error handling (500)</option>
-                            <option value="fetch_redirect" data-url="https://httpbin.org/redirect/3">Follow redirects (3 hops)</option>
-                            <option value="fetch_status_codes" data-url="https://httpbin.org/status">Status code tour</option>
-                            <option value="fetch_conditional" data-url="https://httpbin.org/etag/test123">Conditional requests (ETag)</option>
-                            <option value="fetch_cache_headers" data-url="https://httpbin.org/cache/60">Cache headers</option>
-                            <option value="fetch_gzip" data-url="https://httpbin.org/gzip">Gzip encoding</option>
-                            <option value="fetch_content_negotiation" data-url="https://httpbin.org/anything">Content negotiation</option>
-                            <option value="fetch_multiple" data-url="https://httpbin.org/ip,https://httpbin.org/get,https://httpbin.org/user-agent">Sequential requests (3x)</option>
-                            <option value="fetch_streaming" data-url="https://httpbin.org/bytes/4096">Streaming download (4KB)</option>
-                            <option value="fetch_link_pagination" data-url="https://httpbin.org/response-headers?Link=%3Chttps%3A%2F%2Fhttpbin.org%2Fget%3Fpage%3D2%3E%3B%20rel%3D%22next%22%2C%20%3Chttps%3A%2F%2Fhttpbin.org%2Fget%3Fpage%3D1%3E%3B%20rel%3D%22prev%22">Link header parsing</option>
-                            <option value="fetch_problem_details" data-url="https://httpbin.org/status/422">Problem Details (RFC 9457)</option>
-                        </optgroup>
-                    </select>
-                </div>
-                <div class="demo-output" id="demo-output">
-                    <span class="placeholder">Click "Run" to fire a real HTTP request from WASM</span>
-                </div>
-                <noscript>
-                    <div class="demo-fallback">
-                        <p>This demo requires JavaScript and WebAssembly. Here's what it looks like:</p>
-                        <pre>HTTP 200 OK
-
-{
-  "origin": "1.2.3.4",
-  "url": "https://httpbin.org/get",
-  ...
-}</pre>
+            <div class="intro">
+                <div>
+                    <h1>Rust HTTP on<br><span>your runtime.</span></h1>
+                    <p>An HTTP client built on hyper 1.x for Tokio, smol, and compio. Control DNS, connection reuse, and retries.</p>
+                    <div class="hero-links">
+                        <a href="docs/getting_started.html" class="btn btn-primary">Get started <span aria-hidden="true">→</span></a>
+                        <a href="#configurator" class="btn">Configure features</a>
                     </div>
-                </noscript>
+                </div>
+
+                <div class="example">
+                    <div class="runtime-picker" role="group" aria-label="Example runtime">
+                        <button aria-pressed="true" value="tokio">Tokio</button>
+                        <button aria-pressed="false" value="smol">smol</button>
+                        <button aria-pressed="false" value="compio">compio</button>
+                        <span>Rust</span>
+                    </div>
+                    <pre><code id="request-example"><b>use</b> std::time::<i>Duration</i>;
+<b>use</b> aioduct::{<i>RetryConfig</i>, <i data-client>TokioClient</i>};
+
+<b>let</b> client = <i data-client>TokioClient</i>::builder()
+    .timeout(<i>Duration</i>::from_secs(<em>5</em>))
+    .retry(<i>RetryConfig</i>::default())
+    .<span id="build-method">build</span>()?;
+
+<b>let</b> response = client
+    .<span id="get-method">get</span>(<em>"http://localhost:8080"</em>)?
+    .send().<b>await</b>?;
+println!(<em>"{}"</em>, response.status());</code></pre>
+                    <div class="install">
+                        <code>cargo add aioduct -F <span id="runtime-name">tokio</span></code>
+                        <button class="btn btn-small" aria-label="Copy install command">Copy</button>
+                    </div>
+                </div>
             </div>
+
+            <section class="capabilities" aria-label="Feature guides">
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Protocols &amp; DNS</h2>
+                    <p>Use <a href="docs/runtime.html#native-dns-resolution">custom DNS</a> with HTTP/1.1 or HTTP/2. Try experimental <a href="docs/http3.html">HTTP/3</a> on Tokio.</p>
+                </div>
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h5c5 0 5 12 10 12h5M2 18h5c5 0 5-12 10-12h5M19 3l3 3-3 3m0 6 3 3-3 3"/></svg>Connection reuse</h2>
+                    <p>Set <a href="docs/connection_pool.html">pool limits</a>, share HTTP/2 connections, and <a href="https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/observability">trace</a> DNS, TCP, and TLS timings.</p>
+                </div>
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></svg>Retries &amp; caching</h2>
+                    <p>Limit <a href="docs/retry.html">retries</a> with a shared budget. Revalidate <a href="docs/caching.html">cached responses</a> with ETags.</p>
+                </div>
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h3l3-8 4 16 4-13 3 5h3"/></svg>Streaming &amp; downloads</h2>
+                    <p>Read <a href="docs/sse.html">server-sent events</a>, <a href="docs/streaming_upload.html">stream uploads</a>, and download large files with <a href="docs/chunk_download.html">parallel ranges</a>.</p>
+                </div>
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="3" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M8 12h4m4-6h-4v12h4"/></svg>Proxies &amp; gateways</h2>
+                    <p>Route through <a href="docs/proxy.html">HTTP or SOCKS proxies</a>. <a href="docs/request_forwarding.html">Forward</a> request bodies and WebSocket upgrades.</p>
+                </div>
+                <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5zM8 12l3 3 5-6"/></svg>Signatures &amp; credentials</h2>
+                    <p>Sign and verify <a href="docs/http_message_signatures.html">HTTP messages</a>. Keep component credentials in the <a href="docs/wasmtime_host.html">Wasmtime host</a>.</p>
+                </div>
+            </section>
         </div>
     </header>
 
@@ -129,19 +115,14 @@ let data: serde_json::Value = resp.json()?;</code></pre>
                             <span class="feature-desc">io_uring-based runtime</span>
                         </label>
                         <label class="feature-checkbox">
-                            <input type="checkbox" name="feature" value="wasm">
-                            <span class="feature-name">wasm</span>
-                            <span class="feature-desc">Browser via web_sys::fetch</span>
-                        </label>
-                        <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="wasi-p2">
                             <span class="feature-name">wasi-p2</span>
-                            <span class="feature-desc">WASI Preview 2 sockets</span>
+                            <span class="feature-desc">WASI Preview 2 guest via wasi:http</span>
                         </label>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="wasmtime">
                             <span class="feature-name">wasmtime</span>
-                            <span class="feature-desc">Host-side WASI HTTP adapter</span>
+                            <span class="feature-desc">Native host for WASI HTTP components</span>
                         </label>
                     </div>
 
@@ -252,366 +233,6 @@ let data: serde_json::Value = resp.json()?;</code></pre>
 aioduct = { version = "0.2.6", features = ["tokio", "rustls", "json"] }</code></pre>
                     <div id="config-warnings"></div>
                 </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Livery Band — accent divider with key stats -->
-    <section class="livery-band">
-        <div class="container">
-            <div class="livery-stats">
-                <div class="livery-stat">
-                    <div class="stat">5</div>
-                    <div class="stat-label">Async Runtimes</div>
-                </div>
-                <div class="livery-stat">
-                    <div class="stat">113</div>
-                    <div class="stat-label">KB WASM (gzipped)</div>
-                </div>
-                <div class="livery-stat">
-                    <div class="stat">0</div>
-                    <div class="stat-label">Unsafe Code</div>
-                </div>
-                <div class="livery-stat">
-                    <div class="stat">20+</div>
-                    <div class="stat-label">Feature Flags</div>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Comparison Section -->
-    <section class="comparison" id="comparison">
-        <div class="container">
-            <h2>aioduct vs reqwest</h2>
-            <p class="section-intro">Same tasks, side by side. See what aioduct gives you out of the box.</p>
-
-            <div class="comparison-tabs">
-                <button class="tab active" data-tab="retries">Retries</button>
-                <button class="tab" data-tab="streaming">Bandwidth</button>
-                <button class="tab" data-tab="http3">HTTP/3</button>
-                <button class="tab" data-tab="cache">Cache</button>
-                <button class="tab" data-tab="multiruntime">Multi-Runtime</button>
-                <button class="tab" data-tab="otel">Observability</button>
-                <button class="tab" data-tab="doh">DoH/DoT</button>
-            </div>
-
-            <div class="comparison-panels">
-                <div class="comparison-panel active" data-tab="retries">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let client = TokioClient::builder()
-    .retry(aioduct::RetryConfig::default().max_retries(3))
-    .build();
-
-let resp = client.get("https://httpbin.org/get")?
-    .send().await?;
-let data: serde_json::Value = resp.json().await?;</code></pre>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// reqwest has no built-in retry.
-// You need reqwest-middleware + reqwest-retry crates.
-let client = reqwest::Client::new();
-
-let resp = client.get("https://httpbin.org/get")
-    .send().await?;
-let data: serde_json::Value = resp.json().await?;</code></pre>
-                        <span class="panel-note">No built-in retry — requires extra crates</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="streaming">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let client = TokioClient::builder()
-    .max_download_speed(1_048_576) // 1 MB/s  (bytes/sec)
-    .build();
-
-let resp = client
-    .get("https://example.com/large-file")?
-    .send().await?;
-let bytes = resp.bytes().await?;</code></pre>
-                        <span class="panel-highlight">Built-in bandwidth limiting</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>let client = reqwest::Client::new();
-
-let resp = client
-    .get("https://example.com/large-file")
-    .send().await?;
-
-// No bandwidth limiting available.
-// Must manually throttle the byte stream.
-let mut stream = resp.bytes_stream();
-while let Some(chunk) = stream.next().await {
-    // manual throttle logic here...
-}</code></pre>
-                        <span class="panel-note">No bandwidth limiting — manual stream throttle needed</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="http3">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let client = TokioClient::builder()
-    .tls(RustlsConnector::with_webpki_roots())
-    .http3(true)?
-    .build()?;
-
-// Automatically upgrades to HTTP/3 via Alt-Svc
-let resp = client.get("https://cloudflare.com/")?
-    .send().await?;
-println!("{:?}", resp.version()); // HTTP/3</code></pre>
-                        <span class="panel-highlight">Native HTTP/3 with automatic Alt-Svc upgrade</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// HTTP/3 is not available in reqwest.
-//
-// You'd need to use h3 + quinn directly,
-// which requires hundreds of lines of manual
-// connection management, TLS config, and
-// stream handling.
-
-let client = reqwest::Client::new();
-// Always HTTP/1.1 or HTTP/2 — never HTTP/3</code></pre>
-                        <span class="panel-note">HTTP/3 not supported</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="cache">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let cache = HttpCache::with_store(
-    InMemoryCacheStore::new(256),
-);
-let client = TokioClient::builder()
-    .cache(cache)
-    .build()?;
-
-// Second request served from cache
-let r1 = client.get(url)?.send().await?;
-let r2 = client.get(url)?.send().await?;</code></pre>
-                        <span class="panel-highlight">Built-in HTTP cache with pluggable stores</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// reqwest has no built-in HTTP caching.
-// Options:
-// 1. http-cache-reqwest (third-party)
-// 2. Manual Cache-Control/ETag handling
-// 3. External caching proxy
-
-let client = reqwest::Client::new();
-// Every request hits the network
-let r1 = client.get(url).send().await?;
-let r2 = client.get(url).send().await?;</code></pre>
-                        <span class="panel-note">No built-in cache — third-party or manual</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="multiruntime">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>// Same API, any runtime — switch the type alias
-use aioduct::runtime::{TokioRuntime, SmolRuntime};
-
-// With tokio:
-let client = TokioClient::builder().build();
-
-// With smol (zero code changes):
-let client = SmolClient::builder().build();
-
-// Also: CompioRuntime, WasmClient, WasiClient</code></pre>
-                        <span class="panel-highlight">tokio / smol / compio / WASM / WASI-P2</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// reqwest is hard-coded to tokio.
-// If your project uses smol or async-std,
-// you must also pull in tokio as a dependency.
-
-let client = reqwest::Client::new();
-// No way to use smol, compio, or any other runtime</code></pre>
-                        <span class="panel-note">Locked to tokio — no other runtime support</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="otel">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let client = TokioClient::builder()
-    .request_observer(MyObserver)
-    .build()?;
-
-// Implement RequestObserver for your logging or metrics backend.
-// Inject trace context through request headers in the application.
-let resp = client.get(url)?.send().await?;
-let body = resp.bytes().await?;</code></pre>
-                        <span class="panel-highlight">Request and connection observers; optional transport diagnostics</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// reqwest has no built-in observability.
-//
-// For tracing: use reqwest-tracing (third-party)
-// For OpenTelemetry: no official integration
-// Manual span creation around each request:
-
-let span = tracing::info_span!("http", ...);
-let resp = client.get(url).send()
-    .instrument(span).await?;</code></pre>
-                        <span class="panel-note">Manual instrumentation or third-party crates</span>
-                    </div>
-                </div>
-
-                <div class="comparison-panel" data-tab="doh">
-                    <div class="panel-side">
-                        <h4>aioduct</h4>
-                        <pre><code>let client = TokioClient::builder()
-    .tls(RustlsConnector::with_webpki_roots())
-    .dns_over_https(
-        "1.1.1.1".parse().unwrap(),
-        "cloudflare-dns.com",
-    )?
-    .build()?;
-
-// All DNS queries encrypted via HTTPS
-let resp = client.get(url)?.send().await?;</code></pre>
-                        <span class="panel-highlight">Built-in DNS-over-HTTPS and DNS-over-TLS</span>
-                    </div>
-                    <div class="panel-side panel-alt">
-                        <h4>reqwest</h4>
-                        <pre><code>// reqwest does not support DoH/DoT.
-// You'd need to:
-// 1. Add hickory-resolver as a dependency
-// 2. Configure it for HTTPS transport
-// 3. Implement reqwest's Resolve trait
-// 4. Wire the resolver into the client builder
-//
-// ~50 lines of glue code for something aioduct
-// does with a single builder method.</code></pre>
-                        <span class="panel-note">Not available — manual hickory-resolver integration needed</span>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Feature comparison table -->
-            <h3 class="table-title">Feature Comparison</h3>
-            <div class="table-wrapper">
-                <table class="feature-table">
-                    <thead>
-                        <tr>
-                            <th>Feature</th>
-                            <th>aioduct</th>
-                            <th>reqwest</th>
-                            <th>ureq</th>
-                            <th>hyper</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td>HTTP/1.1</td>
-                            <td class="yes">Yes</td>
-                            <td class="yes">Yes</td>
-                            <td class="yes">Yes</td>
-                            <td class="yes">Yes</td>
-                        </tr>
-                        <tr>
-                            <td>HTTP/2</td>
-                            <td class="yes">Yes</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="yes">Yes</td>
-                        </tr>
-                        <tr>
-                            <td>HTTP/3 (QUIC)</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>Multi-runtime</td>
-                            <td class="yes">tokio / smol / compio</td>
-                            <td class="partial">tokio only</td>
-                            <td class="partial">blocking only</td>
-                            <td class="partial">tokio only</td>
-                        </tr>
-                        <tr>
-                            <td>WASM (browser)</td>
-                            <td class="yes">Yes</td>
-                            <td class="partial">Limited</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>WASI Preview 2</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>Connection coalescing</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>Built-in retry</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No (plugin)</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>Bandwidth limiting</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>DoH / DoT</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>HTTP cache</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>0-RTT reconnection</td>
-                            <td class="yes">Yes</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                        <tr>
-                            <td>Tower middleware</td>
-                            <td class="yes">Yes</td>
-                            <td class="partial">Via plugin</td>
-                            <td class="no">No</td>
-                            <td class="yes">Yes</td>
-                        </tr>
-                        <tr>
-                            <td>OpenTelemetry</td>
-                            <td class="yes">Built-in</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                            <td class="no">No</td>
-                        </tr>
-                    </tbody>
-                </table>
             </div>
         </div>
     </section>

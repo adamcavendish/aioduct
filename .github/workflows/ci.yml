@@ -137,9 +137,9 @@ jobs:
       matrix:
         include:
           - crypto: ring
-            features: "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
+            features: "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
           - crypto: aws-lc-rs
-            features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
+            features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
           - crypto: wasmtime-smol-ring
             features: "wasmtime,smol,rustls,rustls-ring"
           - crypto: wasmtime-compio-ring
@@ -197,7 +197,7 @@ jobs:
           shared-key: coverage
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@nextest
-      - run: cargo llvm-cov nextest -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime" --lcov --output-path lcov.info
+      - run: cargo llvm-cov nextest -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v6
         with:
           files: lcov.info
@@ -218,29 +218,6 @@ jobs:
       - uses: taiki-e/install-action@just
       - run: just msrv
 
-  wasm:
-    name: WASM tests
-    runs-on: ubuntu-latest
-    needs: [basics]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown,wasm32-wasip2
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@wasm-pack
-      - uses: taiki-e/install-action@just
-      - name: Verify wasm32 portable modules compile
-        run: cargo check -p aioduct --target wasm32-unknown-unknown --features wasm,json,gzip,brotli,deflate
-      - name: Verify wasm32-wasip2 compilation
-        run: cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
-      - name: Run browser WASM integration tests
-        run: just test-wasm
-      - name: Install pinned worker-build
-        run: cargo install --locked --version 0.9.0 worker-build
-      - name: Run Cloudflare Worker integration tests
-        run: just test-wasm-worker
-
   wasi:
     name: WASI-P2 tests
     runs-on: ubuntu-latest
@@ -251,6 +228,8 @@ jobs:
         with:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
+      - name: Verify WASI-P2 with JSON and compression
+        run: cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
       - name: Build WASI-P2 test runner
         run: cargo build -p example-wasi-p2-test-runner --release
       - name: Run WASI-P2 unit tests
