@@ -83,7 +83,7 @@ Each logical part shares one retry count across the probe prefix, subsequent pre
 
 ## Configuration
 
-Available on both `ChunkDownloadSend` (`tokio`, `smol`) and `ChunkDownloadLocal` (`compio`):
+Available on `ChunkDownload` across both `SendMode` (`tokio`, `smol`) and `LocalMode` (`compio`):
 
 | Method | Default | Description |
 |---|---|---|

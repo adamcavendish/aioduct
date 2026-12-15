@@ -229,7 +229,7 @@ async fn local_exact_h1_recovery_keeps_the_first_byte_deadline() {
                 pooled,
             );
             let get = engine
-                .forward_local(empty_forwarded_get())
+                .forward(empty_forwarded_get())
                 .upstream(uri.to_string())
                 .connect_timeout(STALE_CONNECT)
                 .first_byte_timeout(STALE_FIRST_BYTE)

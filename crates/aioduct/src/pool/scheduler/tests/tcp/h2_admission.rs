@@ -470,7 +470,7 @@ test_routes!(
     HttpEngineLocal,
     build,
     get,
-    forward_local
+    forward
 );
 
 #[cfg(feature = "tokio")]
@@ -1031,7 +1031,7 @@ fn compio_adaptive_h2c_h1_fallback_reuses_h1_and_releases_followers() {
             .unwrap();
         let send = |path: &str| {
             client
-                .forward_local(downstream_get(path))
+                .forward(downstream_get(path))
                 .upstream(upstream.clone())
                 .adaptive_h2c()
                 .send()

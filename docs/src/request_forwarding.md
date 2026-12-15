@@ -54,15 +54,14 @@ println!("status: {}", resp.status());
 | `.downstream_target_uri(uri)` | Full downstream URI for related-request response signatures |
 | `.response_content_digest(max_bytes)` | Buffer the downstream response up to a cap and insert SHA-256 `Content-Digest` |
 | `.response_message_signature(config, signer)` | Sign the downstream response with a sync RFC 9421 signer |
-| `.response_message_signature_async(config, signer)` | Sign the downstream response with a send-runtime async signer (send builders) |
-| `.response_message_signature_async_local(config, signer)` | Sign the downstream response with a local-runtime async signer (local builders) |
+| `.response_message_signature_async(config, signer)` | Sign the downstream response with an async signer (`MessageSignatureAsyncSigner` on `SendMode`, `MessageSignatureLocalAsyncSigner` on `LocalMode`) |
 | `.h2c()` | Force HTTP/2 prior knowledge (h2c) on this forward |
 | `.adaptive_h2c()` | Probe h2c, fall back to h1; result cached per effective route and forced address |
 | `.upgrade()` | Force upgrade header preservation (usually auto-detected) |
 
 ## Hop-by-Hop Header Stripping
 
-`ForwardBuilderSend` and `ForwardBuilderLocal` automatically strip hop-by-hop
+`ForwardBuilder` automatically strips hop-by-hop
 fields from both the incoming request and the upstream response:
 
 - `Connection`
@@ -100,7 +99,7 @@ Upgrade requests are auto-detected and handled correctly:
 
 ### HTTP/1.1 Upgrade
 
-When `Connection: Upgrade` is present, both forward builders:
+When `Connection: Upgrade` is present, `ForwardBuilder` (across both execution modes):
 - Preserves `Connection` and `Upgrade` headers through hop-by-hop stripping
 - Forces HTTP/1.1 on the upstream connection
 - Sanitizes the `101` response, then restores only the validated
@@ -145,7 +144,7 @@ let mut upstream_io = resp.upgrade().await?;
 ### HTTP/2 Extended CONNECT (RFC 8441)
 
 When the request method is `CONNECT` and a `Protocol` extension is present,
-both forward builders:
+`ForwardBuilder` (across both execution modes):
 - Forces HTTP/2 on the upstream connection
 - Uses the full URI (not path-only) so hyper generates correct pseudo-headers
 - Validates and sanitizes response headers and trailers before tunnel handoff

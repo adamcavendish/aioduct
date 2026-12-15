@@ -12,7 +12,7 @@ use super::{Bytes, CompioClient, Full, Infallible, Response, start_server_with_t
 fn compio_zero_download_limits_fail_before_url_parsing() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
-        let download = || client.chunk_download_local("invalid url").probe(Probe::Get);
+        let download = || client.chunk_download("invalid url").probe(Probe::Get);
         for (builder, expected) in [
             (download().chunks(0), "chunks"),
             (download().chunk_bytes(0), "chunk_bytes"),
@@ -64,7 +64,7 @@ fn test_compio_chunk_download_with_ranges() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let result = client
-            .chunk_download_local(&format!("http://{addr}/"))
+            .chunk_download(&format!("http://{addr}/"))
             .chunks(2)
             .download()
             .await
@@ -92,7 +92,7 @@ fn test_compio_chunk_download_fallback_no_ranges() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let result = client
-            .chunk_download_local(&format!("http://{addr}/"))
+            .chunk_download(&format!("http://{addr}/"))
             .download()
             .await
             .unwrap();
@@ -121,7 +121,7 @@ fn test_compio_chunk_download_local_fallback_no_ranges() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let result = client
-            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunk_download(&format!("http://{addr}/file"))
             .chunks(4)
             .download()
             .await
@@ -179,7 +179,7 @@ fn test_compio_chunk_download_local_with_ranges() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let result = client
-            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunk_download(&format!("http://{addr}/file"))
             .chunks(4)
             .download()
             .await
@@ -205,11 +205,7 @@ fn test_compio_chunk_download_not_found_returns_status_error() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let url = format!("http://{addr}/missing");
-        let err = client
-            .chunk_download_local(&url)
-            .download()
-            .await
-            .unwrap_err();
+        let err = client.chunk_download(&url).download().await.unwrap_err();
         assert_eq!(
             err.status(),
             Some(http::StatusCode::NOT_FOUND),
@@ -241,7 +237,7 @@ fn compio_chunk_download_head_403_falls_back_to_get() {
         let client = CompioClient::new();
 
         let result = client
-            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunk_download(&format!("http://{addr}/file"))
             .chunks(2)
             .download()
             .await
@@ -272,11 +268,7 @@ fn compio_chunk_download_fallback_get_500_returns_status_error() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let url = format!("http://{addr}/broken");
-        let err = client
-            .chunk_download_local(&url)
-            .download()
-            .await
-            .unwrap_err();
+        let err = client.chunk_download(&url).download().await.unwrap_err();
         assert_eq!(err.status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
         assert_eq!(err.url().map(|u| u.to_string()), Some(url));
     });
@@ -351,7 +343,7 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
         assert_eq!(control.as_ref(), plain.as_slice());
 
         let result = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .chunks(2)
             .download()
             .await
@@ -360,7 +352,7 @@ fn compio_chunk_download_decodes_content_encoded_206_gzip() {
         assert_eq!(result.data.as_ref(), plain.as_slice());
 
         let raw = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .chunks(2)
             .no_decompression()
             .download()
@@ -446,7 +438,7 @@ fn compio_chunk_download_decodes_content_encoded_206_zstd() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
         let result = client
-            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunk_download(&format!("http://{addr}/file"))
             .chunks(2)
             .download()
             .await
@@ -483,7 +475,7 @@ fn compio_chunk_download_rejects_mismatched_content_range() {
         let client = CompioClient::new();
         let url = format!("http://{addr}/file");
         let err = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .chunks(3)
             .download()
             .await
@@ -530,7 +522,7 @@ fn compio_chunk_download_rejects_short_chunk_body_without_content_length() {
         let client = CompioClient::new();
         let url = format!("http://{addr}/short");
         let err = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .chunks(3)
             .download()
             .await
@@ -610,7 +602,7 @@ fn compio_chunk_download_probe_get_retry_download_into_and_max_bytes() {
 
         let mut buf = b"PREFIX:".to_vec();
         let written = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .probe(Probe::Get)
             .chunk_bytes(4096)
             .concurrency(3)
@@ -634,7 +626,7 @@ fn compio_chunk_download_probe_get_retry_download_into_and_max_bytes() {
         // Exceeding max_bytes fails with DownloadTooLarge and preserves caller buffer.
         let mut capped_buf = b"KEEP".to_vec();
         let err = client
-            .chunk_download_local(&url)
+            .chunk_download(&url)
             .probe(Probe::Get)
             .chunk_bytes(4096)
             .max_bytes(1024)
@@ -689,7 +681,7 @@ fn compio_get_probe_digest_replay_counts_towards_the_first_part_retry_limit() {
             .unwrap();
         let mut buf = b"keep".to_vec();
         let err = client
-            .chunk_download_local(&format!("http://{addr}/file"))
+            .chunk_download(&format!("http://{addr}/file"))
             .probe(Probe::Get)
             .chunks(1)
             .download_into(&mut buf)
@@ -763,7 +755,7 @@ fn compio_chunk_download_local_cancellation_closes_in_flight_parts() {
         {
             let mut dl = std::pin::pin!(
                 client
-                    .chunk_download_local(&format!("http://{addr}/slow"))
+                    .chunk_download(&format!("http://{addr}/slow"))
                     .chunks(3)
                     .download_into(&mut buf)
             );
@@ -904,7 +896,7 @@ fn compio_chunk_download_local_streaming_max_bytes_and_if_range_omitted_encoding
         let client = CompioClient::new();
 
         let res = client
-            .chunk_download_local(&format!("http://{addr}/omit-ce"))
+            .chunk_download(&format!("http://{addr}/omit-ce"))
             .chunks(2)
             .download()
             .await
@@ -914,7 +906,7 @@ fn compio_chunk_download_local_streaming_max_bytes_and_if_range_omitted_encoding
 
         let mut buf = b"KEEP:".to_vec();
         let err = client
-            .chunk_download_local(&format!("http://{addr}/bomb"))
+            .chunk_download(&format!("http://{addr}/bomb"))
             .max_bytes(4096)
             .download_into(&mut buf)
             .await
@@ -957,7 +949,7 @@ fn compio_chunk_download_local_with_http_cache_enforces_max_bytes() {
             .unwrap();
         let mut buf = b"KEEP:".to_vec();
         let err = client
-            .chunk_download_local(&format!("http://{addr}/big"))
+            .chunk_download(&format!("http://{addr}/big"))
             .max_bytes(4096)
             .download_into(&mut buf)
             .await

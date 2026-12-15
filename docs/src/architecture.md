@@ -14,7 +14,7 @@ src/
                           # and trailer policy
   proxy/                  # Proxy configuration, immutable routes, chains,
                           # bypass rules, and establishment plans
-  connector/              # ConnectorSend and ConnectorLocal
+  connector/              # ConnectorService<C, R, M> and ConnectInfo (tower)
   runtime/                # Runtime traits, executors, resolvers, and adapters
   pool/                   # Pool keys, connection handles, and accounting
   tls/                    # TLS traits plus the rustls connector state machine
@@ -22,7 +22,7 @@ src/
   message_signatures/     # RFC 9421 parsing, signing, and verification
   mode.rs                 # ExecutionMode, EngineMode, SendMode, and LocalMode
   upgrade/                # Upgraded<M> and RawUpgraded<M>
-  chunk_download/         # Send/local parallel range downloaders
+  chunk_download/         # Mode-parameterized parallel range downloader (ChunkDownload<..., M>)
   cache/ cookie/ sse/     # Higher-level HTTP facilities
   wasi_p2.rs              # WASI Preview 2 guest transport
   wasmtime/               # Host-side WASI HTTP adapter
@@ -84,7 +84,7 @@ Native clients share one mode-parameterized engine type (`HttpEngine<R, C, O, M>
 - **`HttpEngine<R, C, O, SendMode>`** — for runtimes where futures are `Send` (tokio, smol, with `R: RuntimePoll` and `C: ConnectorSend`). The connector produces streams that are `Send`, enabling work-stealing schedulers.
 - **`HttpEngine<R, C, O, LocalMode>`** — for thread-per-core runtimes (compio, with `R: RuntimeLocal` and `C: ConnectorLocal`) where futures are `!Send`. The connector produces streams that stay on the local thread.
 
-Both share `HttpEngineCore<B>` for configuration state (pool settings, timeouts, netrc, TLS, etc.), minimizing code duplication. Response, byte-stream, SSE-stream, and upgrade carriers (`ResponseBody<M>`, `BodyStream<M>`, `SseStream<M>`, `Upgraded<M>`, `RawUpgraded<M>`) are unified across both engines via the sealed `ExecutionMode` marker (`mode.rs`).
+Both share `HttpEngineCore<B>` for configuration state (pool settings, timeouts, netrc, TLS, etc.), minimizing code duplication. Response, byte-stream, SSE-stream, upgrade carriers (`ResponseBody<M>`, `BodyStream<M>`, `SseStream<M>`, `Upgraded<M>`, `RawUpgraded<M>`), high-level builders (`ChunkDownload<..., M>`, `ForwardBuilder<..., M>`), and Tower connector services (`ConnectorService<C, R, M>`) are unified across both engines via the sealed `ExecutionMode` marker (`mode.rs`).
 
 ### Connector Abstraction
 

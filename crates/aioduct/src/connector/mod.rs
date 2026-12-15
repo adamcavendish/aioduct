@@ -1,17 +1,51 @@
 mod connector_local;
 mod connector_send;
 
+use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 
 use http::Uri;
 
-pub use connector_local::ConnectorServiceLocal;
-pub(crate) use connector_local::{TowerConnectorLocalSlot, apply_layer_local};
+use crate::mode::{ExecutionMode, SendMode};
+use crate::runtime::transport::DialTicket;
 
-pub use connector_send::ConnectorServiceSend;
+pub(crate) use connector_local::{TowerConnectorLocalSlot, apply_layer_local};
 pub(crate) use connector_send::{TowerConnectorSendSlot, apply_layer_send};
 
-use crate::runtime::transport::DialTicket;
+/// Default connector service that delegates to a runtime connector's `connect`
+/// method, parameterized by [`ExecutionMode`].
+///
+/// Uses [`SendMode`] by default (for `tokio`/`smol` with [`ConnectorSend`](crate::ConnectorSend))
+/// and [`LocalMode`](crate::LocalMode) for completion-based runtimes (`compio`
+/// with [`ConnectorLocal`](crate::ConnectorLocal)).
+pub struct ConnectorService<C, R, M: ExecutionMode = SendMode> {
+    connector: C,
+    runtime: PhantomData<fn() -> R>,
+    _mode: PhantomData<M::ObserverHandle<()>>,
+}
+
+impl<C, R, M: ExecutionMode> ConnectorService<C, R, M> {
+    /// Create a new connector service wrapping the given connector.
+    pub fn new(connector: C) -> Self {
+        Self {
+            connector,
+            runtime: PhantomData,
+            _mode: PhantomData,
+        }
+    }
+}
+
+impl<C: Default, R, M: ExecutionMode> Default for ConnectorService<C, R, M> {
+    fn default() -> Self {
+        Self::new(C::default())
+    }
+}
+
+impl<C: Clone, R, M: ExecutionMode> Clone for ConnectorService<C, R, M> {
+    fn clone(&self) -> Self {
+        Self::new(self.connector.clone())
+    }
+}
 
 /// A single TCP candidate. Layers may inspect it and forward it once.
 pub struct ConnectInfo {

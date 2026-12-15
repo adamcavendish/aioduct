@@ -138,7 +138,7 @@ fn local_forward_rejects_invalid_or_hook_mutated_connect_protocol_before_io() {
             }
 
             let error = CompioClient::new()
-                .forward_local(request)
+                .forward(request)
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
                 .on_request(move |parts| match case {
@@ -364,7 +364,7 @@ fn assert_local_tls_h2_connect(expected_protocol: Option<&'static str>, payload:
         let response = compio_runtime::time::timeout(
             Duration::from_secs(2),
             client
-                .forward_local(super::valid_forward_request(request))
+                .forward(super::valid_forward_request(request))
                 .upstream(
                     format!("https://localhost:{}", upstream_addr.port())
                         .parse::<http::Uri>()
@@ -414,7 +414,7 @@ fn local_h1_upgrade_survives_response_hook_extension_clear() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let warm = client
-            .forward_local(warm)
+            .forward(warm)
             .upstream(upstream.clone())
             .on_request(|parts| parts.version = http::Version::HTTP_11)
             .send()
@@ -438,7 +438,7 @@ fn local_h1_upgrade_survives_response_hook_extension_clear() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let response = client
-            .forward_local(super::valid_forward_request(upgrade))
+            .forward(super::valid_forward_request(upgrade))
             .upstream(upstream)
             .on_response(|response| response.extensions_mut().clear())
             .send()
@@ -503,7 +503,7 @@ fn local_forward_response_hook_cannot_change_selected_upgrade_protocol() {
             .unwrap();
 
         let error = client
-            .forward_local(super::valid_forward_request(request))
+            .forward(super::valid_forward_request(request))
             .upstream(
                 format!("http://{upstream_addr}")
                     .parse::<http::Uri>()
@@ -548,7 +548,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
             .insert(aioduct::Protocol::from_static("websocket"));
 
         let response = client
-            .forward_local(request)
+            .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
                     .parse::<http::Uri>()
@@ -599,7 +599,7 @@ fn local_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
             .unwrap();
 
         let response = client
-            .forward_local(request)
+            .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
                     .parse::<http::Uri>()
@@ -646,7 +646,7 @@ fn no_connection_reuse_keeps_local_h2_ordinary_connect_tunnel_alive() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let response = client
-            .forward_local(request)
+            .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
                     .parse::<http::Uri>()

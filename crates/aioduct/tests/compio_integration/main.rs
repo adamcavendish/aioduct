@@ -361,7 +361,7 @@ fn compio_adaptive_h2c_caches_direct_h1_endpoint_without_pool_reuse() {
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let response = client
-                .forward_local(valid_forward_request(request))
+                .forward(valid_forward_request(request))
                 .upstream(&upstream)
                 .adaptive_h2c()
                 .send()

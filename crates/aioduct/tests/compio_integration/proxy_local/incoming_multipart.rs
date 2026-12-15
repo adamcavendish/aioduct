@@ -93,7 +93,7 @@ impl CompioProxyForwardingBroker {
                                     }
                                 } else {
                                     client
-                                        .forward_local(super::super::valid_forward_request(request))
+                                        .forward(super::super::valid_forward_request(request))
                                         .upstream(upstream)
                                         .send()
                                         .await

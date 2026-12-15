@@ -3,20 +3,24 @@ mod chunk_download_send;
 mod engine;
 mod validator;
 
+use std::fmt::{self, Debug, Formatter};
+use std::future::Future;
+
 use bytes::Bytes;
 use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Body;
 
+use crate::client::HttpEngine;
 use crate::content_range::{ContentRange, is_multipart_byteranges};
 use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
+use crate::mode::{EngineMode, ExecutionMode, SendMode};
+use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::RetryConfig;
 
-pub use chunk_download_local::ChunkDownloadLocal;
-pub use chunk_download_send::ChunkDownloadSend;
 pub use validator::Validator;
 
 use validator::{SelectedValidator, extract_validator};
@@ -48,6 +52,172 @@ pub struct ChunkDownloadResult {
     pub total_size: u64,
     /// The reassembled (and, unless disabled, decompressed) file data.
     pub data: Bytes,
+}
+
+/// Parallel range-request downloader parameterized by [`ExecutionMode`].
+///
+/// Created via [`HttpEngine::chunk_download`]. Uses [`SendMode`] by default
+/// (`TokioClient`, `SmolClient`) and [`LocalMode`](crate::LocalMode) on
+/// completion-based runtimes (`CompioClient`).
+#[must_use = "a ChunkDownload does nothing unless you call `.download()` or `.download_into()`"]
+pub struct ChunkDownload<R, C, O = NoopObserver, M: ExecutionMode = SendMode> {
+    client: HttpEngine<R, C, O, M>,
+    url: String,
+    config: DownloadConfig,
+}
+
+impl<R, C, O, M: ExecutionMode> Debug for ChunkDownload<R, C, O, M> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkDownload")
+            .field("url", &self.url)
+            .field("probe", &self.config.probe)
+            .field("sizing", &self.config.sizing)
+            .field("concurrency", &self.config.concurrency)
+            .field("max_bytes", &self.config.max_bytes)
+            .field("validator", &self.config.validator)
+            .field("no_decompression", &self.config.no_decompression)
+            .finish()
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> ChunkDownload<R, C, O, M> {
+    pub(crate) fn new(client: HttpEngine<R, C, O, M>, url: String) -> Self {
+        Self {
+            client,
+            url,
+            config: DownloadConfig::default(),
+        }
+    }
+
+    /// Select the initial probe method (default: [`Probe::Head`]).
+    ///
+    /// [`Probe::Get`] supports `GET`-only presigned URLs. It requests the
+    /// first part in [`Self::chunk_bytes`] mode or its first byte in
+    /// [`Self::chunks`] mode, which may require an extra request.
+    pub fn probe(mut self, probe: Probe) -> Self {
+        self.config.probe = probe;
+        self
+    }
+
+    /// Split the download into at most `n` nonempty logical parts (default: 4).
+    ///
+    /// The last part includes any remainder. Both probe methods use the same
+    /// boundaries. A short `206` can require multiple requests for one part.
+    ///
+    /// Replaces any prior [`Self::chunk_bytes`] setting. When
+    /// [`Self::concurrency`] is not set explicitly, up to `n` parts run in
+    /// parallel.
+    /// Zero is rejected when the download starts.
+    pub fn chunks(mut self, n: usize) -> Self {
+        self.config.sizing = PartSizing::Chunks(n);
+        self
+    }
+
+    /// Split the download into fixed-size parts of at most `size` bytes each.
+    ///
+    /// Replaces any prior [`Self::chunks`] setting. When [`Self::concurrency`]
+    /// is not set explicitly, up to 4 parts run in parallel.
+    /// Zero is rejected when the download starts.
+    pub fn chunk_bytes(mut self, size: u64) -> Self {
+        self.config.sizing = PartSizing::ChunkBytes(size);
+        self
+    }
+
+    /// Cap the number of concurrent in-flight range requests.
+    ///
+    /// When omitted, defaults to the chunk count in [`Self::chunks`] mode or 4
+    /// in [`Self::chunk_bytes`] mode.
+    /// Zero is rejected when the download starts.
+    pub fn concurrency(mut self, max: usize) -> Self {
+        self.config.concurrency = Some(max);
+        self
+    }
+
+    /// Limit both the encoded representation and the decoded output in bytes.
+    ///
+    /// Checked against probe metadata (`HEAD` `Content-Length`, `206`/`416`
+    /// `Content-Range` complete length) before buffer allocation, during
+    /// single-`GET` fallback streaming, and during post-reassembly
+    /// decompression. Exceeding the cap returns
+    /// [`AioductError::DownloadTooLarge`].
+    pub fn max_bytes(mut self, limit: u64) -> Self {
+        self.config.max_bytes = Some(limit);
+        self
+    }
+
+    /// Configure the strong-validator and `If-Range` policy (default:
+    /// [`Validator::Strong`], RFC 9110 §§8.8.1, 13.1.5, 15.3.7.3).
+    pub fn if_range(mut self, validator: Validator) -> Self {
+        self.config.validator = validator;
+        self
+    }
+
+    /// Override the retry configuration for the probe, fallback and each part.
+    ///
+    /// Each logical part shares one retry limit across Digest replays, send
+    /// errors, retryable statuses, prefix continuations and body failures.
+    /// Cancelling during backoff refunds the reserved retry token.
+    pub fn retry(mut self, config: RetryConfig) -> Self {
+        self.config.retry = Some(config);
+        self
+    }
+
+    /// Disable automatic decompression for this download.
+    ///
+    /// When enabled, the returned bytes are the raw transfer representation
+    /// without post-reassembly decoding (and any single-`GET` fallback also
+    /// suppresses `Accept-Encoding` and response decoding), overriding the
+    /// client default.
+    pub fn no_decompression(mut self) -> Self {
+        self.config.no_decompression = true;
+        self
+    }
+
+    /// Execute the download and append the complete representation into `out`,
+    /// returning the number of bytes appended.
+    ///
+    /// Returns [`AioductError::ZeroLimit`] before sending a request if the
+    /// selected part count, part size or concurrency is zero.
+    ///
+    /// Writes ranged parts directly into disjoint slices of one preallocated
+    /// buffer. Scheduling state scales with concurrency. Decompression needs
+    /// additional buffer space. Dropping the future cancels all in-flight
+    /// parts synchronously. An error or cancellation restores the original
+    /// length of `out`.
+    ///
+    /// Follows RFC 9110 §§8.8.1, 13.1.5, 14.2, 14.4, 15.3.7, and 15.5.17:
+    /// - Requires a qualifying strong validator by default
+    ///   ([`Validator::Strong`]) before combining multiple partial responses,
+    ///   falling back to a single `GET` otherwise.
+    /// - Rejects a `206` from a different final URI than the probe with
+    ///   [`AioductError::Redirect`], even if the validators match.
+    /// - Sends `If-Range` when a validator is selected and short-circuits to
+    ///   consuming a complete `200 OK` / `203` replacement response if the
+    ///   representation changed or the origin ignored `Range`.
+    /// - Continues fetching remaining bytes when a server returns a valid
+    ///   prefix subrange on `206 Partial Content`.
+    /// - Returns [`AioductError::DownloadTooLarge`] if [`Self::max_bytes`] is
+    ///   exceeded, [`AioductError::ValidatorMismatch`] if a `206` part
+    ///   disagrees on or omits the expected strong validator, or
+    ///   [`AioductError::Status`] on non-2xx terminal responses.
+    pub fn download_into(self, out: &mut Vec<u8>) -> impl Future<Output = Result<u64, AioductError>>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        M::chunk_download_into(self, out)
+    }
+
+    /// Execute the download and return the reassembled data in a
+    /// [`ChunkDownloadResult`].
+    ///
+    /// Equivalent to calling [`Self::download_into`] on a fresh buffer and
+    /// transferring ownership into [`Bytes`] without an extra copy.
+    pub fn download(self) -> impl Future<Output = Result<ChunkDownloadResult, AioductError>>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        M::chunk_download(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

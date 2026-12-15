@@ -65,6 +65,16 @@ pub struct SendMode;
 /// assert_send::<aioduct::OwnedRequestBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
 /// ```
 ///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::ForwardBuilder<'static, (), (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
 /// `SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
 /// and [`HttpEngine`](crate::HttpEngine) are rejected at compile time for `LocalMode`:
 ///
@@ -169,12 +179,70 @@ fn check() {
 "#
 )]
 #[cfg_attr(
+    feature = "tower",
+    doc = r#"
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::connector::ConnectorService<(), (), aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_sync<T: Sync>() {}
+assert_sync::<aioduct::connector::ConnectorService<(), (), aioduct::LocalMode>>();
+```
+"#
+)]
+#[cfg_attr(
+    feature = "tokio",
+    doc = r#"
+`SendMode` forwarding rejects `!Send` request bodies immediately at `HttpEngine::forward` on [`HttpEngine`](crate::HttpEngine):
+
+```compile_fail,E0277
+struct LocalBody(std::rc::Rc<()>);
+impl http_body::Body for LocalBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(None)
+    }
+}
+fn check(client: aioduct::TokioClient, req: http::Request<LocalBody>) {
+    let _ = client.forward(req);
+}
+```
+"#
+)]
+#[cfg_attr(
     feature = "compio",
     doc = r#"
 ```compile_fail,E0277
 fn assert_send<T: Send>(_: T) {}
 fn check(client: aioduct::CompioClient) {
     assert_send(client.get("http://example.com").unwrap().send());
+}
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>(_: T) {}
+fn check(client: aioduct::CompioClient) {
+    assert_send(client.chunk_download("http://example.com").download());
+}
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>(_: T) {}
+fn check(client: aioduct::CompioClient, buf: &mut Vec<u8>) {
+    assert_send(client.chunk_download("http://example.com").download_into(buf));
+}
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>(_: T) {}
+fn check(client: aioduct::CompioClient, req: http::Request<http_body_util::Empty<bytes::Bytes>>) {
+    assert_send(client.forward(req).send());
 }
 ```
 "#
@@ -574,6 +642,8 @@ pub(crate) mod sealed {
         type ObserverHandle<O>: Clone;
         #[cfg(feature = "tower")]
         type TowerConnectorSlot: Clone;
+        type ForwardRequestHook;
+        type ForwardResponseHook;
 
         type ResponseBodyInner: http_body::Body<Data = Bytes, Error = AioductError>
             + Unpin
@@ -600,6 +670,8 @@ pub(crate) mod sealed {
         type ObserverHandle<O> = std::sync::Arc<O>;
         #[cfg(feature = "tower")]
         type TowerConnectorSlot = crate::connector::TowerConnectorSendSlot;
+        type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts) + Send>;
+        type ForwardResponseHook = Box<dyn FnOnce(&mut crate::response::Response) + Send>;
 
         type ResponseBodyInner = SendResponseInner;
         type BodyOwner = SendBodyOwner;
@@ -628,6 +700,8 @@ pub(crate) mod sealed {
         type ObserverHandle<O> = std::rc::Rc<O>;
         #[cfg(feature = "tower")]
         type TowerConnectorSlot = crate::connector::TowerConnectorLocalSlot;
+        type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts)>;
+        type ForwardResponseHook = Box<dyn FnOnce(&mut crate::response::Response)>;
 
         type ResponseBodyInner = LocalResponseInner;
         type BodyOwner = LocalBodyOwner;
@@ -664,6 +738,17 @@ pub(crate) mod sealed {
         >
         where
             O: crate::observer::Observer;
+
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>>;
+
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        >;
     }
 
     impl<R, C, O> EngineModeSealed<R, C, O> for super::SendMode
@@ -693,6 +778,23 @@ pub(crate) mod sealed {
         > {
             request.send_send_inner()
         }
+
+        #[inline]
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
+            download.download_into_send_inner(out)
+        }
+
+        #[inline]
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        > {
+            download.download_send_inner()
+        }
     }
 
     impl<R, C, O> EngineModeSealed<R, C, O> for super::LocalMode
@@ -719,12 +821,30 @@ pub(crate) mod sealed {
         > {
             request.send_local_inner()
         }
+
+        #[inline]
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
+            download.download_into_local_inner(out)
+        }
+
+        #[inline]
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        > {
+            download.download_local_inner()
+        }
     }
 }
 
 /// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
-/// runtime, connector, and observer for building [`HttpEngine`](crate::HttpEngine)
-/// and sending [`RequestBuilder`](crate::RequestBuilder) requests.
+/// runtime, connector, and observer for building [`HttpEngine`](crate::HttpEngine),
+/// sending [`RequestBuilder`](crate::RequestBuilder) requests, and executing
+/// [`ChunkDownload`](crate::ChunkDownload) transfers.
 ///
 /// Implemented only for:
 /// - [`SendMode`] with `R: RuntimePoll`, `C: ConnectorSend`, and `Send + Sync` observers
@@ -818,6 +938,8 @@ mod tests {
     use crate::upgrade::{RawUpgraded, Upgraded};
 
     fn assert_send<T: Send>() {}
+    #[cfg(feature = "tower")]
+    fn assert_sync<T: Sync>() {}
     fn assert_unpin<T: Unpin>() {}
     fn assert_send_val<T: Send>(_: &T) {}
 
@@ -889,6 +1011,35 @@ mod tests {
                 crate::runtime::tokio_rt::TcpConnector,
             >,
         >();
+        assert_send::<
+            crate::ChunkDownload<
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        assert_send::<
+            crate::ForwardBuilder<
+                'static,
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+                http_body_util::Empty<bytes::Bytes>,
+            >,
+        >();
+        #[cfg(feature = "tower")]
+        {
+            assert_send::<
+                crate::connector::ConnectorService<
+                    crate::runtime::tokio_rt::TcpConnector,
+                    crate::runtime::tokio_rt::TokioRuntime,
+                >,
+            >();
+            assert_sync::<
+                crate::connector::ConnectorService<
+                    crate::runtime::tokio_rt::TcpConnector,
+                    crate::runtime::tokio_rt::TokioRuntime,
+                >,
+            >();
+        }
 
         let client = build_inferred();
         let _ = new_inferred();
@@ -900,6 +1051,16 @@ mod tests {
         assert_send_val(&owned_fut);
         let resolve_fut = client.resolve_all("127.0.0.1", 80);
         assert_send_val(&resolve_fut);
+        let dl_fut = client.chunk_download("http://example.com").download();
+        assert_send_val(&dl_fut);
+        let mut buf = Vec::new();
+        let dl_into_fut = client
+            .chunk_download("http://example.com")
+            .download_into(&mut buf);
+        assert_send_val(&dl_into_fut);
+        let fwd_req = http::Request::new(http_body_util::Empty::<bytes::Bytes>::new());
+        let fwd_fut = client.forward(fwd_req).send();
+        assert_send_val(&fwd_fut);
     }
 
     #[cfg(feature = "compio")]
@@ -946,18 +1107,136 @@ mod tests {
 
         let hits = std::rc::Rc::new(std::cell::Cell::new(0));
         let client = crate::CompioClient::builder()
-            .observer(LocalRcObserver(hits))
+            .observer(LocalRcObserver(hits.clone()))
             .build()
             .unwrap();
         let _req = client
             .get("http://example.com")
             .unwrap()
             .observation_context(std::rc::Rc::from("ctx"));
+
+        // Positive counterpart to the `TokioClient::forward(LocalBody)` `compile_fail` doctest,
+        // proving `LocalMode` accepts `!Send` bodies, hooks, and observers together.
+        struct LocalRcBody(std::rc::Rc<()>);
+        impl http_body::Body for LocalRcBody {
+            type Data = bytes::Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                let _ = &self.0;
+                std::task::Poll::Ready(None)
+            }
+        }
+
+        let hook_rc1 = hits.clone();
+        let hook_rc2 = hits;
+        let _fwd_fut = client
+            .forward(http::Request::new(LocalRcBody(std::rc::Rc::new(()))))
+            .upstream("http://127.0.0.1:1")
+            .observation_context(std::rc::Rc::from("fwd-ctx"))
+            .on_request(move |_parts| {
+                hook_rc1.set(hook_rc1.get() + 1);
+            })
+            .on_response(move |_resp| {
+                hook_rc2.set(hook_rc2.get() + 1);
+            })
+            .send();
+
+        let _dl_fut = client.chunk_download("http://example.com").download();
+        let mut buf = Vec::new();
+        let _dl_into_fut = client
+            .chunk_download("http://example.com")
+            .download_into(&mut buf);
+    }
+
+    #[cfg(all(feature = "compio", feature = "tower"))]
+    #[test]
+    fn local_mode_builder_accepts_non_send_tower_layer() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::{Context, Poll};
+
+        use crate::connector::{ConnectInfo, ConnectorService};
+        use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
+
+        struct LocalCountLayer(Rc<Cell<usize>>);
+
+        #[derive(Clone)]
+        struct LocalCountService {
+            inner: ConnectorService<TcpConnector, CompioRuntime, LocalMode>,
+            calls: Rc<Cell<usize>>,
+        }
+
+        impl tower_layer::Layer<ConnectorService<TcpConnector, CompioRuntime, LocalMode>>
+            for LocalCountLayer
+        {
+            type Service = LocalCountService;
+
+            fn layer(
+                &self,
+                inner: ConnectorService<TcpConnector, CompioRuntime, LocalMode>,
+            ) -> Self::Service {
+                LocalCountService {
+                    inner,
+                    calls: self.0.clone(),
+                }
+            }
+        }
+
+        impl tower_service::Service<ConnectInfo> for LocalCountService {
+            type Response = <TcpConnector as crate::ConnectorLocal>::Stream;
+            type Error = std::io::Error;
+            type Future =
+                <ConnectorService<TcpConnector, CompioRuntime, LocalMode> as tower_service::Service<ConnectInfo>>::Future;
+
+            fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                tower_service::Service::poll_ready(&mut self.inner, cx)
+            }
+
+            fn call(&mut self, req: ConnectInfo) -> Self::Future {
+                self.calls.set(self.calls.get() + 1);
+                tower_service::Service::call(&mut self.inner, req)
+            }
+        }
+
+        let calls = Rc::new(Cell::new(0));
+        let _client = crate::CompioClient::builder()
+            .connector_layer(LocalCountLayer(calls))
+            .build()
+            .unwrap();
     }
 
     #[test]
     fn send_mode_builder_is_send_and_exposes_send_only_setters_without_runtime_bounds() {
         assert_send::<crate::HttpEngineBuilder<(), (), crate::NoopObserver, SendMode>>();
+        assert_send::<crate::ChunkDownload<(), (), crate::NoopObserver, SendMode>>();
+        assert_send::<crate::ForwardBuilder<'static, (), (), (), crate::NoopObserver, SendMode>>();
+        #[cfg(feature = "tower")]
+        {
+            assert_send::<crate::connector::ConnectorService<(), (), SendMode>>();
+            assert_sync::<crate::connector::ConnectorService<(), (), SendMode>>();
+        }
+
+        // Generic `EngineMode<R, C, O>` callers can run chunk downloads without
+        // repeating an explicit `O: Observer` bound.
+        #[allow(dead_code)]
+        async fn generic_download<R, C: Clone, O, M: crate::EngineMode<R, C, O>>(
+            client: &crate::HttpEngine<R, C, O, M>,
+            buf: &mut Vec<u8>,
+        ) -> Result<u64, crate::AioductError> {
+            let _ = client
+                .chunk_download("http://example.com")
+                .download()
+                .await?;
+            client
+                .chunk_download("http://example.com")
+                .download_into(buf)
+                .await
+        }
 
         // Positive counterpart to the `LocalMode` `compile_fail,E0599` doctests,
         // ensuring those tests prove mode rejection rather than missing `R`/`C` bounds.

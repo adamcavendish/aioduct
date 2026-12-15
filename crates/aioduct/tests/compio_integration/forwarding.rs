@@ -20,7 +20,7 @@ fn test_compio_forward_basic_get() {
             .unwrap();
 
         let resp = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
                     .parse::<http::Uri>()
@@ -51,7 +51,7 @@ fn test_compio_forward_strip_prefix() {
             .unwrap();
 
         let resp = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
                     .parse::<http::Uri>()
@@ -88,7 +88,7 @@ fn test_compio_forward_preserve_host() {
             .unwrap();
 
         let resp = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
                     .parse::<http::Uri>()
@@ -127,7 +127,7 @@ fn test_compio_forward_preserve_host_uses_uri_authority_without_host() {
             .unwrap();
 
         let response = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(format!("http://{upstream_addr}"))
             .preserve_host()
             .send()
@@ -153,7 +153,7 @@ fn test_compio_forward_invalid_te_is_protocol_dependent() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let response = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(format!("http://{upstream_addr}"))
             .send()
             .await
@@ -197,7 +197,7 @@ fn test_compio_forward_strips_hop_by_hop_request_trailers() {
             .unwrap();
 
         let response = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(format!("http://{upstream_addr}"))
             .send()
             .await
@@ -227,7 +227,7 @@ fn test_compio_forward_unknown_length_get_body_uses_h11_framing() {
             .unwrap();
 
         let response = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(format!("http://{upstream_addr}"))
             .send()
             .await
@@ -273,7 +273,7 @@ fn test_compio_forward_strips_hop_by_hop_response_trailers() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let response = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(format!("http://{upstream_addr}"))
             .send()
             .await
@@ -312,7 +312,7 @@ fn test_compio_forward_extra_header() {
             .unwrap();
 
         let resp = client
-            .forward_local(super::valid_forward_request(incoming))
+            .forward(super::valid_forward_request(incoming))
             .upstream(
                 format!("http://127.0.0.1:{}", upstream_addr.port())
                     .parse::<http::Uri>()

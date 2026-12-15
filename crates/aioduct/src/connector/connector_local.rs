@@ -5,10 +5,11 @@ use std::task::{Context, Poll};
 
 use tower_service::Service;
 
+use crate::mode::LocalMode;
 use crate::runtime::transport::connect_local;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
-use super::ConnectInfo;
+use super::{ConnectInfo, ConnectorService};
 
 /// Type-erased local tower connector slot (`!Send`).
 pub struct TowerConnectorLocalSlot {
@@ -38,42 +39,8 @@ impl Clone for TowerConnectorLocalSlot {
     }
 }
 
-/// Default connector service for the `!Send` local path.
-pub struct ConnectorServiceLocal<C: ConnectorLocal + Clone, R: RuntimeLocal> {
-    connector: C,
-    runtime: std::marker::PhantomData<fn() -> R>,
-}
-
-impl<C: ConnectorLocal + Clone, R: RuntimeLocal> ConnectorServiceLocal<C, R> {
-    /// Create a new local connector service wrapping the given connector.
-    pub fn new(connector: C) -> Self {
-        Self {
-            connector,
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: ConnectorLocal + Clone + Default, R: RuntimeLocal> Default for ConnectorServiceLocal<C, R> {
-    fn default() -> Self {
-        Self {
-            connector: C::default(),
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: ConnectorLocal + Clone, R: RuntimeLocal> Clone for ConnectorServiceLocal<C, R> {
-    fn clone(&self) -> Self {
-        Self {
-            connector: self.connector.clone(),
-            runtime: std::marker::PhantomData,
-        }
-    }
-}
-
 impl<C: ConnectorLocal + Clone, R: RuntimeLocal> Service<ConnectInfo>
-    for ConnectorServiceLocal<C, R>
+    for ConnectorService<C, R, LocalMode>
 {
     type Response = C::Stream;
     type Error = io::Error;
@@ -160,10 +127,10 @@ pub(crate) fn apply_layer_local<R: RuntimeLocal, C, L>(
 ) -> LayeredConnectorLocal<C>
 where
     C: ConnectorLocal + Clone,
-    L: tower_layer::Layer<ConnectorServiceLocal<C, R>>,
+    L: tower_layer::Layer<ConnectorService<C, R, LocalMode>>,
     L::Service: Service<ConnectInfo, Response = C::Stream, Error = io::Error> + Clone + 'static,
 {
-    let base = ConnectorServiceLocal::new(connector);
+    let base = ConnectorService::<C, R, LocalMode>::new(connector);
     let layered = layer.layer(base);
     LayeredConnectorLocal::new(layered)
 }
@@ -176,7 +143,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_poll_ready() {
-        let mut conn = ConnectorServiceLocal::<_, CompioRuntime>::new(TcpConnector);
+        let mut conn = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let result = Service::poll_ready(&mut conn, &mut cx);
@@ -185,7 +152,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_clone() {
-        let conn = ConnectorServiceLocal::<_, CompioRuntime>::new(TcpConnector);
+        let conn = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
         let cloned = conn.clone();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -198,7 +165,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_default() {
-        let conn = ConnectorServiceLocal::<TcpConnector, CompioRuntime>::default();
+        let conn = ConnectorService::<TcpConnector, CompioRuntime, LocalMode>::default();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut conn = conn;
@@ -287,7 +254,7 @@ mod tests {
                 std::pin::pin!(receipt.disposed()).poll(&mut cx),
                 Poll::Ready(Ok(()))
             ));
-            let mut base = ConnectorServiceLocal::<_, CompioRuntime>::new(TcpConnector);
+            let mut base = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
             let late = retained.take().unwrap();
             assert!(
                 matches!(base.call(late).await, Err(e) if e.kind() == io::ErrorKind::Interrupted)

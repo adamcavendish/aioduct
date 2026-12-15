@@ -676,7 +676,7 @@ peer_credit_case!(
     build,
     get,
     post,
-    forward_local
+    forward
 );
 
 #[cfg(feature = "tokio")]

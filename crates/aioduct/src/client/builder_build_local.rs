@@ -42,7 +42,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineBuilder<R, C, O, L
     /// Happy Eyeballs and locally bound dials. Proxy hops bypass this layer.
     pub fn connector_layer<L>(mut self, layer: L) -> Self
     where
-        L: tower_layer::Layer<crate::connector::ConnectorServiceLocal<C, R>>,
+        L: tower_layer::Layer<crate::connector::ConnectorService<C, R, LocalMode>>,
         L::Service: tower_service::Service<
                 crate::connector::ConnectInfo,
                 Response = C::Stream,
