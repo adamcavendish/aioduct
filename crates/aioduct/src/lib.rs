@@ -460,3 +460,14 @@ pub mod __bench {
             .boxed_unsync()
     }
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub mod __fuzz {
+    pub mod dns_wire {
+        pub use crate::dns::wire::fuzz_harness::{
+            StructuredWireInput, check_name_from_ascii, check_raw_packet,
+            check_structured_roundtrip, check_tcp_framing,
+        };
+    }
+}

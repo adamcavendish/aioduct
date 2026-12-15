@@ -47,6 +47,8 @@ wasmtime = [
 __internal-no-runtime = []
 # Internal: expose pool internals for benchmarking (not part of public API)
 __bench = []
+# Internal: expose private parsers for standalone fuzz targets (not part of public API)
+__fuzz = []
 
 [dependencies]
 base64.workspace = true

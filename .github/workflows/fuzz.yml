@@ -6,6 +6,7 @@ on:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
       - "xtask/src/fuzz.rs"
+      - "crates/aioduct/src/dns/wire/**"
       - "crates/aioduct/src/link.rs"
       - "crates/aioduct/src/forwarded.rs"
       - "crates/aioduct/src/message_signatures/**"
@@ -53,6 +54,7 @@ jobs:
           - parse_hsts
           - parse_netrc
           - parse_no_proxy
+          - parse_dns_wire
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

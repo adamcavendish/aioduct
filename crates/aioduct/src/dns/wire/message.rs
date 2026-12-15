@@ -1,0 +1,892 @@
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use super::error::{SectionKind, WireError};
+use super::header::{HEADER_LEN, Header, Rcode, decode_header, read_be_u16, read_be_u32};
+use super::name::Name;
+use super::record::{
+    DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
+};
+use super::validate::negative_ttl;
+
+/// Maximum length of a DNS message over UDP/TCP (RFC 1035 §4.2.2).
+pub(crate) const MAX_DNS_MESSAGE_LEN: usize = u16::MAX as usize;
+
+/// Maximum number of Question entries accepted in a single decoded message.
+pub(crate) const MAX_MESSAGE_QUESTIONS: usize = 64;
+
+/// Maximum total number of resource records accepted across Answer, Authority,
+/// and Additional sections in a single decoded message.
+pub(crate) const MAX_MESSAGE_RECORDS: usize = 1024;
+
+/// Recommended default EDNS0 UDP payload size to avoid IP fragmentation.
+pub(crate) const DEFAULT_EDNS_UDP_PAYLOAD_SIZE: u16 = 1232;
+
+const MIN_QUESTION_WIRE_LEN: usize = 5;
+const MIN_RECORD_WIRE_LEN: usize = 11;
+const RR_FIXED_HEADER_LEN: usize = 10;
+const SOA_TIMERS_LEN: usize = 20;
+const OPT_DO_BIT: u32 = 0x0000_8000;
+const OPT_Z_MASK: u16 = 0x7FFF;
+const MULTICAST_CLASS_FLAG: u16 = 0x8000;
+const MULTICAST_CLASS_MASK: u16 = 0x7FFF;
+const MAX_POINTER_OFFSET: usize = 0x3FFF;
+const MAX_COMPRESSION_TABLE_ENTRIES: usize = 512;
+
+/// Parsed or constructed DNS wire message (RFC 1035 §4.1, RFC 6891 §6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Message {
+    pub(crate) header: Header,
+    pub(crate) questions: Vec<Question>,
+    pub(crate) answers: Vec<Record>,
+    pub(crate) authorities: Vec<Record>,
+    /// Non-OPT Additional section resource records.
+    pub(crate) additionals: Vec<Record>,
+    /// Single EDNS0 OPT pseudo-RR carried in the Additional section, if any.
+    pub(crate) edns: Option<OptRecord>,
+}
+
+impl Message {
+    /// Return the effective 12-bit RCODE combining the 4-bit header field and
+    /// the 8-bit EDNS0 OPT extended RCODE (RFC 6891 §6.1.3).
+    pub(crate) fn rcode(&self) -> Rcode {
+        let Some(opt) = &self.edns else {
+            return self.header.rcode;
+        };
+        let low = self.header.rcode.low_nibble().unwrap_or(0);
+        let high = if opt.extended_rcode != 0 {
+            opt.extended_rcode
+        } else {
+            self.header.rcode.extended_upper().unwrap_or(0)
+        };
+        Rcode::from_parts(low, high)
+    }
+
+    /// Compute the RFC 2308 negative caching TTL for `target_name` from the
+    /// Authority section SOA records, requiring SOA zone ownership and (when a
+    /// Question is present) matching record class.
+    pub(crate) fn negative_ttl(&self, target_name: &Name) -> Option<u32> {
+        let expected_class = self.questions.first().map(|question| question.qclass);
+        self.authorities
+            .iter()
+            .filter(|record| {
+                expected_class
+                    .is_none_or(|qclass| qclass == DnsClass::Any || record.class == qclass)
+            })
+            .filter_map(|record| negative_ttl(record, target_name))
+            .min()
+    }
+}
+
+/// Options controlling outbound DNS query construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueryOptions {
+    pub(crate) rd: bool,
+    pub(crate) cd: bool,
+    pub(crate) ad: bool,
+    pub(crate) edns: Option<OptRecord>,
+    pub(crate) mode: WireMode,
+    pub(crate) unicast_response: bool,
+}
+
+impl QueryOptions {
+    /// Standard recursive unicast query with EDNS0 (`1232`-byte UDP payload).
+    pub(crate) const fn standard() -> Self {
+        Self {
+            rd: true,
+            cd: false,
+            ad: false,
+            edns: Some(OptRecord::new(DEFAULT_EDNS_UDP_PAYLOAD_SIZE)),
+            mode: WireMode::Unicast,
+            unicast_response: false,
+        }
+    }
+
+    /// Recursive unicast query without an EDNS0 OPT record (for EDNS0 fallback).
+    pub(crate) const fn without_edns() -> Self {
+        Self {
+            rd: true,
+            cd: false,
+            ad: false,
+            edns: None,
+            mode: WireMode::Unicast,
+            unicast_response: false,
+        }
+    }
+}
+
+/// Construct a standard DNS query [`Message`].
+pub(crate) fn build_query(
+    id: u16,
+    qname: Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+    options: &QueryOptions,
+) -> Message {
+    let mut header = Header::new_query(id);
+    header.rd = options.rd;
+    header.cd = options.cd;
+    header.ad = options.ad;
+    if let Some(opt) = &options.edns {
+        header.rcode = Rcode::from_parts(0, opt.extended_rcode);
+    }
+    header.qdcount = 1;
+    header.arcount = u16::from(options.edns.is_some());
+
+    let question = Question {
+        qname,
+        qtype,
+        qclass,
+        unicast_response: options.unicast_response,
+    };
+
+    Message {
+        header,
+        questions: vec![question],
+        answers: Vec::new(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: options.edns.clone(),
+    }
+}
+
+/// Encode a single DNS query directly to wire bytes without cloning `qname`.
+pub(crate) fn encode_query(
+    id: u16,
+    qname: &Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+    options: &QueryOptions,
+) -> Result<Vec<u8>, WireError> {
+    let mut header = Header::new_query(id);
+    header.rd = options.rd;
+    header.cd = options.cd;
+    header.ad = options.ad;
+    let arcount = u16::from(options.edns.is_some());
+
+    let mut out = Vec::with_capacity(64);
+    header.encode_with_counts(1, 0, 0, arcount, &mut out)?;
+    encode_question_parts(
+        qname,
+        qtype,
+        qclass,
+        options.unicast_response,
+        options.mode,
+        None,
+        &mut out,
+    )?;
+
+    if let Some(opt) = &options.edns {
+        encode_opt_record(opt, opt.extended_rcode, &mut out)?;
+    }
+
+    ensure_message_len(out.len())?;
+    Ok(out)
+}
+
+/// Encode a DNS [`Message`] to uncompressed wire bytes, preserving exact ASCII
+/// case on every domain name.
+pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8>, WireError> {
+    encode_message_inner(message, mode, false)
+}
+
+/// Encode a DNS [`Message`] using RFC 1035 §4.1.4 backward name compression
+/// with exact-case suffix matching.
+///
+/// Compresses question names, RR owner names, and RFC 1035 well-known embedded
+/// names (`CNAME`, `SOA`). Never compresses OPT owner names or opaque unknown
+/// RDATA (RFC 3597 §4).
+pub(crate) fn encode_message_compressed(
+    message: &Message,
+    mode: WireMode,
+) -> Result<Vec<u8>, WireError> {
+    encode_message_inner(message, mode, true)
+}
+
+/// Decode a DNS wire message from `bytes` under the specified [`WireMode`].
+pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, WireError> {
+    if bytes.len() > MAX_DNS_MESSAGE_LEN {
+        return Err(WireError::MessageTooLarge {
+            len: bytes.len(),
+            max: MAX_DNS_MESSAGE_LEN,
+        });
+    }
+
+    let mut header = decode_header(bytes)?;
+    let qdcount = usize::from(header.qdcount);
+    let ancount = usize::from(header.ancount);
+    let nscount = usize::from(header.nscount);
+    let arcount = usize::from(header.arcount);
+
+    if qdcount > MAX_MESSAGE_QUESTIONS {
+        return Err(WireError::QuestionLimitExceeded {
+            count: qdcount,
+            max: MAX_MESSAGE_QUESTIONS,
+        });
+    }
+    let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount);
+    if total_rrs > MAX_MESSAGE_RECORDS {
+        return Err(WireError::RecordLimitExceeded {
+            count: total_rrs,
+            max: MAX_MESSAGE_RECORDS,
+        });
+    }
+
+    // Reject forged section-count bombs before allocating vectors.
+    let body_len = bytes.len() - HEADER_LEN;
+    let min_questions_bytes = qdcount.saturating_mul(MIN_QUESTION_WIRE_LEN);
+    if body_len < min_questions_bytes {
+        return Err(WireError::TruncatedSection {
+            section: SectionKind::Question,
+        });
+    }
+    let min_total_bytes =
+        min_questions_bytes.saturating_add(total_rrs.saturating_mul(MIN_RECORD_WIRE_LEN));
+    if body_len < min_total_bytes {
+        let first_truncated = if body_len
+            < min_questions_bytes.saturating_add(ancount.saturating_mul(MIN_RECORD_WIRE_LEN))
+        {
+            SectionKind::Answer
+        } else if body_len
+            < min_questions_bytes.saturating_add(
+                ancount
+                    .saturating_add(nscount)
+                    .saturating_mul(MIN_RECORD_WIRE_LEN),
+            )
+        {
+            SectionKind::Authority
+        } else {
+            SectionKind::Additional
+        };
+        return Err(WireError::TruncatedSection {
+            section: first_truncated,
+        });
+    }
+
+    let mut cursor = HEADER_LEN;
+    let mut questions = Vec::with_capacity(qdcount.min(16));
+    for _ in 0..qdcount {
+        let (question, next) = decode_question(bytes, cursor, mode)
+            .map_err(|err| map_eof_to_section(err, SectionKind::Question))?;
+        questions.push(question);
+        cursor = next;
+    }
+
+    let mut answers = Vec::with_capacity(ancount.min(64));
+    for _ in 0..ancount {
+        let (record, next) = decode_non_opt_record(bytes, cursor, mode, SectionKind::Answer)?;
+        answers.push(record);
+        cursor = next;
+    }
+
+    let mut authorities = Vec::with_capacity(nscount.min(64));
+    for _ in 0..nscount {
+        let (record, next) = decode_non_opt_record(bytes, cursor, mode, SectionKind::Authority)?;
+        authorities.push(record);
+        cursor = next;
+    }
+
+    let mut additionals = Vec::with_capacity(arcount.min(64));
+    let mut edns: Option<OptRecord> = None;
+    for _ in 0..arcount {
+        let (parsed, next) = decode_record(bytes, cursor, mode)
+            .map_err(|err| map_eof_to_section(err, SectionKind::Additional))?;
+        match parsed {
+            ParsedRecord::Standard(record) => additionals.push(record),
+            ParsedRecord::Opt(opt) => {
+                //= references/rfc/rfc6891.txt#section-6.1.1
+                //# When an OPT RR is included within any DNS message, it MUST be the
+                //# only OPT RR in that message.
+                if edns.is_some() {
+                    return Err(WireError::MultipleOptRecords);
+                }
+                edns = Some(opt);
+            }
+        }
+        cursor = next;
+    }
+
+    if let Some(opt) = &edns {
+        let low = header.rcode.low_nibble().unwrap_or(0);
+        header.rcode = Rcode::from_parts(low, opt.extended_rcode);
+    }
+
+    if !header.tc && cursor < bytes.len() {
+        return Err(WireError::TrailingBytes {
+            remaining: bytes.len() - cursor,
+        });
+    }
+
+    Ok(Message {
+        header,
+        questions,
+        answers,
+        authorities,
+        additionals,
+        edns,
+    })
+}
+
+fn encode_message_inner(
+    message: &Message,
+    mode: WireMode,
+    compress: bool,
+) -> Result<Vec<u8>, WireError> {
+    let qdcount = checked_section_count(message.questions.len(), SectionKind::Question)?;
+    let ancount = checked_section_count(message.answers.len(), SectionKind::Answer)?;
+    let nscount = checked_section_count(message.authorities.len(), SectionKind::Authority)?;
+    let ar_total = message
+        .additionals
+        .len()
+        .checked_add(usize::from(message.edns.is_some()))
+        .ok_or(WireError::CountOverflow {
+            section: SectionKind::Additional,
+            count: usize::MAX,
+        })?;
+    let arcount = checked_section_count(ar_total, SectionKind::Additional)?;
+
+    let header_upper = message.header.rcode.extended_upper()?;
+    let effective_opt_upper = match &message.edns {
+        None => {
+            if header_upper != 0 {
+                return Err(WireError::ExtendedRcodeWithoutOpt);
+            }
+            0
+        }
+        Some(opt) => {
+            if header_upper != 0 && opt.extended_rcode != 0 && header_upper != opt.extended_rcode {
+                return Err(WireError::ConflictingExtendedRcode {
+                    header_upper,
+                    opt_upper: opt.extended_rcode,
+                });
+            }
+            if opt.extended_rcode != 0 {
+                opt.extended_rcode
+            } else {
+                header_upper
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(128);
+    message
+        .header
+        .encode_with_counts(qdcount, ancount, nscount, arcount, &mut out)?;
+
+    let mut compressor = compress.then(NameCompressor::new);
+
+    for question in &message.questions {
+        encode_question_parts(
+            &question.qname,
+            question.qtype,
+            question.qclass,
+            question.unicast_response,
+            mode,
+            compressor.as_mut(),
+            &mut out,
+        )?;
+    }
+
+    for record in &message.answers {
+        encode_record(
+            record,
+            mode,
+            SectionKind::Answer,
+            compressor.as_mut(),
+            &mut out,
+        )?;
+    }
+    for record in &message.authorities {
+        encode_record(
+            record,
+            mode,
+            SectionKind::Authority,
+            compressor.as_mut(),
+            &mut out,
+        )?;
+    }
+    for record in &message.additionals {
+        encode_record(
+            record,
+            mode,
+            SectionKind::Additional,
+            compressor.as_mut(),
+            &mut out,
+        )?;
+    }
+    if let Some(opt) = &message.edns {
+        encode_opt_record(opt, effective_opt_upper, &mut out)?;
+    }
+
+    ensure_message_len(out.len())?;
+    Ok(out)
+}
+
+fn checked_section_count(count: usize, section: SectionKind) -> Result<u16, WireError> {
+    u16::try_from(count).map_err(|_| WireError::CountOverflow { section, count })
+}
+
+fn ensure_message_len(len: usize) -> Result<(), WireError> {
+    if len > MAX_DNS_MESSAGE_LEN {
+        return Err(WireError::MessageTooLarge {
+            len,
+            max: MAX_DNS_MESSAGE_LEN,
+        });
+    }
+    Ok(())
+}
+
+fn encode_class_word(class: DnsClass, flag: bool, mode: WireMode) -> Result<u16, WireError> {
+    let raw = class.to_u16();
+    match mode {
+        WireMode::Unicast => {
+            if flag {
+                return Err(WireError::MulticastFlagInUnicastMode);
+            }
+            Ok(raw)
+        }
+        WireMode::Multicast => {
+            if (raw & MULTICAST_CLASS_FLAG) != 0 {
+                return Err(WireError::MulticastClassBitConflict { raw_class: raw });
+            }
+            Ok((raw & MULTICAST_CLASS_MASK) | if flag { MULTICAST_CLASS_FLAG } else { 0 })
+        }
+    }
+}
+
+fn decode_class_word(raw: u16, mode: WireMode) -> (DnsClass, bool) {
+    match mode {
+        WireMode::Unicast => (DnsClass::from_u16(raw), false),
+        WireMode::Multicast => (
+            DnsClass::from_u16(raw & MULTICAST_CLASS_MASK),
+            (raw & MULTICAST_CLASS_FLAG) != 0,
+        ),
+    }
+}
+
+fn encode_question_parts(
+    qname: &Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+    unicast_response: bool,
+    mode: WireMode,
+    compressor: Option<&mut NameCompressor>,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    encode_name(qname, compressor, out);
+    out.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    let class_word = encode_class_word(qclass, unicast_response, mode)?;
+    out.extend_from_slice(&class_word.to_be_bytes());
+    Ok(())
+}
+
+fn decode_question(
+    packet: &[u8],
+    offset: usize,
+    mode: WireMode,
+) -> Result<(Question, usize), WireError> {
+    let (qname, after_name) = Name::decode_wire(packet, offset, packet.len())?;
+    let qtype = RecordType::from_u16(read_be_u16(packet, after_name)?);
+    let raw_qclass = read_be_u16(packet, after_name + 2)?;
+    let (qclass, unicast_response) = decode_class_word(raw_qclass, mode);
+
+    Ok((
+        Question {
+            qname,
+            qtype,
+            qclass,
+            unicast_response,
+        },
+        after_name + 4,
+    ))
+}
+
+enum ParsedRecord {
+    Standard(Record),
+    Opt(OptRecord),
+}
+
+fn decode_non_opt_record(
+    packet: &[u8],
+    offset: usize,
+    mode: WireMode,
+    section: SectionKind,
+) -> Result<(Record, usize), WireError> {
+    let (parsed, next) =
+        decode_record(packet, offset, mode).map_err(|err| map_eof_to_section(err, section))?;
+    match parsed {
+        ParsedRecord::Standard(record) => Ok((record, next)),
+        ParsedRecord::Opt(_) => Err(WireError::OptOutsideAdditionalSection { section }),
+    }
+}
+
+fn decode_record(
+    packet: &[u8],
+    offset: usize,
+    mode: WireMode,
+) -> Result<(ParsedRecord, usize), WireError> {
+    let (name, after_name) = Name::decode_wire(packet, offset, packet.len())?;
+    let rdata_start = after_name
+        .checked_add(RR_FIXED_HEADER_LEN)
+        .ok_or(WireError::UnexpectedEof)?;
+    if rdata_start > packet.len() {
+        return Err(WireError::UnexpectedEof);
+    }
+
+    let rtype = RecordType::from_u16(read_be_u16(packet, after_name)?);
+    let raw_class = read_be_u16(packet, after_name + 2)?;
+    let raw_ttl = read_be_u32(packet, after_name + 4)?;
+    let rdlength = usize::from(read_be_u16(packet, after_name + 8)?);
+    let rdata_end = rdata_start
+        .checked_add(rdlength)
+        .ok_or(WireError::UnexpectedEof)?;
+    if rdata_end > packet.len() {
+        return Err(WireError::UnexpectedEof);
+    }
+
+    if rtype == RecordType::Opt {
+        if !name.is_root() {
+            return Err(WireError::InvalidOptOwnerName);
+        }
+        let opt = decode_opt_rdata(raw_class, raw_ttl, &packet[rdata_start..rdata_end])?;
+        return Ok((ParsedRecord::Opt(opt), rdata_end));
+    }
+
+    let (class, cache_flush) = decode_class_word(raw_class, mode);
+    let rdata = decode_rdata(packet, rtype, class, rdata_start, rdata_end)?;
+    Ok((
+        ParsedRecord::Standard(Record {
+            name,
+            class,
+            cache_flush,
+            raw_ttl,
+            rdata,
+        }),
+        rdata_end,
+    ))
+}
+
+fn decode_rdata(
+    packet: &[u8],
+    rtype: RecordType,
+    class: DnsClass,
+    rdata_start: usize,
+    rdata_end: usize,
+) -> Result<Rdata, WireError> {
+    let slice = &packet[rdata_start..rdata_end];
+    match (rtype, class) {
+        (RecordType::A, DnsClass::In) => {
+            let octets: [u8; 4] = slice
+                .try_into()
+                .map_err(|_| WireError::InvalidRdataLength {
+                    rtype: RecordType::A,
+                    expected: "4 bytes",
+                    actual: slice.len(),
+                })?;
+            Ok(Rdata::A(Ipv4Addr::from(octets)))
+        }
+        (RecordType::Aaaa, DnsClass::In) => {
+            let octets: [u8; 16] = slice
+                .try_into()
+                .map_err(|_| WireError::InvalidRdataLength {
+                    rtype: RecordType::Aaaa,
+                    expected: "16 bytes",
+                    actual: slice.len(),
+                })?;
+            Ok(Rdata::Aaaa(Ipv6Addr::from(octets)))
+        }
+        (RecordType::Cname, _) => {
+            let (target, next) = Name::decode_wire(packet, rdata_start, rdata_end)?;
+            if next != rdata_end {
+                return Err(WireError::InvalidRdataLength {
+                    rtype: RecordType::Cname,
+                    expected: "exact single domain name with no trailing bytes",
+                    actual: slice.len(),
+                });
+            }
+            Ok(Rdata::Cname(target))
+        }
+        (RecordType::Soa, _) => {
+            let (mname, after_mname) = Name::decode_wire(packet, rdata_start, rdata_end)?;
+            let (rname, after_rname) = Name::decode_wire(packet, after_mname, rdata_end)?;
+            let timers_end =
+                after_rname
+                    .checked_add(SOA_TIMERS_LEN)
+                    .ok_or(WireError::InvalidRdataLength {
+                        rtype: RecordType::Soa,
+                        expected: "mname + rname + 20-byte timers",
+                        actual: slice.len(),
+                    })?;
+            if timers_end != rdata_end {
+                return Err(WireError::InvalidRdataLength {
+                    rtype: RecordType::Soa,
+                    expected: "mname + rname + exact 20-byte timers",
+                    actual: slice.len(),
+                });
+            }
+            Ok(Rdata::Soa(SoaRecord {
+                mname,
+                rname,
+                serial: read_be_u32(packet, after_rname)?,
+                refresh: read_be_u32(packet, after_rname + 4)?,
+                retry: read_be_u32(packet, after_rname + 8)?,
+                expire: read_be_u32(packet, after_rname + 12)?,
+                minimum: read_be_u32(packet, after_rname + 16)?,
+            }))
+        }
+        _ => {
+            //= references/rfc/rfc3597.txt#section-3
+            //# To enable new RR types to be deployed without server changes, name
+            //# servers and resolvers MUST handle RRs of unknown type transparently.
+            //# That is, they must treat the RDATA section of such RRs as
+            //# unstructured binary data, storing and transmitting it without change
+            //# [RFC1123].
+            Ok(Rdata::Unknown {
+                rtype,
+                data: slice.to_vec(),
+            })
+        }
+    }
+}
+
+fn decode_opt_rdata(
+    udp_payload_size: u16,
+    raw_ttl: u32,
+    rdata: &[u8],
+) -> Result<OptRecord, WireError> {
+    let extended_rcode = (raw_ttl >> 24) as u8;
+    let version = ((raw_ttl >> 16) & 0xFF) as u8;
+    let dnssec_ok = (raw_ttl & OPT_DO_BIT) != 0;
+    let z = (raw_ttl as u16) & OPT_Z_MASK;
+
+    let mut options = Vec::new();
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let header_slice = slice_opt_bytes(rdata, pos, 4, "4-byte TLV header")?;
+        let code = read_be_u16(header_slice, 0)?;
+        let opt_len = usize::from(read_be_u16(header_slice, 2)?);
+        let header_end = pos + 4;
+        let data_slice =
+            slice_opt_bytes(rdata, header_end, opt_len, "complete TLV option payload")?;
+
+        options.push(EdnsOption {
+            code,
+            data: data_slice.to_vec(),
+        });
+        pos = header_end + opt_len;
+    }
+
+    Ok(OptRecord {
+        udp_payload_size,
+        extended_rcode,
+        version,
+        dnssec_ok,
+        z,
+        options,
+    })
+}
+
+fn slice_opt_bytes<'a>(
+    rdata: &'a [u8],
+    start: usize,
+    len: usize,
+    expected: &'static str,
+) -> Result<&'a [u8], WireError> {
+    let remaining = rdata.len().saturating_sub(start);
+    let end = start
+        .checked_add(len)
+        .ok_or(WireError::InvalidRdataLength {
+            rtype: RecordType::Opt,
+            expected,
+            actual: remaining,
+        })?;
+    rdata.get(start..end).ok_or(WireError::InvalidRdataLength {
+        rtype: RecordType::Opt,
+        expected,
+        actual: remaining,
+    })
+}
+
+fn encode_record(
+    record: &Record,
+    mode: WireMode,
+    section: SectionKind,
+    mut compressor: Option<&mut NameCompressor>,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    let rtype = record.rtype();
+    if rtype == RecordType::Opt {
+        return Err(if section == SectionKind::Additional {
+            WireError::OptInAdditionalsList
+        } else {
+            WireError::OptOutsideAdditionalSection { section }
+        });
+    }
+    if matches!(record.rdata, Rdata::A(_) | Rdata::Aaaa(_)) && record.class != DnsClass::In {
+        return Err(WireError::InvalidClassForRdata {
+            rtype,
+            class: record.class,
+        });
+    }
+
+    encode_name(&record.name, compressor.as_deref_mut(), out);
+    out.extend_from_slice(&rtype.to_u16().to_be_bytes());
+    let class_word = encode_class_word(record.class, record.cache_flush, mode)?;
+    out.extend_from_slice(&class_word.to_be_bytes());
+    // RFC 2181 §8: transmitted TTL values always have MSB cleared.
+    out.extend_from_slice(&record.ttl().to_be_bytes());
+
+    let rdlen_pos = out.len();
+    out.extend_from_slice(&[0u8; 2]);
+    let rdata_start = out.len();
+
+    match &record.rdata {
+        Rdata::A(addr) => out.extend_from_slice(&addr.octets()),
+        Rdata::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
+        Rdata::Cname(target) => encode_name(target, compressor, out),
+        Rdata::Soa(soa) => {
+            encode_name(&soa.mname, compressor.as_deref_mut(), out);
+            encode_name(&soa.rname, compressor, out);
+            out.extend_from_slice(&soa.serial.to_be_bytes());
+            out.extend_from_slice(&soa.refresh.to_be_bytes());
+            out.extend_from_slice(&soa.retry.to_be_bytes());
+            out.extend_from_slice(&soa.expire.to_be_bytes());
+            out.extend_from_slice(&soa.minimum.to_be_bytes());
+        }
+        Rdata::Unknown { data, .. } => {
+            //= references/rfc/rfc3597.txt#section-4
+            //# To avoid such corruption, servers MUST NOT compress domain names
+            //# embedded in the RDATA of types that are class-specific or not well-
+            //# known.
+            out.extend_from_slice(data);
+        }
+    }
+
+    let rdata_len = out.len() - rdata_start;
+    let rdlen_u16 = u16::try_from(rdata_len).map_err(|_| WireError::MessageTooLarge {
+        len: rdata_len,
+        max: usize::from(u16::MAX),
+    })?;
+    out[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen_u16.to_be_bytes());
+    Ok(())
+}
+
+fn encode_opt_record(
+    opt: &OptRecord,
+    extended_rcode: u8,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    if opt.z > OPT_Z_MASK {
+        return Err(WireError::InvalidEdnsFlags(opt.z));
+    }
+
+    // RFC 6891 §6.1.2: NAME MUST be root (single zero octet, never compressed).
+    out.push(0);
+    out.extend_from_slice(&RecordType::Opt.to_u16().to_be_bytes());
+    out.extend_from_slice(&opt.udp_payload_size.to_be_bytes());
+
+    let mut ttl_word = (u32::from(extended_rcode) << 24)
+        | (u32::from(opt.version) << 16)
+        | u32::from(opt.z & OPT_Z_MASK);
+    if opt.dnssec_ok {
+        ttl_word |= OPT_DO_BIT;
+    }
+    out.extend_from_slice(&ttl_word.to_be_bytes());
+
+    let mut rdata_len = 0usize;
+    for option in &opt.options {
+        if option.data.len() > usize::from(u16::MAX) {
+            return Err(WireError::MessageTooLarge {
+                len: option.data.len(),
+                max: usize::from(u16::MAX),
+            });
+        }
+        rdata_len =
+            rdata_len
+                .checked_add(4 + option.data.len())
+                .ok_or(WireError::MessageTooLarge {
+                    len: usize::MAX,
+                    max: usize::from(u16::MAX),
+                })?;
+    }
+    let rdlen_u16 = u16::try_from(rdata_len).map_err(|_| WireError::MessageTooLarge {
+        len: rdata_len,
+        max: usize::from(u16::MAX),
+    })?;
+    out.extend_from_slice(&rdlen_u16.to_be_bytes());
+
+    for option in &opt.options {
+        out.extend_from_slice(&option.code.to_be_bytes());
+        let opt_len = u16::try_from(option.data.len()).map_err(|_| WireError::MessageTooLarge {
+            len: option.data.len(),
+            max: usize::from(u16::MAX),
+        })?;
+        out.extend_from_slice(&opt_len.to_be_bytes());
+        out.extend_from_slice(&option.data);
+    }
+
+    Ok(())
+}
+
+fn map_eof_to_section(err: WireError, section: SectionKind) -> WireError {
+    match err {
+        WireError::UnexpectedEof => WireError::TruncatedSection { section },
+        other => other,
+    }
+}
+
+struct NameCompressor {
+    offsets: HashMap<Box<[u8]>, u16>,
+}
+
+impl NameCompressor {
+    fn new() -> Self {
+        Self {
+            offsets: HashMap::new(),
+        }
+    }
+
+    fn encode(&mut self, name: &Name, out: &mut Vec<u8>) {
+        if name.is_root() {
+            out.push(0);
+            return;
+        }
+
+        let wire = name.as_wire();
+        let mut pos = 0usize;
+        while pos < wire.len() {
+            let label_len = usize::from(wire[pos]);
+            if label_len == 0 {
+                out.push(0);
+                return;
+            }
+
+            let suffix = &wire[pos..];
+            if let Some(&ptr_offset) = self.offsets.get(suffix) {
+                let ptr = 0xC000u16 | ptr_offset;
+                out.extend_from_slice(&ptr.to_be_bytes());
+                return;
+            }
+
+            let current_out = out.len();
+            if current_out <= MAX_POINTER_OFFSET
+                && self.offsets.len() < MAX_COMPRESSION_TABLE_ENTRIES
+            {
+                self.offsets
+                    .entry(Box::from(suffix))
+                    .or_insert(current_out as u16);
+            }
+
+            let label_end = pos + 1 + label_len;
+            out.extend_from_slice(&wire[pos..label_end]);
+            pos = label_end;
+        }
+    }
+}
+
+fn encode_name(name: &Name, compressor: Option<&mut NameCompressor>, out: &mut Vec<u8>) {
+    match compressor {
+        Some(comp) => comp.encode(name, out),
+        None => name.encode_uncompressed(out),
+    }
+}
