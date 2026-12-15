@@ -323,7 +323,7 @@ async fn streaming_body_exercises_streaming_arm() {
         .unwrap();
 
     // Create a streaming body (not buffered)
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::Full::new(Bytes::from("stream-payload"))
             .map_err(|never| match never {})
             .boxed_unsync();

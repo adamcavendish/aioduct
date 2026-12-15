@@ -390,7 +390,7 @@ async fn redirect_308_streaming_body_errors() {
     let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>> =
         vec![Ok(hyper::body::Frame::data(Bytes::from("stream")))];
     let stream = futures_util::stream::iter(chunks);
-    let streaming_body: aioduct::body::RequestBodySend =
+    let streaming_body: aioduct::body::StreamingBody =
         http_body_util::StreamBody::new(stream).boxed_unsync();
 
     let result = client

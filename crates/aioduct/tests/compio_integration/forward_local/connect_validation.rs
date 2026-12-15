@@ -192,18 +192,15 @@ async fn wait_for_cleanup(cleaned_up: &AtomicBool, description: &str) {
     .unwrap_or_else(|_| panic!("{description} was not cleaned up"));
 }
 
-fn bad_gateway_replacement(addr: SocketAddr) -> aioduct::Response {
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        aioduct::HttpEngine::<
-            aioduct::runtime::TokioRuntime,
-            aioduct::runtime::tokio_rt::TcpConnector,
-        >::new()
+async fn bad_gateway_replacement(
+    addr: SocketAddr,
+) -> aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>> {
+    CompioClient::new()
         .get(&format!("http://{addr}/replacement"))
         .unwrap()
         .send()
         .await
         .unwrap()
-    })
 }
 
 #[test]
@@ -217,9 +214,9 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
                 .unwrap(),
         )
     });
-    let replacement = bad_gateway_replacement(replacement_addr);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
+        let replacement = bad_gateway_replacement(replacement_addr).await;
         let client = CompioClient::new();
         let request = Request::builder()
             .method(http::Method::CONNECT)
@@ -273,9 +270,8 @@ fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
                 .unwrap(),
         )
     });
-    let replacement = bad_gateway_replacement(replacement_addr);
-
     compio_runtime::Runtime::new().unwrap().block_on(async {
+        let replacement = bad_gateway_replacement(replacement_addr).await;
         let client = CompioClient::builder()
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(CLEANUP_TIMEOUT)

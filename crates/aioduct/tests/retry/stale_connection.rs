@@ -341,7 +341,7 @@ async fn streaming_body_failure_after_serialization_is_not_retried() {
 
     // POST with streaming body. The pooled dispatcher accepts the request,
     // then the peer resets the connection after receiving its first byte.
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::Full::new(Bytes::from("payload"))
             .map_err(|never| match never {})
             .boxed_unsync();

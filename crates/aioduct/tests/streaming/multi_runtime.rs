@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use aioduct::body::RequestBodySend;
+use aioduct::body::StreamingBody;
 use aioduct::{AioductError, RuntimeCompletion};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
@@ -315,7 +315,7 @@ fn parse_range_header(headers: &http::HeaderMap) -> Option<(usize, usize)> {
     Some((start.parse().ok()?, end.parse().ok()?))
 }
 
-fn multi_chunk_upload_body() -> (RequestBodySend, Vec<u8>) {
+fn multi_chunk_upload_body() -> (StreamingBody, Vec<u8>) {
     let parts = vec![
         Bytes::from_static(b"first-"),
         Bytes::from_static(b"second-"),
@@ -334,11 +334,11 @@ fn multi_chunk_upload_body() -> (RequestBodySend, Vec<u8>) {
     (body, expected)
 }
 
-fn empty_upload_body() -> RequestBodySend {
+fn empty_upload_body() -> StreamingBody {
     StreamBody::new(stream::empty::<Result<Frame<Bytes>, AioductError>>()).boxed_unsync()
 }
 
-fn failing_upload_body() -> RequestBodySend {
+fn failing_upload_body() -> StreamingBody {
     let frames: Vec<Result<Frame<Bytes>, AioductError>> = vec![
         Ok(Frame::data(Bytes::from_static(b"prefix-chunk-"))),
         Ok(Frame::data(Bytes::from(vec![b'a'; 16 * 1024]))),

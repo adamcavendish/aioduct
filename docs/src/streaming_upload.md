@@ -7,7 +7,7 @@ aioduct supports streaming request bodies for large file uploads without bufferi
 Internally, request bodies are represented as `RequestBody`, which has two variants:
 
 - **Buffered** — an in-memory `Bytes` buffer (used by `.body()`, `.json()`, `.form()`, `.multipart()`)
-- **Streaming** — a `RequestBodySend` that produces chunks on demand
+- **Streaming** — a `StreamingBody` that produces chunks on demand
 
 Buffered bodies can be retried and redirected automatically. Streaming bodies are consumed on first use — retries and 307/308 redirects that preserve the body will send an empty body on subsequent attempts.
 
@@ -30,7 +30,7 @@ let client = TokioClient::builder()
 ## Basic Streaming Upload
 
 ```rust,no_run
-use aioduct::{TokioClient, body::RequestBodySend};
+use aioduct::{TokioClient, body::StreamingBody};
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use futures_util::stream;
@@ -45,7 +45,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
         Ok(hyper::body::Frame::data(Bytes::from("chunk 2 "))),
         Ok(hyper::body::Frame::data(Bytes::from("chunk 3"))),
     ];
-    let body: RequestBodySend = StreamBody::new(stream::iter(chunks)).boxed();
+    let body: StreamingBody = StreamBody::new(stream::iter(chunks)).boxed_unsync();
 
     let resp = client
         .post("http://httpbin.org/post")?
@@ -61,7 +61,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
 ## Streaming from a File
 
 ```rust,no_run
-use aioduct::{TokioClient, body::RequestBodySend};
+use aioduct::{TokioClient, body::StreamingBody};
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use tokio::io::AsyncReadExt;
@@ -80,7 +80,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
             .map(|bytes| hyper::body::Frame::data(bytes))
             .map_err(|e| aioduct::AioductError::Io(e))
     });
-    let body: RequestBodySend = StreamBody::new(mapped).boxed();
+    let body: StreamingBody = StreamBody::new(mapped).boxed_unsync();
 
     let resp = client
         .put("https://httpbin.org/put")?

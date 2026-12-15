@@ -8,9 +8,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 
 use super::stream::{TlsStream, poll_flush_retry, read_tls, write_tls};
 use super::verifier::{NoHostnameVerifier, NoVerifier};
-#[cfg(feature = "compio")]
-use crate::tls::TlsConnectLocal;
-use crate::tls::{Certificate, Identity, TlsConnect, crypto_provider};
+use crate::tls::{Certificate, Identity, TlsConnect, TlsConnectLocal, crypto_provider};
 
 /// TLS connector backed by rustls.
 #[derive(Clone)]
@@ -393,7 +391,6 @@ impl RustlsConnector {
         Box::pin(connect_stream(config, server_name, stream, true))
     }
 
-    #[cfg(feature = "compio")]
     pub(crate) fn connect_https_proxy_local<S>(
         &self,
         server_name: &str,
@@ -408,7 +405,6 @@ impl RustlsConnector {
     }
 }
 
-#[cfg(feature = "compio")]
 impl<S> TlsConnectLocal<S> for RustlsConnector
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,

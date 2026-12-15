@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Uri, Version};
 
-use crate::body::{RequestBody, RequestBodySend};
+use crate::body::{RequestBody, StreamingBody};
 use crate::client::HttpEngine;
 use crate::error::{AioductError, BuilderError};
 use crate::mode::{EngineMode, ExecutionMode, SendMode};
@@ -287,7 +287,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     ///
     /// If another body-setter method (`body()`, `json()`, `form()`, etc.)
     /// is called after this, the body will be silently replaced.
-    pub fn body_stream(mut self, body: RequestBodySend) -> Self {
+    pub fn body_stream(mut self, body: StreamingBody) -> Self {
         self.body = Some(RequestBody::Streaming(body));
         self
     }

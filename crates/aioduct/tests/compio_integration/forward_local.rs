@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::{
     BodyExt, Bytes, CONTENT_DIGEST, CompioClient, Duration, Full, Infallible, MessageSignatureBase,
     MessageSignatureComponent, MessageSignatureConfig, Request, Response, SocketAddr,
@@ -5,8 +8,6 @@ use super::{
     sha256_content_digest_value, start_server_with_tokio, valid_forward_request,
 };
 
-// The replacement hook takes a Send response produced by a Tokio client.
-#[cfg(feature = "tokio")]
 mod connect_validation;
 
 fn start_stale_multipart_server_with_tokio()
@@ -860,8 +861,6 @@ compio-file-bytes\r\n\
 
 // ── Forward: on_response hook ─────────────────────────────────────────
 
-// A Tokio client supplies the replacement Send response.
-#[cfg(feature = "tokio")]
 #[test]
 fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
     let upstream_addr = start_server_with_tokio(|request| async move {
@@ -878,20 +877,13 @@ fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
                 .unwrap(),
         )
     });
-    let replacement_runtime = tokio::runtime::Runtime::new().unwrap();
-    let replacement = replacement_runtime.block_on(async {
-        aioduct::HttpEngine::<
-            aioduct::runtime::TokioRuntime,
-            aioduct::runtime::tokio_rt::TcpConnector,
-        >::new()
-        .get(&format!("http://{upstream_addr}/replacement"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap()
-    });
-
     compio_runtime::Runtime::new().unwrap().block_on(async {
+        let replacement = CompioClient::new()
+            .get(&format!("http://{upstream_addr}/replacement"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
         let request = http::Request::builder()
             .method(http::Method::CONNECT)
             .uri("target.example:443")
@@ -1868,5 +1860,211 @@ fn test_compio_finalize_response_local_caches() {
             .unwrap();
         assert_eq!(resp.text().await.unwrap(), "cached local");
         assert_eq!(hit_count.load(Ordering::SeqCst), 1, "should be from cache");
+    });
+}
+
+#[test]
+fn test_compio_forward_on_response_replacing_with_observed_response_completes_both_observers() {
+    struct LocalRecorder {
+        reasons: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    struct LocalObs(Rc<RefCell<Vec<&'static str>>>);
+
+    impl aioduct::Observer for LocalRecorder {
+        type Context = ();
+        type Observation = LocalObs;
+        type ConnectionObservation = aioduct::NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (aioduct::Interest, Self::ConnectionObservation) {
+            (aioduct::Interest::EMPTY, aioduct::NoopConnectionObservation)
+        }
+
+        fn begin(
+            &self,
+            _: aioduct::RequestInfo<'_>,
+            _: Option<()>,
+        ) -> (aioduct::Interest, Self::Observation) {
+            (
+                aioduct::Interest::RESPONSE_HEADERS
+                    | aioduct::Interest::RESPONSE_BODY
+                    | aioduct::Interest::REQUEST_FINISH,
+                LocalObs(self.reasons.clone()),
+            )
+        }
+    }
+
+    impl aioduct::RequestObservation for LocalObs {
+        fn on_response_headers(&self, _: &aioduct::ResponseHeaders) {
+            self.0.borrow_mut().push("headers");
+        }
+
+        fn on_response_body(&self, event: &aioduct::ResponseBodyEvent<'_>) {
+            let label = match event {
+                aioduct::ResponseBodyEvent::Ended { .. } => "body-ended",
+                aioduct::ResponseBodyEvent::Abandoned { .. } => "body-abandoned",
+                aioduct::ResponseBodyEvent::Failed { .. } => "body-failed",
+                aioduct::ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
+                _ => "body-other",
+            };
+            self.0.borrow_mut().push(label);
+        }
+
+        fn on_request_finish(&self, event: &aioduct::RequestFinish<'_>) {
+            let label = match event.reason {
+                aioduct::RequestFinishReason::Ended => "ended",
+                aioduct::RequestFinishReason::ConsumerAbandoned => "abandoned",
+                aioduct::RequestFinishReason::Failed { .. } => "failed",
+                aioduct::RequestFinishReason::ExecutionAbandoned
+                | aioduct::RequestFinishReason::HandedOff => "other",
+                _ => "other",
+            };
+            self.0.borrow_mut().push(label);
+        }
+    }
+
+    let addr = start_server_with_tokio(|req| async move {
+        let body = if req.uri().path() == "/replacement" {
+            "replacement-local-body"
+        } else {
+            "original-local-body"
+        };
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let replacement_reasons = Rc::new(RefCell::new(Vec::new()));
+        let forward_reasons = Rc::new(RefCell::new(Vec::new()));
+
+        let replacement_client = CompioClient::builder()
+            .observer(LocalRecorder {
+                reasons: replacement_reasons.clone(),
+            })
+            .build()
+            .unwrap();
+        let forward_client = CompioClient::builder()
+            .observer(LocalRecorder {
+                reasons: forward_reasons.clone(),
+            })
+            .build()
+            .unwrap();
+
+        let replacement = replacement_client
+            .get(&format!("http://{addr}/replacement"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        let incoming = Request::builder()
+            .uri("/forwarded")
+            .header(http::header::HOST, "example.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = forward_client
+            .forward(incoming)
+            .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
+            .on_response(move |resp| *resp = replacement)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.text().await.unwrap(), "replacement-local-body");
+        assert_eq!(
+            *replacement_reasons.borrow(),
+            vec!["headers", "body-ended", "ended"]
+        );
+        assert_eq!(
+            *forward_reasons.borrow(),
+            vec!["headers", "body-ended", "ended"]
+        );
+    });
+}
+
+#[test]
+fn test_compio_forward_read_timeout_and_existing_content_digest() {
+    let existing_digest = sha256_content_digest_value(b"existing-digest-body").unwrap();
+    let existing_digest_for_server = existing_digest.clone();
+    let addr = start_server_with_tokio(move |req| {
+        let existing_digest_for_server = existing_digest_for_server.clone();
+        async move {
+            let resp = match req.uri().path() {
+                "/generate-digest" => Response::new(Full::new(Bytes::from("generated-body"))),
+                "/existing-digest" => Response::builder()
+                    .header(CONTENT_DIGEST, existing_digest_for_server)
+                    .body(Full::new(Bytes::from("existing-digest-body")))
+                    .unwrap(),
+                "/no-content" => Response::builder()
+                    .status(http::StatusCode::NO_CONTENT)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok::<_, Infallible>(resp)
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = CompioClient::new();
+        let upstream: http::Uri = format!("http://{addr}").parse().unwrap();
+
+        // 1. read_timeout + Content-Digest generation
+        let resp = client
+            .forward(
+                Request::builder()
+                    .uri("/generate-digest")
+                    .header(http::header::HOST, "example.com")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .upstream(upstream.clone())
+            .read_timeout(Duration::from_secs(5))
+            .response_content_digest(1024)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers().get(CONTENT_DIGEST).unwrap(),
+            &sha256_content_digest_value(b"generated-body").unwrap()
+        );
+        assert_eq!(resp.text().await.unwrap(), "generated-body");
+
+        // 2. read_timeout + existing Content-Digest preserved untouched
+        let resp = client
+            .forward(
+                Request::builder()
+                    .uri("/existing-digest")
+                    .header(http::header::HOST, "example.com")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .upstream(upstream.clone())
+            .read_timeout(Duration::from_secs(5))
+            .response_content_digest(1024)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers().get(CONTENT_DIGEST).unwrap(),
+            &existing_digest
+        );
+        assert_eq!(resp.text().await.unwrap(), "existing-digest-body");
+
+        // 3. read_timeout + eager drain on 204 No Content
+        let resp = client
+            .forward(
+                Request::builder()
+                    .uri("/no-content")
+                    .header(http::header::HOST, "example.com")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .upstream(upstream)
+            .read_timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
+        assert!(resp.bytes().await.unwrap().is_empty());
     });
 }

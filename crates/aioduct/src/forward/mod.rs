@@ -24,7 +24,7 @@ use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
     MessageSignatureSigner,
 };
-use crate::mode::{ExecutionMode, SendMode};
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll};
@@ -73,14 +73,12 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
 ) -> Result<Response, AioductError> {
     let eager_validate = policy.eager_validate_before_handoff();
     let response = response.map_body(|body| {
-        let (body, owner) = body.into_parts();
-        ResponseBody::with_owner(
+        ResponseBody::from_boxed(
             SanitizedForwardResponseBody {
                 inner: Some(body),
                 policy,
             }
             .boxed_unsync(),
-            owner,
         )
     });
     if eager_validate {
@@ -91,6 +89,35 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
                 .await
         } else {
             response.into_drained_body().await
+        }
+    } else {
+        Ok(response)
+    }
+}
+
+pub(crate) async fn sanitize_forward_response_body_local<R: RuntimeCompletion>(
+    response: Response<ResponseBody<LocalMode>>,
+    policy: hop_by_hop::ResponseBodyPolicy,
+    read_timeout: Option<Duration>,
+) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
+    let eager_validate = policy.eager_validate_before_handoff();
+    let response = response.map_body(|body| {
+        ResponseBody::<LocalMode>::with_local_owner(
+            Box::pin(SanitizedForwardResponseBody {
+                inner: Some(body),
+                policy,
+            }),
+            None,
+        )
+    });
+    if eager_validate {
+        if let Some(duration) = read_timeout {
+            response
+                .map_body(|body| crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration))
+                .into_drained_body_local()
+                .await
+        } else {
+            response.into_drained_body_local().await
         }
     } else {
         Ok(response)
@@ -150,14 +177,17 @@ where
 }
 
 pin_project_lite::pin_project! {
-    struct SanitizedForwardResponseBody {
+    struct SanitizedForwardResponseBody<B> {
         #[pin]
-        inner: Option<RequestBodySend>,
+        inner: Option<B>,
         policy: hop_by_hop::ResponseBodyPolicy,
     }
 }
 
-impl Body for SanitizedForwardResponseBody {
+impl<B> Body for SanitizedForwardResponseBody<B>
+where
+    B: Body<Data = Bytes, Error = AioductError>,
+{
     type Data = Bytes;
     type Error = AioductError;
 
@@ -356,21 +386,32 @@ fn is_full_uri(uri: &Uri) -> bool {
     uri.scheme().is_some() && uri.authority().is_some()
 }
 
+fn forward_content_digest_limit(
+    max_bytes: Option<usize>,
+    headers: &HeaderMap,
+    request_method: &http::Method,
+    status: http::StatusCode,
+) -> Option<usize> {
+    let max_bytes = max_bytes?;
+    if crate::digest_fields::has_content_digest(headers)
+        || response_has_no_content(request_method, status)
+    {
+        return None;
+    }
+    Some(max_bytes)
+}
+
 pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
     resp: Response,
     max_bytes: Option<usize>,
     request_method: &http::Method,
     read_timeout: Option<Duration>,
 ) -> Result<Response, AioductError> {
-    let Some(max_bytes) = max_bytes else {
+    let Some(max_bytes) =
+        forward_content_digest_limit(max_bytes, resp.headers(), request_method, resp.status())
+    else {
         return Ok(resp);
     };
-    if crate::digest_fields::has_content_digest(resp.headers()) {
-        return Ok(resp);
-    }
-    if response_has_no_content(request_method, resp.status()) {
-        return Ok(resp);
-    }
 
     let (mut resp, body) = if let Some(duration) = read_timeout {
         resp.map_body(|body| crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration))
@@ -380,14 +421,43 @@ pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
         resp.into_buffered_with_limit(max_bytes, "forward response Content-Digest")
             .await?
     };
-    crate::digest_fields::insert_sha256_content_digest(resp.headers_mut(), &body).map_err(
-        |source| {
-            AioductError::InvalidHeader(format!(
-                "generated response Content-Digest header value is invalid: {source}"
-            ))
-        },
-    )?;
+    insert_forward_response_content_digest(resp.headers_mut(), &body)?;
     Ok(resp)
+}
+
+pub(crate) async fn apply_forward_response_content_digest_local<R: RuntimeCompletion>(
+    resp: Response<ResponseBody<LocalMode>>,
+    max_bytes: Option<usize>,
+    request_method: &http::Method,
+    read_timeout: Option<Duration>,
+) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
+    let Some(max_bytes) =
+        forward_content_digest_limit(max_bytes, resp.headers(), request_method, resp.status())
+    else {
+        return Ok(resp);
+    };
+
+    let (mut resp, body) = if let Some(duration) = read_timeout {
+        resp.map_body(|body| crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration))
+            .into_buffered_with_limit_local(max_bytes, "forward response Content-Digest")
+            .await?
+    } else {
+        resp.into_buffered_with_limit_local(max_bytes, "forward response Content-Digest")
+            .await?
+    };
+    insert_forward_response_content_digest(resp.headers_mut(), &body)?;
+    Ok(resp)
+}
+
+fn insert_forward_response_content_digest(
+    headers: &mut HeaderMap,
+    body: &[u8],
+) -> Result<(), AioductError> {
+    crate::digest_fields::insert_sha256_content_digest(headers, body).map_err(|source| {
+        AioductError::InvalidHeader(format!(
+            "generated response Content-Digest header value is invalid: {source}"
+        ))
+    })
 }
 
 fn response_has_no_content(request_method: &http::Method, status: http::StatusCode) -> bool {
@@ -403,7 +473,7 @@ fn response_has_no_content(request_method: &http::Method, status: http::StatusCo
 ///
 /// Created via `HttpEngine::forward` on [`HttpEngine`]. Uses
 /// [`SendMode`] by default (`TokioClient`, `SmolClient`) and
-/// [`LocalMode`](crate::LocalMode) on completion-based runtimes
+/// [`LocalMode`] on completion-based runtimes
 /// (`CompioClient`). Strips hop-by-hop headers, rewrites the URI to target the
 /// upstream, and streams the body through without buffering. Bypasses client
 /// response processing (redirects, cookies, cache, decompression).
@@ -447,6 +517,28 @@ pub struct ForwardBuilder<
     response_message_signature: Option<AutomaticMessageSignature>,
     observation_disabled: bool,
     observation_context: Option<O::Context>,
+}
+
+impl<R, C, B, O, M> std::fmt::Debug for ForwardBuilder<'_, R, C, B, O, M>
+where
+    O: crate::observer::Observer,
+    M: ExecutionMode,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardBuilder")
+            .field("method", self.request.method())
+            .field("uri", self.request.uri())
+            .field("upstream", &self.upstream)
+            .field("strip_prefix", &self.strip_prefix)
+            .field("preserve_host", &self.preserve_host)
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("first_byte_timeout", &self.first_byte_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("protocol_hint", &self.protocol_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, R, C, B, O, M> ForwardBuilder<'a, R, C, B, O, M>
@@ -1289,5 +1381,20 @@ mod tests {
             AioductError::InvalidUrl(msg) => assert!(msg.contains("invalid forward upstream")),
             other => panic!("expected InvalidUrl, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn debug_formats_forward_builder_without_header_values() {
+        let client = test_client();
+        let req = http::Request::builder()
+            .uri("/secret-path")
+            .header(http::header::AUTHORIZATION, "Bearer super-secret-token")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let builder = ForwardBuilder::new(&client, req).upstream("http://127.0.0.1:8080");
+        let rendered = format!("{builder:?}");
+        assert!(rendered.contains("ForwardBuilder"), "{rendered}");
+        assert!(rendered.contains("/secret-path"), "{rendered}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
     }
 }

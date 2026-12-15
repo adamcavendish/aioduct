@@ -486,7 +486,6 @@ impl PoolKey {
     }
 
     /// Create a new pool key with the default protocol hint (Auto) and direct route.
-    #[allow(dead_code)]
     pub(crate) fn new(scheme: Scheme, authority: Authority) -> Self {
         Self {
             origin: PoolOrigin::new(scheme, &authority),
@@ -498,7 +497,7 @@ impl PoolKey {
     }
 
     /// Create a pool key with a protocol hint and direct route.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn with_hint(scheme: Scheme, authority: Authority, protocol: ProtocolHint) -> Self {
         Self {
             origin: PoolOrigin::new(scheme, &authority),

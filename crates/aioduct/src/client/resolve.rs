@@ -53,7 +53,7 @@ impl<B> HttpEngineCore<B> {
     /// If `host` is an IP literal, returns it as a single-element `Vec` without
     /// consulting the resolver. Otherwise delegates to the configured
     /// [`Resolve`](crate::Resolve) implementation.
-    pub async fn resolve_all_authority_raw<R: RuntimeCompletion>(
+    pub(crate) async fn resolve_all_authority_raw<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,

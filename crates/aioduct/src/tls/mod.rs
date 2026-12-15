@@ -217,11 +217,8 @@ pub trait TlsConnect<S>: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<Self::Stream>> + Send + '_>>;
 }
 
-/// `!Send` variant of [`TlsConnect`] for completion-based runtimes (compio).
-///
-/// Gated on having a `RuntimeLocal` runtime available. Extend the cfg
-/// when additional `!Send` runtimes are added.
-#[cfg(all(feature = "rustls", feature = "compio"))]
+/// `!Send` variant of [`TlsConnect`] for [`LocalMode`](crate::LocalMode) runtimes.
+#[cfg(feature = "rustls")]
 pub(crate) trait TlsConnectLocal<S>: 'static {
     type Stream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
 

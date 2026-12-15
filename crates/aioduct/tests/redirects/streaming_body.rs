@@ -55,7 +55,7 @@ async fn assert_streaming_body_redirect_rejected(status: u16, payload: &'static 
         .build()
         .unwrap();
 
-    let stream_body: aioduct::body::RequestBodySend = Full::new(Bytes::from_static(payload))
+    let stream_body: aioduct::body::StreamingBody = Full::new(Bytes::from_static(payload))
         .map_err(|never| match never {})
         .boxed_unsync();
 

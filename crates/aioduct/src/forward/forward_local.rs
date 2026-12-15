@@ -18,9 +18,9 @@ use super::dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
 };
 use super::{
-    ForwardBuilder, apply_forward_response_content_digest, is_h1_upgrade_request,
+    ForwardBuilder, apply_forward_response_content_digest_local, is_h1_upgrade_request,
     prepare_forward_response_related_request, reject_response_finalization_for_tunnel_or_upgrade,
-    sanitize_forward_response_body,
+    sanitize_forward_response_body_local,
 };
 
 impl<'a, R, C, B, O> ForwardBuilder<'a, R, C, B, O, LocalMode>
@@ -39,7 +39,10 @@ where
     /// Mutate the response before returning to the caller.
     ///
     /// Use `resp.headers_mut()`, `resp.extensions_mut()`, etc.
-    pub fn on_response(mut self, f: impl FnOnce(&mut Response) + 'static) -> Self {
+    pub fn on_response(
+        mut self,
+        f: impl FnOnce(&mut Response<ResponseBody<LocalMode>>) + 'static,
+    ) -> Self {
         self.on_response = Some(Box::new(f));
         self
     }
@@ -239,7 +242,7 @@ where
             if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
                 observer.failed(observer.current_attempt(), error);
             }
-            let mut resp = execution?;
+            let mut resp = execution?.into_local();
 
             if let Some(observer) = response_observer.as_ref() {
                 observer.observe_headers(crate::observer::ResponseInfo {
@@ -274,7 +277,8 @@ where
                 Some(upstream_response_version),
             )?;
             let mut resp =
-                sanitize_forward_response_body::<R>(resp, trailer_policy, read_timeout).await?;
+                sanitize_forward_response_body_local::<R>(resp, trailer_policy, read_timeout)
+                    .await?;
 
             if let Some(hook) = on_response {
                 let response_status = resp.status();
@@ -292,10 +296,11 @@ where
                 let trailer_policy =
                     response_header_policy.sanitize(resp.status(), resp.headers_mut(), None)?;
                 resp =
-                    sanitize_forward_response_body::<R>(resp, trailer_policy, read_timeout).await?;
+                    sanitize_forward_response_body_local::<R>(resp, trailer_policy, read_timeout)
+                        .await?;
             }
 
-            let mut resp = apply_forward_response_content_digest::<R>(
+            let mut resp = apply_forward_response_content_digest_local::<R>(
                 resp,
                 response_content_digest_max_bytes,
                 &response_request_method,
@@ -343,9 +348,9 @@ where
             }
         };
         let mut resp = if let Some(duration) = read_timeout {
-            resp.into_local_with_read_timeout::<R>(duration)
+            resp.apply_read_timeout_local::<R>(duration)
         } else {
-            resp.into_local()
+            resp
         };
         if let Some(observation) = &mut observation {
             let awaiting_handoff = resp.status() == http::StatusCode::SWITCHING_PROTOCOLS

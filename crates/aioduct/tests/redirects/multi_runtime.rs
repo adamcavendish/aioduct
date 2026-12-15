@@ -186,7 +186,7 @@ async fn buffered_post_308_preserves_method_and_body(client: impl HttpClient) {
     assert_buffered_post_preserves_method_and_body(client, StatusCode::PERMANENT_REDIRECT).await;
 }
 
-fn one_shot_body(payload: &'static [u8]) -> aioduct::body::RequestBodySend {
+fn one_shot_body(payload: &'static [u8]) -> aioduct::body::StreamingBody {
     Full::new(Bytes::from_static(payload))
         .map_err(|never| match never {})
         .boxed_unsync()

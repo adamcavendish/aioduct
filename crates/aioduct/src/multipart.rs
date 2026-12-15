@@ -28,7 +28,7 @@ pub struct Part {
 
 enum PartBody {
     Buffered(Bytes),
-    Streaming(crate::body::RequestBodySend),
+    Streaming(crate::body::StreamingBody),
 }
 
 impl std::fmt::Debug for Multipart {
@@ -67,7 +67,7 @@ impl Part {
     }
 
     /// Create a new part with a streaming body.
-    pub fn stream(name: impl Into<String>, body: crate::body::RequestBodySend) -> Self {
+    pub fn stream(name: impl Into<String>, body: crate::body::StreamingBody) -> Self {
         Self {
             name: name.into(),
             filename: None,
@@ -248,7 +248,7 @@ impl Multipart {
         buf.freeze()
     }
 
-    pub(crate) fn into_streaming_body(self) -> crate::body::RequestBodySend {
+    pub(crate) fn into_streaming_body(self) -> crate::body::StreamingBody {
         let stream = AsyncStream {
             boundary: self.boundary,
             parts: self.parts.into_iter(),
@@ -269,7 +269,7 @@ struct AsyncStream {
     boundary: String,
     parts: std::vec::IntoIter<Part>,
     state: StreamState,
-    current_body: Option<crate::body::RequestBodySend>,
+    current_body: Option<crate::body::StreamingBody>,
 }
 
 impl Unpin for AsyncStream {}

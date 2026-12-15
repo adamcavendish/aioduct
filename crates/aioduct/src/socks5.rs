@@ -253,10 +253,10 @@ pub(crate) fn socks5_handshake(
     Ok(())
 }
 
-/// Async version of [`socks5_handshake`] that works on any hyper-compatible stream.
+/// Async SOCKS5 handshake that works directly on any hyper-compatible stream.
 ///
-/// Unlike the blocking version, this avoids `into_std_tcp`/`from_std_tcp` round-trips
-/// that can cause TCP resets with some SOCKS5 proxies (e.g., Clash).
+/// Running asynchronously on the runtime stream avoids synchronous socket
+/// conversion round-trips that can cause TCP resets with some SOCKS5 proxies.
 ///
 /// For `Socks5Dns::Local`, the caller must pre-resolve and pass `Some(addr)`.
 pub(crate) async fn socks5_handshake_async<S>(

@@ -35,6 +35,18 @@ impl Response {
 // ── Body consumption for Response<ResponseBody<LocalMode>> ───────────────────
 
 impl Response<ResponseBody<LocalMode>> {
+    /// Wrap the local body with a read timeout.
+    pub(crate) fn apply_read_timeout_local<R: crate::runtime::RuntimeCompletion>(
+        self,
+        duration: std::time::Duration,
+    ) -> Self {
+        self.map_body(|body| {
+            let (body, owner) = body.into_parts();
+            let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration);
+            ResponseBody::<LocalMode>::with_local_owner(Box::pin(timeout_body), owner)
+        })
+    }
+
     /// Wrap the local body with a bandwidth limiter.
     pub(crate) fn apply_bandwidth_limit_local<R: crate::runtime::RuntimeCompletion>(
         self,
@@ -131,6 +143,17 @@ mod tests {
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let local_resp = resp.into_local_with_read_timeout::<CompioRuntime>(Duration::from_secs(5));
         assert_eq!(local_resp.status(), http::StatusCode::OK);
+    }
+
+    #[test]
+    fn apply_read_timeout_local() {
+        use std::time::Duration;
+        compio_runtime::Runtime::new().unwrap().block_on(async {
+            let resp = make_local_response(b"local-timeout")
+                .apply_read_timeout_local::<CompioRuntime>(Duration::from_secs(5));
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(resp.text().await.unwrap(), "local-timeout");
+        });
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
 use aioduct::{
     HttpEngine, Interest, NoopConnectionObservation, Observer, RequestFinish, RequestFinishReason,
-    RequestInfo, RequestObservation, ResponseHeaders,
+    RequestInfo, RequestObservation, ResponseBodyEvent, ResponseHeaders,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -63,6 +63,17 @@ impl RequestObservation for Observation {
 
     fn on_response_headers(&self, _: &ResponseHeaders) {
         self.0.events.lock().unwrap().push("headers");
+    }
+
+    fn on_response_body(&self, event: &ResponseBodyEvent<'_>) {
+        let label = match event {
+            ResponseBodyEvent::Ended { .. } => "body-ended",
+            ResponseBodyEvent::Abandoned { .. } => "body-abandoned",
+            ResponseBodyEvent::Failed { .. } => "body-failed",
+            ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
+            _ => panic!("unexpected forward response body event: {event:?}"),
+        };
+        self.0.events.lock().unwrap().push(label);
     }
 
     fn on_request_finish(&self, event: &RequestFinish<'_>) {
@@ -260,7 +271,7 @@ async fn direct_streaming_request_reports_source_completion_once() {
         .build()
         .unwrap();
 
-    let body: aioduct::body::RequestBodySend = Full::new(Bytes::from_static(b"streamed"))
+    let body: aioduct::body::StreamingBody = Full::new(Bytes::from_static(b"streamed"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let response = client
@@ -332,7 +343,7 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let body: aioduct::body::RequestBodySend = PendingBody.boxed_unsync();
+    let body: aioduct::body::StreamingBody = PendingBody.boxed_unsync();
 
     let error = client
         .post(&upstream_with_request_body().await)
@@ -344,4 +355,59 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
         .unwrap_err();
     assert!(error.is_write_timeout(), "{error:?}");
     assert_eq!(*records.request_body_failures.lock().unwrap(), vec![1]);
+}
+
+#[tokio::test]
+async fn forward_on_response_replacing_with_observed_response_completes_both_observers() {
+    let replacement_records = Arc::new(Records::default());
+    let forward_records = Arc::new(Records::default());
+    let interest = Interest::RESPONSE_HEADERS | Interest::RESPONSE_BODY | Interest::REQUEST_FINISH;
+
+    let replacement_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .observer(Recorder {
+            records: replacement_records.clone(),
+            interest,
+        })
+        .build()
+        .unwrap();
+    let forward_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .observer(Recorder {
+            records: forward_records.clone(),
+            interest,
+        })
+        .build()
+        .unwrap();
+
+    let replacement_uri = upstream(b"replacement-send-body").await;
+    let upstream_uri = upstream(b"original-send-body").await;
+
+    let replacement = replacement_client
+        .get(&replacement_uri.to_string())
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+
+    let incoming = Request::builder()
+        .uri("/forwarded")
+        .header(http::header::HOST, "example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = forward_client
+        .forward(incoming)
+        .upstream(upstream_uri)
+        .on_response(move |resp| *resp = replacement)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.text().await.unwrap(), "replacement-send-body");
+    assert_eq!(
+        *replacement_records.events.lock().unwrap(),
+        vec!["headers", "body-ended", "ended"]
+    );
+    assert_eq!(
+        *forward_records.events.lock().unwrap(),
+        vec!["headers", "body-ended", "ended"]
+    );
 }

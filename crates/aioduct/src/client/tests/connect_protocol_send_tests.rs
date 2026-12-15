@@ -4,14 +4,14 @@ mod tokio_tests {
     use crate::client::HttpEngineSend;
     use crate::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
 
-    /// Helper: build an HttpEngineSend with default settings (no h2c).
+    /// Helper: build a `SendMode` `HttpEngine` with default settings.
     fn make_engine() -> HttpEngineSend<TokioRuntime, TcpConnector> {
         HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .build()
             .unwrap()
     }
 
-    /// Helper: build an HttpEngineSend with h2c enabled.
+    /// Helper: build a `SendMode` `HttpEngine` for HTTP/2 tests.
     fn make_h2_engine() -> HttpEngineSend<TokioRuntime, TcpConnector> {
         HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .build()

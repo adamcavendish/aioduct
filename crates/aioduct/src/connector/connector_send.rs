@@ -36,7 +36,7 @@ impl TowerConnectorSendSlot {
     }
 }
 
-impl<C: ConnectorSend, R: RuntimePoll> Service<ConnectInfo> for ConnectorService<C, R, SendMode> {
+impl<R: RuntimePoll, C: ConnectorSend> Service<ConnectInfo> for ConnectorService<R, C, SendMode> {
     type Response = C::Stream;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<C::Stream>> + Send>>;
@@ -137,7 +137,7 @@ pub(crate) fn apply_layer_send<R: RuntimePoll, C, L>(
 ) -> LayeredConnectorSend<C>
 where
     C: ConnectorSend,
-    L: tower_layer::Layer<ConnectorService<C, R, SendMode>>,
+    L: tower_layer::Layer<ConnectorService<R, C, SendMode>>,
     L::Service: Service<ConnectInfo, Response = C::Stream, Error = io::Error>
         + Send
         + Sync
@@ -145,7 +145,7 @@ where
         + 'static,
     <L::Service as Service<ConnectInfo>>::Future: Send + 'static,
 {
-    let base = ConnectorService::<C, R, SendMode>::new(connector);
+    let base = ConnectorService::<R, C, SendMode>::new(connector);
     let layered = layer.layer(base);
     LayeredConnectorSend::new(layered)
 }
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn connector_service_poll_ready() {
-        let mut conn = ConnectorService::<_, TokioRuntime>::new(TcpConnector);
+        let mut conn = ConnectorService::<TokioRuntime, _>::new(TcpConnector);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let result = Service::poll_ready(&mut conn, &mut cx);
@@ -184,7 +184,8 @@ mod tests {
 
     #[test]
     fn connector_service_default() {
-        let conn = ConnectorService::<TcpConnector, TokioRuntime>::default();
+        let conn = ConnectorService::<TokioRuntime, TcpConnector>::default();
+        assert!(format!("{conn:?}").contains("ConnectorService"));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut conn = conn;

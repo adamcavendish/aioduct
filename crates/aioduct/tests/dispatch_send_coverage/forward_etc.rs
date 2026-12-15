@@ -622,9 +622,9 @@ async fn streaming_body_prevents_stale_retry() {
         .build()
         .unwrap();
 
-    // Streaming body - cannot be replayed (uses RequestBodySend directly)
+    // Streaming body - cannot be replayed (uses StreamingBody directly)
     use http_body_util::BodyExt;
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::Full::new(Bytes::from("streaming data"))
             .map_err(|never| match never {})
             .boxed_unsync();

@@ -375,7 +375,7 @@ struct EventBoundary {
     trailing_cr: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn find_event_boundary(bytes: &[u8]) -> Option<EventBoundary> {
     find_event_boundary_from(bytes, 0)
 }

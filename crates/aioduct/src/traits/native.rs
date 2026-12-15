@@ -25,6 +25,16 @@ pub struct OwnedRequestBuilder<
     inner: crate::request::RequestBuilder<'static, R, C, O, M>,
 }
 
+impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode> std::fmt::Debug
+    for OwnedRequestBuilder<R, C, O, M>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedRequestBuilder")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
 impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
     OwnedRequestBuilder<R, C, O, M>
 {

@@ -202,7 +202,6 @@ impl<O> Clone for WasiClient<O> {
 }
 
 /// A request being built before sending.
-#[derive(Debug)]
 #[must_use = "call .send() to send the request"]
 pub struct WasiRequestBuilder<'a, O = NoopObserver>
 where
@@ -222,7 +221,19 @@ where
     observation_disabled: bool,
 }
 
-#[derive(Debug)]
+impl<O: Observer> std::fmt::Debug for WasiRequestBuilder<'_, O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiRequestBuilder")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("no_decompression", &self.no_decompression)
+            .finish_non_exhaustive()
+    }
+}
+
 enum WasiClientRef<'a, O> {
     Borrowed(&'a WasiClient<O>),
     Owned(WasiClient<O>),
@@ -857,6 +868,12 @@ impl<'a> WasiSseNext<'a> {
     }
 }
 
+impl std::fmt::Debug for WasiSseNext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiSseNext").finish_non_exhaustive()
+    }
+}
+
 impl Future for WasiSseNext<'_> {
     type Output = Option<Result<SseEvent, AioductError>>;
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
@@ -965,6 +982,12 @@ pub struct WasiBodyNext<'a> {
 impl<'a> WasiBodyNext<'a> {
     pub(crate) fn new(stream: &'a mut WasiBodyStream) -> Self {
         Self { stream }
+    }
+}
+
+impl std::fmt::Debug for WasiBodyNext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiBodyNext").finish_non_exhaustive()
     }
 }
 
@@ -1344,5 +1367,43 @@ mod tests {
         assert!(rns_range.is_unsatisfied());
         assert_eq!(rns_range.complete_length(), Some(12));
         assert_eq!(ResponseExt::content_range(&rns), Some(rns_range));
+    }
+
+    #[test]
+    fn debug_formats_wasi_builders_and_stream_futures_without_leaking_headers() {
+        use crate::traits::{ByteStreamExt, HttpClient, SseStreamExt};
+
+        let client = WasiClient::new();
+        let builder = client.get("https://example.com/resource").unwrap().header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wasi-secret"),
+        );
+        let builder_dbg = format!("{builder:?}");
+        assert!(builder_dbg.contains("WasiRequestBuilder"), "{builder_dbg}");
+        assert!(!builder_dbg.contains("wasi-secret"), "{builder_dbg}");
+
+        let owned = HttpClient::get(&client, "https://example.com/owned").unwrap();
+        let owned_dbg = format!("{owned:?}");
+        assert!(owned_dbg.contains("OwnedWasiRequestBuilder"), "{owned_dbg}");
+
+        let mut body_stream = WasiBodyStream {
+            stream: None,
+            incoming_body: None,
+            done: true,
+            observation: None,
+        };
+        let body_next = ByteStreamExt::next(&mut body_stream);
+        assert!(format!("{body_next:?}").contains("WasiBodyNext"));
+        drop(body_next);
+
+        let mut sse_stream = WasiSseStream {
+            body: body_stream,
+            buf: BytesMut::new(),
+            decoder: SseDecoder::new(),
+            done: true,
+            observation: None,
+        };
+        let sse_next = SseStreamExt::next(&mut sse_stream);
+        assert!(format!("{sse_next:?}").contains("WasiSseNext"));
     }
 }

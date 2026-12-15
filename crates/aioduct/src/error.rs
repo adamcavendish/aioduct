@@ -185,12 +185,12 @@ pub enum AioductError {
     MessageSignature(#[from] crate::message_signatures::MessageSignatureError),
 
     /// Strict PEM CA-bundle parsing failed.
-    #[cfg(feature = "rustls")]
+    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
     #[error(transparent)]
     TlsPemBundle(#[from] crate::tls::TlsPemBundleError),
 
     /// WASI HTTP host setup failed.
-    #[cfg(feature = "wasmtime")]
+    #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
     #[error(transparent)]
     WasiHost(#[from] crate::wasmtime::WasiHostError),
 
@@ -636,7 +636,7 @@ impl AioductError {
     }
 
     /// Returns the PEM CA-bundle detail payload, if this is a TLS parse failure.
-    #[cfg(feature = "rustls")]
+    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
     pub fn tls_pem_bundle(&self) -> Option<&crate::tls::TlsPemBundleError> {
         match self {
             AioductError::TlsPemBundle(error) => Some(error),
@@ -645,7 +645,7 @@ impl AioductError {
     }
 
     /// Returns the WASI HTTP host detail payload, if this is a host setup failure.
-    #[cfg(feature = "wasmtime")]
+    #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
     pub fn wasi_host(&self) -> Option<&crate::wasmtime::WasiHostError> {
         match self {
             AioductError::WasiHost(error) => Some(error),

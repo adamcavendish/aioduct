@@ -1120,3 +1120,20 @@ fn trace_header_sensitivity_uses_scheme_and_effective_port() {
         assert!(headers.contains_key("traceparent"));
     }
 }
+
+#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[tokio::test]
+async fn http3_convenience_constructors_configure_endpoint() {
+    #[cfg(feature = "rustls-ring")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[cfg(all(not(feature = "rustls-ring"), feature = "rustls-aws-lc-rs"))]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let h3_client = crate::TokioClient::with_http3().unwrap();
+    assert!(h3_client.core.prefer_h3);
+    assert!(h3_client.core.h3_endpoint.is_some());
+
+    let alt_svc_client = crate::TokioClient::with_alt_svc_h3().unwrap();
+    assert!(!alt_svc_client.core.prefer_h3);
+    assert!(alt_svc_client.core.h3_endpoint.is_some());
+}
