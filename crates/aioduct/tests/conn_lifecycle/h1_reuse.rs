@@ -57,6 +57,36 @@ async fn h1_connection_ready_after_body_consumed() {
         "H1 connection should be reused after body is fully consumed"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h1_multi_thread_sequential_get_and_head_reuse_single_connection() {
+    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_connections_per_key(1)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/");
+
+    for _ in 0..50 {
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+    }
+
+    for _ in 0..50 {
+        let resp = client.head(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.bytes().await.unwrap().is_empty());
+    }
+
+    assert_eq!(
+        counter.connections(),
+        1,
+        "multi-threaded sequential GET and HEAD requests must deterministically reuse 1 H1 connection"
+    );
+}
 // pool_max_idle_connections_per_key=1 with body consumption should still allow reuse.
 #[tokio::test]
 async fn h1_pool_max_idle_1_with_body_consumed_reuses() {
