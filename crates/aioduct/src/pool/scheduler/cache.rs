@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use http::Version;
 
-use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, Scheduler, State, TcpMember};
+use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, PoolMember, Scheduler, State};
 #[cfg(feature = "rustls")]
 use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -24,6 +24,12 @@ use crate::pool::{
 };
 
 const MAX_RECYCLED_QUEUE_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+pub(in crate::pool) enum SpareDemand {
+    Queued,
+    StaleH3,
+}
 
 pub(super) fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<VecDeque<T>>) {
     queue.clear();
@@ -59,11 +65,11 @@ fn with_wildcard_name<R>(host: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
 #[derive(Default)]
 struct H1Waiters {
     ordinary: bool,
-    members: HashSet<TcpMember>,
+    members: HashSet<PoolMember>,
 }
 
 impl H1Waiters {
-    fn contains(&self, member: Option<TcpMember>) -> bool {
+    fn contains(&self, member: Option<PoolMember>) -> bool {
         member.map_or(self.ordinary, |id| self.members.contains(&id))
     }
 }
@@ -346,6 +352,11 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         let max_idle = meta.policy.max_idle_per_host;
         let mut displaced = Vec::new();
 
+        // The first exchange may have been claimed before withdrawal.
+        // Do not publish its sender to either transport's reuse queue.
+        if multiplexed && !state.members.current_member(&key, connection.member) {
+            return CheckinResult::Retire(RetiredIdle::new(connection, self));
+        }
         if multiplexed
             && key.allows_tcp_h2()
             && !state.admit_h2_sender_locked(
@@ -489,11 +500,21 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         &self,
         key: &PoolKey,
         san_index: &mut SanIndex,
+        demand: SpareDemand,
     ) -> Option<RetiredIdle<B>> {
         let mut state = self.lock_state();
         let capacity = CapacityKey::from(key);
-        if !state.needs_spare(&capacity, None) {
-            return None;
+        match demand {
+            SpareDemand::Queued if !state.needs_spare(&capacity, None) => return None,
+            SpareDemand::StaleH3 => {
+                // A fail-fast request has no ticket. Start one disposal so
+                // later requests can reach the remaining live members.
+                let usage = state.counts.get(&capacity)?;
+                if usage.reclaiming != 0 || usage.total < state.limits.connections {
+                    return None;
+                }
+            }
+            SpareDemand::Queued => {}
         }
         let mut source = key.clone();
         let multiplexed = [
@@ -506,11 +527,15 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         .into_iter()
         .find_map(|hint| {
             source.protocol = hint;
-            if source.h3_endpoint.is_some() && !state.needs_spare(&capacity, Some(&source)) {
+            let queue = state.cached.get(&source)?;
+            if source.h3_endpoint.is_some()
+                && matches!(demand, SpareDemand::Queued)
+                && !state.needs_spare(&capacity, Some(&source))
+            {
                 return None;
             }
-            state.cached.get(&source)?.iter().position(|entry| {
-                entry.connection.exchange_budget.is_some() && entry.idle_since().is_some()
+            queue.iter().position(|entry| {
+                state.can_reclaim_sender(&capacity, &source, &entry.connection, demand)
             })
         });
         // A different member or protocol can strand an idle H1 under the
@@ -846,19 +871,53 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
 }
 
 impl<B: 'static> State<PooledConnection<B>> {
+    fn can_reclaim_sender(
+        &self,
+        capacity: &CapacityKey,
+        key: &PoolKey,
+        conn: &PooledConnection<B>,
+        demand: SpareDemand,
+    ) -> bool {
+        let Some(budget) = &conn.exchange_budget else {
+            return false;
+        };
+        if budget.idle_since().is_none() {
+            return false;
+        }
+        let Some(member) = conn.member.filter(|_| key.h3_endpoint.is_some()) else {
+            return matches!(demand, SpareDemand::Queued);
+        };
+        if self
+            .members
+            .claim_window(key, member, Instant::now())
+            .is_err()
+        {
+            return true;
+        }
+        if matches!(demand, SpareDemand::StaleH3) {
+            return false;
+        }
+        // An unopened stream can return its credit after scheduling and
+        // before this lock. Give compatible tickets first refusal.
+        !conn.is_ready()
+            || !self.waiting.get(capacity).is_some_and(|tickets| {
+                tickets.iter().any(|id| {
+                    self.waiters[id].awaits_stream(key, Some(member))
+                        && budget.availability(Some(*id)).is_ok()
+                })
+            })
+    }
+
     /// Fresh dials bypass stream checkout. Prefer the fresh sender over an
     /// idle one, but never displace a connection with live exchanges.
     fn admit_h2_sender_locked(
         &mut self,
         scheduler: &Scheduler<PooledConnection<B>>,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         san_index: &mut SanIndex,
         retired: &mut Vec<RetiredIdle<B>>,
     ) -> bool {
-        if !self.members.current_member(key, member) {
-            return false;
-        }
         let mut remaining = self.h2_limit.get();
         let mut idle = None;
         // Look up the compatible buckets without scanning unrelated origins.

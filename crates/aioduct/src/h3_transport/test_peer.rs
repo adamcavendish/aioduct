@@ -1,6 +1,7 @@
-use bytes::Bytes;
 use std::net::UdpSocket;
 use std::sync::Arc;
+
+use bytes::Bytes;
 
 pub(crate) fn endpoint(
     runtime: Arc<dyn quinn::Runtime>,
@@ -12,6 +13,22 @@ pub(crate) fn endpoint(
 
 pub(crate) fn endpoint_with_timeout(
     runtime: Arc<dyn quinn::Runtime>,
+    uni_credit: u32,
+    bidi_credit: u32,
+    idle_timeout: Option<std::time::Duration>,
+) -> super::endpoint::ClientEndpoint {
+    endpoint_on(
+        runtime,
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        uni_credit,
+        bidi_credit,
+        idle_timeout,
+    )
+}
+
+pub(crate) fn endpoint_on(
+    runtime: Arc<dyn quinn::Runtime>,
+    socket: UdpSocket,
     uni_credit: u32,
     bidi_credit: u32,
     idle_timeout: Option<std::time::Duration>,
@@ -47,9 +64,7 @@ pub(crate) fn endpoint_with_timeout(
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut endpoint = super::endpoint::ClientEndpoint::new(
         Some(server),
-        runtime
-            .wrap_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap())
-            .unwrap(),
+        runtime.wrap_udp_socket(socket).unwrap(),
         None,
         runtime,
     )

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use http::uri::Scheme;
 
 use super::h2_exchange::ExchangeUnavailable;
-use super::scheduler::{AcquireError, Acquired, Effects, NativeAdmission, TcpMember};
+use super::scheduler::{AcquireError, Acquired, Effects, NativeAdmission, PoolMember, SpareDemand};
 use super::{
     ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
     PooledConnection, ProtocolHint,
@@ -68,7 +68,7 @@ impl TcpReuse<'_> {
         mut lookup: impl FnMut(&PoolKey, bool) -> Option<T>,
     ) -> Option<T> {
         match self {
-            // Balanced admission compares cached H1, H2 and dial capacity together.
+            // Balanced admission compares compatible senders and dial capacity together.
             Self::Balanced { .. } | Self::Fresh | Self::Member { reuse: false, .. } => None,
             // Stream offers must respect the selected member's negotiation and FIFO.
             Self::Member { reuse: true, .. } => lookup(key, true),
@@ -152,10 +152,14 @@ impl<B: 'static> ConnectionPool<B> {
                         .ok_or(ExchangeUnavailable::Ineligible)
                 },
                 refund_offer: |conn| {
-                    if conn.member.is_some()
-                        && let Some(ActiveStreamPermit::H2(lease)) = &mut conn.active_stream_permit
-                    {
-                        lease.refund_offer();
+                    if conn.member.is_none() {
+                        return;
+                    }
+                    match &mut conn.active_stream_permit {
+                        Some(ActiveStreamPermit::H2(lease)) => lease.refund_offer(),
+                        #[cfg(all(feature = "http3", feature = "rustls"))]
+                        Some(ActiveStreamPermit::H3(lease)) => lease.refund_offer(),
+                        _ => {}
                     }
                 },
             },
@@ -235,7 +239,7 @@ impl<B: 'static> ConnectionPool<B> {
         let lookup = reuse.into();
         let (member, balance, reuse) = match lookup {
             TcpReuse::Balanced { family, reuse } => (None, Some(family), reuse),
-            TcpReuse::Member { selected, reuse } => (Some(TcpMember::from(selected)), None, reuse),
+            TcpReuse::Member { selected, reuse } => (Some(PoolMember::from(selected)), None, reuse),
             _ => (None, None, !matches!(lookup, TcpReuse::Fresh)),
         };
         let queue = if reuse && key.allows_tcp_h2() {
@@ -305,11 +309,17 @@ impl<B: 'static> ConnectionPool<B> {
                 }
                 // A displaced ticket can switch from waiting for a stream
                 // to needing a physical slot without leaving the FIFO.
-                if (initial || key.h3_endpoint.is_none())
-                    && result.is_pending()
-                    && let Some(entry) = Self::take_spare(&mut inner, key)
-                {
-                    retired.push(entry);
+                let managed_h3 = key.h3_endpoint.is_some() && acquisition.member.is_some();
+                match &result {
+                    Poll::Pending if initial || managed_h3 || key.h3_endpoint.is_none() => {
+                        retired.extend(Self::take_spare(&mut inner, key, SpareDemand::Queued));
+                    }
+                    Poll::Ready(Err(AcquireError::Capacity | AcquireError::QueueFull))
+                        if managed_h3 =>
+                    {
+                        retired.extend(Self::take_spare(&mut inner, key, SpareDemand::StaleH3));
+                    }
+                    _ => {}
                 }
                 break result.map_ok(|resource| {
                     let (mut conn, owner) = match resource {

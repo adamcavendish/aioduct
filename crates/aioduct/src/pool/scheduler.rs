@@ -33,10 +33,10 @@ mod tcp;
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 pub(super) use cache::AliasCheckout;
-pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult};
+pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, SpareDemand};
 use membership::Candidates;
-pub(in crate::pool) use membership::TcpMember;
-pub(crate) use membership::TcpPublisher;
+pub(crate) use membership::MemberPublisher;
+pub(in crate::pool) use membership::PoolMember;
 pub(super) use tcp::H1Offer;
 pub(crate) use tcp::{BalancedDial, DialCandidates};
 
@@ -157,7 +157,7 @@ struct CapacityUsage {
     h1_bound: usize,
 }
 
-// One counter per member generation. H2 exchanges may finish on other
+// One counter per member generation. Multiplexed exchanges may finish on other
 // runtimes after the scheduler has removed the physical record.
 #[derive(Clone, Default)]
 pub(super) struct MemberLoad(Arc<AtomicUsize>);
@@ -189,7 +189,7 @@ impl Drop for RequestLoad {
 struct PhysicalRecord<T> {
     load: Option<RequestLoad>,
     reclaiming: bool,
-    member: Option<TcpMember>,
+    member: Option<PoolMember>,
     http: HttpUse,
     capacity: CapacityKey,
     lookup: PoolKey,
@@ -239,7 +239,7 @@ struct Waiter<T> {
     balance: Option<AddressFamily>,
     // Only a failed physical reservation warrants evicting a different member.
     needs_slot: bool,
-    member: Option<TcpMember>,
+    member: Option<PoolMember>,
     // A negotiated fallback informs only the current cohort, never later requests.
     h1_peer: Option<SocketAddr>,
     key: PoolKey,
@@ -250,6 +250,24 @@ struct Waiter<T> {
     deadline: Option<Instant>,
     assignment: Option<Assignment<T>>,
     waker: Option<Waker>,
+}
+
+impl<T> Waiter<T> {
+    // A balanced H3 ticket's selected address only sets its current timer.
+    // It can take returned credit on any eligible member of this service.
+    fn awaits_stream(&self, key: &PoolKey, member: Option<PoolMember>) -> bool {
+        self.reuse
+            && self.assignment.is_none()
+            && (self.member == member
+                || (self.balance.is_some() && key.h3_endpoint.is_some() && member.is_some()))
+            && self.key.shares_streams_with(key)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ReuseTarget {
+    Exact(Option<PoolMember>),
+    BalancedH3,
 }
 
 /// Ordered waiters retain their original ticket through pre-claim invalidation.
@@ -268,8 +286,8 @@ pub(super) struct State<T> {
     #[cfg(not(test))]
     cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
     recycled_queue: Option<VecDeque<IdleConnection<T>>>,
-    members: membership::TcpMembership,
-    negotiating: HashMap<(CapacityKey, Option<TcpMember>), PhysicalId>,
+    members: membership::PoolMembership,
+    negotiating: HashMap<(CapacityKey, Option<PoolMember>), PhysicalId>,
     h2_limit: NonZeroUsize,
     closed: bool,
     next_id: u64,
@@ -510,7 +528,7 @@ impl<T> Scheduler<T> {
                 cached: HashMap::new(),
                 recycled_queue: None,
                 h2_limit: NonZeroUsize::MIN,
-                members: membership::TcpMembership::default(),
+                members: membership::PoolMembership::default(),
                 negotiating: HashMap::new(),
                 closed: false,
                 next_id: 0,
@@ -685,7 +703,7 @@ impl<T> State<T> {
     fn reserve(
         &mut self,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         protocol: DialProtocol,
         now: Instant,
         effects: &mut Effects<T>,
@@ -785,17 +803,13 @@ impl<T> State<T> {
             .and_then(|queue| queue.iter().find(|entry| entry.stream_id == Some(id)))
     }
 
-    fn awaits_reuse(&self, key: &PoolKey, member: Option<TcpMember>) -> bool {
+    fn awaits_reuse(&self, key: &PoolKey, member: Option<PoolMember>) -> bool {
         self.waiting
             .get(&CapacityKey::from(key))
             .is_some_and(|tickets| {
-                tickets.iter().any(|id| {
-                    let waiter = &self.waiters[id];
-                    waiter.reuse
-                        && waiter.member == member
-                        && waiter.key.shares_streams_with(key)
-                        && waiter.assignment.is_none()
-                })
+                tickets
+                    .iter()
+                    .any(|id| self.waiters[id].awaits_stream(key, member))
             })
     }
 
@@ -804,7 +818,7 @@ impl<T> State<T> {
     fn try_stream(
         &mut self,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         ticket: Option<WaiterId>,
         now: Instant,
         effects: &mut Effects<T>,
@@ -857,7 +871,7 @@ impl<T> State<T> {
     fn try_reuse(
         &mut self,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         now: Instant,
         effects: &mut Effects<T>,
         ticket: Option<WaiterId>,
@@ -900,7 +914,7 @@ impl<T> State<T> {
     fn assign(
         &mut self,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         now: Instant,
         effects: &mut Effects<T>,
         reuse: bool,
@@ -1007,7 +1021,7 @@ impl<T> State<T> {
     fn clear_negotiation(
         &mut self,
         key: &PoolKey,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         id: PhysicalId,
     ) -> bool {
         let negotiation = (CapacityKey::from(key), member);
@@ -1197,7 +1211,7 @@ impl<T> State<T> {
     fn update_waiter(
         &mut self,
         id: WaiterId,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         assignment: Option<Assignment<T>>,
         needs_slot: bool,
         effects: &mut Effects<T>,
@@ -1209,7 +1223,9 @@ impl<T> State<T> {
         // A new member can have an earlier cutoff. A new demand for a
         // physical slot requires revisiting the idle cache after unlock.
         let retargeted = waiter.member != member;
-        let revisit_cache = needs_slot && !waiter.needs_slot && waiter.key.h3_endpoint.is_none();
+        let revisit_cache = needs_slot
+            && !waiter.needs_slot
+            && (member.is_some() || waiter.key.h3_endpoint.is_none());
         if retargeted {
             waiter.member = member;
             waiter.h1_peer = None;
@@ -1277,7 +1293,7 @@ impl<T> State<T> {
         } else {
             match self.try_stream(&key, member, Some(id), now, effects) {
                 Ok(stream) => (member, stream),
-                Err(full) if full >= self.h2_limit.get() => {
+                Err(full) if key.allows_tcp_h2() && full >= self.h2_limit.get() => {
                     // A fresh connection can fill the last place while this dial
                     // is reserved. Return its slot before reconsidering demand.
                     self.retire(dial, effects);
@@ -1359,7 +1375,8 @@ impl<T> State<T> {
                             self.retire(assignment.id(), effects);
                         } else if let Assignment::Dial(dial) = *assignment
                             && waiter.reuse
-                            && waiter.key.allows_tcp_h2()
+                            && (waiter.key.allows_tcp_h2()
+                                || (member.is_some() && waiter.key.h3_endpoint.is_some()))
                             && self.native.is_some()
                         {
                             if self
@@ -1410,7 +1427,13 @@ impl<T> State<T> {
                     } else {
                         member
                     };
-                    let result = if reuse && blocked_reuse.contains(&(key.protocol, member)) {
+                    let managed_h3 = member.is_some() && key.h3_endpoint.is_some();
+                    let result = if reuse
+                        && (blocked_reuse.contains(&(key.protocol, ReuseTarget::Exact(member)))
+                            || (managed_h3
+                                && blocked_reuse
+                                    .contains(&(key.protocol, ReuseTarget::BalancedH3))))
+                    {
                         // The older ticket already represents any demand for a slot.
                         Err(AcquireError::Http2Busy)
                     } else {
@@ -1421,13 +1444,18 @@ impl<T> State<T> {
                     let needs_slot = matches!(result, Err(AcquireError::Capacity))
                         && !(reuse
                             && key.allows_tcp_h2()
-                            && key
-                                .stream_hints()
-                                .any(|hint| blocked_reuse.contains(&(hint, member))));
+                            && key.stream_hints().any(|hint| {
+                                blocked_reuse.contains(&(hint, ReuseTarget::Exact(member)))
+                            }));
                     if result.is_ok() {
                         self.members.advance(&key, balance, member);
                     } else if reuse && key.allows_multiplex() {
-                        blocked_reuse.insert((key.protocol, member));
+                        let target = if managed_h3 && balance.is_some() {
+                            ReuseTarget::BalancedH3
+                        } else {
+                            ReuseTarget::Exact(member)
+                        };
+                        blocked_reuse.insert((key.protocol, target));
                     }
                     self.update_waiter(id, member, result.ok(), needs_slot, effects);
                 }
@@ -1501,7 +1529,7 @@ pub(super) enum Acquired<T> {
 
 pub(super) struct Acquire<T> {
     pub(super) balance: Option<AddressFamily>,
-    pub(super) member: Option<TcpMember>,
+    pub(super) member: Option<PoolMember>,
     pub(super) member_until: Option<Instant>,
     pool: Weak<Mutex<State<T>>>,
     key: PoolKey,
@@ -1767,7 +1795,7 @@ impl<T> Drop for Acquire<T> {
 }
 
 pub(super) struct Reservation<T> {
-    pub(super) member: Option<TcpMember>,
+    pub(super) member: Option<PoolMember>,
     h1_peer: Option<SocketAddr>,
     pool: Weak<Mutex<State<T>>>,
     pub(in crate::pool) id: PhysicalId,

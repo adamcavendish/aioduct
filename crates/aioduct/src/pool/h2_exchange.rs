@@ -148,6 +148,7 @@ impl ExchangeBudget {
             return ActiveStreamPermit::H3(Arc::new(H3Lease {
                 budget: self.clone(),
                 state: Default::default(),
+                refund: None,
             }));
         }
         debug_assert_eq!(self.protocol, http::Version::HTTP_2);
@@ -329,6 +330,7 @@ impl ExchangeBudget {
 pub(crate) struct H3Lease {
     budget: Arc<ExchangeBudget>,
     state: std::sync::atomic::AtomicU8,
+    refund: Option<ReleaseEffects>,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -336,6 +338,19 @@ impl H3Lease {
     const OPENED: u8 = 1;
     const UPLOAD_FINISHED: u8 = 2;
     const RESPONSE_FINISHED: u8 = 4;
+
+    /// The FIFO owns the only reference until claim. Return the unopened
+    /// credit under the scheduler lock and defer notifications until drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scheduler has shared the offer with another owner.
+    pub(super) fn refund_offer(self: &mut Arc<Self>) {
+        let lease = Arc::get_mut(self)
+            .unwrap_or_else(|| unreachable!("only the scheduler owns an unclaimed stream"));
+        debug_assert!(lease.refund.is_none() && *lease.state.get_mut() == 0);
+        lease.refund = Some(lease.budget.release(Release::Reusable));
+    }
 
     pub(crate) fn opened(&self) {
         self.state.fetch_or(Self::OPENED, Ordering::Release);
@@ -355,6 +370,10 @@ impl H3Lease {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for H3Lease {
     fn drop(&mut self) {
+        if let Some(effects) = self.refund.take() {
+            self.budget.dispatch(effects);
+            return;
+        }
         // The pinned transport supplies no per-stream protocol retirement
         // receipt. Preserve the scalar charge on this connection generation.
         let state = self.state.load(Ordering::Acquire);

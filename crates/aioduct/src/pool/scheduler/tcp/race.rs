@@ -18,7 +18,7 @@ use crate::happy_eyeballs::{self, Attempt, AttemptStart, HAPPY_EYEBALLS_DELAY, P
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
     AcquireError, Acquired, Assignment, Candidate, Candidates, CapacityKey, DialObservation,
-    Effects, IoDisposal, PhysicalId, State, TcpMember,
+    Effects, IoDisposal, PhysicalId, PoolMember, State,
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
@@ -92,7 +92,7 @@ impl<T> DialCandidates<T> {
     /// Assignment can reject a candidate only for physical or stream capacity.
     async fn admit<R: RuntimeCompletion>(
         &self,
-        member: TcpMember,
+        member: PoolMember,
     ) -> io::Result<Option<Acquired<T>>> {
         if self.member == Some(member) {
             if self.dial_protocol == DialProtocol::Http1Only {
@@ -162,7 +162,7 @@ impl<T> DialCandidates<T> {
 
     /// Membership changes and shortened cutoffs wake a dial even if its
     /// middleware or connector has not returned. Renewal can extend the timer.
-    async fn withdrawn<R: RuntimeCompletion>(&self, member: TcpMember) {
+    async fn withdrawn<R: RuntimeCompletion>(&self, member: PoolMember) {
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
@@ -213,8 +213,8 @@ impl<T> DialCandidates<T> {
         self.member.map(|member| member.generation)
     }
 
-    /// The TCP race is over, but setup still belongs to the selected generation.
-    /// A stalled TLS or h2c handshake must wake on withdrawal or stale expiry.
+    /// Setup belongs to the selected generation. A stalled QUIC, TLS or h2c
+    /// handshake must wake on withdrawal or stale expiry.
     pub(crate) async fn while_current<R: RuntimeCompletion, F: Future>(
         &self,
         setup: F,
@@ -235,7 +235,7 @@ impl<T> DialCandidates<T> {
         self.member.is_some_and(|member| !self.current(member))
     }
 
-    fn current(&self, member: TcpMember) -> bool {
+    fn current(&self, member: PoolMember) -> bool {
         let state = self.pool.lock_state();
         !state.closed
             && state
@@ -262,7 +262,7 @@ impl<T> DialCandidates<T> {
     fn claim_current(
         &self,
         state: &mut State<T>,
-        member: TcpMember,
+        member: PoolMember,
         assignment: Assignment<T>,
         effects: &mut Effects<T>,
     ) -> Option<Acquired<T>> {
@@ -282,7 +282,7 @@ impl<T> DialCandidates<T> {
         &self,
         state: &mut State<T>,
         capacity: &CapacityKey,
-        exclude: Option<TcpMember>,
+        exclude: Option<PoolMember>,
         effects: &mut Effects<T>,
     ) -> Option<Acquired<T>> {
         let family = self.reuse_family?;
@@ -309,7 +309,7 @@ impl<T> DialCandidates<T> {
         self.claim_current(state, member, assignment, effects)
     }
 
-    fn warm(&self, exclude: TcpMember) -> Option<Acquired<T>> {
+    fn warm(&self, exclude: PoolMember) -> Option<Acquired<T>> {
         self.reuse_family?;
         let capacity = CapacityKey::from(&self.key);
         let mut effects = Effects::default();
@@ -330,7 +330,7 @@ impl<T> DialCandidates<T> {
 /// independent of the physical charge, which survives until actual disposal.
 struct Running<'a, T, Report: Fn(SocketAddr, u64, io::ErrorKind)> {
     dials: &'a DialCandidates<T>,
-    member: TcpMember,
+    member: PoolMember,
     negotiation: Option<PhysicalId>,
     tcp: Option<PendingTcp>,
     won: &'a OnceLock<Instant>,
@@ -368,7 +368,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
     /// has lost credit, keep waiting for the only viable socket.
     async fn connect_or_reuse<R: RuntimeCompletion, S>(
         &self,
-        member: TcpMember,
+        member: PoolMember,
         fallback: Option<(futures_channel::oneshot::Receiver<Instant>, &PendingTcp)>,
         connect: impl Future<Output = S>,
     ) -> ControlFlow<Acquired<PooledConnection<B>>, S> {
@@ -422,7 +422,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
             self.dial_protocol != DialProtocol::Http1Only && active.negotiation.take().is_some();
         let won = OnceLock::new();
         let dials = &*self;
-        let dial = |resource, member: TcpMember, index, mut started: AttemptStart| {
+        let dial = |resource, member: PoolMember, index, mut started: AttemptStart| {
             let (won, spawn, connect, report) = (&won, &spawn, &connect, &report);
             let Acquired::Dial(reservation) = resource else {
                 let _ = won.set(Instant::now());

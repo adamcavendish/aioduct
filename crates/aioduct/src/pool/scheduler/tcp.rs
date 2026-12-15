@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use super::Assignment;
 use super::{
     Acquire, AcquireError, Candidate, CapacityKey, DialObservation, DialProtocol, Effects,
-    IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, Reservation, Scheduler, State,
-    TcpMember,
+    IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, PoolMember, Reservation, Scheduler,
+    State,
 };
 use crate::AioductError;
 use crate::error::PoolLimitKind;
@@ -240,9 +240,15 @@ impl<T> State<T> {
                 .iter()
                 .filter(|id| {
                     let waiter = &self.waiters[id];
-                    waiter.assignment.is_none()
-                        && (cap.endpoint.is_some() || waiter.needs_slot)
-                        && (!waiter.reuse || keep_for_reuse != Some(&waiter.key))
+                    if waiter.assignment.is_some() {
+                        return false;
+                    }
+                    // An ordinary H3 waiter can use any sender under its key.
+                    // Managed requests may need the slot for a different member.
+                    if cap.endpoint.is_some() && waiter.member.is_none() {
+                        return !waiter.reuse || keep_for_reuse != Some(&waiter.key);
+                    }
+                    waiter.needs_slot
                 })
                 .nth(usage.reclaiming)
                 .is_some()
@@ -251,7 +257,7 @@ impl<T> State<T> {
 
     pub(super) fn reclaim_spare(&mut self, id: PhysicalId) {
         if let Some(record) = self.physical.get_mut(&id)
-            && record.capacity.endpoint.is_none()
+            && (record.capacity.endpoint.is_none() || record.member.is_some())
             && record.io != IoDisposal::Unconfirmed
             && !record.reclaiming
             && let Some(usage) = self.counts.get_mut(&record.capacity)
@@ -289,7 +295,7 @@ impl<T> Scheduler<T> {
         &self,
         key: &PoolKey,
         id: PhysicalId,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
         h1_peer: Option<SocketAddr>,
     ) {
         let mut effects = Effects::default();
@@ -448,7 +454,7 @@ impl<T> Lease<T> {
 /// candidate is charged separately, while a full cap only postpones the next
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
-    member: Option<TcpMember>,
+    member: Option<PoolMember>,
     pub(in crate::pool) reuse_family: Option<crate::AddressFamily>,
     dial_protocol: DialProtocol,
     pool: Scheduler<T>,

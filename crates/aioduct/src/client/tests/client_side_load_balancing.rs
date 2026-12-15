@@ -511,7 +511,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
 
     use crate::body::RequestBodySend;
     use crate::endpoint_discovery::membership::Member;
-    use crate::pool::{PoolOrigin, TcpPublisher};
+    use crate::pool::{MemberPublisher, PoolOrigin};
     use crate::{
         ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
         Observer, RequestInfo,
@@ -522,7 +522,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
     #[derive(Clone)]
     struct Replace {
         after_handshake: bool,
-        publisher: Arc<Mutex<Option<TcpPublisher<RequestBodySend>>>>,
+        publisher: Arc<Mutex<Option<MemberPublisher<RequestBodySend>>>>,
         replacement: Member,
     }
 
@@ -580,7 +580,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
             .build()
             .unwrap();
         let origin = PoolOrigin::new(http::uri::Scheme::HTTP, &"jobs.test".parse().unwrap());
-        *publisher.lock().unwrap() = Some(client.core.pool.tcp_publisher(&origin));
+        *publisher.lock().unwrap() = Some(client.core.pool.member_publisher(&origin));
         let response = client
             .post("http://jobs.test/")
             .unwrap()

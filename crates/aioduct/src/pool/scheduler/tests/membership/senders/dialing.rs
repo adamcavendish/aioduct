@@ -107,9 +107,9 @@ async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation()
         let pool = pool(2, 1, 2);
         let key = key();
         let (a, b) = (member(1, 1), member(2, 2));
-        pool.publish_tcp_members(&key.origin, &[a]);
+        pool.publish_members(&key.origin, &[a]);
         let (mut dials, mut active) = cold(&pool, &key).await;
-        pool.publish_tcp_members(&key.origin, &[a, b]);
+        pool.publish_members(&key.origin, &[a, b]);
         let winner = if withdraw { a } else { b };
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (connector, mut rx) = Controlled::new(winner.address, &server);
@@ -129,7 +129,7 @@ async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation()
             assert_eq!(pool.snapshot().connections, 2);
             assert_eq!(physical.lock().negotiating.len(), 2);
             if withdraw {
-                pool.publish_tcp_members(&key.origin, &[a, member(2, 3)]);
+                pool.publish_members(&key.origin, &[a, member(2, 3)]);
                 connector.cancelled.notified().await;
             }
             connector.proceed.notify_one();
@@ -174,7 +174,7 @@ async fn tokio_warm_fallback_claims_a_sender_only_on_fast_failure_or_stalled_tcp
         let pool = pool(2, 1, 2);
         let key = key();
         let (a, c) = (member(1, 1), member(3, 3));
-        pool.publish_tcp_members(&key.origin, &[a, c]);
+        pool.publish_members(&key.origin, &[a, c]);
         let warm = establish(&pool, &key, a, make_h2_conn().await).await;
         let (mut dials, mut active) = cold(&pool, &key).await;
         assert_eq!(dials.member_address(), Some(c.address));
@@ -228,7 +228,7 @@ async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval()
     let pool = pool(2, 1, 2);
     let key = key();
     let (a, c) = (member(1, 1), member(3, 3));
-    pool.publish_tcp_members(&key.origin, &[a, c]);
+    pool.publish_members(&key.origin, &[a, c]);
     let _warm = establish(&pool, &key, a, make_h2_conn().await).await;
     let (mut dials, mut active) = cold(&pool, &key).await;
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -263,7 +263,7 @@ async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval()
 async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting() {
     let pool = pool(1, 1, 1);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1)]);
+    pool.publish_members(&key.origin, &[member(1, 1)]);
     let (mut dials, mut active) = cold(&pool, &key).await;
     let result = dials
         .race::<TokioRuntime, (), _>(
@@ -272,7 +272,7 @@ async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting
             None::<&ConnectionObservationOwner>,
             |observation| {
                 observe(observation);
-                pool.publish_tcp_members(&key.origin, &[]);
+                pool.publish_members(&key.origin, &[]);
             },
             |_, _| async { panic!("withdrawn candidate reached the connector") },
             |_, _, _| panic!("withdrawal is not a dial failure"),
@@ -282,7 +282,7 @@ async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting
     assert!(matches!(result, BalancedDial::Reroute));
     assert_eq!(pool.snapshot().connections, 0);
     let replacement = member(1, 2);
-    pool.publish_tcp_members(&key.origin, &[replacement]);
+    pool.publish_members(&key.origin, &[replacement]);
     let (next, _) = cold(&pool, &key).await;
     assert_eq!(next.member_generation(), Some(replacement.generation));
 }
@@ -292,9 +292,9 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     let pool = pool(2, 1, 2);
     let key = key();
     let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let (mut dials, mut active) = cold(&pool, &key).await;
-    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    pool.publish_members(&key.origin, &[a, b, c]);
     let retained = Mutex::new(None);
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (connector, mut rx) = Controlled::new(c.address, &server);
@@ -320,7 +320,7 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     assert!(poll(&mut race).is_pending());
     let replacement = member(2, 4);
     let until = Instant::now() + Duration::from_millis(30);
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&replacement, None), (&c, None)].into_iter())
         .run();
     assert!(matches!(race.await.unwrap(),BalancedDial::Connected(_,_,addr) if addr == c.address));
@@ -335,7 +335,7 @@ async fn tokio_full_or_negotiating_members_cannot_be_dialed_as_alternates() {
     let pool = pool(4, 1, 1);
     let key = key();
     let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
-    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    pool.publish_members(&key.origin, &[a, b, c]);
     let _full = establish(&pool, &key, b, make_h2_conn().await).await;
     let _negotiating = acquire::<TokioRuntime, _>(&pool, &key, c).await.unwrap();
     let (mut dials, mut active) = cold(&pool, &key).await;
@@ -363,7 +363,7 @@ async fn tokio_only_transport_failures_can_switch_addresses() {
     let pool = pool(2, 1, 1);
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     for error in [
         io::Error::from(io::ErrorKind::PermissionDenied),
         io::Error::from(io::ErrorKind::InvalidData),
@@ -415,7 +415,7 @@ async fn tokio_a_shorter_connection_deadline_wins_without_warm_fallback_or_passi
     let pool = pool(2, 1, 2);
     let key = key();
     let (a, c) = (member(1, 1), member(3, 3));
-    pool.publish_tcp_members(&key.origin, &[a, c]);
+    pool.publish_members(&key.origin, &[a, c]);
     let _warm = establish(&pool, &key, a, make_h2_conn().await).await;
     let (mut dials, mut active) = cold(&pool, &key).await;
     let budget = AttemptTimeouts::new(Some(Duration::from_millis(50)), None).start_connection();
@@ -450,9 +450,9 @@ async fn tokio_a_fast_failure_waits_for_disposal_before_reusing_the_only_physica
     let pool = pool(1, 1, 1);
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let (mut dials, mut active) = cold(&pool, &key).await;
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (connector, mut rx) = Controlled::new(b.address, &server);
     connector.proceed.notify_one();
@@ -495,7 +495,7 @@ async fn tokio_fast_failure_can_claim_idle_h1_but_fresh_requests_never_do() {
         let mut key = key();
         key.protocol = ProtocolHint::Http1;
         let (a, c) = (member(1, 1), member(3, 3));
-        pool.publish_tcp_members(&key.origin, &[a, c]);
+        pool.publish_members(&key.origin, &[a, c]);
         // While the H1 sender is in use the cold endpoint has lower load.
         let h1 = establish(&pool, &key, a, make_h1_conn().await).await;
         let id = h1.physical_id;
@@ -543,7 +543,7 @@ async fn tokio_returning_a_sender_wakes_an_alternate_at_the_physical_cap() {
             key.protocol = ProtocolHint::Http1;
         }
         let (a, b) = (member(1, 1), member(2, 2));
-        pool.publish_tcp_members(&key.origin, &[a, b]);
+        pool.publish_members(&key.origin, &[a, b]);
         let conn = if h2 {
             make_h2_conn().await
         } else {
@@ -554,7 +554,7 @@ async fn tokio_returning_a_sender_wakes_an_alternate_at_the_physical_cap() {
         let (mut dials, mut active) = cold(&pool, &key).await;
         if other_first {
             // A cold alternate waiting for capacity cannot hide a later sender.
-            pool.publish_tcp_members(&key.origin, &[a, member(3, 3), b]);
+            pool.publish_members(&key.origin, &[a, member(3, 3), b]);
         }
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (connector, mut rx) = Controlled::new(b.address, &server);
@@ -609,10 +609,10 @@ async fn tokio_fast_failure_reselects_if_the_warm_sender_was_taken() {
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let (a, c, d) = (member(1, 1), member(3, 3), member(4, 4));
-    pool.publish_tcp_members(&key.origin, &[a, c]);
+    pool.publish_members(&key.origin, &[a, c]);
     let busy = establish(&pool, &key, a, make_h1_conn().await).await;
     let (mut dials, mut active) = cold(&pool, &key).await;
-    pool.publish_tcp_members(&key.origin, &[a, c, d]);
+    pool.publish_members(&key.origin, &[a, c, d]);
     tokio::task::yield_now().await;
     pool.checkin(key.clone(), busy);
     let fail = Notify::new();
@@ -651,7 +651,7 @@ async fn tokio_h1_redial_keeps_the_original_negotiation_until_established() {
     let pool = pool(2, 1, 1);
     let key = key();
     let a = member(1, 1);
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let (mut dials, mut active) = cold(&pool, &key).await;
     let physical = pool.inner.lock().unwrap().physical.clone();
     let original = active.negotiation.clone();
@@ -681,10 +681,10 @@ async fn tokio_withdrawal_rechecks_warm_capacity_before_another_cold_dial() {
     let pool = pool(3, 1, 2);
     let key = key();
     let (a, c, d) = (member(1, 1), member(3, 3), member(4, 4));
-    pool.publish_tcp_members(&key.origin, &[a, c]);
+    pool.publish_members(&key.origin, &[a, c]);
     let warm = establish(&pool, &key, a, make_h2_conn().await).await;
     let (mut dials, mut active) = cold(&pool, &key).await;
-    pool.publish_tcp_members(&key.origin, &[a, c, d]);
+    pool.publish_members(&key.origin, &[a, c, d]);
     let mut race = Box::pin(dials.race::<TokioRuntime, (), _>(
         &mut active,
         deadline(),
@@ -697,7 +697,7 @@ async fn tokio_withdrawal_rechecks_warm_capacity_before_another_cold_dial() {
         |_, _, _| panic!("withdrawal is not a failure"),
     ));
     assert!(poll(&mut race).is_pending());
-    pool.publish_tcp_members(&key.origin, &[a, d]);
+    pool.publish_members(&key.origin, &[a, d]);
     assert!(
         matches!(race.await.unwrap(), BalancedDial::Reuse(sender) if sender.physical_id == warm.physical_id)
     );
@@ -707,7 +707,7 @@ async fn tokio_withdrawal_rechecks_warm_capacity_before_another_cold_dial() {
 async fn tokio_request_deadline_wakes_a_dial_waiting_on_middleware() {
     let pool = pool(1, 1, 1);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1)]);
+    pool.publish_members(&key.origin, &[member(1, 1)]);
     let (mut dials, mut active) = cold(&pool, &key).await;
     let budget = AttemptTimeouts::new(None, Some(Duration::from_millis(50))).start_connection();
     let race = dials.race::<TokioRuntime, (), _>(

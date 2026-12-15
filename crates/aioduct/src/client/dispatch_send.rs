@@ -800,7 +800,10 @@ where
                         }
                     },
                 );
-                let connected = match connection_deadline.run::<R, _, _>(h3_connect_fut).await {
+                let connected = match connection_deadline
+                    .run::<R, _, _>(std::pin::pin!(h3_connect_fut))
+                    .await
+                {
                     Ok(None) => return reroute(request, connection_deadline),
                     Ok(Some(connected)) => Ok(connected),
                     Err(error) => Err(error),
@@ -811,7 +814,7 @@ where
                 if let Some(establishment) = &establishment {
                     establishment.result(&connected);
                 }
-                let (mut pooled, addr) = match connected {
+                let mut pooled = match connected {
                     Ok(connected) => connected,
                     Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
                         return Err(error);
@@ -826,7 +829,6 @@ where
                     }
                 };
 
-                pooled.remote_addr = Some(addr);
                 pooled.alternative_service = used_alt_svc;
                 self.core
                     .pool

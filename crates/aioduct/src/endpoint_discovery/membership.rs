@@ -124,7 +124,8 @@ impl View {
     }
 }
 
-fn canonical_address(mut address: SocketAddr) -> SocketAddr {
+/// Member identity ignores IPv6 flow info but retains the interface scope and port.
+pub(crate) fn canonical_address(mut address: SocketAddr) -> SocketAddr {
     if let SocketAddr::V6(v6) = &mut address {
         if let Some(ip) = v6.ip().to_ipv4_mapped() {
             return SocketAddr::new(ip.into(), v6.port());

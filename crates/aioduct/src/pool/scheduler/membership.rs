@@ -1,4 +1,4 @@
-//! TCP membership is a reuse constraint inside a route. It never partitions
+//! Direct TCP and QUIC reuse the same origin membership. It never partitions
 //! the physical limit, idle retention, waiter budget or FIFO.
 
 mod balance;
@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use http::uri::Scheme;
 
 use super::{
     Acquire, AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
@@ -21,18 +24,18 @@ use balance::Slot;
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::pool) struct TcpMember {
+pub(in crate::pool) struct PoolMember {
     pub(super) address: SocketAddr,
     pub(super) generation: u64,
 }
 
-impl From<TcpMember> for SocketAddr {
-    fn from(member: TcpMember) -> Self {
+impl From<PoolMember> for SocketAddr {
+    fn from(member: PoolMember) -> Self {
         member.address
     }
 }
 
-impl From<&Member> for TcpMember {
+impl From<&Member> for PoolMember {
     fn from(member: &Member) -> Self {
         Self {
             address: member.address,
@@ -62,27 +65,39 @@ impl Permit {
 }
 
 #[derive(Default)]
-pub(super) struct TcpMembership {
+pub(super) struct PoolMembership {
     by_origin: HashMap<PoolOrigin, View>,
 }
 
 struct View {
-    permits: HashMap<TcpMember, Permit>,
+    permits: HashMap<PoolMember, Permit>,
     after: Option<u64>,
 }
 
-impl TcpMembership {
+impl PoolMembership {
     fn view(&self, key: &PoolKey) -> Option<&View> {
-        if key.proxy_route != ProxyRoute::DIRECT
-            || key.forced_addr.is_some()
-            || key.h3_endpoint.is_some()
-        {
+        if key.proxy_route != ProxyRoute::DIRECT || key.forced_addr.is_some() {
+            return None;
+        }
+        // Only an HTTPS service on the original host and port can use this
+        // view. An alternate service needs its own discovery authority.
+        if key.h3_endpoint.is_some() {
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            if key.origin.scheme != Scheme::HTTPS
+                || !key
+                    .origin
+                    .port
+                    .is_some_and(|port| key.matches_h3_service(None, port))
+            {
+                return None;
+            }
+            #[cfg(not(all(feature = "http3", feature = "rustls")))]
             return None;
         }
         self.by_origin.get(&key.origin)
     }
 
-    pub(super) fn record_h1(&mut self, key: &PoolKey, member: TcpMember, next_id: WaiterId) {
+    pub(super) fn record_h1(&mut self, key: &PoolKey, member: PoolMember, next_id: WaiterId) {
         if let Some(view) = self.by_origin.get_mut(&key.origin)
             && let Some(permit) = view.permits.get_mut(&member)
         {
@@ -93,16 +108,19 @@ impl TcpMembership {
     pub(super) fn h1_peer(
         &self,
         key: &PoolKey,
-        member: TcpMember,
+        member: PoolMember,
         ticket: WaiterId,
     ) -> Option<SocketAddr> {
+        if key.h3_endpoint.is_some() {
+            return None;
+        }
         let (protocol, end) = self.view(key)?.permits.get(&member)?.h1_followers?;
         (protocol == key.protocol && ticket < end).then_some(member.address)
     }
 
     // Membership controls retention. Staleness only suspends new claims:
     // reconfirmation can make the existing sender eligible again.
-    pub(super) fn current_member(&self, key: &PoolKey, member: Option<TcpMember>) -> bool {
+    pub(super) fn current_member(&self, key: &PoolKey, member: Option<PoolMember>) -> bool {
         member.is_none_or(|member| {
             self.view(key)
                 .is_some_and(|view| view.permits.contains_key(&member))
@@ -112,7 +130,7 @@ impl TcpMembership {
     pub(super) fn claim_window(
         &self,
         key: &PoolKey,
-        member: TcpMember,
+        member: PoolMember,
         now: Instant,
     ) -> Result<Option<Instant>, AcquireError> {
         let permit = self
@@ -125,7 +143,7 @@ impl TcpMembership {
         Ok(permit.until)
     }
 
-    pub(super) fn first_eligible(&self, key: &PoolKey, now: Instant) -> Option<TcpMember> {
+    pub(super) fn first_eligible(&self, key: &PoolKey, now: Instant) -> Option<PoolMember> {
         self.view(key)?
             .permits
             .iter()
@@ -219,28 +237,28 @@ impl<T> State<T> {
 }
 
 /// A parked resolver must not keep the client's transports alive.
-pub(crate) struct TcpPublisher<B> {
+pub(crate) struct MemberPublisher<B> {
     pool: Weak<Mutex<PoolInner<B>>>,
     origin: PoolOrigin,
 }
 
 impl<B> ConnectionPool<B> {
-    pub(crate) fn tcp_publisher(&self, origin: &PoolOrigin) -> TcpPublisher<B> {
-        TcpPublisher {
+    pub(crate) fn member_publisher(&self, origin: &PoolOrigin) -> MemberPublisher<B> {
+        MemberPublisher {
             pool: Arc::downgrade(&self.inner),
             origin: origin.clone(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn publish_tcp_members(&self, origin: &PoolOrigin, members: &[Member]) {
-        self.tcp_publisher(origin)
+    pub(crate) fn publish_members(&self, origin: &PoolOrigin, members: &[Member]) {
+        self.member_publisher(origin)
             .publish(members.iter().map(|member| (member, None)))
             .run();
     }
 }
 
-impl<B> TcpPublisher<B> {
+impl<B> MemberPublisher<B> {
     pub(crate) fn origin(&self) -> &PoolOrigin {
         &self.origin
     }
@@ -255,7 +273,7 @@ impl<B> TcpPublisher<B> {
         for (member, until) in members {
             let position = current.len();
             current.insert(
-                TcpMember::from(member),
+                PoolMember::from(member),
                 Permit {
                     position,
                     until,
@@ -302,16 +320,25 @@ impl<B> TcpPublisher<B> {
                 };
                 // Later candidates wait outside the FIFO. Re-arm their
                 // timers on shorter cutoffs even if capacity did not change.
-                if (withdrawn || shortened)
-                    && !state.dial_capacity.is_empty()
-                    && let Some(event) = state.dial_capacity.remove(&CapacityKey {
+                if (withdrawn || shortened) && !state.dial_capacity.is_empty() {
+                    let capacity = CapacityKey {
                         origin: origin.clone(),
                         route: ProxyRoute::DIRECT,
                         forced_addr: None,
                         endpoint: None,
-                    })
-                {
-                    effects.push_notify(event);
+                    };
+                    effects.extend_notify(state.dial_capacity.remove(&capacity));
+                    #[cfg(all(feature = "http3", feature = "rustls"))]
+                    if !state.dial_capacity.is_empty()
+                        && origin.scheme == Scheme::HTTPS
+                        && let Some(port) = origin.port
+                    {
+                        let capacity = CapacityKey {
+                            endpoint: Some((origin.host.as_cow().into_owned(), port)),
+                            ..capacity
+                        };
+                        effects.extend_notify(state.dial_capacity.remove(&capacity));
+                    }
                 }
                 if withdrawn {
                     state.withdraw_members(
@@ -365,7 +392,7 @@ impl<B> State<PooledConnection<B>> {
         effects: &mut Effects<PooledConnection<B>>,
     ) {
         let current = self.members.by_origin.get(origin).map(|view| &view.permits);
-        let removed = |member: Option<TcpMember>| {
+        let removed = |member: Option<PoolMember>| {
             member.is_some_and(|id| !current.is_some_and(|set| set.contains_key(&id)))
         };
         self.negotiating
@@ -411,7 +438,7 @@ impl<B> State<PooledConnection<B>> {
     fn refresh_tickets(
         &mut self,
         origin: &PoolOrigin,
-        previous: Option<&HashMap<TcpMember, Permit>>,
+        previous: Option<&HashMap<PoolMember, Permit>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
         let now = Instant::now();
