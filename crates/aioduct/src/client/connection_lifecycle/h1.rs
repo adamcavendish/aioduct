@@ -156,6 +156,10 @@ impl<T: H1BodyTerminal> H1Body<T> {
 }
 
 impl<T: H1BodyTerminal> Drop for H1Body<T> {
+    //= references/rfc/rfc9112.txt#section-9.3
+    //# Likewise, a
+    //# client MUST read the entire response message body if it intends to
+    //# reuse the same connection for a subsequent request.
     fn drop(&mut self) {
         self.end(false);
     }
@@ -213,8 +217,21 @@ enum AfterResponse {
 
 impl<B: 'static> H1Return<B> {
     fn ready_to_finish(&self) -> bool {
-        // RFC 9112 §9.6 requires closing after the final response even when
-        // an unfinished request body prevents Hyper from becoming ready.
+        //= references/rfc/rfc9112.txt#section-9.6
+        //# A client that sends a "close" connection option MUST NOT send further
+        //# requests on that connection (after the one containing the "close")
+        //# and MUST close the connection after reading the final response
+        //# message corresponding to this request.
+        //
+        //= references/rfc/rfc9112.txt#section-9.6
+        //# A client that receives a "close" connection option MUST cease sending
+        //# requests on that connection and close the connection after reading
+        //# the response message containing the "close" connection option; if
+        //# additional pipelined requests had been sent on the connection, the
+        //# client SHOULD NOT assume that they will be processed by the server.
+        //
+        // Close after the final response even when an unfinished request body
+        // prevents Hyper from becoming ready.
         matches!(self.after_response, AfterResponse::Close) || self.connection.is_ready()
     }
 
@@ -304,6 +321,18 @@ impl<B: 'static> HttpEngineCore<B> {
             return None;
         }
         if conn.is_h1() {
+            //= references/rfc/rfc9112.txt#section-9.6
+            //# A client that sends a "close" connection option MUST NOT send further
+            //# requests on that connection (after the one containing the "close")
+            //# and MUST close the connection after reading the final response
+            //# message corresponding to this request.
+            //
+            //= references/rfc/rfc9112.txt#section-9.6
+            //# A client that receives a "close" connection option MUST cease sending
+            //# requests on that connection and close the connection after reading
+            //# the response message containing the "close" connection option; if
+            //# additional pipelined requests had been sent on the connection, the
+            //# client SHOULD NOT assume that they will be processed by the server.
             let after_response = if conn.h1_request_close
                 || crate::message_framing::connection_close(resp.version(), resp.headers())
             {

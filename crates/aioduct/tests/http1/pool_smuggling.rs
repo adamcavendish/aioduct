@@ -151,6 +151,12 @@ async fn chunked_body_trailers_then_pipelined_response_clean() {
 /// the TCP connection. The `Connection: close` header signals to the client
 /// that the connection must not be reused. Therefore, the smuggled "EVIL"
 /// response must never be read by the client's second request.
+//= references/rfc/rfc9112.txt#section-9.6
+//# A client that receives a "close" connection option MUST cease sending
+//# requests on that connection and close the connection after reading
+//# the response message containing the "close" connection option; if
+//# additional pipelined requests had been sent on the connection, the
+//# client SHOULD NOT assume that they will be processed by the server.
 #[tokio::test]
 async fn connection_close_header_respected_not_reused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

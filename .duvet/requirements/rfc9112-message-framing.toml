@@ -1,0 +1,115 @@
+# Curated RFC 9112 HTTP/1.1 message framing, persistence, and connection
+# tear-down requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-6.1"
+level = "MUST"
+quote = '''
+A server or client that receives an HTTP/1.0 message containing a
+Transfer-Encoding header field MUST treat the message as if the
+framing is faulty, even if a Content-Length is present, and close the
+connection after processing the message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-6.3"
+level = "MUST"
+quote = '''
+2.  Any 2xx (Successful) response to a CONNECT request implies that
+    the connection will become a tunnel immediately after the empty
+    line that concludes the header fields.  A client MUST ignore any
+    Content-Length or Transfer-Encoding header fields received in
+    such a message.
+'''
+
+# Normative precedence rule when both Transfer-Encoding and Content-Length appear.
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-6.3"
+quote = '''
+3.  If a message is received with both a Transfer-Encoding and a
+    Content-Length header field, the Transfer-Encoding overrides the
+    Content-Length.  Such a message might indicate an attempt to
+    perform request smuggling (Section 11.2) or response splitting
+    (Section 11.1) and ought to be handled as an error.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-6.3"
+level = "MUST"
+quote = '''
+5.  If a message is received without Transfer-Encoding and with an
+    invalid Content-Length header field, then the message framing is
+    invalid and the recipient MUST treat it as an unrecoverable
+    error, unless the field value can be successfully parsed as a
+    comma-separated list (Section 5.6.1 of [HTTP]), all values in the
+    list are valid, and all values in the list are the same (in which
+    case, the message is processed with that single value used as the
+    Content-Length field value).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-6.3"
+level = "MUST"
+quote = '''
+6.  If a valid Content-Length header field is present without
+    Transfer-Encoding, its decimal value defines the expected message
+    body length in octets.  If the sender closes the connection or
+    the recipient times out before the indicated number of octets are
+    received, the recipient MUST consider the message to be
+    incomplete and close the connection.
+'''
+
+# Normative persistence determination rules based on HTTP version and Connection options.
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-9.3"
+quote = '''
+A recipient determines whether a connection is persistent or not
+based on the protocol version and Connection header field
+(Section 7.6.1 of [HTTP]) in the most recently received message, if
+any:
+
+*  If the "close" connection option is present (Section 9.6), the
+   connection will not persist after the current response; else,
+
+*  If the received protocol is HTTP/1.1 (or later), the connection
+   will persist after the current response; else,
+
+*  If the received protocol is HTTP/1.0, the "keep-alive" connection
+   option is present, either the recipient is not a proxy or the
+   message is a response, and the recipient wishes to honor the
+   HTTP/1.0 "keep-alive" mechanism, the connection will persist after
+   the current response; otherwise,
+
+*  The connection will close after the current response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-9.3"
+level = "MUST"
+quote = '''
+Likewise, a
+client MUST read the entire response message body if it intends to
+reuse the same connection for a subsequent request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-9.6"
+level = "MUST"
+quote = '''
+A client that sends a "close" connection option MUST NOT send further
+requests on that connection (after the one containing the "close")
+and MUST close the connection after reading the final response
+message corresponding to this request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-9.6"
+level = "MUST"
+quote = '''
+A client that receives a "close" connection option MUST cease sending
+requests on that connection and close the connection after reading
+the response message containing the "close" connection option; if
+additional pipelined requests had been sent on the connection, the
+client SHOULD NOT assume that they will be processed by the server.
+'''

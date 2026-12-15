@@ -199,6 +199,11 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
     server.abort();
 }
 
+//= references/rfc/rfc9112.txt#section-9.3
+//= type=test
+//# Likewise, a
+//# client MUST read the entire response message body if it intends to
+//# reuse the same connection for a subsequent request.
 #[tokio::test]
 async fn early_h1_body_drop_closes_task_group_without_checkin() {
     let (client_io, _server_io) = tokio::io::duplex(4096);
@@ -461,6 +466,87 @@ async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
 
     drop(returns);
     drop(pool);
+    driver.abort();
+    server.abort();
+}
+
+//= references/rfc/rfc9112.txt#section-9.6
+//= type=test
+//# A client that sends a "close" connection option MUST NOT send further
+//# requests on that connection (after the one containing the "close")
+//# and MUST close the connection after reading the final response
+//# message corresponding to this request.
+#[tokio::test]
+async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_alive() {
+    let client =
+        crate::HttpEngineSend::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+    )
+    .await;
+
+    let mut conn = exchange.connection;
+    conn.h1_request_close = true;
+    let exchange = client
+        .core
+        .response_return(key.clone(), conn, &resp, &http::Method::POST)
+        .expect("H1 response should produce H1Return");
+    assert!(
+        matches!(exchange.after_response, AfterResponse::Close),
+        "request Connection: close must select AfterResponse::Close"
+    );
+    assert!(
+        exchange.ready_to_finish(),
+        "AfterResponse::Close must close immediately after response without waiting on upload"
+    );
+
+    let resp = exchange.attach_send_body(resp, None, false);
+    assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
+    assert!(
+        client.core.pool.checkout(&key).is_none(),
+        "connection with request Connection: close must not be checked back into the pool"
+    );
+
+    driver.abort();
+    server.abort();
+}
+
+//= references/rfc/rfc9112.txt#section-9.6
+//= type=test
+//# A client that receives a "close" connection option MUST cease sending
+//# requests on that connection and close the connection after reading
+//# the response message containing the "close" connection option; if
+//# additional pipelined requests had been sent on the connection, the
+//# client SHOULD NOT assume that they will be processed by the server.
+#[tokio::test]
+async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished() {
+    let client =
+        crate::HttpEngineSend::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
+    )
+    .await;
+
+    let exchange = client
+        .core
+        .response_return(key.clone(), exchange.connection, &resp, &http::Method::POST)
+        .expect("H1 response should produce H1Return");
+    assert!(
+        matches!(exchange.after_response, AfterResponse::Close),
+        "response Connection: close must select AfterResponse::Close"
+    );
+    assert!(
+        exchange.ready_to_finish(),
+        "AfterResponse::Close must close immediately after response without waiting on upload"
+    );
+
+    let resp = exchange.attach_send_body(resp, None, false);
+    assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
+    assert!(
+        client.core.pool.checkout(&key).is_none(),
+        "connection with response Connection: close must not be checked back into the pool"
+    );
+
     driver.abort();
     server.abort();
 }
