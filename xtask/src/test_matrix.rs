@@ -14,6 +14,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "headers",
     "redirects",
     "retry",
+    "streaming",
     "timeouts",
     "transport",
 ];
