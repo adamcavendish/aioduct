@@ -19,7 +19,7 @@ use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineLocal, HttpEngineSend};
 use crate::body::{RequestBodyLocal, RequestBodySend};
 use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, RoundId, Schedule};
-use crate::pool::{PoolKey, PoolOrigin, ProtocolHint, TcpPublisher};
+use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
 use crate::runtime::{
@@ -64,7 +64,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             return Ok(origin.clone());
         }
         let origin = Arc::new(Origin {
-            publisher: core.pool.tcp_publisher(key),
+            publisher: core.pool.member_publisher(key),
             config: self.config.clone(),
             family: core.address_family,
             proxy: core.proxy.clone(),
@@ -107,7 +107,7 @@ impl<B, S: AnswerStream> Drop for Discovery<B, S> {
 }
 
 struct Origin<B, S: AnswerStream> {
-    publisher: TcpPublisher<B>,
+    publisher: MemberPublisher<B>,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
     proxy: Option<ProxySettings>,

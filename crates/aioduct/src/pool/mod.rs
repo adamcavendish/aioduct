@@ -15,7 +15,7 @@ pub(crate) use tcp_wait::{TcpAdmission, TcpReuse};
 // TCP dispatch and exclusive H1 handoff share the same physical records.
 mod scheduler;
 pub(crate) use scheduler::{
-    BalancedDial, Candidate, DialCandidates, DialObservation, PhysicalId, TcpPublisher,
+    BalancedDial, Candidate, DialCandidates, DialObservation, MemberPublisher, PhysicalId,
 };
 
 pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection};
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use http::uri::{Authority, Scheme};
 
 use self::scheduler::{
-    CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, TcpMember,
+    CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, PoolMember, SpareDemand,
 };
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
@@ -821,7 +821,7 @@ impl<B> Drop for PoolInner<B> {
 pub(crate) struct ActiveReservation<B> {
     inner: Weak<Mutex<PoolInner<B>>>,
     key: Option<PoolKey>,
-    negotiation: Option<(PoolKey, PhysicalId, Option<TcpMember>)>,
+    negotiation: Option<(PoolKey, PhysicalId, Option<PoolMember>)>,
 }
 
 impl<B> ActiveReservation<B> {
@@ -1352,9 +1352,13 @@ impl<B: 'static> ConnectionPool<B> {
 
     // A fresh-only or differently keyed waiter can use a fully idle
     // transport's physical slot after disposal. Never close a live exchange.
-    fn take_spare(inner: &mut PoolInner<B>, key: &PoolKey) -> Option<RetiredIdle<B>> {
+    fn take_spare(
+        inner: &mut PoolInner<B>,
+        key: &PoolKey,
+        demand: SpareDemand,
+    ) -> Option<RetiredIdle<B>> {
         inner.max_active_per_host?;
-        inner.physical.take_spare(key, &mut inner.san_index)
+        inner.physical.take_spare(key, &mut inner.san_index, demand)
     }
 
     /// Install a single notifier on the establishing runtime. Send-body and
@@ -1439,7 +1443,7 @@ impl<B: 'static> ConnectionPool<B> {
                         &mut inner.next_expiry,
                         &mut effects,
                     );
-                    retired.or_else(|| Self::take_spare(inner, &key))
+                    retired.or_else(|| Self::take_spare(inner, &key, SpareDemand::Queued))
                 };
                 effects.run();
                 if let Some(entry) = retired {

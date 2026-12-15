@@ -1,4 +1,4 @@
-//! Exercise the native pool directly. No public request selects a member yet.
+//! Exercise the native pool directly, independently of public dispatch.
 
 use std::io;
 use std::net::SocketAddr;
@@ -89,13 +89,13 @@ async fn provisional<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let next = || balanced::<R, _>(pool, &key, AddressFamily::Any, /* reuse */ false);
     let first = next().await.unwrap();
     let second = next().await.unwrap();
     let (x, y) = (address(&first), address(&second));
     assert_ne!(x, y);
-    pool.publish_tcp_members(&key.origin, &[b, a]);
+    pool.publish_members(&key.origin, &[b, a]);
     // Equal load after a refresh continues the existing rotation.
     let third = next().await.unwrap();
     assert_eq!(address(&third), x);
@@ -126,7 +126,7 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
         address: ([0u16, 0, 0, 0, 0, 0, 0, 1], 443).into(),
         ..member(2, 2)
     };
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let next = || balanced::<R, _>(pool, &key, AddressFamily::PreferIpv4, /* reuse */ true);
     let first = next().await.unwrap();
     assert_eq!(address(&first), a.address);
@@ -134,7 +134,7 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
     let mut younger = Box::pin(next());
     assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());
     // Publishing B must wake the original FIFO even though A remains valid.
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     assert_eq!(pool.snapshot().connections, 2);
     assert!(poll(&mut younger).is_pending());
     drop(older);
@@ -153,14 +153,14 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
             expected.address
         );
     }
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(Instant::now())), (&b, None)].into_iter())
         .run();
     let only_b = next().await.unwrap();
     assert_eq!(address(&only_b), b.address);
     let mut parked = Box::pin(next());
     assert!(poll(&mut parked).is_pending());
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(Instant::now()))].into_iter())
         .run();
     assert!(matches!(
@@ -175,7 +175,7 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
             reason: NoEndpointsReason::MaxStaleExceeded
         })
     ));
-    pool.publish_tcp_members(&key.origin, &[]);
+    pool.publish_members(&key.origin, &[]);
     assert!(matches!(
         next().await,
         Err(AioductError::NoAvailableEndpoints {
@@ -189,7 +189,7 @@ async fn negotiation<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
     let mut explicit = key.clone();
     explicit.protocol = ProtocolHint::Http2;
     let (a, b, next) = (member(1, 1), member(2, 2), member(2, 3));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let TcpAdmission::Dial(first, _owner) = acquire::<R, _>(pool, &key, a).await.unwrap() else {
         panic!()
     };
@@ -210,7 +210,7 @@ async fn negotiation<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
     assert!(pool.wait_for_discovery(key.clone(), None).is_err());
 
     // Only B changes generation. A's negotiation and both tickets survive.
-    pool.publish_tcp_members(&key.origin, &[next, a]);
+    pool.publish_members(&key.origin, &[next, a]);
     assert_eq!(physical.lock().waiter_deadlines, tickets);
     assert!(old.start::<R>().await.is_err());
     assert!(old.h1_redial().start::<R>().await.is_err());
@@ -232,7 +232,7 @@ async fn negotiation<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
 async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let TcpAdmission::Dial(dials, _owner) = acquire::<R, _>(pool, &key, b).await.unwrap() else {
         panic!()
     };
@@ -240,7 +240,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     let (mut lifetime, returned) = ticket.start().unwrap();
     let mut waiting = Box::pin(acquire::<R, _>(pool, &key, a));
     assert!(poll(&mut waiting).is_pending());
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     lifetime.close_requested().await;
     assert_eq!(pool.snapshot().draining_connections, 1);
     drop(candidate);
@@ -253,7 +253,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     };
     assert_eq!(next.member_address(), Some(a.address));
     assert_eq!(pool.snapshot().connections, 1);
-    pool.publish_tcp_members(&key.origin, &[]);
+    pool.publish_members(&key.origin, &[]);
     assert!(next.start::<R>().await.is_err());
     assert_eq!(pool.snapshot().connections, 0);
 }
@@ -261,7 +261,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
 async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let _held = acquire::<R, _>(pool, &key, a).await.unwrap();
     let mut budget = AttemptTimeouts::default().start_connection();
     let mut waiting = Box::pin(pool.acquire_tcp::<R, SendAttemptObserver>(
@@ -280,7 +280,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     // Shorten the cutoff of A without withdrawing it. There will be no
     // more publications or capacity notifications to unblock this waiter.
     let until = Instant::now() + Duration::from_millis(40);
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&b, None)].into_iter())
         .run();
     assert!(physical.lock().waiters.contains_key(&ticket));
@@ -295,7 +295,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
 async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     let key = key();
     let a = member(1, 1);
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let TcpAdmission::Dial(held, _owner) = acquire::<R, _>(pool, &key, a).await.unwrap() else {
         panic!("expected a dial");
     };
@@ -310,7 +310,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
             .is_pending()
     );
     let until = Instant::now() + Duration::from_millis(40);
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(until))].into_iter())
         .run();
     assert_ne!(wakes.0.load(Ordering::SeqCst), 0, "cutoff shortened");
@@ -330,7 +330,7 @@ fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
         .unwrap();
     let key = key();
     let a = member(1, 1);
-    let publisher = pool.tcp_publisher(&key.origin);
+    let publisher = pool.member_publisher(&key.origin);
     let publish = |until| publisher.publish([(&a, until)].into_iter()).run();
     let until = Instant::now() + Duration::from_secs(60);
     publish(Some(until));
@@ -361,13 +361,13 @@ fn a_ticket_parked_across_an_empty_view_keeps_priority_on_readdition() {
         .unwrap();
     let key = key();
     let (old, new) = (member(1, 1), member(1, 2));
-    pool.publish_tcp_members(&key.origin, &[old]);
+    pool.publish_members(&key.origin, &[old]);
     let physical = pool.inner.lock().unwrap().physical.clone();
     let _held = take(&mut ticket(&physical, &key, &old));
     let mut parked = ticket(&physical, &key, &old);
     assert!(poll(&mut parked).is_pending());
-    pool.publish_tcp_members(&key.origin, &[]);
-    pool.publish_tcp_members(&key.origin, &[new]);
+    pool.publish_members(&key.origin, &[]);
+    pool.publish_members(&key.origin, &[new]);
     assert!(
         physical.lock().waiters[&parked.ticket.unwrap()]
             .assignment
@@ -402,7 +402,7 @@ mod contract {
                             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                             let (a, mut b) = (member(1, 1), member(2, 2));
                             b.address = server.local_addr().unwrap();
-                            pool.publish_tcp_members(&key.origin, &[a]);
+                            pool.publish_members(&key.origin, &[a]);
                             let TcpAdmission::Dial(mut dials, mut active) =
                                 balanced::<$runtime, _>(pool, &key, AddressFamily::Any, true)
                                     .await
@@ -410,7 +410,7 @@ mod contract {
                             else {
                                 panic!("expected cold admission")
                             };
-                            pool.publish_tcp_members(&key.origin, &[b]);
+                            pool.publish_members(&key.origin, &[b]);
                             let budget = AttemptTimeouts::new(Some(Duration::from_secs(5)), None)
                                 .start_connection();
                             let uri = "https://service.test/".parse().unwrap();

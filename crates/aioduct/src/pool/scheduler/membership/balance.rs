@@ -1,11 +1,11 @@
-//! Least outstanding requests for a single direct TCP origin. Selection,
+//! Least outstanding requests for a single direct origin. Selection,
 //! reservation and cursor advancement all run under the scheduler lock.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::time::Instant;
 
-use super::{Permit, TcpMember, TcpMembership, View};
+use super::{Permit, PoolMember, PoolMembership, View};
 use crate::AddressFamily;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
@@ -20,7 +20,7 @@ use crate::pool::{IdleConnection, PoolKey};
 pub(in crate::pool::scheduler) enum Candidates {
     Fresh,
     All,
-    Warm { exclude: Option<TcpMember> },
+    Warm { exclude: Option<PoolMember> },
 }
 
 impl Candidates {
@@ -55,7 +55,7 @@ pub(super) struct Slot {
 
 impl View {
     pub(super) fn renew(
-        mut permits: HashMap<TcpMember, Permit>,
+        mut permits: HashMap<PoolMember, Permit>,
         previous: Option<&Self>,
         seed: &impl BuildHasher,
     ) -> Self {
@@ -76,12 +76,12 @@ impl View {
         }
     }
 
-    fn available(&mut self, member: Option<TcpMember>) -> Option<&mut Availability> {
+    fn available(&mut self, member: Option<PoolMember>) -> Option<&mut Availability> {
         Some(&mut self.permits.get_mut(&member?)?.slot.available)
     }
 }
 
-impl TcpMember {
+impl PoolMember {
     fn is_fallback(self, family: AddressFamily) -> bool {
         match family {
             AddressFamily::PreferIpv4 => self.address.is_ipv6(),
@@ -92,11 +92,11 @@ impl TcpMember {
     }
 }
 
-impl TcpMembership {
+impl PoolMembership {
     pub(in crate::pool::scheduler) fn is_fallback_dial(
         &self,
         key: &PoolKey,
-        member: TcpMember,
+        member: PoolMember,
         family: AddressFamily,
         now: Instant,
     ) -> bool {
@@ -111,7 +111,7 @@ impl TcpMembership {
     pub(in crate::pool::scheduler) fn charge(
         &mut self,
         key: &PoolKey,
-        member: TcpMember,
+        member: PoolMember,
     ) -> Option<RequestLoad> {
         let view = self.by_origin.get_mut(&key.origin)?;
         let slot = &mut view.permits.get_mut(&member)?.slot;
@@ -124,7 +124,7 @@ impl TcpMembership {
         &mut self,
         key: &PoolKey,
         balance: Option<AddressFamily>,
-        member: Option<TcpMember>,
+        member: Option<PoolMember>,
     ) {
         if balance.is_some()
             && let Some(member) = member
@@ -137,7 +137,7 @@ impl TcpMembership {
 }
 
 enum CachedH1 {
-    Ready(PhysicalId, TcpMember),
+    Ready(PhysicalId, PoolMember),
     Expired(PhysicalId),
 }
 
@@ -167,7 +167,7 @@ impl<T> State<T> {
     pub(in crate::pool::scheduler) fn assign_cached_h1(
         &mut self,
         key: &PoolKey,
-        member: TcpMember,
+        member: PoolMember,
         now: Instant,
         effects: &mut Effects<T>,
     ) -> Option<PhysicalId> {
@@ -220,9 +220,9 @@ impl<T> State<T> {
     pub(in crate::pool::scheduler) fn dial_order(
         &mut self,
         key: &PoolKey,
-        first: TcpMember,
+        first: PoolMember,
         reuse: bool,
-    ) -> (Vec<TcpMember>, bool) {
+    ) -> (Vec<PoolMember>, bool) {
         let now = Instant::now();
         let mut order = vec![first];
         if self.mark_available(key, reuse, None, now).is_err() {
@@ -291,8 +291,7 @@ impl<T> State<T> {
                 }
             }
         }
-        let multiplex = reuse && key.allows_tcp_h2();
-        if multiplex && !self.cached.is_empty() {
+        if reuse && key.allows_multiplex() && !self.cached.is_empty() {
             // Reuse one owned lookup key for all compatible protocol hints.
             let mut owner = key.clone();
             for protocol in key.stream_hints() {
@@ -332,7 +331,7 @@ impl<T> State<T> {
         candidates: Candidates,
         ticket: Option<WaiterId>,
         now: Instant,
-    ) -> Result<TcpMember, AcquireError> {
+    ) -> Result<PoolMember, AcquireError> {
         let reuse = candidates != Candidates::Fresh;
         let free = self.limits.connections == 0
             || self
@@ -340,7 +339,7 @@ impl<T> State<T> {
                 .get(capacity)
                 .is_none_or(|usage| usage.total < self.limits.connections);
         self.mark_available(key, reuse, ticket, now)?;
-        let multiplex = reuse && key.allows_tcp_h2();
+        let h2 = reuse && key.allows_tcp_h2();
         let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
         let warm_only = matches!(candidates, Candidates::Warm { .. });
         let eligible = view
@@ -361,8 +360,8 @@ impl<T> State<T> {
         // Only a real assignment advances the cursor. When all resources are
         // busy, keep a valid member for the ticket's expiry timer and rescore
         // the entire view on the next wake, including other negotiations.
-        let mut negotiation = (multiplex && !warm_only && !self.negotiating.is_empty())
-            .then(|| (capacity.clone(), None));
+        let mut negotiation =
+            (h2 && !warm_only && !self.negotiating.is_empty()).then(|| (capacity.clone(), None));
         eligible
             .filter(|(member, slot)| match candidates {
                 Candidates::Warm { exclude } => slot.available.warm && exclude != Some(*member),
@@ -371,7 +370,10 @@ impl<T> State<T> {
             .min_by_key(|(member, slot)| {
                 let warm = slot.available.warm;
                 let fallback = member.is_fallback(family);
-                let blocked = !warm
+                // A full H3 connection can be replaced without an H2
+                // expansion slot. It still competes for route capacity.
+                let blocked = h2
+                    && !warm
                     && (slot.available.full >= self.h2_limit.get()
                         || negotiation.as_mut().is_some_and(|key| {
                             key.1 = Some(*member);

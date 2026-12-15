@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use super::scheduler::TcpMember;
+use super::scheduler::PoolMember;
 
 /// Per-transport cumulative metrics shared across H2/H3 multiplex clones.
 ///
@@ -158,7 +158,7 @@ pub(crate) struct PooledConnection<B> {
     pub(crate) conn: HttpConnection<B>,
     /// Identifies the charged native transport across checkin, rekeying and multiplexed clones.
     pub(crate) physical_id: Option<super::PhysicalId>,
-    pub(super) member: Option<TcpMember>,
+    pub(super) member: Option<PoolMember>,
     pub(crate) h1_request_close: bool,
     pub(crate) remote_addr: Option<SocketAddr>,
     pub(crate) tls_info: Option<Arc<crate::tls::TlsInfo>>,

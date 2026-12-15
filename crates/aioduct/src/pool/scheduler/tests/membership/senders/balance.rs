@@ -10,15 +10,15 @@ use crate::pool::ActiveStreamPermit;
 use crate::pool::scheduler::{AcquireError, WaiterId};
 use crate::response::ResponseBody;
 
-fn scheduler(pool: &Pool) -> Scheduler<Connection> {
+pub(super) fn scheduler(pool: &Pool) -> Scheduler<Connection> {
     pool.inner.lock().unwrap().physical.clone()
 }
 
-fn deadlines(physical: &Scheduler<Connection>) -> BTreeSet<(Instant, WaiterId)> {
+pub(super) fn deadlines(physical: &Scheduler<Connection>) -> BTreeSet<(Instant, WaiterId)> {
     physical.lock().waiter_deadlines.clone()
 }
 
-fn balanced_ticket(
+pub(super) fn balanced_ticket(
     physical: &Scheduler<Connection>,
     key: &PoolKey,
     deadline: Option<Instant>,
@@ -34,7 +34,7 @@ fn balanced_ticket(
 }
 
 // Advance only the scheduler clock, between entering the lock and claiming the offer.
-fn poll_across_cutoff(
+pub(super) fn poll_across_cutoff(
     request: &mut Acquire<Connection>,
     start: Instant,
     cutoff: Instant,
@@ -45,13 +45,13 @@ fn poll_across_cutoff(
     })
 }
 
-async fn next(pool: &Pool, key: &PoolKey) -> TcpAdmission<RequestBodySend> {
+pub(super) async fn next(pool: &Pool, key: &PoolKey) -> TcpAdmission<RequestBodySend> {
     balanced::<TokioRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true)
         .await
         .unwrap()
 }
 
-async fn reused(pool: &Pool, key: &PoolKey) -> Connection {
+pub(super) async fn reused(pool: &Pool, key: &PoolKey) -> Connection {
     let TcpAdmission::Reuse(conn) = next(pool, key).await else {
         panic!("expected reuse");
     };
@@ -93,7 +93,7 @@ async fn tokio_balanced_h1_and_h2_rotate_on_ties_and_skip_a_busy_member() {
             let mut key = key();
             key.protocol = protocol;
             let (a, b) = (member(1, 1), member(2, 2));
-            pool.publish_tcp_members(&key.origin, &[a, b]);
+            pool.publish_members(&key.origin, &[a, b]);
             let first = open(&pool, &key).await;
             let x = first.physical_id;
             finish(&pool, &key, first).await;
@@ -108,7 +108,7 @@ async fn tokio_balanced_h1_and_h2_rotate_on_ties_and_skip_a_busy_member() {
             }
             let held = reused(&pool, &key).await;
             assert_eq!(held.physical_id, x);
-            pool.publish_tcp_members(&key.origin, &[b, a]);
+            pool.publish_members(&key.origin, &[b, a]);
             for _ in 0..4 {
                 let other = reused(&pool, &key).await;
                 assert_eq!(other.physical_id, y);
@@ -126,7 +126,7 @@ async fn tokio_streaming_load_follows_the_response_and_excludes_retained_credit(
     let pool = pool(2, 1, 4);
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let mut first = establish(&pool, &key, a, make_h2_conn().await).await;
     let second = establish(&pool, &key, b, make_h2_conn().await).await;
     drop(second);
@@ -172,7 +172,7 @@ async fn tokio_idle_subset_is_stable_until_concurrency_requires_more_members() {
         let mut key = key();
         key.protocol = protocol;
         let pool = pool(0, 1, 4).with_max_idle_per_host(2);
-        pool.publish_tcp_members(&key.origin, &members);
+        pool.publish_members(&key.origin, &members);
         for _ in 0..2 {
             finish(&pool, &key, open(&pool, &key).await).await;
         }
@@ -215,7 +215,7 @@ async fn tokio_zero_idle_rotates_all_members_and_a_full_route_keeps_reusable_sen
     let key = key();
     for (cap, idle, expected) in [(0, 0, 4), (2, 10, 2)] {
         let pool = pool(cap, 1, 2).with_max_idle_per_host(idle);
-        pool.publish_tcp_members(
+        pool.publish_members(
             &key.origin,
             &[member(1, 1), member(2, 2), member(3, 3), member(4, 4)],
         );
@@ -240,7 +240,7 @@ async fn tokio_first_available_negotiation_serves_the_original_fifo() {
     for slow_first in [true, false] {
         let pool = pool(2, 1, 2);
         let key = key();
-        pool.publish_tcp_members(&key.origin, &[member(1, 1), member(2, 2)]);
+        pool.publish_members(&key.origin, &[member(1, 1), member(2, 2)]);
         let a = next(&pool, &key).await;
         let b = next(&pool, &key).await;
         assert_ne!(address(&a), address(&b));
@@ -268,7 +268,7 @@ async fn tokio_balanced_h1_followers_share_the_first_negotiated_peer_after_retar
     for slow_first in [true, false] {
         let pool = pool(0, 1, 2);
         let key = key();
-        pool.publish_tcp_members(&key.origin, &[member(1, 1), member(2, 2)]);
+        pool.publish_members(&key.origin, &[member(1, 1), member(2, 2)]);
         let a = next(&pool, &key).await;
         let b = next(&pool, &key).await;
         let (_slow, fast) = if slow_first { (a, b) } else { (b, a) };
@@ -310,14 +310,14 @@ async fn tokio_balanced_h1_followers_require_the_same_member_generation() {
         let pool = pool(0, 1, 1);
         let key = key();
         let a = member(1, 1);
-        pool.publish_tcp_members(&key.origin, &[a]);
+        pool.publish_members(&key.origin, &[a]);
         let dial = next(&pool, &key).await;
         let mut waiting = Box::pin(next(&pool, &key));
         assert!(poll(&mut waiting).is_pending());
         let _held = attach(&pool, &key, dial, make_h1_conn().await).await;
         let current = if renewed { a } else { member(1, 2) };
         let cutoff = Instant::now() + Duration::from_secs(60);
-        pool.tcp_publisher(&key.origin)
+        pool.member_publisher(&key.origin)
             .publish([(&current, Some(cutoff))].into_iter())
             .run();
         let TcpAdmission::Dial(mut dials, mut active) = waiting.await else {
@@ -345,7 +345,7 @@ async fn tokio_balanced_checkout_retires_expired_h1_before_the_reaper_runs() {
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let a = member(1, 1);
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     let (group, lifetime, receipt) = cache_h1(&pool, &key, a).await;
     let physical = scheduler(&pool);
     physical
@@ -382,11 +382,11 @@ async fn tokio_late_completion_only_credits_the_withdrawn_generation() {
     let pool = pool(0, 1, 4);
     let key = key();
     let (a, b, new_a) = (member(1, 1), member(2, 2), member(1, 3));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let old = establish(&pool, &key, a, make_h2_conn().await).await;
     let extra = reuse(&pool, &key, a).await;
     let _held_b = establish(&pool, &key, b, make_h2_conn().await).await;
-    pool.publish_tcp_members(&key.origin, &[b, new_a]);
+    pool.publish_members(&key.origin, &[b, new_a]);
     let replacement = open(&pool, &key).await;
     assert_eq!(replacement.remote_addr, Some(new_a.address));
     assert_ne!(replacement.physical_id, old.physical_id);
@@ -403,7 +403,7 @@ async fn tokio_late_completion_only_credits_the_withdrawn_generation() {
 async fn tokio_balanced_expansion_obeys_member_and_physical_limits() {
     let pool = pool(3, 2, 1);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1), member(2, 2)]);
+    pool.publish_members(&key.origin, &[member(1, 1), member(2, 2)]);
     let first = open(&pool, &key).await;
     let second = open(&pool, &key).await;
     let third = open(&pool, &key).await;
@@ -429,7 +429,7 @@ async fn tokio_balanced_expired_claim_returns_cached_h1_to_the_pool() {
     let a = member(1, 1);
     let start = Instant::now();
     let cutoff = start + Duration::from_secs(60);
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(cutoff))].into_iter())
         .run();
     let held = open(&pool, &key).await;
@@ -442,7 +442,7 @@ async fn tokio_balanced_expired_claim_returns_cached_h1_to_the_pool() {
     let result = poll_across_cutoff(&mut request, start, cutoff);
     assert!(matches!(result, Poll::Ready(Err(AcquireError::Stale))));
     assert_eq!(pool.snapshot().reusable_connections, 1);
-    pool.publish_tcp_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[a]);
     assert_eq!(reused(&pool, &key).await.physical_id, original);
 }
 
@@ -454,7 +454,7 @@ async fn tokio_balanced_claim_rechecks_expiry_after_reserving_a_stream() {
         let a = member(1, 1);
         let start = Instant::now();
         let cutoff = start + Duration::from_secs(60);
-        pool.tcp_publisher(&key.origin)
+        pool.member_publisher(&key.origin)
             .publish([(&a, Some(cutoff))].into_iter())
             .run();
         let held = open(&pool, &key).await;
@@ -470,7 +470,7 @@ async fn tokio_balanced_claim_rechecks_expiry_after_reserving_a_stream() {
         assert!(matches!(result, Poll::Ready(Err(AcquireError::Stale))));
         assert_eq!(budget.inventory(), (0, true, true));
         assert_eq!(pool.snapshot().waiters, 0);
-        pool.publish_tcp_members(&key.origin, &[a]);
+        pool.publish_members(&key.origin, &[a]);
         assert_eq!(reused(&pool, &key).await.remote_addr, Some(a.address));
     }
 }
@@ -483,7 +483,7 @@ async fn tokio_balanced_expiry_at_claim_preserves_the_ticket_and_deadline() {
     let start = Instant::now();
     let cutoff = start + Duration::from_secs(30);
     let deadline = cutoff + Duration::from_secs(30);
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, Some(cutoff)), (&b, None)].into_iter())
         .run();
     let first = establish(&pool, &key, a, make_h2_conn().await).await;
@@ -515,7 +515,7 @@ async fn tokio_balanced_expiry_at_claim_preserves_the_ticket_and_deadline() {
 async fn tokio_balanced_expansion_reuses_credit_returned_on_another_member_before_claim() {
     let pool = pool(3, 2, 1);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1), member(2, 2)]);
+    pool.publish_members(&key.origin, &[member(1, 1), member(2, 2)]);
     let first = open(&pool, &key).await;
     let second = open(&pool, &key).await;
     let spare = next(&pool, &key).await;
@@ -553,7 +553,7 @@ async fn tokio_balanced_expansion_reuses_credit_returned_on_another_member_befor
 async fn tokio_balanced_fresh_h2_publication_revokes_a_dial_at_the_member_limit() {
     let pool = pool(2, 1, 1);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1)]);
+    pool.publish_members(&key.origin, &[member(1, 1)]);
     let fresh =
         balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ false)
             .await
@@ -593,7 +593,7 @@ async fn tokio_balanced_fallback_dial_yields_to_preferred_credit_before_claim() 
     ] {
         let pool = pool(2, 1, 1);
         let key = key();
-        pool.publish_tcp_members(&key.origin, &[preferred, fallback]);
+        pool.publish_members(&key.origin, &[preferred, fallback]);
         let held = establish(&pool, &key, preferred, make_h2_conn().await).await;
         let first = next(&pool, &key).await;
         assert_eq!(address(&first), fallback.address);
@@ -623,7 +623,7 @@ async fn tokio_balanced_fallback_expansion_prefers_restored_primary_credit() {
         address: ([0u16, 0, 0, 0, 0, 0, 0, 1], 443).into(),
         ..member(2, 2)
     };
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let preferred = establish(&pool, &key, a, make_h2_conn().await).await;
     let _second = establish(&pool, &key, a, make_h2_conn().await).await;
     let fallback = establish(&pool, &key, b, make_h2_conn().await).await;
@@ -661,7 +661,7 @@ async fn tokio_balanced_family_fallback_reuses_credit_before_a_cold_dial() {
         address: ([0u16, 0, 0, 0, 0, 0, 0, 2], 443).into(),
         ..member(3, 3)
     };
-    pool.publish_tcp_members(&key.origin, &[a, b, c]);
+    pool.publish_members(&key.origin, &[a, b, c]);
     let _first = establish(&pool, &key, a, make_h2_conn().await).await;
     let _other = reuse(&pool, &key, a).await;
     let _second = establish(&pool, &key, b, make_h2_conn().await).await;
@@ -681,7 +681,7 @@ async fn tokio_balanced_family_fallback_reuses_credit_before_a_cold_dial() {
     // Outside a fallback, the cold member still wins on load. This also
     // holds when discovery no longer has any preferred addresses.
     assert_eq!(address(&next(&pool, &key).await), c.address);
-    pool.publish_tcp_members(&key.origin, &[b, c]);
+    pool.publish_members(&key.origin, &[b, c]);
     assert_eq!(address(&preferred().await.unwrap()), c.address);
 }
 
@@ -691,7 +691,7 @@ async fn tokio_cancelled_h2_offer_refunds_load_and_credit_before_reselection() {
         let pool = pool(2, 1, 2);
         let key = key();
         let (a, b) = (member(1, 1), member(2, 2));
-        pool.publish_tcp_members(&key.origin, &[a, b]);
+        pool.publish_members(&key.origin, &[a, b]);
         let first_a = establish(&pool, &key, a, make_h2_conn().await).await;
         let first_b = establish(&pool, &key, b, make_h2_conn().await).await;
         let second_a = reuse(&pool, &key, a).await;
@@ -737,7 +737,7 @@ async fn tokio_cancelled_h2_offer_refunds_load_and_credit_before_reselection() {
 async fn tokio_h2_withdrawal_refunds_only_the_offer_and_defers_retirement() {
     let pool = pool(1, 1, 2);
     let key = key();
-    pool.publish_tcp_members(&key.origin, &[member(1, 1)]);
+    pool.publish_members(&key.origin, &[member(1, 1)]);
     let dial = next(&pool, &key).await;
     let mut waiting = Box::pin(next(&pool, &key));
     assert!(poll(&mut waiting).is_pending());
@@ -756,7 +756,7 @@ async fn tokio_h2_withdrawal_refunds_only_the_offer_and_defers_retirement() {
     drop(first);
     let mut change = Box::pin(budget.change());
     assert!(poll(&mut change).is_pending());
-    let publication = pool.tcp_publisher(&key.origin).publish([].into_iter());
+    let publication = pool.member_publisher(&key.origin).publish([].into_iter());
     assert_eq!(budget.inventory().0, 1);
     assert!(!group.is_closing());
     assert!(poll(&mut change).is_pending());
@@ -772,7 +772,7 @@ async fn tokio_simultaneous_h1_expiry_returns_all_offers_before_reselection() {
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let first = establish(&pool, &key, a, make_h1_conn().await).await;
     let second = acquire::<TokioRuntime, _>(&pool, &key, b).await.unwrap();
     let mut older = Box::pin(next(&pool, &key));
@@ -796,7 +796,7 @@ async fn tokio_simultaneous_h1_expiry_returns_all_offers_before_reselection() {
     // Returning A keeps its physical slot. Only B's unstarted dial can
     // immediately make room for C, and the oldest ticket gets first refusal.
     let expired = Some(Instant::now());
-    pool.tcp_publisher(&key.origin)
+    pool.member_publisher(&key.origin)
         .publish([(&a, expired), (&b, expired), (&c, None)].into_iter())
         .run();
     assert_eq!(deadlines(&physical), tickets);
@@ -815,7 +815,7 @@ async fn tokio_balanced_h1_retargets_an_unclaimed_offer_without_losing_fifo() {
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_tcp_members(&key.origin, &[a, b]);
+    pool.publish_members(&key.origin, &[a, b]);
     let first = establish(&pool, &key, a, make_h1_conn().await).await;
     let second = establish(&pool, &key, b, make_h1_conn().await).await;
     let mut older = Box::pin(next(&pool, &key));
@@ -824,7 +824,7 @@ async fn tokio_balanced_h1_retargets_an_unclaimed_offer_without_losing_fifo() {
     let physical = scheduler(&pool);
     let tickets = deadlines(&physical);
     finish(&pool, &key, first).await;
-    pool.publish_tcp_members(&key.origin, &[b]);
+    pool.publish_members(&key.origin, &[b]);
     assert_eq!(deadlines(&physical), tickets);
     let original = second.physical_id;
     finish(&pool, &key, second).await;
