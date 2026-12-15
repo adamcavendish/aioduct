@@ -46,6 +46,26 @@ fn cookie_update_overwrites_existing() {
     assert_eq!(req_headers.get(COOKIE).unwrap(), "k=new");
 }
 
+//= references/rfc/rfc6265.txt#section-5.4
+//= type=test
+//# 1.  Let cookie-list be the set of cookies from the cookie store that
+//#     meets all of the following requirements:
+//#
+//#     *  Either:
+//#
+//#           The cookie's host-only-flag is true and the canonicalized
+//#           request-host is identical to the cookie's domain.
+//#
+//#        Or:
+//#
+//#           The cookie's host-only-flag is false and the canonicalized
+//#           request-host domain-matches the cookie's domain.
+//#
+//#     *  The request-uri's path path-matches the cookie's path.
+//#
+//#     *  If the cookie's secure-only-flag is true, then the request-
+//#        uri's scheme must denote a "secure" protocol (as defined by
+//#        the user agent).
 #[test]
 fn secure_cookie_excluded_on_insecure() {
     let jar = CookieJar::new();
@@ -79,6 +99,21 @@ fn clear_empties_jar() {
     assert!(req_headers.get(COOKIE).is_none());
 }
 
+//= references/rfc/rfc6265.txt#section-5.2
+//= type=test
+//# 2.  If the name-value-pair string lacks a %x3D ("=") character,
+//#     ignore the set-cookie-string entirely.
+//#
+//# 3.  The (possibly empty) name string consists of the characters up
+//#     to, but not including, the first %x3D ("=") character, and the
+//#     (possibly empty) value string consists of the characters after
+//#     the first %x3D ("=") character.
+//#
+//# 4.  Remove any leading or trailing WSP characters from the name
+//#     string and the value string.
+//#
+//# 5.  If the name string is empty, ignore the set-cookie-string
+//#     entirely.
 #[test]
 fn empty_name_ignored() {
     let jar = CookieJar::new();
@@ -133,6 +168,12 @@ fn domain_attribute_cookie_sent_to_subdomain() {
     assert_eq!(req_headers.get(COOKIE).unwrap(), "domain=1");
 }
 
+//= references/rfc/rfc6265.txt#section-5.2.6
+//= type=test
+//# If the attribute-name case-insensitively matches the string
+//# "HttpOnly", the user agent MUST append an attribute to the cookie-
+//# attribute-list with an attribute-name of HttpOnly and an empty
+//# attribute-value.
 #[test]
 fn httponly_attribute_parsed() {
     let cookie = parse_set_cookie("a=b; HttpOnly", "example.com", "/");
@@ -769,6 +810,19 @@ fn parse_asctime_invalid_format() {
     assert!(parse_cookie_date("Sun Nov").is_none());
 }
 
+//= references/rfc/rfc6265.txt#section-5.1.4
+//= type=test
+//# A request-path path-matches a given cookie-path if at least one of
+//# the following conditions holds:
+//#
+//# o  The cookie-path and the request-path are identical.
+//#
+//# o  The cookie-path is a prefix of the request-path, and the last
+//#    character of the cookie-path is %x2F ("/").
+//#
+//# o  The cookie-path is a prefix of the request-path, and the first
+//#    character of the request-path that is not included in the cookie-
+//#    path is a %x2F ("/") character.
 #[test]
 fn path_matches_trailing_slash() {
     assert!(path_matches("/api/v1", "/api/"));
@@ -781,6 +835,17 @@ fn path_matches_exact_with_subpath() {
     assert!(!path_matches("/foobar", "/foo"));
 }
 
+//= references/rfc/rfc6265.txt#section-5.1.4
+//= type=test
+//# 2.  If the uri-path is empty or if the first character of the uri-
+//#     path is not a %x2F ("/") character, output %x2F ("/") and skip
+//#     the remaining steps.
+//#
+//# 3.  If the uri-path contains no more than one %x2F ("/") character,
+//#     output %x2F ("/") and skip the remaining step.
+//#
+//# 4.  Output the characters of the uri-path from the first character up
+//#     to, but not including, the right-most %x2F ("/").
 #[test]
 fn default_cookie_path_rfc6265() {
     assert_eq!(default_cookie_path("/api/v1/users"), "/api/v1");
@@ -803,6 +868,26 @@ fn cookie_with_explicit_path_preserved() {
     assert_eq!(cookie.path, "/custom");
 }
 
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# 6.   If the domain-attribute is non-empty:
+//#
+//#         If the canonicalized request-host does not domain-match the
+//#         domain-attribute:
+//#
+//#            Ignore the cookie entirely and abort these steps.
+//#
+//#         Otherwise:
+//#
+//#            Set the cookie's host-only-flag to false.
+//#
+//#            Set the cookie's domain to the domain-attribute.
+//#
+//#      Otherwise:
+//#
+//#         Set the cookie's host-only-flag to true.
+//#
+//#         Set the cookie's domain to the canonicalized request-host.
 #[test]
 fn domain_mismatch_rejects_cookie() {
     assert!(parse_set_cookie("a=b; Domain=evil.com", "example.com", "/").is_none());
@@ -1023,12 +1108,34 @@ fn cross_subdomain_cookie_deduplication() {
     );
 }
 
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# 3.   If the cookie-attribute-list contains an attribute with an
+//#      attribute-name of "Max-Age":
+//#
+//#         Set the cookie's persistent-flag to true.
+//#
+//#         Set the cookie's expiry-time to attribute-value of the last
+//#         attribute in the cookie-attribute-list with an attribute-name
+//#         of "Max-Age".
+//#
+//#      Otherwise, if the cookie-attribute-list contains an attribute
+//#      with an attribute-name of "Expires" (and does not contain an
+//#      attribute with an attribute-name of "Max-Age"):
+//#
+//#         Set the cookie's persistent-flag to true.
+//#
+//#         Set the cookie's expiry-time to attribute-value of the last
+//#         attribute in the cookie-attribute-list with an attribute-name
+//#         of "Expires".
 #[test]
 fn cookie_lifetime_uses_last_valid_max_age_before_expires() {
     for attrs in [
         "Expires=Wed, 01 Jan 2020 00:00:00 GMT; Max-Age=3600",
+        "Max-Age=3600; Expires=Wed, 01 Jan 2020 00:00:00 GMT",
         "Max-Age=0; Max-Age=3600; Max-Age=invalid",
         "Max-Age=9223372036854775807",
+        "Expires=Wed, 01 Jan 2020 00:00:00 GMT; Expires=Wed, 01 Jan 2099 00:00:00 GMT",
     ] {
         let cookie = parse_set_cookie(&format!("k=v; {attrs}"), "example.com", "/").unwrap();
         assert!(!cookie.expired, "{attrs}");
@@ -1048,6 +1155,16 @@ fn cookie_invalid_calendar_fields_are_ignored() {
     }
 }
 
+//= references/rfc/rfc6265.txt#section-5.2.4
+//= type=test
+//# If the attribute-value is empty or if the first character of the
+//# attribute-value is not %x2F ("/"):
+//#
+//#    Let cookie-path be the default-path.
+//#
+//# Otherwise:
+//#
+//#    Let cookie-path be the attribute-value.
 #[test]
 fn invalid_paths_use_request_directory_but_cannot_satisfy_host_prefix() {
     for suffix in ["", "; Path=", "; Path=relative"] {
@@ -1067,6 +1184,11 @@ fn invalid_paths_use_request_directory_but_cannot_satisfy_host_prefix() {
 
 // ── RFC 6265 / 6265bis Audit Regression Tests ────────────────────────────
 
+//= references/rfc/rfc6265.txt#section-5.2.5
+//= type=test
+//# If the attribute-name case-insensitively matches the string "Secure",
+//# the user agent MUST append an attribute to the cookie-attribute-list
+//# with an attribute-name of Secure and an empty attribute-value.
 #[test]
 fn attributes_allow_wsp_around_equals_and_flag_values() {
     let cookie = parse_set_cookie(
@@ -1102,6 +1224,23 @@ fn ctl_characters_in_set_cookie_rejected() {
     }
 }
 
+//= references/rfc/rfc6265.txt#section-5.1.3
+//= type=test
+//# A string domain-matches a given domain string if at least one of the
+//# following conditions hold:
+//#
+//# o  The domain string and the string are identical.  (Note that both
+//#    the domain string and the string will have been canonicalized to
+//#    lower case at this point.)
+//#
+//# o  All of the following conditions hold:
+//#
+//#    *  The domain string is a suffix of the string.
+//#
+//#    *  The last character of the string that is not included in the
+//#       domain string is a %x2E (".") character.
+//#
+//#    *  The string is a host name (i.e., not an IP address).
 #[test]
 fn ip_literals_do_not_suffix_match_domain() {
     assert!(domain_matches("127.0.0.1", "127.0.0.1"));
@@ -1113,6 +1252,21 @@ fn ip_literals_do_not_suffix_match_domain() {
     assert!(parse_set_cookie("a=1; Domain=0.0.1", "127.0.0.1", "/").is_none());
 }
 
+//= references/rfc/rfc6265.txt#section-5.2.3
+//= type=test
+//# If the attribute-value is empty, the behavior is undefined.  However,
+//# the user agent SHOULD ignore the cookie-av entirely.
+//#
+//# If the first character of the attribute-value string is %x2E ("."):
+//#
+//#    Let cookie-domain be the attribute-value without the leading %x2E
+//#    (".") character.
+//#
+//# Otherwise:
+//#
+//#    Let cookie-domain be the entire attribute-value.
+//#
+//# Convert the cookie-domain to lower case.
 #[test]
 fn domain_attribute_empty_leading_dots_trailing_dot_and_last_wins() {
     // Empty Domain= is ignored per RFC 6265 §5.2.3 (remains host-only).
@@ -1185,6 +1339,29 @@ fn path_default_and_match_strip_query_and_fragment() {
     assert!(path_matches("/api#section", "/api"));
 }
 
+//= references/rfc/rfc6265.txt#section-5.1.1
+//= type=test
+//# 3.  If the year-value is greater than or equal to 70 and less than or
+//#     equal to 99, increment the year-value by 1900.
+//#
+//# 4.  If the year-value is greater than or equal to 0 and less than or
+//#     equal to 69, increment the year-value by 2000.
+//= references/rfc/rfc6265.txt#section-5.1.1
+//= type=test
+//# 5.  Abort these steps and fail to parse the cookie-date if:
+//#
+//#     *  at least one of the found-day-of-month, found-month, found-
+//#        year, or found-time flags is not set,
+//#
+//#     *  the day-of-month-value is less than 1 or greater than 31,
+//#
+//#     *  the year-value is less than 1601,
+//#
+//#     *  the hour-value is greater than 23,
+//#
+//#     *  the minute-value is greater than 59, or
+//#
+//#     *  the second-value is greater than 59.
 #[test]
 fn cookie_date_rfc6265_flexible_formats_and_strict_bounds() {
     // RFC 6265 §5.1.1 valid flexible formats (past dates -> expired).
@@ -1258,6 +1435,33 @@ fn samesite_none_requires_secure_attribute() {
     assert!(parse_set_cookie("a=1; SameSite=None; Secure", "example.com", "/").is_some());
 }
 
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# 3.  Update the creation-time of the newly created cookie to
+//#     match the creation-time of the old-cookie.
+//#
+//# 4.  Remove the old-cookie from the cookie store.
+//= references/rfc/rfc6265.txt#section-5.4
+//= type=test
+//# 2.  The user agent SHOULD sort the cookie-list in the following
+//#     order:
+//#
+//#     *  Cookies with longer paths are listed before cookies with
+//#        shorter paths.
+//#
+//#     *  Among cookies that have equal-length path fields, cookies with
+//#        earlier creation-times are listed before cookies with later
+//#        creation-times.
+//= references/rfc/rfc6265.txt#section-5.4
+//= type=test
+//# 4.  Serialize the cookie-list into a cookie-string by processing each
+//#     cookie in the cookie-list in order:
+//#
+//#     1.  Output the cookie's name, the %x3D ("=") character, and the
+//#         cookie's value.
+//#
+//#     2.  If there is an unprocessed cookie in the cookie-list, output
+//#         the characters %x3B and %x20 ("; ").
 #[test]
 fn cookie_header_orders_longer_path_then_creation_time() {
     let jar = CookieJar::new();
@@ -1303,6 +1507,19 @@ fn parse_set_cookie_panic_free_on_arbitrary_utf8() {
     }
 }
 
+//= references/rfc/rfc6265.txt#section-5.2.2
+//= type=test
+//# If the first character of the attribute-value is not a DIGIT or a "-"
+//# character, ignore the cookie-av.
+//#
+//# If the remainder of attribute-value contains a non-DIGIT character,
+//# ignore the cookie-av.
+//#
+//# Let delta-seconds be the attribute-value converted to an integer.
+//#
+//# If delta-seconds is less than or equal to zero (0), let expiry-time
+//# be the earliest representable date and time.  Otherwise, let the
+//# expiry-time be the current date and time plus delta-seconds seconds.
 #[test]
 fn max_age_rfc6265_edge_cases() {
     // Leading '+', bare '-', double '-', non-digits must be ignored.
@@ -1340,6 +1557,10 @@ fn single_dot_domain_attribute_yields_host_only_cookie() {
     assert_eq!(c.domain(), Some("sub.example.com"));
 }
 
+//= references/rfc/rfc6265.txt#section-5.4
+//= type=test
+//# When the user agent generates an HTTP request, the user agent MUST
+//# NOT attach more than one Cookie header field.
 #[test]
 fn apply_to_request_merges_multiple_manual_cookie_headers_and_skips_empty() {
     let jar = CookieJar::new();
@@ -1359,6 +1580,10 @@ fn apply_to_request_merges_multiple_manual_cookie_headers_and_skips_empty() {
     assert_eq!(all, vec!["m1=a; m2=b; jar=1"]);
 }
 
+//= references/rfc/rfc6265.txt#section-5.3
+//= type=test
+//# The user agent MUST evict all expired cookies from the cookie store
+//# if, at any time, an expired cookie exists in the cookie store.
 #[test]
 fn jar_evicts_expired_cookies_on_read() {
     let jar = CookieJar::new();

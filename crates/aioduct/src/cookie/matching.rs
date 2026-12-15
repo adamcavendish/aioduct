@@ -5,6 +5,18 @@ fn strip_query_and_fragment(request_path: &str) -> &str {
     request_path.split(['?', '#']).next().unwrap_or("")
 }
 
+//= references/rfc/rfc6265.txt#section-5.1.4
+//# A request-path path-matches a given cookie-path if at least one of
+//# the following conditions holds:
+//#
+//# o  The cookie-path and the request-path are identical.
+//#
+//# o  The cookie-path is a prefix of the request-path, and the last
+//#    character of the cookie-path is %x2F ("/").
+//#
+//# o  The cookie-path is a prefix of the request-path, and the first
+//#    character of the request-path that is not included in the cookie-
+//#    path is a %x2F ("/") character.
 pub(super) fn path_matches(request_path: &str, cookie_path: &str) -> bool {
     let request_path = strip_query_and_fragment(request_path);
     if request_path == cookie_path {
@@ -17,6 +29,16 @@ pub(super) fn path_matches(request_path: &str, cookie_path: &str) -> bool {
 }
 
 /// Compute the default cookie path per RFC 6265 Section 5.1.4.
+//= references/rfc/rfc6265.txt#section-5.1.4
+//# 2.  If the uri-path is empty or if the first character of the uri-
+//#     path is not a %x2F ("/") character, output %x2F ("/") and skip
+//#     the remaining steps.
+//#
+//# 3.  If the uri-path contains no more than one %x2F ("/") character,
+//#     output %x2F ("/") and skip the remaining step.
+//#
+//# 4.  Output the characters of the uri-path from the first character up
+//#     to, but not including, the right-most %x2F ("/").
 pub(super) fn default_cookie_path(request_path: &str) -> String {
     let uri_path = strip_query_and_fragment(request_path);
     if uri_path.is_empty() || !uri_path.starts_with('/') {
@@ -41,6 +63,22 @@ fn is_ip_address(host: &str) -> bool {
 }
 
 /// RFC 6265 §5.1.3 domain-matching.
+//= references/rfc/rfc6265.txt#section-5.1.3
+//# A string domain-matches a given domain string if at least one of the
+//# following conditions hold:
+//#
+//# o  The domain string and the string are identical.  (Note that both
+//#    the domain string and the string will have been canonicalized to
+//#    lower case at this point.)
+//#
+//# o  All of the following conditions hold:
+//#
+//#    *  The domain string is a suffix of the string.
+//#
+//#    *  The last character of the string that is not included in the
+//#       domain string is a %x2E (".") character.
+//#
+//#    *  The string is a host name (i.e., not an IP address).
 pub(super) fn domain_matches(request_domain: &str, cookie_domain: &str) -> bool {
     if request_domain.is_empty() || cookie_domain.is_empty() || cookie_domain.starts_with('.') {
         return false;

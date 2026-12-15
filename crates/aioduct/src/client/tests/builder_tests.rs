@@ -802,13 +802,33 @@ async fn is_stale_hyper_canceled() {
 
 // ── maybe_upgrade_hsts tests ─────────────────────────────────────────
 
+//= references/rfc/rfc6797.txt#section-8.3
+//= type=test
+//# 5.  If, when performing domain name matching any superdomain match
+//#     with an asserted includeSubDomains directive is found, or, if no
+//#     superdomain matches with asserted includeSubDomains directives
+//#     are found and a congruent match is found (with or without an
+//#     asserted includeSubDomains directive), then before proceeding
+//#     with the load:
+//#
+//#        The UA MUST replace the URI scheme with "https" [RFC2818], and
+//#
+//#        if the URI contains an explicit port component of "80", then
+//#        the UA MUST convert the port component to be "443", or
+//#
+//#        if the URI contains an explicit port component that is not
+//#        equal to "80", the port component value MUST be preserved;
+//#        otherwise,
+//#
+//#        if the URI does not contain an explicit port component, the UA
+//#        MUST NOT add one.
 #[test]
 fn maybe_upgrade_hsts_upgrades_known_host() {
     let store = crate::hsts::HstsStore::new();
     let mut sts_headers = http::HeaderMap::new();
     sts_headers.insert(
         http::header::HeaderName::from_static("strict-transport-security"),
-        "max-age=31536000".parse().unwrap(),
+        "max-age=31536000; includeSubDomains".parse().unwrap(),
     );
     store.store_from_response("upgrade.example.com", &sts_headers);
 
@@ -817,11 +837,30 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
         .build()
         .unwrap();
 
+    // No explicit port -> scheme becomes https and no port is added.
     let uri: Uri = "http://upgrade.example.com/path?q=1".parse().unwrap();
     let upgraded = client.core.maybe_upgrade_hsts(uri);
-    assert_eq!(upgraded.scheme_str(), Some("https"));
-    assert_eq!(upgraded.host(), Some("upgrade.example.com"));
-    assert_eq!(upgraded.path_and_query().unwrap().as_str(), "/path?q=1");
+    assert_eq!(upgraded.to_string(), "https://upgrade.example.com/path?q=1");
+
+    // Explicit port 80 -> converted to 443.
+    let uri_80: Uri = "http://sub.upgrade.example.com:80/path".parse().unwrap();
+    let upgraded_80 = client.core.maybe_upgrade_hsts(uri_80);
+    assert_eq!(
+        upgraded_80.to_string(),
+        "https://sub.upgrade.example.com:443/path"
+    );
+
+    // Explicit non-80 ports (including 443 and 8080) -> preserved verbatim.
+    let uri_443: Uri = "http://upgrade.example.com:443/path".parse().unwrap();
+    assert_eq!(
+        client.core.maybe_upgrade_hsts(uri_443).to_string(),
+        "https://upgrade.example.com:443/path"
+    );
+    let uri_8080: Uri = "http://upgrade.example.com:8080/path".parse().unwrap();
+    assert_eq!(
+        client.core.maybe_upgrade_hsts(uri_8080).to_string(),
+        "https://upgrade.example.com:8080/path"
+    );
 }
 
 #[test]

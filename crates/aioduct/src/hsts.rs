@@ -53,12 +53,27 @@ impl HstsStore {
         let Some(host) = canonical_host(host) else {
             return;
         };
+        //= references/rfc/rfc6797.txt#section-8.1
+        //# If a UA receives more than one STS header field in an HTTP
+        //# response message over secure transport, then the UA MUST process
+        //# only the first such header field.
+        //= references/rfc/rfc6797.txt#section-8.6
+        //# If a UA receives HTTP responses from a Known HSTS Host over a secure
+        //# channel but the responses are missing the STS header field, the UA
+        //# MUST continue to treat the host as a Known HSTS Host until the
+        //# max-age value for the knowledge of that Known HSTS Host is reached.
         if let Some(value) = headers.get("strict-transport-security")
             && let Some((max_age, include_subdomains)) = parse_hsts(value)
         {
             let Ok(mut store) = self.inner.lock() else {
                 return;
             };
+            //= references/rfc/rfc6797.txt#section-8.1
+            //# If the max-age header field value token has a value of zero, the
+            //# UA MUST remove its cached HSTS Policy information (including the
+            //# includeSubDomains directive, if asserted) if the HSTS Host is
+            //# known, or the UA MUST NOT note this HSTS Host if it is not yet
+            //# known.
             if max_age.is_zero() {
                 store.remove(&host);
             } else {
@@ -74,6 +89,9 @@ impl HstsStore {
                         store.remove(&oldest_key);
                     }
                 }
+                //= references/rfc/rfc6797.txt#section-8.1.1
+                //# The UA MUST NOT modify the expiry time or the includeSubDomains
+                //# directive of any superdomain matched Known HSTS Host.
                 store.insert(
                     host,
                     HstsEntry {
@@ -96,6 +114,13 @@ impl HstsStore {
         };
 
         let now = Instant::now();
+        //= references/rfc/rfc6797.txt#section-8.2
+        //# Compare the given domain name with the domain name of each of the
+        //# UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
+        //# domain name, the comparison is done with the given domain name
+        //# label-by-label (comparing only labels) using an ASCII case-
+        //# insensitive comparison beginning with the rightmost label, and
+        //# continuing right-to-left.
         if let Some(entry) = store.get(&host)
             && !entry.remaining(now).is_zero()
         {
@@ -103,6 +128,11 @@ impl HstsStore {
         }
 
         // Check parent domains for includeSubDomains
+        //= references/rfc/rfc6797.txt#section-6.1.2
+        //# The OPTIONAL "includeSubDomains" directive is a valueless directive
+        //# which, if present (i.e., it is "asserted"), signals the UA that the
+        //# HSTS Policy applies to this HSTS Host as well as any subdomains of
+        //# the host's domain name.
         let mut domain = host.as_str();
         while let Some(dot_pos) = domain.find('.') {
             domain = &domain[dot_pos + 1..];
@@ -132,7 +162,15 @@ fn canonical_host(host: &str) -> Option<String> {
         return None;
     }
 
-    // RFC 6797 §§8.1.1 and 8.3 exclude IP literals from storage and matching.
+    //= references/rfc/rfc6797.txt#section-8.1.1
+    //# If the substring matching the host production from the Request-URI
+    //# (of the message to which the host responded) syntactically matches
+    //# the IP-literal or IPv4address productions from Section 3.2.2 of
+    //# [RFC3986], then the UA MUST NOT note this host as a Known HSTS Host.
+    //= references/rfc/rfc6797.txt#section-8.3
+    //# 3.  Else, if the substring is non-null and syntactically matches the
+    //#     IP-literal or IPv4address productions from Section 3.2.2 of
+    //#     [RFC3986], then there is no match with any Known HSTS Host.
     if host.starts_with('[') {
         return None;
     }
@@ -164,28 +202,52 @@ fn parse_hsts(value: &HeaderValue) -> Option<(Duration, bool)> {
     let mut max_age = None;
     let mut include_subdomains = false;
 
-    // RFC 6797 §6.1 rejects the whole field for malformed or repeated directives.
     let mut seen = HashSet::new();
     for part in split_unquoted(s, ';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        //= references/rfc/rfc6797.txt#section-6.1
+        //# 4.  UAs MUST ignore any STS header field containing directives, or
+        //#     other header field value data, that does not conform to the
+        //#     syntax defined in this specification.
         let (name, value) = directive(part)?;
+        //= references/rfc/rfc6797.txt#section-6.1
+        //# 2.  All directives MUST appear only once in an STS header field.
+        //#     Directives are either optional or required, as stipulated in
+        //#     their definitions.
         if !seen.insert(name.to_ascii_lowercase()) {
             return None;
         }
         if name.eq_ignore_ascii_case("max-age") {
+            //= references/rfc/rfc6797.txt#section-6.1.1
+            //# The syntax of the max-age directive's REQUIRED value (after
+            //# quoted-string unescaping, if necessary) is defined as:
+            //#
+            //#  max-age-value = delta-seconds
+            //#
+            //#  delta-seconds = <1*DIGIT, defined in [RFC2616], Section 3.3.2>
             let digits = value?;
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             max_age = Some(Duration::from_secs(digits.parse().unwrap_or(u64::MAX)));
         } else if name.eq_ignore_ascii_case("includesubdomains") {
+            //= references/rfc/rfc6797.txt#section-6.1.2
+            //# The OPTIONAL "includeSubDomains" directive is a valueless directive
+            //# which, if present (i.e., it is "asserted"), signals the UA that the
+            //# HSTS Policy applies to this HSTS Host as well as any subdomains of
+            //# the host's domain name.
             if value.is_some() {
                 return None;
             }
             include_subdomains = true;
         }
+        //= references/rfc/rfc6797.txt#section-6.1
+        //# 5.  If an STS header field contains directive(s) not recognized by
+        //#     the UA, the UA MUST ignore the unrecognized directives, and if
+        //#     the STS header field otherwise satisfies the above requirements
+        //#     (1 through 4), the UA MUST process the recognized directives.
     }
 
     max_age.map(|ma| (ma, include_subdomains))
@@ -210,6 +272,12 @@ mod tests {
         assert!(!store.should_upgrade("other.com"));
     }
 
+    //= references/rfc/rfc6797.txt#section-6.1.2
+    //= type=test
+    //# The OPTIONAL "includeSubDomains" directive is a valueless directive
+    //# which, if present (i.e., it is "asserted"), signals the UA that the
+    //# HSTS Policy applies to this HSTS Host as well as any subdomains of
+    //# the host's domain name.
     #[test]
     fn include_subdomains() {
         let store = HstsStore::new();
@@ -249,6 +317,14 @@ mod tests {
         assert!(store.should_upgrade("example.com:80"));
     }
 
+    //= references/rfc/rfc6797.txt#section-8.2
+    //= type=test
+    //# Compare the given domain name with the domain name of each of the
+    //# UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
+    //# domain name, the comparison is done with the given domain name
+    //# label-by-label (comparing only labels) using an ASCII case-
+    //# insensitive comparison beginning with the rightmost label, and
+    //# continuing right-to-left.
     #[test]
     fn include_subdomains_matches_canonicalized_hosts() {
         let store = HstsStore::new();
@@ -259,6 +335,17 @@ mod tests {
         assert!(store.should_upgrade("deep.api.example.com."));
     }
 
+    //= references/rfc/rfc6797.txt#section-8.1.1
+    //= type=test
+    //# If the substring matching the host production from the Request-URI
+    //# (of the message to which the host responded) syntactically matches
+    //# the IP-literal or IPv4address productions from Section 3.2.2 of
+    //# [RFC3986], then the UA MUST NOT note this host as a Known HSTS Host.
+    //= references/rfc/rfc6797.txt#section-8.3
+    //= type=test
+    //# 3.  Else, if the substring is non-null and syntactically matches the
+    //#     IP-literal or IPv4address productions from Section 3.2.2 of
+    //#     [RFC3986], then there is no match with any Known HSTS Host.
     #[test]
     fn ip_literals_never_store_or_inherit_hsts() {
         let store = HstsStore::new();
@@ -278,13 +365,64 @@ mod tests {
         assert_eq!(store.inner.lock().unwrap().len(), 1);
     }
 
+    //= references/rfc/rfc6797.txt#section-8.1
+    //= type=test
+    //# If the max-age header field value token has a value of zero, the
+    //# UA MUST remove its cached HSTS Policy information (including the
+    //# includeSubDomains directive, if asserted) if the HSTS Host is
+    //# known, or the UA MUST NOT note this HSTS Host if it is not yet
+    //# known.
     #[test]
     fn max_age_zero_removes_entry() {
         let store = HstsStore::new();
-        store.store_from_response("example.com", &hsts_headers("max-age=3600"));
+        store.store_from_response("unknown.example", &hsts_headers("max-age=0"));
+        assert!(!store.should_upgrade("unknown.example"));
+        store.store_from_response(
+            "example.com",
+            &hsts_headers("max-age=3600; includeSubDomains"),
+        );
         assert!(store.should_upgrade("example.com"));
+        assert!(store.should_upgrade("sub.example.com"));
         store.store_from_response("example.com", &hsts_headers("max-age=0"));
         assert!(!store.should_upgrade("example.com"));
+        assert!(!store.should_upgrade("sub.example.com"));
+    }
+
+    //= references/rfc/rfc6797.txt#section-8.6
+    //= type=test
+    //# If a UA receives HTTP responses from a Known HSTS Host over a secure
+    //# channel but the responses are missing the STS header field, the UA
+    //# MUST continue to treat the host as a Known HSTS Host until the
+    //# max-age value for the knowledge of that Known HSTS Host is reached.
+    #[test]
+    fn missing_header_preserves_existing_known_hsts_host() {
+        let store = HstsStore::new();
+        store.store_from_response("example.com", &hsts_headers("max-age=3600"));
+        assert!(store.should_upgrade("example.com"));
+        store.store_from_response("example.com", &HeaderMap::new());
+        assert!(store.should_upgrade("example.com"));
+    }
+
+    //= references/rfc/rfc6797.txt#section-8.1.1
+    //= type=test
+    //# The UA MUST NOT modify the expiry time or the includeSubDomains
+    //# directive of any superdomain matched Known HSTS Host.
+    #[test]
+    fn subdomain_policy_does_not_modify_superdomain_hsts_entry() {
+        let store = HstsStore::new();
+        store.store_from_response(
+            "example.com",
+            &hsts_headers("max-age=3600; includeSubDomains"),
+        );
+        store.store_from_response("sub.example.com", &hsts_headers("max-age=0"));
+        assert!(store.should_upgrade("example.com"));
+        assert!(store.should_upgrade("sub.example.com"));
+        assert!(store.should_upgrade("other.example.com"));
+
+        store.store_from_response("sub.example.com", &hsts_headers("max-age=60"));
+        assert!(store.should_upgrade("example.com"));
+        assert!(store.should_upgrade("deep.sub.example.com"));
+        assert!(store.should_upgrade("other.example.com"));
     }
 
     #[test]
@@ -422,6 +560,22 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc6797.txt#section-6.1
+    //= type=test
+    //# 2.  All directives MUST appear only once in an STS header field.
+    //#     Directives are either optional or required, as stipulated in
+    //#     their definitions.
+    //= references/rfc/rfc6797.txt#section-6.1
+    //= type=test
+    //# 4.  UAs MUST ignore any STS header field containing directives, or
+    //#     other header field value data, that does not conform to the
+    //#     syntax defined in this specification.
+    //= references/rfc/rfc6797.txt#section-6.1
+    //= type=test
+    //# 5.  If an STS header field contains directive(s) not recognized by
+    //#     the UA, the UA MUST ignore the unrecognized directives, and if
+    //#     the STS header field otherwise satisfies the above requirements
+    //#     (1 through 4), the UA MUST process the recognized directives.
     #[test]
     fn hsts_ignores_invalid_directives_and_quoted_separators() {
         let store = HstsStore::new();
@@ -485,6 +639,11 @@ mod tests {
         assert!(fresh.inner.lock().unwrap().is_empty());
     }
 
+    //= references/rfc/rfc6797.txt#section-8.1
+    //= type=test
+    //# If a UA receives more than one STS header field in an HTTP
+    //# response message over secure transport, then the UA MUST process
+    //# only the first such header field.
     #[test]
     fn multiple_sts_headers_process_only_first() {
         let store = HstsStore::new();
@@ -508,6 +667,14 @@ mod tests {
         assert!(!store2.should_upgrade("example.com"));
     }
 
+    //= references/rfc/rfc6797.txt#section-6.1.1
+    //= type=test
+    //# The syntax of the max-age directive's REQUIRED value (after
+    //# quoted-string unescaping, if necessary) is defined as:
+    //#
+    //#  max-age-value = delta-seconds
+    //#
+    //#  delta-seconds = <1*DIGIT, defined in [RFC2616], Section 3.3.2>
     #[test]
     fn hsts_rfc6797_directive_edge_cases() {
         let store = HstsStore::new();

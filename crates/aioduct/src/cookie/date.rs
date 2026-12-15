@@ -44,14 +44,33 @@ pub(super) fn parse_cookie_date(s: &str) -> Option<SystemTime> {
     let month = month?;
     let mut year = year?;
 
-    // RFC 6265 §5.1.1 Steps 3-4: expand two-digit year values.
+    //= references/rfc/rfc6265.txt#section-5.1.1
+    //# 3.  If the year-value is greater than or equal to 70 and less than or
+    //#     equal to 99, increment the year-value by 1900.
+    //#
+    //# 4.  If the year-value is greater than or equal to 0 and less than or
+    //#     equal to 69, increment the year-value by 2000.
     if (70..=99).contains(&year) {
         year += 1900;
     } else if year <= 69 {
         year += 2000;
     }
 
-    // RFC 6265 §5.1.1 Step 5: validate field bounds (leap seconds excluded).
+    //= references/rfc/rfc6265.txt#section-5.1.1
+    //# 5.  Abort these steps and fail to parse the cookie-date if:
+    //#
+    //#     *  at least one of the found-day-of-month, found-month, found-
+    //#        year, or found-time flags is not set,
+    //#
+    //#     *  the day-of-month-value is less than 1 or greater than 31,
+    //#
+    //#     *  the year-value is less than 1601,
+    //#
+    //#     *  the hour-value is greater than 23,
+    //#
+    //#     *  the minute-value is greater than 59, or
+    //#
+    //#     *  the second-value is greater than 59.
     if !(1..=31).contains(&day) || year < 1601 || hour > 23 || min > 59 || sec > 59 {
         return None;
     }

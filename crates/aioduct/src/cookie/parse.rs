@@ -30,6 +30,20 @@ pub(crate) fn parse_set_cookie(
         return None;
     }
 
+    //= references/rfc/rfc6265.txt#section-5.2
+    //# 2.  If the name-value-pair string lacks a %x3D ("=") character,
+    //#     ignore the set-cookie-string entirely.
+    //#
+    //# 3.  The (possibly empty) name string consists of the characters up
+    //#     to, but not including, the first %x3D ("=") character, and the
+    //#     (possibly empty) value string consists of the characters after
+    //#     the first %x3D ("=") character.
+    //#
+    //# 4.  Remove any leading or trailing WSP characters from the name
+    //#     string and the value string.
+    //#
+    //# 5.  If the name string is empty, ignore the set-cookie-string
+    //#     entirely.
     let mut parts = header.split(';');
     let name_value = parts.next()?;
     let (raw_name, raw_value) = name_value.split_once('=')?;
@@ -58,11 +72,33 @@ pub(crate) fn parse_set_cookie(
         let attr_value = trim_wsp(raw_attr_value);
 
         if attr_name.eq_ignore_ascii_case("secure") {
+            //= references/rfc/rfc6265.txt#section-5.2.5
+            //# If the attribute-name case-insensitively matches the string "Secure",
+            //# the user agent MUST append an attribute to the cookie-attribute-list
+            //# with an attribute-name of Secure and an empty attribute-value.
             secure = true;
         } else if attr_name.eq_ignore_ascii_case("httponly") {
+            //= references/rfc/rfc6265.txt#section-5.2.6
+            //# If the attribute-name case-insensitively matches the string
+            //# "HttpOnly", the user agent MUST append an attribute to the cookie-
+            //# attribute-list with an attribute-name of HttpOnly and an empty
+            //# attribute-value.
             http_only = true;
         } else if attr_name.eq_ignore_ascii_case("domain") {
-            // RFC 6265 §5.2.3: ignore empty Domain attribute; strip at most one leading '.'.
+            //= references/rfc/rfc6265.txt#section-5.2.3
+            //# If the attribute-value is empty, the behavior is undefined.  However,
+            //# the user agent SHOULD ignore the cookie-av entirely.
+            //#
+            //# If the first character of the attribute-value string is %x2E ("."):
+            //#
+            //#    Let cookie-domain be the attribute-value without the leading %x2E
+            //#    (".") character.
+            //#
+            //# Otherwise:
+            //#
+            //#    Let cookie-domain be the entire attribute-value.
+            //#
+            //# Convert the cookie-domain to lower case.
             if !attr_value.is_empty() {
                 let d = attr_value
                     .strip_prefix('.')
@@ -71,7 +107,15 @@ pub(crate) fn parse_set_cookie(
                 domain_attr = Some(d);
             }
         } else if attr_name.eq_ignore_ascii_case("path") {
-            // RFC 6265 §5.2.4: empty or non-'/' Path falls back to default-path.
+            //= references/rfc/rfc6265.txt#section-5.2.4
+            //# If the attribute-value is empty or if the first character of the
+            //# attribute-value is not %x2F ("/"):
+            //#
+            //#    Let cookie-path be the default-path.
+            //#
+            //# Otherwise:
+            //#
+            //#    Let cookie-path be the attribute-value.
             path = attr_value.starts_with('/').then(|| attr_value.to_owned());
         } else if attr_name.eq_ignore_ascii_case("samesite") {
             same_site = if attr_value.eq_ignore_ascii_case("strict") {
@@ -84,7 +128,18 @@ pub(crate) fn parse_set_cookie(
                 None
             };
         } else if attr_name.eq_ignore_ascii_case("max-age") {
-            // RFC 6265 §5.2.2: optional '-' followed by one or more ASCII digits.
+            //= references/rfc/rfc6265.txt#section-5.2.2
+            //# If the first character of the attribute-value is not a DIGIT or a "-"
+            //# character, ignore the cookie-av.
+            //#
+            //# If the remainder of attribute-value contains a non-DIGIT character,
+            //# ignore the cookie-av.
+            //#
+            //# Let delta-seconds be the attribute-value converted to an integer.
+            //#
+            //# If delta-seconds is less than or equal to zero (0), let expiry-time
+            //# be the earliest representable date and time.  Otherwise, let the
+            //# expiry-time be the current date and time plus delta-seconds seconds.
             let digits = attr_value.strip_prefix('-').unwrap_or(attr_value);
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                 max_age = Some(if attr_value.starts_with('-') {
@@ -100,7 +155,25 @@ pub(crate) fn parse_set_cookie(
         }
     }
 
-    // RFC 6265 §5.3 Step 3: the last valid Max-Age wins regardless of Expires order.
+    //= references/rfc/rfc6265.txt#section-5.3
+    //# 3.   If the cookie-attribute-list contains an attribute with an
+    //#      attribute-name of "Max-Age":
+    //#
+    //#         Set the cookie's persistent-flag to true.
+    //#
+    //#         Set the cookie's expiry-time to attribute-value of the last
+    //#         attribute in the cookie-attribute-list with an attribute-name
+    //#         of "Max-Age".
+    //#
+    //#      Otherwise, if the cookie-attribute-list contains an attribute
+    //#      with an attribute-name of "Expires" (and does not contain an
+    //#      attribute with an attribute-name of "Max-Age"):
+    //#
+    //#         Set the cookie's persistent-flag to true.
+    //#
+    //#         Set the cookie's expiry-time to attribute-value of the last
+    //#         attribute in the cookie-attribute-list with an attribute-name
+    //#         of "Expires".
     let now = SystemTime::now();
     if let Some(seconds) = max_age {
         // Bound the lifetime to the latest four-digit cookie date on overflow.
@@ -113,7 +186,25 @@ pub(crate) fn parse_set_cookie(
         expires_at = None;
     }
 
-    // RFC 6265 §5.3 Steps 4 & 6: validate only the last Domain attribute.
+    //= references/rfc/rfc6265.txt#section-5.3
+    //# 6.   If the domain-attribute is non-empty:
+    //#
+    //#         If the canonicalized request-host does not domain-match the
+    //#         domain-attribute:
+    //#
+    //#            Ignore the cookie entirely and abort these steps.
+    //#
+    //#         Otherwise:
+    //#
+    //#            Set the cookie's host-only-flag to false.
+    //#
+    //#            Set the cookie's domain to the domain-attribute.
+    //#
+    //#      Otherwise:
+    //#
+    //#         Set the cookie's host-only-flag to true.
+    //#
+    //#         Set the cookie's domain to the canonicalized request-host.
     let canonical_request_domain = request_domain.to_ascii_lowercase();
     let (domain, host_only) = match domain_attr {
         Some(d) if !d.is_empty() => {

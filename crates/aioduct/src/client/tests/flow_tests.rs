@@ -841,6 +841,49 @@ fn post_execute_stores_cookies_and_learns_hsts() {
     );
 }
 
+//= references/rfc/rfc6797.txt#section-8.1
+//= type=test
+//# If an HTTP response is received over insecure transport, the UA
+//# MUST ignore any present STS header field(s).
+#[test]
+fn post_execute_ignores_hsts_over_insecure_http() {
+    let store = crate::hsts::HstsStore::new();
+    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .hsts(store.clone())
+        .build()
+        .unwrap()
+        .core;
+
+    use http_body_util::BodyExt;
+    let http_resp = http::Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        )
+        .body(
+            http_body_util::Full::new(bytes::Bytes::new())
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap();
+    let uri: Uri = "http://insecure.example.com/api".parse().unwrap();
+    let resp = crate::response::Response::from_boxed(http_resp, uri.clone());
+    let mut headers = HeaderMap::new();
+
+    let action = core
+        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .unwrap();
+    assert!(matches!(
+        action,
+        super::request_flow::PostExecuteAction::Done
+    ));
+    assert!(
+        !store.should_upgrade("insecure.example.com"),
+        "HSTS header received over plain HTTP must be ignored"
+    );
+}
+
 #[test]
 fn post_execute_invalidates_cache_on_non_safe_method() {
     let cache = crate::cache::HttpCache::new();
