@@ -1,0 +1,71 @@
+# Curated DNS positive/negative cache and serve-stale requirements tracked by
+# Duvet. References point directly to vendored canonical RFC texts in
+# references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc2181.txt#section-5.2"
+level = "MUST"
+quote = '''
+Consequently the use of differing TTLs in an RRSet is hereby
+deprecated, the TTLs of all RRs in an RRSet must be the same.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2181.txt#section-5.4"
+level = "MUST"
+quote = '''
+Servers must never merge RRs from a response with RRs in their cache
+to form an RRSet.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2181.txt#section-8"
+quote = '''
+Implementations are always free to place an upper bound on any TTL
+received, and treat any larger values as if they were that upper
+bound.  The TTL specifies a maximum time to live, not a mandatory
+time to live.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2308.txt#section-5"
+quote = '''
+This is done by
+including the SOA record from the zone in the authority section of
+the reply.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2308.txt#section-5"
+level = "MUST"
+quote = '''
+This TTL decrements in a similar manner to a normal cached answer and
+upon reaching zero (0) indicates the cached negative answer MUST NOT
+be used again.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2308.txt#section-5"
+level = "SHOULD"
+quote = '''
+Negative responses without SOA records SHOULD NOT be cached as there
+is no way to prevent the negative responses looping forever between a
+pair of servers even with a short TTL.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8767.txt#section-4"
+level = "MAY"
+quote = '''
+If the data is
+unable to be authoritatively refreshed when the TTL expires, the
+record MAY be used as though it is unexpired.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8767.txt#section-7"
+quote = '''
+The continuing prohibition against using data with a 0-second TTL
+beyond the current transaction explicitly extends to it being
+unusable even for stale fallback, as it is not to be cached at all.
+'''
