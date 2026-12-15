@@ -1,9 +1,9 @@
 SPECIFICATION: references/rfc/rfc7838.txt
   SECTION: [The Alt-Svc HTTP Header Field](#section-3)
-    TEXT[implementation,test,todo]:    A field value containing the special value "clear" indicates that the
-    TEXT[implementation,test,todo]:    origin requests all alternatives for that origin to be invalidated
-    TEXT[implementation,test,todo]:    (including those specified in the same response, in case of an
-    TEXT[implementation,test,todo]:    invalid reply containing both "clear" and alternative services).
+    TEXT[implementation,test]:    A field value containing the special value "clear" indicates that the
+    TEXT[implementation,test]:    origin requests all alternatives for that origin to be invalidated
+    TEXT[implementation,test]:    (including those specified in the same response, in case of an
+    TEXT[implementation,test]:    invalid reply containing both "clear" and alternative services).
     TEXT[!MUST,implementation,test]: Unknown parameters MUST be ignored.  That
     TEXT[!MUST,implementation,test]:    is, the values (alt-value) they appear in MUST be processed as if the
     TEXT[!MUST,implementation,test]:    unknown parameter was not present.
@@ -20,11 +20,11 @@ SPECIFICATION: references/rfc/rfc7838.txt
 
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Location](#section-10.2.2)
-    TEXT[!MUST,implementation,test,todo]:    If the Location value provided in a 3xx (Redirection) response does
-    TEXT[!MUST,implementation,test,todo]:    not have a fragment component, a user agent MUST process the
-    TEXT[!MUST,implementation,test,todo]:    redirection as if the value inherits the fragment component of the
-    TEXT[!MUST,implementation,test,todo]:    URI reference used to generate the target URI (i.e., the redirection
-    TEXT[!MUST,implementation,test,todo]:    inherits the original reference's fragment, if any).
+    TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
+    TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
+    TEXT[!MUST,implementation,test]:    redirection as if the value inherits the fragment component of the
+    TEXT[!MUST,implementation,test]:    URI reference used to generate the target URI (i.e., the redirection
+    TEXT[!MUST,implementation,test]:    inherits the original reference's fragment, if any).
 
   SECTION: [Content-Range](#section-14.4)
     TEXT[!MUST,implementation,test]:    If a 206 (Partial Content) response contains a Content-Range header

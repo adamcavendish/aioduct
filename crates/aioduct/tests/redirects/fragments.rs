@@ -1,24 +1,36 @@
+#[cfg(feature = "tokio")]
 use std::convert::Infallible;
+#[cfg(feature = "tokio")]
 use std::time::Duration;
 
+#[cfg(feature = "tokio")]
 use aioduct::HttpEngineSend;
+#[cfg(feature = "tokio")]
 use aioduct::runtime::TokioRuntime;
+#[cfg(feature = "tokio")]
 use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct_test_server::h1::H1Server;
+#[cfg(feature = "tokio")]
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;
+use http::StatusCode;
+use http::header::LOCATION;
 use http_body_util::Full;
 use hyper::Response;
 
+#[cfg(feature = "tokio")]
 #[derive(Clone, Default)]
 struct RetryTargetObserver {
     targets: std::sync::Arc<std::sync::Mutex<Vec<http::Uri>>>,
 }
 
+#[cfg(feature = "tokio")]
 struct RetryTargetObservation {
     targets: std::sync::Arc<std::sync::Mutex<Vec<http::Uri>>>,
     current: std::sync::Mutex<Option<http::Uri>>,
 }
 
+#[cfg(feature = "tokio")]
 impl aioduct::Observer for RetryTargetObserver {
     type Context = ();
     type Observation = RetryTargetObservation;
@@ -42,6 +54,7 @@ impl aioduct::Observer for RetryTargetObserver {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl aioduct::RequestObservation for RetryTargetObservation {
     fn on_attempt(&self, event: &aioduct::AttemptEvent<'_>) {
         match event {
@@ -64,6 +77,7 @@ impl aioduct::RequestObservation for RetryTargetObservation {
 //# redirection as if the value inherits the fragment component of the
 //# URI reference used to generate the target URI (i.e., the redirection
 //# inherits the original reference's fragment, if any).
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn redirect_should_preserve_fragment_when_location_has_none() {
     let (addr, _) = h1_server_with(|req| async move {
@@ -120,6 +134,7 @@ async fn redirect_should_preserve_fragment_when_location_has_none() {
 //# redirection as if the value inherits the fragment component of the
 //# URI reference used to generate the target URI (i.e., the redirection
 //# inherits the original reference's fragment, if any).
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn redirect_location_fragment_overrides_original() {
     let (addr, _) = h1_server_with(|req| async move {
@@ -159,6 +174,7 @@ async fn redirect_location_fragment_overrides_original() {
     );
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn configured_retry_preserves_fragment_selected_by_redirect() {
     let target_attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -209,4 +225,198 @@ async fn configured_retry_preserves_fragment_selected_by_redirect() {
     let targets = observer.targets.lock().unwrap();
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].path(), "/target");
+}
+
+fn spawn_fragment_redirect_server(location: &'static str) -> H1Server {
+    H1Server::spawn(move |req| async move {
+        match req.uri().path() {
+            "/start" => Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, location)
+                .body(Full::new(Bytes::new()))
+                .unwrap()),
+            "/target" => Ok(Response::new(Full::new(Bytes::from_static(b"ok")))),
+            other => panic!("unexpected redirect path {other}"),
+        }
+    })
+}
+
+fn spawn_two_hop_empty_fragment_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        match req.uri().path() {
+            "/start" => Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "/mid#")
+                .body(Full::new(Bytes::new()))
+                .unwrap()),
+            "/mid" => Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "/target")
+                .body(Full::new(Bytes::new()))
+                .unwrap()),
+            "/target" => Ok(Response::new(Full::new(Bytes::from_static(b"ok")))),
+            other => panic!("unexpected redirect path {other}"),
+        }
+    })
+}
+
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= reason=Contrast case: an explicit empty Location fragment ("#") is present per RFC 3986 §4.1 and overrides any original fragment rather than inheriting it.
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
+fn assert_empty_location_fragment_overrides_original<B>(response: &aioduct::Response<B>) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.fragment(),
+        Some(""),
+        "explicit empty Location fragment (`#`) must override the original fragment"
+    );
+    assert_eq!(response.url().path(), "/target");
+}
+
+//= references/rfc/rfc9110.txt#section-10.2.2
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
+fn assert_original_empty_fragment_inherited<B>(response: &aioduct::Response<B>) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.fragment(),
+        Some(""),
+        "original explicit empty fragment (`#`) must be inherited when Location has none"
+    );
+    assert_eq!(response.url().path(), "/target");
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+macro_rules! send_fragment_contract {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            mod core {
+                use aioduct::RuntimeCompletion as _;
+
+                use super::super::super::{
+                    assert_empty_location_fragment_overrides_original,
+                    assert_original_empty_fragment_inherited, spawn_fragment_redirect_server,
+                    spawn_two_hop_empty_fragment_server,
+                };
+
+                #[test]
+                fn empty_location_fragment_overrides_original() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let server = spawn_fragment_redirect_server("/target#");
+                        let response = aioduct::$client::new()
+                            .get(&format!("http://{}/start#orig", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_empty_location_fragment_overrides_original(&response);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn inherits_original_empty_fragment_when_location_has_none() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let server = spawn_fragment_redirect_server("/target");
+                        let response = aioduct::$client::new()
+                            .get(&format!("http://{}/start#", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_original_empty_fragment_inherited(&response);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn empty_location_fragment_persists_across_subsequent_fragmentless_hop() {
+                    aioduct::runtime::$runtime::block_on(async {
+                        let server = spawn_two_hop_empty_fragment_server();
+                        let response = aioduct::$client::new()
+                            .get(&format!("http://{}/start#orig", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_original_empty_fragment_inherited(&response);
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    send_fragment_contract!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    send_fragment_contract!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    mod compio {
+        mod core {
+            use aioduct::RuntimeCompletion as _;
+
+            use super::super::super::{
+                assert_empty_location_fragment_overrides_original,
+                assert_original_empty_fragment_inherited, spawn_fragment_redirect_server,
+                spawn_two_hop_empty_fragment_server,
+            };
+
+            #[test]
+            fn empty_location_fragment_overrides_original() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let server = spawn_fragment_redirect_server("/target#");
+                    let response = aioduct::CompioClient::new()
+                        .get_local(&format!("http://{}/start#orig", server.addr))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_empty_location_fragment_overrides_original(&response);
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn inherits_original_empty_fragment_when_location_has_none() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let server = spawn_fragment_redirect_server("/target");
+                    let response = aioduct::CompioClient::new()
+                        .get_local(&format!("http://{}/start#", server.addr))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_original_empty_fragment_inherited(&response);
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn empty_location_fragment_persists_across_subsequent_fragmentless_hop() {
+                aioduct::runtime::CompioRuntime::block_on(async {
+                    let server = spawn_two_hop_empty_fragment_server();
+                    let response = aioduct::CompioClient::new()
+                        .get_local(&format!("http://{}/start#orig", server.addr))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_original_empty_fragment_inherited(&response);
+                })
+                .unwrap();
+            }
+        }
+    }
 }

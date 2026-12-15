@@ -470,12 +470,12 @@ fn resolve_redirect(
     //# inherits the original reference's fragment, if any).
     if next.fragment().is_none()
         && let Some(frag) = original_fragment
-        && !frag.is_empty()
     {
         next.set_fragment(Some(frag));
     }
 
     let effective_fragment = next.fragment().map(|f| f.to_owned());
+    next.set_fragment(None);
     let uri: Uri = next
         .as_str()
         .parse()

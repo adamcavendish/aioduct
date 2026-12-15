@@ -97,6 +97,53 @@ fn resolve_redirect_without_fragments_keeps_none() {
     assert_eq!(fragment, None);
 }
 
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= type=test
+//= reason=Contrast case: an explicit empty Location fragment ("#") is present per RFC 3986 §4.1 and overrides the original fragment.
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
+#[test]
+fn resolve_redirect_explicit_empty_location_fragment_overrides_original_fragment() {
+    let base: Uri = "http://example.com/dir/page".parse().unwrap();
+    let (result, fragment) = resolve_redirect(&base, "/target#", Some("orig")).unwrap();
+    assert_eq!(result.to_string(), "http://example.com/target");
+    assert_eq!(fragment.as_deref(), Some(""));
+
+    let (same_doc, fragment) = resolve_redirect(&base, "#", Some("orig")).unwrap();
+    assert_eq!(same_doc.to_string(), "http://example.com/dir/page");
+    assert_eq!(fragment.as_deref(), Some(""));
+
+    let (without_orig, fragment) = resolve_redirect(&base, "/target#", None).unwrap();
+    assert_eq!(without_orig.to_string(), "http://example.com/target");
+    assert_eq!(fragment.as_deref(), Some(""));
+}
+
+//= references/rfc/rfc9110.txt#section-10.2.2
+//= type=test
+//# If the Location value provided in a 3xx (Redirection) response does
+//# not have a fragment component, a user agent MUST process the
+//# redirection as if the value inherits the fragment component of the
+//# URI reference used to generate the target URI (i.e., the redirection
+//# inherits the original reference's fragment, if any).
+#[test]
+fn resolve_redirect_inherits_original_empty_fragment_when_location_has_none() {
+    let base: Uri = "http://example.com/dir/page".parse().unwrap();
+    let (result, fragment) = resolve_redirect(&base, "/target", Some("")).unwrap();
+    assert_eq!(result.to_string(), "http://example.com/target");
+    assert_eq!(fragment.as_deref(), Some(""));
+
+    let (same_doc, fragment) = resolve_redirect(&base, "", Some("")).unwrap();
+    assert_eq!(same_doc.to_string(), "http://example.com/dir/page");
+    assert_eq!(fragment.as_deref(), Some(""));
+
+    let (overridden, fragment) = resolve_redirect(&base, "/target#new", Some("")).unwrap();
+    assert_eq!(overridden.to_string(), "http://example.com/target");
+    assert_eq!(fragment.as_deref(), Some("new"));
+}
+
 #[test]
 fn resolve_redirect_scheme_without_authority_is_relative() {
     let base: Uri = "http://example.com/".parse().unwrap();
