@@ -29,6 +29,16 @@ pub mod digest_fields {
     };
 }
 
+pub mod dns_machine {
+    pub use crate::dns::machine::fuzz_harness::{
+        FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
+        FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzPreCacheSpec,
+        FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec, StructuredExchangeInput,
+        StructuredLookupInput, check_raw_exchange_and_lookup, check_structured_exchange,
+        check_structured_lookup,
+    };
+}
+
 pub mod dns_system_conf {
     pub use crate::dns::system_conf::fuzz_harness::{
         StructuredSystemConfInput, check_raw_all, check_structured,

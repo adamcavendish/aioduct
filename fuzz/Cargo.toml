@@ -148,3 +148,10 @@ path = "fuzz_targets/parse_dns_system_conf.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_dns_exchange_lookup"
+path = "fuzz_targets/fuzz_dns_exchange_lookup.rs"
+test = false
+doc = false
+bench = false

@@ -13,8 +13,11 @@ on:
       - "crates/aioduct/src/digest_auth.rs"
       - "crates/aioduct/src/digest_auth/**"
       - "crates/aioduct/src/digest_fields.rs"
+      - "crates/aioduct/src/dns/cache/**"
       - "crates/aioduct/src/dns/config.rs"
       - "crates/aioduct/src/dns/hosts.rs"
+      - "crates/aioduct/src/dns/machine/**"
+      - "crates/aioduct/src/dns/servers.rs"
       - "crates/aioduct/src/dns/system_conf/**"
       - "crates/aioduct/src/dns/wire/**"
       - "crates/aioduct/src/http_date.rs"
@@ -78,6 +81,7 @@ jobs:
           - parse_cache_control
           - parse_message_framing
           - parse_dns_system_conf
+          - fuzz_dns_exchange_lookup
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

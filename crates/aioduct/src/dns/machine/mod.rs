@@ -6,4 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod exchange;
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 pub(crate) mod lookup;

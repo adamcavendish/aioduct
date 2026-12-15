@@ -1,0 +1,3 @@
+@spoof-reject
+# RFC 5452 spoofed TxId, 0x20 case flip, and forged source IP/port rejection
+bank.example.test 203.0.113.1 192.0.2.40

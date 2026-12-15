@@ -1,0 +1,3 @@
+@cname-loop
+# 8-hop CNAME cap, 9-hop rejection, and in-packet/split CNAME loop guard
+alias.example.test loop.example.test
