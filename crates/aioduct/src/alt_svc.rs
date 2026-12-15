@@ -226,7 +226,7 @@ pub(crate) fn parse_alt_svc_headers<'a>(
             //# origin requests all alternatives for that origin to be invalidated
             //# (including those specified in the same response, in case of an
             //# invalid reply containing both "clear" and alternative services).
-            if trimmed.eq_ignore_ascii_case("clear") {
+            if trimmed == "clear" {
                 return Some(VecDeque::new());
             }
             if let Some(mut entry) = parse_single_entry(trimmed) {
@@ -381,10 +381,44 @@ mod tests {
         assert!(entries.is_empty());
     }
 
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# A field value containing the special value "clear" indicates that the
+    //# origin requests all alternatives for that origin to be invalidated
+    //# (including those specified in the same response, in case of an
+    //# invalid reply containing both "clear" and alternative services).
     #[test]
-    fn test_parse_clear_case_insensitive() {
-        let entries = parse_fresh("Clear").unwrap();
-        assert!(entries.is_empty());
+    fn test_parse_clear_is_case_sensitive() {
+        // RFC 7838 §3 ABNF: `clear = %s"clear"; "clear", case-sensitive`.
+        for non_clear in ["Clear", "CLEAR", "cLeAr"] {
+            assert!(
+                parse_fresh(non_clear).is_none(),
+                "expected `{non_clear}` not to be recognized as clear"
+            );
+
+            let same_line = format!(r#"h3=":443", {non_clear}, h2=":8443""#);
+            let entries = parse_fresh(&same_line).expect("valid alternatives should survive");
+            assert_eq!(entries.len(), 2, "{same_line}");
+            assert_eq!(entries[0].protocol, Version::HTTP_3);
+            assert_eq!(entries[0].port, 443);
+            assert_eq!(entries[1].protocol, Version::HTTP_2);
+            assert_eq!(entries[1].port, 8443);
+
+            let separate_lines = parse_alt_svc_headers([r#"h3=":443""#, non_clear], Duration::ZERO)
+                .expect("valid alternative on separate line should survive");
+            assert_eq!(separate_lines.len(), 1, "{non_clear}");
+            assert_eq!(separate_lines[0].protocol, Version::HTTP_3);
+            assert_eq!(separate_lines[0].port, 443);
+        }
+
+        // Unrecognized non-lowercase "Clear"/"CLEAR" headers must leave cached entries intact.
+        let cache = AltSvcCache::new();
+        let origin = https_origin("example.com");
+        cache.insert(origin.clone(), parse_fresh(r#"h3=":443""#).unwrap());
+        if let Some(entries) = parse_fresh("CLEAR") {
+            cache.insert(origin.clone(), entries);
+        }
+        assert_eq!(cache.lookup_h3(&origin), Some((None, 443)));
     }
 
     //= references/rfc/rfc7838.txt#section-3.1
@@ -764,17 +798,26 @@ mod tests {
     //# invalid reply containing both "clear" and alternative services).
     #[test]
     fn test_parse_alt_svc_clear_invalidates_coexisting_alternatives() {
-        // RFC 7838 §3: "clear" invalidates all alternatives including those
-        // specified in the same response.
+        // RFC 7838 §3: exact lowercase "clear" invalidates all alternatives
+        // including those specified in the same or separate header lines.
         for field in [
             r#"clear, h3=":443""#,
             r#"h3=":443", clear"#,
-            r#"h3=":443", Clear, h2=":8443""#,
+            r#"h3=":443", clear, h2=":8443""#,
         ] {
             let entries = parse_fresh(field).expect("clear should be recognized");
             assert!(
                 entries.is_empty(),
                 "expected `{field}` to clear all entries"
+            );
+        }
+
+        for headers in [[r#"h3=":443""#, "clear"], ["clear", r#"h3=":443""#]] {
+            let entries = parse_alt_svc_headers(headers, Duration::ZERO)
+                .expect("clear across separate lines should be recognized");
+            assert!(
+                entries.is_empty(),
+                "expected `{headers:?}` to clear all entries"
             );
         }
     }

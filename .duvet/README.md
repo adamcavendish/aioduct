@@ -66,8 +66,8 @@ All commands run offline against the vendored RFC text in `references/rfc/`:
   and fails CI. However, if multiple tests cite the same clause, deleting or disabling one
   runtime's test does not change the snapshot — runtime execution and test discovery are
   enforced separately in the nextest CI matrix.
-- **Unverified edge cases stay explicit.** For example, RFC 9110 §10.2.2 fragment
-  inheritance currently verifies absent vs. non-empty `Location` fragments; explicit empty
-  fragments (`#`) remain tracked separately rather than implied covered.
+- **Unverified edge cases stay explicit.** When a clause's primary path is covered while a
+  narrower edge case has not yet been verified, track that edge case explicitly as a `todo`
+  rather than implying full coverage.
 - **Tool upgrades are reviewed separately.** Upgrading the pinned `duvet` version must be
   done in its own change with extraction and snapshot diffs reviewed explicitly.

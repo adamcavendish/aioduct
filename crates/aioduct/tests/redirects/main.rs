@@ -7,7 +7,6 @@ mod content_headers;
 mod cookie_jar;
 #[cfg(feature = "tokio")]
 mod edge_safety;
-#[cfg(feature = "tokio")]
 mod fragments;
 mod header_safety;
 #[cfg(feature = "tokio")]
