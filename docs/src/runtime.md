@@ -438,7 +438,10 @@ An active connector can await `lifetime.close_requested()`. Aioduct continues
 driving an invoked connector on its runtime, so cleanup can outlive the
 request. A nonterminating connector can hold resources indefinitely.
 
-Tower middleware receives a single-use `ConnectInfo`. Inspect the target with
+Tower middleware runs once for each direct TCP candidate, including each
+address attempted by Happy Eyeballs. Forwarding the single-use `ConnectInfo`
+preserves the configured local bind address. Proxy hops bypass the layer.
+Inspect the target with
 `uri()` and `addr()`, then forward the request once. Middleware that needs
 custom socket ownership implements a connector. For built-in TCP connectors,
 name the returned stream using the connector's associated `Stream` type.

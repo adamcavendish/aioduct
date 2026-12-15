@@ -20,7 +20,7 @@ use crate::pool::{IdleConnection, PoolKey};
 pub(in crate::pool::scheduler) enum Candidates {
     Fresh,
     All,
-    Warm,
+    Warm { exclude: Option<TcpMember> },
 }
 
 impl Candidates {
@@ -211,27 +211,59 @@ impl<T> State<T> {
         Some(id)
     }
 
-    /// Mark only the compatible buckets of this origin, then score each
-    /// eligible member once. The scratch space is reused across arrivals.
+    /// The already claimed member leads. Snapshot generations, not just socket
+    /// addresses. Eligibility is checked again when each physical slot opens.
     ///
     /// # Panics
     ///
-    /// Each ID in the idle queue must reference a registered physical connection.
-    pub(in crate::pool::scheduler) fn select_member(
+    /// Each candidate must still belong to the view being sorted under the lock.
+    pub(in crate::pool::scheduler) fn dial_order(
         &mut self,
         key: &PoolKey,
-        capacity: &CapacityKey,
-        family: AddressFamily,
-        candidates: Candidates,
+        first: TcpMember,
+        reuse: bool,
+    ) -> (Vec<TcpMember>, bool) {
+        let now = Instant::now();
+        let mut order = vec![first];
+        if self.mark_available(key, reuse, None, now).is_err() {
+            return (order, false);
+        }
+        let Some(view) = self.members.view(key) else {
+            return (order, false);
+        };
+        let mut warm = false;
+        let mut scope = (CapacityKey::from(key), None);
+        for (&member, permit) in &view.permits {
+            if member.address == first.address || !permit.valid(now) {
+                continue;
+            }
+            let available = &permit.slot.available;
+            if available.warm {
+                // Keep cold backups for a retryable failure if the warm
+                // sender is claimed by another request in the meantime.
+                warm = true;
+                continue;
+            }
+            scope.1 = Some(member);
+            if reuse
+                && key.allows_tcp_h2()
+                && (available.full >= self.h2_limit.get() || self.negotiating.contains_key(&scope))
+            {
+                continue;
+            }
+            order.push(member);
+        }
+        order[1..].sort_unstable_by_key(|member| view.permits[member].position);
+        (order, warm)
+    }
+
+    fn mark_available(
+        &mut self,
+        key: &PoolKey,
+        reuse: bool,
         ticket: Option<WaiterId>,
         now: Instant,
-    ) -> Result<TcpMember, AcquireError> {
-        let reuse = candidates != Candidates::Fresh;
-        let free = self.limits.connections == 0
-            || self
-                .counts
-                .get(capacity)
-                .is_none_or(|usage| usage.total < self.limits.connections);
+    ) -> Result<(), AcquireError> {
         let native = self.native.as_ref().ok_or(AcquireError::Closed)?;
         let view = self
             .members
@@ -283,6 +315,34 @@ impl<T> State<T> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Mark only the compatible buckets of this origin, then score each
+    /// eligible member once. The scratch space is reused across arrivals.
+    ///
+    /// # Panics
+    ///
+    /// Each ID in the idle queue must reference a registered physical connection.
+    pub(in crate::pool::scheduler) fn select_member(
+        &mut self,
+        key: &PoolKey,
+        capacity: &CapacityKey,
+        family: AddressFamily,
+        candidates: Candidates,
+        ticket: Option<WaiterId>,
+        now: Instant,
+    ) -> Result<TcpMember, AcquireError> {
+        let reuse = candidates != Candidates::Fresh;
+        let free = self.limits.connections == 0
+            || self
+                .counts
+                .get(capacity)
+                .is_none_or(|usage| usage.total < self.limits.connections);
+        self.mark_available(key, reuse, ticket, now)?;
+        let multiplex = reuse && key.allows_tcp_h2();
+        let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
+        let warm_only = matches!(candidates, Candidates::Warm { .. });
         let eligible = view
             .permits
             .iter()
@@ -294,18 +354,20 @@ impl<T> State<T> {
             warm_count += usize::from(slot.available.warm);
             has_preferred |= !member.is_fallback(family);
         }
-        if candidates == Candidates::Warm && warm_count == 0 {
+        if warm_only && warm_count == 0 {
             return Err(AcquireError::Http2Busy);
         }
         let prefer_warm = self.limits.idle != 0 && warm_count >= self.limits.idle;
         // Only a real assignment advances the cursor. When all resources are
         // busy, keep a valid member for the ticket's expiry timer and rescore
         // the entire view on the next wake, including other negotiations.
-        let mut negotiation =
-            (multiplex && candidates != Candidates::Warm && !self.negotiating.is_empty())
-                .then(|| (capacity.clone(), None));
+        let mut negotiation = (multiplex && !warm_only && !self.negotiating.is_empty())
+            .then(|| (capacity.clone(), None));
         eligible
-            .filter(|(_, slot)| candidates != Candidates::Warm || slot.available.warm)
+            .filter(|(member, slot)| match candidates {
+                Candidates::Warm { exclude } => slot.available.warm && exclude != Some(*member),
+                _ => true,
+            })
             .min_by_key(|(member, slot)| {
                 let warm = slot.available.warm;
                 let fallback = member.is_fallback(family);

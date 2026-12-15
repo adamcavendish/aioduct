@@ -85,7 +85,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     let pool = &engine.core.pool;
     let (dials, mut active) = pool.reserve_tcp(&auto).unwrap();
     let (candidate, ticket, observe) = dials.start::<TokioRuntime>().await.unwrap();
-    tokio::spawn(observe);
+    tokio::spawn(observe.run());
     let (lifetime, returned) = ticket.start().unwrap();
     returned.send(()).unwrap();
     pooled.task_group = Some(candidate.group());

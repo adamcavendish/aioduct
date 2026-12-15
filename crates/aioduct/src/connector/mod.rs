@@ -1,7 +1,7 @@
 mod connector_local;
 mod connector_send;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use http::Uri;
 
@@ -17,12 +17,23 @@ use crate::runtime::transport::DialTicket;
 pub struct ConnectInfo {
     uri: Uri,
     addr: SocketAddr,
+    local: Option<IpAddr>,
     ticket: DialTicket,
 }
 
 impl ConnectInfo {
-    pub(crate) fn new(uri: Uri, addr: SocketAddr, ticket: DialTicket) -> Self {
-        Self { uri, addr, ticket }
+    pub(crate) fn new(
+        uri: Uri,
+        addr: SocketAddr,
+        local: Option<IpAddr>,
+        ticket: DialTicket,
+    ) -> Self {
+        Self {
+            uri,
+            addr,
+            local,
+            ticket,
+        }
     }
 
     /// The target URI for this dial.

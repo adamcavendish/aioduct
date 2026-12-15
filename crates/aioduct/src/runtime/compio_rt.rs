@@ -195,6 +195,7 @@ async fn connect_tcp(
     local: Option<std::net::IpAddr>,
     mut lifetime: TransportLifetime,
 ) -> io::Result<CompioTcpStream> {
+    let control = lifetime.defer_start();
     let socket = match new_tcp_socket(addr).await {
         Ok(socket) => socket,
         Err(error) => {
@@ -237,10 +238,13 @@ async fn connect_tcp(
             #[cfg(windows)]
             socket2::SockRef::from(&socket).bind(&local)?;
         }
-        let (result, _connect) =
-            compio_runtime::submit(Connect::new(socket.to_shared_fd(), addr.into()))
-                .await
-                .into_parts();
+        let (result, _connect) = control
+            .begin_connect()?
+            .observe(async {
+                compio_runtime::submit(Connect::new(socket.to_shared_fd(), addr.into())).await
+            })
+            .await
+            .into_parts();
         result?;
         #[cfg(windows)]
         _connect.update_context()?;

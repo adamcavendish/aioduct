@@ -111,7 +111,7 @@ async fn provisional<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>)
     drop(candidate);
     drop(owner);
     assert_eq!(address(&next().await.unwrap()), y);
-    receipt.await;
+    receipt.run().await;
     drop(first);
     assert_eq!(pool.snapshot().connections, 0);
     let x = address(&next().await.unwrap());
@@ -247,7 +247,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) {
     assert!(poll(&mut waiting).is_pending());
     lifetime.finish(Ok(()));
     returned.send(()).unwrap();
-    receipt.await;
+    receipt.run().await;
     let TcpAdmission::Dial(next, _active) = waiting.await.unwrap() else {
         panic!()
     };
@@ -383,7 +383,7 @@ fn a_ticket_parked_across_an_empty_view_keeps_priority_on_readdition() {
 
 mod contract {
     macro_rules! runtime_cases {
-        ($name:ident, $runtime:ident, $client:ident, $build:ident) => {
+        ($name:ident, $runtime:ident, $client:ident) => {
             mod $name {
                 mod core {
                     use super::super::super::*;
@@ -391,9 +391,53 @@ mod contract {
                     use crate::$client;
 
                     #[test]
+                    fn a_revoked_first_member_hands_negotiation_to_the_tcp_winner() {
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .pool_max_connections_per_key(1)
+                                .build()
+                                .unwrap();
+                            let key = key();
+                            let pool = &client.core.pool;
+                            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                            let (a, mut b) = (member(1, 1), member(2, 2));
+                            b.address = server.local_addr().unwrap();
+                            pool.publish_tcp_members(&key.origin, &[a]);
+                            let TcpAdmission::Dial(mut dials, mut active) =
+                                balanced::<$runtime, _>(pool, &key, AddressFamily::Any, true)
+                                    .await
+                                    .unwrap()
+                            else {
+                                panic!("expected cold admission")
+                            };
+                            pool.publish_tcp_members(&key.origin, &[b]);
+                            let budget = AttemptTimeouts::new(Some(Duration::from_secs(5)), None)
+                                .start_connection();
+                            let uri = "https://service.test/".parse().unwrap();
+                            let result = client
+                                .dial_balanced(&mut dials, &mut active, budget, &uri, None)
+                                .await
+                                .unwrap();
+                            let crate::pool::BalancedDial::Connected(_stream, _candidate, addr) =
+                                result
+                            else {
+                                panic!("the other member should connect")
+                            };
+                            assert_eq!(addr, b.address);
+                            assert_eq!(dials.member_address(), Some(b.address));
+                            assert_eq!(active.negotiation.as_ref().unwrap().2, Some((&b).into()));
+                            assert_eq!(pool.snapshot().connections, 1);
+                            drop(active);
+                            let scheduler = pool.inner.lock().unwrap().physical.clone();
+                            assert!(scheduler.lock().negotiating.is_empty());
+                        })
+                        .unwrap();
+                    }
+
+                    #[test]
                     fn provisional_load_returns_on_cancellation_and_failure() {
                         $runtime::block_on(async {
-                            let client = $client::builder().$build().unwrap();
+                            let client = $client::builder().build().unwrap();
                             provisional::<$runtime, _>(&client.core.pool).await;
                         })
                         .unwrap();
@@ -404,7 +448,7 @@ mod contract {
                         $runtime::block_on(async {
                             let client = $client::builder()
                                 .pool_max_connections_per_key(2)
-                                .$build()
+                                .build()
                                 .unwrap();
                             cold_queue::<$runtime, _>(&client.core.pool).await;
                         })
@@ -416,7 +460,7 @@ mod contract {
                         $runtime::block_on(async {
                             let client = $client::builder()
                                 .pool_max_connections_per_key(2)
-                                .$build()
+                                .build()
                                 .unwrap();
                             expires_while_queued::<$runtime, _>(&client.core.pool).await;
                         })
@@ -428,7 +472,7 @@ mod contract {
                         $runtime::block_on(async {
                             let client = $client::builder()
                                 .pool_max_connections_per_key(1)
-                                .$build()
+                                .build()
                                 .unwrap();
                             redial_expiry::<$runtime, _>(&client.core.pool).await;
                         })
@@ -441,7 +485,7 @@ mod contract {
                             let client = $client::builder()
                                 .pool_max_connections_per_key(2)
                                 .pool_max_waiters(2)
-                                .$build()
+                                .build()
                                 .unwrap();
                             negotiation::<$runtime, _>(&client.core.pool).await;
                         })
@@ -453,7 +497,7 @@ mod contract {
                         $runtime::block_on(async {
                             let client = $client::builder()
                                 .pool_max_connections_per_key(1)
-                                .$build()
+                                .build()
                                 .unwrap();
                             disposal::<$runtime, _>(&client.core.pool).await;
                         })
@@ -464,11 +508,11 @@ mod contract {
         };
     }
     #[cfg(feature = "tokio")]
-    runtime_cases!(tokio, TokioRuntime, TokioClient, build);
+    runtime_cases!(tokio, TokioRuntime, TokioClient);
     #[cfg(feature = "smol")]
-    runtime_cases!(smol, SmolRuntime, SmolClient, build);
+    runtime_cases!(smol, SmolRuntime, SmolClient);
     #[cfg(feature = "compio")]
-    runtime_cases!(compio, CompioRuntime, CompioClient, build);
+    runtime_cases!(compio, CompioRuntime, CompioClient);
 }
 
 #[cfg(feature = "tokio")]

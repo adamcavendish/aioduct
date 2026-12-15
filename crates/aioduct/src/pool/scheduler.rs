@@ -20,7 +20,7 @@ use super::h2_exchange::ExchangeUnavailable;
 use super::{IdleConnection, PoolKey, PoolOrigin, ProxyRoute};
 use crate::AddressFamily;
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::transport::DialTicket;
+use crate::runtime::transport::{DialTicket, DisposalReceipt};
 
 #[cfg(feature = "rustls")]
 mod aliases;
@@ -37,8 +37,8 @@ pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult}
 use membership::Candidates;
 pub(in crate::pool) use membership::TcpMember;
 pub(crate) use membership::TcpPublisher;
-pub(crate) use tcp::DialCandidates;
 pub(super) use tcp::H1Offer;
+pub(crate) use tcp::{BalancedDial, DialCandidates};
 
 /// Protocol preference for a physical dial reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +276,8 @@ pub(super) struct State<T> {
     latest_ticket: Arc<AtomicU64>,
     physical: HashMap<PhysicalId, PhysicalRecord<T>>,
     counts: HashMap<CapacityKey, CapacityUsage>,
+    // Alternates wait for a physical slot or a reusable sender. Wake them
+    // through Effects after FIFO assignments and cache updates are complete.
     dial_capacity: HashMap<CapacityKey, Arc<event_listener::Event>>,
     idle: HashMap<PoolKey, VecDeque<PhysicalId>>,
     waiters: BTreeMap<WaiterId, Waiter<T>>,
@@ -995,9 +997,7 @@ impl<T> State<T> {
         if count.total == 0 {
             self.counts.remove(&record.capacity);
         }
-        if let Some(event) = self.dial_capacity.remove(&record.capacity) {
-            effects.push_notify(event);
-        }
+        effects.extend_notify(self.dial_capacity.remove(&record.capacity));
         if let Some(value) = record.value.take() {
             effects.push_dispose(value);
         }
@@ -1075,6 +1075,7 @@ impl<T> State<T> {
                     record.load = None;
                     record.phase = Phase::Idle;
                     record.assignee = None;
+                    effects.extend_notify(self.dial_capacity.remove(&record.capacity));
                     effects.insert_changed(record.capacity.clone());
                     effects.insert_trim(record.lookup.clone());
                     // A cancelled handoff is not activity: keep idle_since.
@@ -1257,7 +1258,14 @@ impl<T> State<T> {
         });
         let warm = |state: &mut Self, effects: &mut Effects<T>| {
             let target = state
-                .select_member(&key, capacity, balance?, Candidates::Warm, Some(id), now)
+                .select_member(
+                    &key,
+                    capacity,
+                    balance?,
+                    Candidates::Warm { exclude: None },
+                    Some(id),
+                    now,
+                )
                 .ok()?;
             let offer = state
                 .try_reuse(&key, Some(target), now, effects, Some(id))
@@ -1600,7 +1608,7 @@ impl<T> Acquire<T> {
                             }
                             _ => waiter.h1_peer,
                         };
-                        Poll::Ready(Ok(self.claim(&mut state, assignment, peer)))
+                        Poll::Ready(Ok(state.claim(&self.pool, assignment, peer)))
                     } else if waiter.assignment.is_none() && waiter.reuse && at_h1_cap {
                         state.cancel_waiter(id, false, effects);
                         state.schedule(now, effects);
@@ -1629,7 +1637,7 @@ impl<T> Acquire<T> {
                     return ControlFlow::Continue(());
                 }
                 state.members.advance(&self.key, self.balance, self.member);
-                Poll::Ready(Ok(self.claim(&mut state, assignment, None)))
+                Poll::Ready(Ok(state.claim(&self.pool, assignment, None)))
             } else if self.queue
                 && self.reuse
                 && self.key.can_negotiate_h1()
@@ -1690,43 +1698,47 @@ impl<T> Acquire<T> {
         }
         ControlFlow::Break(result)
     }
+}
 
+impl<T> State<T> {
+    /// # Panics
+    ///
+    /// Each assignment must still reference its physical record under this lock.
     fn claim(
-        &self,
-        state: &mut State<T>,
+        &mut self,
+        pool: &Weak<Mutex<State<T>>>,
         assignment: Assignment<T>,
         h1_peer: Option<SocketAddr>,
     ) -> Acquired<T> {
         if let Assignment::Stream(id, stream) = assignment {
-            return Acquired::Stream(stream, state.physical[&id].lookup.clone());
+            return Acquired::Stream(stream, self.physical[&id].lookup.clone());
         }
         let id = assignment.id();
-        state
-            .physical
+        self.physical
             .get_mut(&id)
             .unwrap_or_else(|| unreachable!("assignment must reference a physical record"))
             .assignee = None;
         match assignment {
             Assignment::Stream(..) => unreachable!("handled above"),
             Assignment::Dial(_) => Acquired::Dial(Reservation {
-                member: state.physical[&id].member,
+                member: self.physical[&id].member,
                 h1_peer,
-                pool: self.pool.clone(),
+                pool: pool.clone(),
                 id,
                 armed: true,
             }),
             Assignment::Reuse(_) => {
-                let record = state
+                let record = self
                     .physical
                     .get_mut(&id)
                     .unwrap_or_else(|| unreachable!("assignment must reference a physical record"));
-                record.phase = if state.native.is_some() {
+                record.phase = if self.native.is_some() {
                     Phase::Attached
                 } else {
                     Phase::Leased
                 };
                 Acquired::Reuse(Lease {
-                    pool: self.pool.clone(),
+                    pool: pool.clone(),
                     id,
                     owned: record
                         .value
@@ -1762,28 +1774,57 @@ pub(super) struct Reservation<T> {
     armed: bool,
 }
 
+/// Keep receipt handling identical for Send and local supervisors.
+pub(crate) struct DialObservation<T> {
+    completion: Completion<T>,
+    receipt: DisposalReceipt,
+}
+
+impl<T> DialObservation<T> {
+    async fn observe_io(self) {
+        let completion = self.completion;
+        if self.receipt.disposed().await.is_ok() {
+            if let Some(driver) = completion.group.h2_driver() {
+                driver.wait().await;
+                completion.group.h2_socket_ended();
+            }
+            completion.io_disposed();
+        } else {
+            // Stop admission even when cleanup failed. The record keeps its charge.
+            completion.report(Disposed::Unconfirmed);
+        }
+    }
+
+    pub(crate) async fn run(self) {
+        let completion = self.completion.clone();
+        self.observe_io().await;
+        completion.tasks_disposed().await;
+    }
+}
+
 impl<T> Reservation<T> {
     /// Start accounting before the ticket can escape to a connector layer.
-    pub(super) fn start_with_ticket(
-        self,
-    ) -> Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>), AcquireError> {
+    fn begin(self) -> Result<(Candidate<T>, DialTicket, DialObservation<T>), AcquireError> {
         let candidate = self.start()?;
         let completion = candidate.completion();
         let (ticket, receipt) = DialTicket::new();
         completion.group.bind_transport(ticket.control().clone());
-        let observe = async move {
-            if receipt.disposed().await.is_ok() {
-                if let Some(driver) = completion.group.h2_driver() {
-                    driver.wait().await;
-                    completion.group.h2_socket_ended();
-                }
-                completion.io_disposed();
-            } else {
-                // Stop admission even when cleanup failed. The record keeps its charge.
-                completion.report(Disposed::Unconfirmed);
-            }
-        };
-        Ok((candidate, ticket, observe))
+        Ok((
+            candidate,
+            ticket,
+            DialObservation {
+                completion,
+                receipt,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_with_ticket(
+        self,
+    ) -> Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>), AcquireError> {
+        let (candidate, ticket, observation) = self.begin()?;
+        Ok((candidate, ticket, observation.observe_io()))
     }
 
     /// Call BEFORE creating/polling one socket candidate, never around a whole

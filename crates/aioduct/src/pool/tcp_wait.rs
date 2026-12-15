@@ -322,10 +322,9 @@ impl<B: 'static> ConnectionPool<B> {
                                 active.negotiation =
                                     Some((key.clone(), reservation.id, reservation.member));
                             }
-                            return TcpAdmission::Dial(
-                                physical.dial_candidates(key, Some(reservation)),
-                                Box::new(active),
-                            );
+                            let mut dials = physical.dial_candidates(key, Some(reservation));
+                            dials.reuse_family = balance.filter(|_| reuse);
+                            return TcpAdmission::Dial(dials, Box::new(active));
                         }
                         Acquired::Stream(conn, owner) => (conn, owner),
                         Acquired::Reuse(lease) => lease.into_attached(),

@@ -85,9 +85,9 @@ impl<C: ConnectorLocal + Clone, R: RuntimeLocal> Service<ConnectInfo>
 
     fn call(&mut self, info: ConnectInfo) -> Self::Future {
         let connector = self.connector.clone();
-        Box::pin(
-            async move { connect_local::<R, C>(&connector, info.addr, None, info.ticket).await },
-        )
+        Box::pin(async move {
+            connect_local::<R, C>(&connector, info.addr, info.local, info.ticket).await
+        })
     }
 }
 
@@ -216,6 +216,7 @@ mod tests {
             let info = ConnectInfo::new(
                 "http://127.0.0.1:1".parse().unwrap(),
                 "127.0.0.1:1".parse().unwrap(),
+                None,
                 crate::runtime::transport::DialTicket::new().0,
             );
             let result = connector.connect(info).await;
@@ -233,6 +234,7 @@ mod tests {
             let info = ConnectInfo::new(
                 "http://127.0.0.1:1".parse().unwrap(),
                 "127.0.0.1:1".parse().unwrap(),
+                None,
                 crate::runtime::transport::DialTicket::new().0,
             );
             let result = cloned.connect(info).await;
@@ -273,6 +275,7 @@ mod tests {
             let info = ConnectInfo::new(
                 http::Uri::from_static("http://example.test/"),
                 listener.local_addr().unwrap(),
+                None,
                 ticket,
             );
             let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -307,6 +310,7 @@ mod tests {
         let info = ConnectInfo::new(
             "http://127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
+            None,
             crate::runtime::transport::DialTicket::new().0,
         );
         // Verify the slot round-trips correctly by calling connect

@@ -220,7 +220,7 @@ async fn tokio_withdrawal_before_first_claim_and_peer_mismatch_reject_the_handsh
         assert!(!candidate.attach(&mut conn));
         assert!(conn.physical_id.is_none());
         assert_eq!(pool.snapshot().in_flight_requests, 0);
-        receipt.await;
+        receipt.run().await;
         assert_eq!(pool.snapshot().connections, 0);
     }
 }
@@ -298,7 +298,7 @@ async fn cache_h1(
     pool.checkin(key.clone(), spare);
 
     returned.send(()).unwrap();
-    (group, lifetime, receipt)
+    (group, lifetime, receipt.run())
 }
 
 #[tokio::test]
@@ -593,7 +593,7 @@ async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
             expire();
             assert!(!candidate.attach(&mut conn));
             assert!(conn.physical_id.is_none());
-            receipt.await;
+            receipt.run().await;
         } else {
             expire();
             assert!(dials.start::<TokioRuntime>().await.is_err());
@@ -603,3 +603,4 @@ async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
 }
 
 mod balance;
+mod dialing;

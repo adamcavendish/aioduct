@@ -14,7 +14,9 @@ pub(crate) use tcp_wait::{TcpAdmission, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
 mod scheduler;
-pub(crate) use scheduler::{Candidate, DialCandidates, PhysicalId, TcpPublisher};
+pub(crate) use scheduler::{
+    BalancedDial, Candidate, DialCandidates, DialObservation, PhysicalId, TcpPublisher,
+};
 
 pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection};
 
@@ -855,6 +857,35 @@ impl<B> ActiveReservation<B> {
                 .clone();
             physical.finish_negotiation(&key, id, member, h1_peer);
         }
+    }
+
+    /// Transfer the logical active slot to the sender's protocol hint.
+    ///
+    /// # Panics
+    ///
+    /// A warm handoff must carry an exclusive sender or a stream reservation.
+    fn adopt_sender(
+        &mut self,
+        acquired: scheduler::Acquired<PooledConnection<B>>,
+    ) -> PooledConnection<B> {
+        use scheduler::Acquired;
+
+        let (mut conn, owner) = match acquired {
+            Acquired::Reuse(lease) => lease.into_attached(),
+            Acquired::Stream(conn, owner) => (conn, owner),
+            Acquired::Dial(_) => unreachable!("a warm handoff cannot reserve a dial"),
+        };
+        if let Some(key) = self.disarm()
+            && key != owner
+            && let Some(pool) = self.inner.upgrade()
+        {
+            let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
+            decrement_active(&mut inner, &key);
+            *inner.active.entry(owner.clone()).or_default() += 1;
+        }
+        conn.pool = self.inner.clone();
+        conn.key = Some(owner);
+        conn
     }
 
     fn disarm(&mut self) -> Option<PoolKey> {
