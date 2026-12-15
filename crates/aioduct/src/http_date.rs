@@ -15,9 +15,31 @@ pub(crate) fn parse_http_date(input: &str) -> Option<SystemTime> {
 }
 
 pub(crate) fn system_time_to_unix_secs(time: SystemTime) -> i64 {
+    system_time_to_unix_secs_and_nanos(time).0
+}
+
+/// Convert `SystemTime` into floor Unix seconds plus non-negative subsecond
+/// nanoseconds in `0..1_000_000_000` (so `time == secs + nanos / 1e9`),
+/// saturating cleanly at `i64::MIN` / `i64::MAX`.
+pub(crate) fn system_time_to_unix_secs_and_nanos(time: SystemTime) -> (i64, u32) {
     match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+        Ok(d) => match i64::try_from(d.as_secs()) {
+            Ok(secs) => (secs, d.subsec_nanos()),
+            Err(_) => (i64::MAX, 999_999_999),
+        },
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                let secs = i64::try_from(d.as_secs()).map_or(i64::MIN, |s| -s);
+                (secs, 0)
+            } else {
+                let ceil_secs = d.as_secs().saturating_add(1);
+                match i64::try_from(ceil_secs) {
+                    Ok(s) => (-s, 1_000_000_000 - d.subsec_nanos()),
+                    Err(_) => (i64::MIN, 0),
+                }
+            }
+        }
     }
 }
 
@@ -266,19 +288,366 @@ pub(crate) fn parse_strict_http_date_at(s: &str, now_secs: i64) -> Option<Parsed
     // digits.
     let (now_year, now_month, now_day, now_hour, now_min, now_sec) = civil_from_unix_secs(now_secs);
     let cutoff = (
-        now_year + 50,
+        now_year.checked_add(50)?,
         now_month,
         now_day,
         now_hour,
         now_min,
         now_sec,
     );
-    let mut year = (now_year.div_euclid(100)) * 100 + i64::from(yy);
+    let mut year = now_year
+        .div_euclid(100)
+        .checked_mul(100)?
+        .checked_add(i64::from(yy))?;
     if (year, month, day, hour, min, sec) > cutoff {
-        year -= 100;
-    } else if (year + 100, month, day, hour, min, sec) <= cutoff {
-        year += 100;
+        year = year.checked_sub(100)?;
+    } else if (year.checked_add(100)?, month, day, hour, min, sec) <= cutoff {
+        year = year.checked_add(100)?;
     }
 
     assemble_http_date(year, month, day, hour, min, sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_three_rfc9110_formats_to_identical_timestamp() {
+        let now = assemble_http_date(2026, 6, 15, 0, 0, 0).unwrap().unix_secs;
+        let expected = assemble_http_date(1994, 11, 6, 8, 49, 37).unwrap();
+
+        assert_eq!(
+            parse_strict_http_date_at("Sun, 06 Nov 1994 08:49:37 GMT", now),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Sun Nov  6 08:49:37 1994", now),
+            Some(expected)
+        );
+        // asctime also permits 2DIGIT day (including zero-padded or two-digit day).
+        assert_eq!(
+            parse_strict_http_date_at("Sun Nov 06 08:49:37 1994", now),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Wed Oct 21 07:28:00 2015", now),
+            assemble_http_date(2015, 10, 21, 7, 28, 0)
+        );
+    }
+
+    #[test]
+    fn rfc850_fifty_year_sliding_window_exact_boundaries() {
+        // Exactly 50 years in future stays in future; +1 second wraps 100 years back.
+        let now_2026 = assemble_http_date(2026, 12, 11, 12, 30, 45)
+            .unwrap()
+            .unix_secs;
+        assert_eq!(
+            parse_strict_http_date_at("Friday, 11-Dec-76 12:30:45 GMT", now_2026),
+            assemble_http_date(2076, 12, 11, 12, 30, 45)
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Saturday, 11-Dec-76 12:30:46 GMT", now_2026),
+            assemble_http_date(1976, 12, 11, 12, 30, 46)
+        );
+
+        // Century roll-forward near end of century (2095 -> 2105, not 2005).
+        let now_2095 = assemble_http_date(2095, 6, 1, 0, 0, 0).unwrap().unix_secs;
+        assert_eq!(
+            parse_strict_http_date_at("Thursday, 01-Jan-05 00:00:00 GMT", now_2095),
+            assemble_http_date(2105, 1, 1, 0, 0, 0)
+        );
+        // 50 years + 1 second forward across century wraps back to 2045.
+        assert_eq!(
+            parse_strict_http_date_at("Tuesday, 01-Jun-45 00:00:00 GMT", now_2095),
+            assemble_http_date(2145, 6, 1, 0, 0, 0)
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Thursday, 01-Jun-45 00:00:01 GMT", now_2095),
+            assemble_http_date(2045, 6, 1, 0, 0, 1)
+        );
+
+        // Century roll-backward near start of century (2005 -> 1999, not 2099).
+        let now_2005 = assemble_http_date(2005, 6, 1, 0, 0, 0).unwrap().unix_secs;
+        assert_eq!(
+            parse_strict_http_date_at("Friday, 31-Dec-99 23:59:59 GMT", now_2005),
+            assemble_http_date(1999, 12, 31, 23, 59, 59)
+        );
+
+        // Leap day resolved across century boundary: 2050-03-01 resolves `00` to 2100 (non-leap -> None).
+        let now_2050 = assemble_http_date(2050, 3, 1, 0, 0, 0).unwrap().unix_secs;
+        assert_eq!(
+            parse_strict_http_date_at("Monday, 29-Feb-00 00:00:00 GMT", now_2050),
+            None
+        );
+        // 2049-01-01 resolves `00` to 2000 (leap -> valid).
+        let now_2049 = assemble_http_date(2049, 1, 1, 0, 0, 0).unwrap().unix_secs;
+        assert_eq!(
+            parse_strict_http_date_at("Tuesday, 29-Feb-00 00:00:00 GMT", now_2049),
+            assemble_http_date(2000, 2, 29, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn calendar_leap_years_and_days_per_month() {
+        let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
+
+        // Divisible by 400 -> leap (2000, 2400, 0000)
+        assert!(parse_strict_http_date_at("Tue, 29 Feb 2000 00:00:00 GMT", now).is_some());
+        assert!(parse_strict_http_date_at("Tue, 29 Feb 2400 00:00:00 GMT", now).is_some());
+        assert!(parse_strict_http_date_at("Tue, 29 Feb 0000 00:00:00 GMT", now).is_some());
+
+        // Divisible by 4 but not 100 -> leap (2020, 2024)
+        assert!(parse_strict_http_date_at("Sat, 29 Feb 2020 00:00:00 GMT", now).is_some());
+        assert!(parse_strict_http_date_at("Thu, 29 Feb 2024 00:00:00 GMT", now).is_some());
+
+        // Century not divisible by 400 -> NOT leap (1900, 2100)
+        assert_eq!(
+            parse_strict_http_date_at("Thu, 29 Feb 1900 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Mon, 29 Feb 2100 00:00:00 GMT", now),
+            None
+        );
+        assert!(parse_strict_http_date_at("Wed, 28 Feb 1900 23:59:59 GMT", now).is_some());
+
+        // Non-leap years
+        assert_eq!(
+            parse_strict_http_date_at("Fri, 29 Feb 2023 00:00:00 GMT", now),
+            None
+        );
+        // Feb 30 never valid even in leap years
+        assert_eq!(
+            parse_strict_http_date_at("Wed, 30 Feb 2000 00:00:00 GMT", now),
+            None
+        );
+
+        // Exact month lengths (30 vs 31 days)
+        for (month, max_day) in [
+            ("Jan", 31),
+            ("Feb", 28),
+            ("Mar", 31),
+            ("Apr", 30),
+            ("May", 31),
+            ("Jun", 30),
+            ("Jul", 31),
+            ("Aug", 31),
+            ("Sep", 30),
+            ("Oct", 31),
+            ("Nov", 30),
+            ("Dec", 31),
+        ] {
+            let valid = format!("Mon, {max_day:02} {month} 2023 00:00:00 GMT");
+            assert!(
+                parse_strict_http_date_at(&valid, now).is_some(),
+                "{valid} must be valid"
+            );
+            let invalid = format!("Mon, {:02} {month} 2023 00:00:00 GMT", max_day + 1);
+            assert_eq!(
+                parse_strict_http_date_at(&invalid, now),
+                None,
+                "{invalid} must be rejected"
+            );
+        }
+
+        // Day 00 / space-0 rejected across all formats
+        assert_eq!(
+            parse_strict_http_date_at("Mon, 00 Jan 2023 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Monday, 00-Jan-23 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Mon Jan  0 00:00:00 2023", now),
+            None
+        );
+        assert_eq!(
+            parse_strict_http_date_at("Mon Jan 00 00:00:00 2023", now),
+            None
+        );
+    }
+
+    #[test]
+    fn time_of_day_bounds_and_rfc9110_leap_second() {
+        let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
+
+        // Valid boundaries: 00:00:00, 23:59:59, and 23:59:60 (leap second per RFC 9110 §5.6.7)
+        assert!(parse_strict_http_date_at("Thu, 01 Jan 1970 00:00:00 GMT", now).is_some());
+        assert!(parse_strict_http_date_at("Thu, 31 Dec 2016 23:59:59 GMT", now).is_some());
+        let leap_sec = parse_strict_http_date_at("Sat, 31 Dec 2016 23:59:60 GMT", now).unwrap();
+        let next_sec = parse_strict_http_date_at("Sun, 01 Jan 2017 00:00:00 GMT", now).unwrap();
+        assert_eq!(leap_sec.unix_secs, next_sec.unix_secs);
+
+        // Out-of-range hour / minute / second
+        for bad in [
+            "Thu, 01 Jan 1970 24:00:00 GMT",
+            "Thu, 01 Jan 1970 25:00:00 GMT",
+            "Thu, 01 Jan 1970 00:60:00 GMT",
+            "Thu, 01 Jan 1970 00:00:61 GMT",
+            "Thu, 01 Jan 1970 99:99:99 GMT",
+            "Thursday, 01-Jan-70 24:00:00 GMT",
+            "Thu Jan  1 23:60:00 1970",
+            "Thu Jan  1 23:59:61 1970",
+        ] {
+            assert_eq!(
+                parse_strict_http_date_at(bad, now),
+                None,
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn case_sensitivity_weekday_names_and_grammar_strictness() {
+        let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
+
+        // All 7 valid short and long day names
+        for (short, long) in [
+            ("Mon", "Monday"),
+            ("Tue", "Tuesday"),
+            ("Wed", "Wednesday"),
+            ("Thu", "Thursday"),
+            ("Fri", "Friday"),
+            ("Sat", "Saturday"),
+            ("Sun", "Sunday"),
+        ] {
+            let imf = format!("{short}, 06 Nov 1994 08:49:37 GMT");
+            let rfc850 = format!("{long}, 06-Nov-94 08:49:37 GMT");
+            let asctime = format!("{short} Nov  6 08:49:37 1994");
+            assert!(parse_strict_http_date_at(&imf, now).is_some());
+            assert!(parse_strict_http_date_at(&rfc850, now).is_some());
+            assert!(parse_strict_http_date_at(&asctime, now).is_some());
+        }
+
+        // RFC 9110 §5.6.7: HTTP-date is strictly case sensitive and fixed format.
+        for bad in [
+            // Case mismatches
+            "sun, 06 Nov 1994 08:49:37 GMT",
+            "SUN, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 nov 1994 08:49:37 GMT",
+            "Sun, 06 NOV 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 gmt",
+            "sunday, 06-Nov-94 08:49:37 GMT",
+            "Sunday, 06-nov-94 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 gmt",
+            "sun Nov  6 08:49:37 1994",
+            "Sun nov  6 08:49:37 1994",
+            // Wrong weekday form per format
+            "Sunday, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06-Nov-94 08:49:37 GMT",
+            "Sunday Nov  6 08:49:37 1994",
+            // Non-GMT timezone
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Nov 1994 08:49:37 +0000",
+            "Sunday, 06-Nov-94 08:49:37 UTC",
+            // Bad spacing / separators / single-digit fields
+            "Sun,  6 Nov 1994 08:49:37 GMT",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun Nov 6 08:49:37 1994",
+            "Sun Nov   6 08:49:37 1994",
+            "Sun Nov 6  08:49:37 1994",
+            "Sun, 06 Nov 1994 08:49:37 GMT ",
+            " Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday,, 06-Nov-94 08:49:37 GMT",
+            "Sunday,",
+            "",
+        ] {
+            assert_eq!(
+                parse_strict_http_date_at(bad, now),
+                None,
+                "malformed date {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_utf8_and_extreme_values_never_panic() {
+        let now = assemble_http_date(2026, 1, 1, 0, 0, 0).unwrap().unix_secs;
+
+        // Craft multi-byte UTF-8 inputs whose byte lengths match 24, 29, and 30+
+        // bytes so every format branch's byte-slice logic is exercised safely.
+        let utf8_24 = "é".repeat(12); // 24 bytes
+        let utf8_29 = format!("{}a", "🎉".repeat(7)); // 29 bytes
+        let utf8_comma = format!("Sunday, {}", "日本語".repeat(3));
+        let utf8_partial = "Sun, 06 Növ 1994 08:49:37 GMT";
+        let utf8_asctime = "Sun Növ  6 08:49:37 1994";
+
+        for input in [
+            utf8_24.as_str(),
+            utf8_29.as_str(),
+            utf8_comma.as_str(),
+            utf8_partial,
+            utf8_asctime,
+            "🎉, 06 Nov 1994 08:49:37 GMT",
+            "Sun, ٠٦ Nov 1994 08:49:37 GMT",
+            "\r\nSun, 06 Nov 1994 08:49:37 GMT\r\n",
+            "\u{00A0}Sun, 06 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_strict_http_date_at(input, now), None);
+            assert_eq!(parse_http_date(input), None);
+        }
+
+        // Extreme now_secs must never overflow or panic in rfc850 window math.
+        for extreme_now in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+            let _ = parse_strict_http_date_at("Sunday, 06-Nov-94 08:49:37 GMT", extreme_now);
+        }
+
+        // Extreme valid years (0000 and 9999) round-trip through civil_from_unix_secs.
+        for (y, m, d, h, min, s) in [
+            (0, 1, 1, 0, 0, 0),
+            (1969, 12, 31, 23, 59, 59),
+            (1970, 1, 1, 0, 0, 0),
+            (9999, 12, 31, 23, 59, 59),
+        ] {
+            let parsed = assemble_http_date(y, m, d, h, min, s).unwrap();
+            assert_eq!(civil_from_unix_secs(parsed.unix_secs), (y, m, d, h, min, s));
+        }
+
+        // Subsecond pre-epoch SystemTime floors cleanly instead of rounding toward zero.
+        if let Some(pre_half) = UNIX_EPOCH.checked_sub(Duration::from_millis(500)) {
+            assert_eq!(
+                system_time_to_unix_secs_and_nanos(pre_half),
+                (-1, 500_000_000)
+            );
+            assert_eq!(system_time_to_unix_secs(pre_half), -1);
+        }
+        if let Some(pre_exact) = UNIX_EPOCH.checked_sub(Duration::from_secs(2)) {
+            assert_eq!(system_time_to_unix_secs_and_nanos(pre_exact), (-2, 0));
+            assert_eq!(system_time_to_unix_secs(pre_exact), -2);
+        }
+        assert_eq!(
+            system_time_to_unix_secs_and_nanos(UNIX_EPOCH + Duration::from_millis(250)),
+            (0, 250_000_000)
+        );
+    }
+
+    #[test]
+    fn parse_http_date_trims_only_ows() {
+        assert!(parse_http_date(" \t Sun, 06 Nov 1994 08:49:37 GMT \t ").is_some());
+        assert!(parse_http_date("\x0bSun, 06 Nov 1994 08:49:37 GMT").is_none());
+        assert!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT\x0c").is_none());
+        assert!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT\r\n").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn format_imf_fixdate_computes_exact_weekday() {
+        let d = assemble_http_date(1994, 11, 6, 8, 49, 37).unwrap();
+        assert_eq!(
+            d.format_imf_fixdate().unwrap(),
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT")
+        );
+        let epoch = assemble_http_date(1970, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            epoch.format_imf_fixdate().unwrap(),
+            HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+    }
 }

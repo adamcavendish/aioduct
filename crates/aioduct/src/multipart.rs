@@ -1,4 +1,14 @@
+use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use bytes::{BufMut, Bytes, BytesMut};
+use http_body::Body;
+use http_body_util::{BodyExt, StreamBody};
+
+use crate::error::AioductError;
 
 /// Builder for multipart request bodies (default subtype `form-data`).
 pub struct Multipart {
@@ -139,7 +149,7 @@ impl Multipart {
         subtype: impl Into<String>,
     ) -> Result<Self, crate::error::AioductError> {
         let subtype = subtype.into();
-        validate_token(&subtype)?;
+        validate_token(&subtype, "multipart subtype")?;
         self.subtype = subtype;
         Ok(self)
     }
@@ -187,89 +197,67 @@ impl Multipart {
         format!("multipart/{}; boundary=\"{}\"", self.subtype, self.boundary)
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn validate(&self) -> Result<(), AioductError> {
+        validate_boundary(&self.boundary)?;
+        validate_token(&self.subtype, "multipart subtype")?;
+        for part in &self.parts {
+            if let Some(ct) = &part.content_type {
+                validate_part_content_type(ct)?;
+            }
+            for (name, value) in &part.headers {
+                validate_token(name, "multipart part header name")?;
+                validate_header_value(value, "multipart part header value")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn buffered_encoded_len(&self) -> Option<usize> {
+        let mut total: usize = 0;
+        for part in &self.parts {
+            let mut header_buf = BytesMut::new();
+            write_part_headers(&mut header_buf, &self.boundary, part);
+            total = total.checked_add(header_buf.len())?;
+            if let PartBody::Buffered(data) = &part.body {
+                total = total.checked_add(data.len())?;
+            }
+            total = total.checked_add(2)?; // trailing \r\n
+        }
+        // Closing delimiter: `--{boundary}--\r\n`
+        total = total.checked_add(self.boundary.len())?.checked_add(6)?;
+        Some(total)
+    }
+
     pub(crate) fn into_bytes(self) -> Bytes {
-        let mut buf = BytesMut::new();
+        let mut buf = self
+            .buffered_encoded_len()
+            .map_or_else(BytesMut::new, BytesMut::with_capacity);
 
         for part in &self.parts {
-            buf.put_slice(format!("--{}\r\n", self.boundary).as_bytes());
-
-            let escaped_name = escape_quote(&part.name);
-            match (&part.filename, &part.content_type) {
-                (Some(filename), Some(ct)) => {
-                    let escaped_filename = escape_quote(filename);
-                    buf.put_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
-                            escaped_name, escaped_filename
-                        )
-                        .as_bytes(),
-                    );
-                    buf.put_slice(format!("Content-Type: {ct}\r\n").as_bytes());
-                }
-                (Some(filename), None) => {
-                    let escaped_filename = escape_quote(filename);
-                    buf.put_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
-                            escaped_name, escaped_filename
-                        )
-                        .as_bytes(),
-                    );
-                }
-                (None, Some(ct)) => {
-                    buf.put_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"\r\n",
-                            escaped_name
-                        )
-                        .as_bytes(),
-                    );
-                    buf.put_slice(format!("Content-Type: {ct}\r\n").as_bytes());
-                }
-                (None, None) => {
-                    buf.put_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"\r\n",
-                            escaped_name
-                        )
-                        .as_bytes(),
-                    );
-                }
-            }
-
-            for (name, value) in &part.headers {
-                buf.put_slice(format!("{name}: {value}\r\n").as_bytes());
-            }
-
-            buf.put_slice(b"\r\n");
+            write_part_headers(&mut buf, &self.boundary, part);
             if let PartBody::Buffered(data) = &part.body {
                 buf.put_slice(data);
             }
             buf.put_slice(b"\r\n");
         }
 
-        buf.put_slice(format!("--{}--\r\n", self.boundary).as_bytes());
+        buf.put_slice(b"--");
+        buf.put_slice(self.boundary.as_bytes());
+        buf.put_slice(b"--\r\n");
         buf.freeze()
     }
 
     pub(crate) fn into_streaming_body(self) -> crate::body::RequestBodySend {
-        use http_body_util::BodyExt;
-        use http_body_util::StreamBody;
-
         let stream = AsyncStream {
             boundary: self.boundary,
             parts: self.parts.into_iter(),
             state: StreamState::NextPart,
             current_body: None,
         };
-        let body = StreamBody::new(stream);
-        body.map_err(|e| crate::error::AioductError::Other(Box::new(e)))
-            .boxed_unsync()
+        StreamBody::new(stream).boxed_unsync()
     }
 }
-
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 enum StreamState {
     NextPart,
@@ -287,7 +275,7 @@ struct AsyncStream {
 impl Unpin for AsyncStream {}
 
 impl futures_core::Stream for AsyncStream {
-    type Item = Result<hyper::body::Frame<Bytes>, std::io::Error>;
+    type Item = Result<hyper::body::Frame<Bytes>, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
@@ -296,56 +284,7 @@ impl futures_core::Stream for AsyncStream {
                 StreamState::NextPart => {
                     if let Some(part) = this.parts.next() {
                         let mut header_buf = BytesMut::new();
-                        header_buf.put_slice(format!("--{}\r\n", this.boundary).as_bytes());
-
-                        let escaped_name = escape_quote(&part.name);
-                        match (&part.filename, &part.content_type) {
-                            (Some(filename), Some(ct)) => {
-                                let escaped_filename = escape_quote(filename);
-                                header_buf.put_slice(
-                                    format!(
-                                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
-                                        escaped_name, escaped_filename
-                                    )
-                                    .as_bytes(),
-                                );
-                                header_buf.put_slice(format!("Content-Type: {ct}\r\n").as_bytes());
-                            }
-                            (Some(filename), None) => {
-                                let escaped_filename = escape_quote(filename);
-                                header_buf.put_slice(
-                                    format!(
-                                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
-                                        escaped_name, escaped_filename
-                                    )
-                                    .as_bytes(),
-                                );
-                            }
-                            (None, Some(ct)) => {
-                                header_buf.put_slice(
-                                    format!(
-                                        "Content-Disposition: form-data; name=\"{}\"\r\n",
-                                        escaped_name
-                                    )
-                                    .as_bytes(),
-                                );
-                                header_buf.put_slice(format!("Content-Type: {ct}\r\n").as_bytes());
-                            }
-                            (None, None) => {
-                                header_buf.put_slice(
-                                    format!(
-                                        "Content-Disposition: form-data; name=\"{}\"\r\n",
-                                        escaped_name
-                                    )
-                                    .as_bytes(),
-                                );
-                            }
-                        }
-
-                        for (name, value) in &part.headers {
-                            header_buf.put_slice(format!("{name}: {value}\r\n").as_bytes());
-                        }
-                        header_buf.put_slice(b"\r\n");
+                        write_part_headers(&mut header_buf, &this.boundary, &part);
 
                         match part.body {
                             PartBody::Buffered(data) => {
@@ -365,25 +304,27 @@ impl futures_core::Stream for AsyncStream {
                         }
                     } else {
                         this.state = StreamState::Done;
-                        let trailer = Bytes::from(format!("--{}--\r\n", this.boundary));
-                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(trailer))));
+                        let mut trailer = BytesMut::with_capacity(this.boundary.len() + 6);
+                        trailer.put_slice(b"--");
+                        trailer.put_slice(this.boundary.as_bytes());
+                        trailer.put_slice(b"--\r\n");
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(trailer.freeze()))));
                     }
                 }
                 StreamState::Body => {
                     if let Some(ref mut body) = this.current_body {
-                        use http_body::Body;
                         match Pin::new(body).poll_frame(cx) {
                             Poll::Ready(Some(Ok(frame))) => {
-                                if let Ok(data) = frame.into_data() {
+                                if let Ok(data) = frame.into_data()
+                                    && !data.is_empty()
+                                {
                                     return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
                                 }
                                 continue;
                             }
                             Poll::Ready(Some(Err(e))) => {
                                 this.state = StreamState::Done;
-                                return Poll::Ready(Some(Err(std::io::Error::other(
-                                    e.to_string(),
-                                ))));
+                                return Poll::Ready(Some(Err(e)));
                             }
                             Poll::Ready(None) => {
                                 this.current_body = None;
@@ -404,26 +345,83 @@ impl futures_core::Stream for AsyncStream {
     }
 }
 
+fn write_part_headers(buf: &mut BytesMut, boundary: &str, part: &Part) {
+    buf.put_slice(b"--");
+    buf.put_slice(boundary.as_bytes());
+    buf.put_slice(b"\r\n");
+
+    let escaped_name = escape_quote(&part.name);
+    buf.put_slice(b"Content-Disposition: form-data; name=\"");
+    buf.put_slice(escaped_name.as_bytes());
+    buf.put_slice(b"\"");
+    if let Some(filename) = &part.filename {
+        let escaped_filename = escape_quote(filename);
+        buf.put_slice(b"; filename=\"");
+        buf.put_slice(escaped_filename.as_bytes());
+        buf.put_slice(b"\"");
+    }
+    buf.put_slice(b"\r\n");
+
+    if let Some(ct) = &part.content_type
+        && validate_part_content_type(ct).is_ok()
+    {
+        buf.put_slice(b"Content-Type: ");
+        buf.put_slice(ct.as_bytes());
+        buf.put_slice(b"\r\n");
+    }
+
+    for (name, value) in &part.headers {
+        if validate_token(name, "multipart part header name").is_ok()
+            && validate_header_value(value, "multipart part header value").is_ok()
+        {
+            buf.put_slice(name.as_bytes());
+            buf.put_slice(b": ");
+            buf.put_slice(value.as_bytes());
+            buf.put_slice(b"\r\n");
+        }
+    }
+
+    buf.put_slice(b"\r\n");
+}
+
+/// Escape a `Content-Disposition` quoted-string parameter value (`name` /
+/// `filename`).
+///
+/// Escapes `\` and `"` as RFC 9110 §5.6.4 `quoted-pair` sequences, and
+/// percent-encodes `\r` (`%0D`), `\n` (`%0A`), and any other forbidden ASCII
+/// control characters (`0x00..=0x08`, `0x0B..=0x0C`, `0x0E..=0x1F`, `0x7F`) so
+/// parameter values can never inject CRLF or illegal header control bytes.
 fn escape_quote(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c if (c as u32) < 0x20 && c != '\t' || c == '\x7f' => {
+                let _ = write!(out, "%{:02X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn generate_boundary() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
     let r1 = RandomState::new().build_hasher().finish();
     let r2 = RandomState::new().build_hasher().finish();
     format!("----aioduct{r1:016x}{r2:016x}")
 }
 
-/// Validate a caller-supplied boundary against RFC 2046 `bcharsnospace`.
+/// Validate a caller-supplied boundary against RFC 2046 §5.1.1 `bcharsnospace`.
 ///
 /// `bcharsnospace = DIGIT / ALPHA / "'" / "(" / ")" / "+" / "_" / "," /
 /// "-" / "." / "/" / ":" / "=" / "?"`. A boundary is 1–70 of these
-/// characters (we reject the trailing-space form, which is not useful here).
-fn validate_boundary(boundary: &str) -> Result<(), crate::error::AioductError> {
+/// characters (we reject spaces, including the trailing-space form).
+fn validate_boundary(boundary: &str) -> Result<(), AioductError> {
     if boundary.is_empty() || boundary.len() > 70 {
-        return Err(crate::error::AioductError::InvalidHeader(format!(
+        return Err(AioductError::InvalidHeader(format!(
             "multipart boundary must be 1-70 characters, got {}",
             boundary.len()
         )));
@@ -435,7 +433,7 @@ fn validate_boundary(boundary: &str) -> Result<(), crate::error::AioductError> {
                 '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '=' | '?'
             );
         if !ok {
-            return Err(crate::error::AioductError::InvalidHeader(format!(
+            return Err(AioductError::InvalidHeader(format!(
                 "invalid character {c:?} in multipart boundary"
             )));
         }
@@ -443,12 +441,13 @@ fn validate_boundary(boundary: &str) -> Result<(), crate::error::AioductError> {
     Ok(())
 }
 
-/// Validate an RFC 7230 token (used for the multipart subtype).
-fn validate_token(token: &str) -> Result<(), crate::error::AioductError> {
+/// Validate an RFC 9110 §5.6.2 token (used for multipart subtype and part
+/// header field names).
+fn validate_token(token: &str, context: &str) -> Result<(), AioductError> {
     if token.is_empty() {
-        return Err(crate::error::AioductError::InvalidHeader(
-            "multipart subtype must not be empty".into(),
-        ));
+        return Err(AioductError::InvalidHeader(format!(
+            "{context} must not be empty"
+        )));
     }
     for c in token.chars() {
         let ok = c.is_ascii_alphanumeric()
@@ -470,12 +469,37 @@ fn validate_token(token: &str) -> Result<(), crate::error::AioductError> {
                     | '~'
             );
         if !ok {
-            return Err(crate::error::AioductError::InvalidHeader(format!(
-                "invalid character {c:?} in multipart subtype"
+            return Err(AioductError::InvalidHeader(format!(
+                "invalid character {c:?} in {context}"
             )));
         }
     }
     Ok(())
+}
+
+/// Validate an RFC 9110 §5.5 header field value (forbids CR, LF, NUL, DEL, and
+/// other C0 control bytes except HTAB).
+fn validate_header_value(value: &str, context: &str) -> Result<(), AioductError> {
+    for &b in value.as_bytes() {
+        let ok = b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80;
+        if !ok {
+            return Err(AioductError::InvalidHeader(format!(
+                "invalid control byte 0x{b:02X} in {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a part's `Content-Type` header value (non-empty and free of
+/// forbidden control bytes).
+fn validate_part_content_type(ct: &str) -> Result<(), AioductError> {
+    if ct.trim_matches([' ', '\t']).is_empty() {
+        return Err(AioductError::InvalidHeader(
+            "multipart part Content-Type must not be empty".into(),
+        ));
+    }
+    validate_header_value(ct, "multipart part Content-Type")
 }
 
 #[cfg(test)]
@@ -769,8 +793,6 @@ mod tests {
         );
     }
 
-    use http_body_util::BodyExt;
-
     #[test]
     fn part_bytes_creates_buffered() {
         let part = Part::bytes("data", b"hello".to_vec());
@@ -889,12 +911,221 @@ mod tests {
             "content_type() must start with multipart/form-data, got: {ct}"
         );
     }
+
+    #[test]
+    fn with_boundary_rejects_crlf_quotes_controls_trailing_space_and_non_ascii() {
+        for bad in [
+            "",
+            " ",
+            "abc ",
+            " abc",
+            "a b",
+            "a\tb",
+            "a\r\nb",
+            "a\nb",
+            "a\rb",
+            "a\"b",
+            "a\\b",
+            "a;b",
+            "a\0b",
+            "a\x7fb",
+            "café",
+            "boundary🎉",
+            &"x".repeat(71),
+        ] {
+            assert!(
+                Multipart::new().with_boundary(bad).is_err(),
+                "boundary {bad:?} must be rejected per RFC 2046 §5.1.1"
+            );
+        }
+    }
+
+    #[test]
+    fn with_boundary_accepts_single_char_and_all_bcharsnospace() {
+        assert!(Multipart::new().with_boundary("a").is_ok());
+        assert!(Multipart::new().with_boundary("09AZaz'()+_,-./:=?").is_ok());
+        assert!(Multipart::new().with_boundary("z".repeat(70)).is_ok());
+    }
+
+    #[test]
+    fn subtype_rejects_crlf_controls_and_non_ascii() {
+        for bad in [
+            "",
+            "form\r\ndata",
+            "form\ndata",
+            "form\0data",
+            "form\x7fdata",
+            "form\"data",
+            "form\\data",
+            "form(data)",
+            "café",
+        ] {
+            assert!(
+                Multipart::new().subtype(bad).is_err(),
+                "subtype {bad:?} must be rejected per RFC 9110 §5.6.2"
+            );
+        }
+        assert!(Multipart::new().subtype("!#$%&'*+-.^_`|~09AZaz").is_ok());
+    }
+
+    #[test]
+    fn content_disposition_escapes_crlf_quotes_backslashes_and_controls() {
+        let evil_name = "field\"\r\nX-Injected: yes\r\n\r\nbody\\";
+        let evil_file = "a\r\nb\nc\rd\0e\x1ff\x7fg\"h\\i\tj café.txt";
+        let mp = Multipart::new()
+            .with_boundary("B1")
+            .unwrap()
+            .part(Part::text(evil_name, "payload").file_name(evil_file));
+
+        assert!(mp.validate().is_ok());
+        let bytes = mp.into_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+
+        assert!(
+            !body.contains("\r\nX-Injected:"),
+            "CRLF in name must not inject a header line:\n{body}"
+        );
+        assert!(body.contains(
+            "Content-Disposition: form-data; \
+             name=\"field\\\"%0D%0AX-Injected: yes%0D%0A%0D%0Abody\\\\\"; \
+             filename=\"a%0D%0Ab%0Ac%0Dd%00e%1Ff%7Fg\\\"h\\\\i\tj café.txt\"\r\n"
+        ));
+        // Header block must contain exactly one Content-Disposition line before \r\n\r\n.
+        let header_end = body.find("\r\n\r\n").unwrap();
+        let headers = &body[..header_end];
+        assert_eq!(headers.matches("\r\n").count(), 1);
+    }
+
+    #[test]
+    fn validate_rejects_crlf_and_invalid_part_headers_and_mime_str() {
+        // Invalid mime_str (CRLF injection, empty, whitespace-only, NUL, DEL)
+        for bad_mime in [
+            "",
+            "   \t  ",
+            "text/plain\r\nX-Injected: 1",
+            "text/plain\nX-Injected: 1",
+            "text/plain\rX-Injected: 1",
+            "text/plain\0evil",
+            "text/plain\x7fevil",
+        ] {
+            let mp = Multipart::new().part(Part::text("f", "v").mime_str(bad_mime));
+            assert!(
+                mp.validate().is_err(),
+                "mime_str {bad_mime:?} must fail validation"
+            );
+            // Defense in depth: even direct into_bytes() must never inject a header line.
+            let body = String::from_utf8(mp.into_bytes().to_vec()).unwrap();
+            assert!(!body.contains("X-Injected"));
+            assert!(!body.contains("Content-Type:"));
+        }
+
+        // Invalid custom header names
+        for bad_name in [
+            "",
+            "X-Bad Name",
+            "X-Bad:Name",
+            "X-Bad\r\nEvil",
+            "X-Bad\nEvil",
+            "X-Bad\0",
+            "X-Café",
+        ] {
+            let mp = Multipart::new().part(Part::text("f", "v").header(bad_name, "ok"));
+            assert!(
+                mp.validate().is_err(),
+                "part header name {bad_name:?} must fail validation"
+            );
+            let body = String::from_utf8(mp.into_bytes().to_vec()).unwrap();
+            assert!(!body.contains("Evil"));
+            assert!(!body.contains(": ok"));
+        }
+
+        // Invalid custom header values
+        for bad_val in [
+            "val\r\nX-Injected: 1",
+            "val\nX-Injected: 1",
+            "val\rX-Injected: 1",
+            "val\0null",
+            "val\x1fctl",
+            "val\x7fdel",
+        ] {
+            let mp = Multipart::new().part(Part::text("f", "v").header("X-Custom", bad_val));
+            assert!(
+                mp.validate().is_err(),
+                "part header value {bad_val:?} must fail validation"
+            );
+            let body = String::from_utf8(mp.into_bytes().to_vec()).unwrap();
+            assert!(!body.contains("X-Injected"));
+            assert!(!body.contains("X-Custom:"));
+        }
+
+        // Valid edge cases: empty custom header value and HTAB are valid RFC 9110 §5.5 field-value
+        let valid_mp = Multipart::new().part(
+            Part::text("f", "v")
+                .mime_str("text/plain; charset=utf-8")
+                .header("X-Empty", "")
+                .header("X-Tab", "a\tb"),
+        );
+        assert!(valid_mp.validate().is_ok());
+        let body = String::from_utf8(valid_mp.into_bytes().to_vec()).unwrap();
+        assert!(body.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(body.contains("X-Empty: \r\n"));
+        assert!(body.contains("X-Tab: a\tb\r\n"));
+    }
+
+    #[test]
+    fn encoded_length_exactness_for_empty_binary_and_large_parts() {
+        // Empty form
+        let empty = Multipart::new().with_boundary("EMPTY").unwrap();
+        let expected_empty_len = empty.buffered_encoded_len().unwrap();
+        let empty_bytes = empty.into_bytes();
+        assert_eq!(empty_bytes.as_ref(), b"--EMPTY--\r\n");
+        assert_eq!(empty_bytes.len(), expected_empty_len);
+
+        // Empty part value
+        let empty_part = Multipart::new()
+            .with_boundary("B")
+            .unwrap()
+            .text("empty", "");
+        let expected_len = empty_part.buffered_encoded_len().unwrap();
+        let bytes = empty_part.into_bytes();
+        assert_eq!(
+            bytes.as_ref(),
+            b"--B\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--B--\r\n"
+        );
+        assert_eq!(bytes.len(), expected_len);
+
+        // Large binary payload containing NULs, 0xFF, CRLFs, and partial boundary text
+        let mut binary = Vec::with_capacity(256 * 1024);
+        binary.extend_from_slice(b"\x00\xff\r\n--NOT_THE_BOUNDARY\r\n\xfe\x01");
+        while binary.len() < 256 * 1024 {
+            let chunk = (binary.len() % 251) as u8;
+            binary.push(chunk);
+        }
+        let mp = Multipart::new()
+            .with_boundary("BIN_BOUNDARY_123")
+            .unwrap()
+            .file(
+                "bin",
+                "blob.bin",
+                "application/octet-stream",
+                binary.clone(),
+            )
+            .text("tail", "done");
+        let expected_bin_len = mp.buffered_encoded_len().unwrap();
+        let encoded = mp.into_bytes();
+        assert_eq!(encoded.len(), expected_bin_len);
+        assert!(
+            encoded
+                .windows(binary.len())
+                .any(|w| w == binary.as_slice())
+        );
+        assert!(encoded.ends_with(b"\r\ndone\r\n--BIN_BOUNDARY_123--\r\n"));
+    }
 }
 
 #[cfg(all(test, feature = "tokio"))]
 mod streaming_tests {
     use super::*;
-    use http_body_util::BodyExt;
 
     async fn collect_streaming(mp: Multipart) -> String {
         let body = mp.into_streaming_body();
@@ -1147,5 +1378,102 @@ mod streaming_tests {
 
         let result = body.collect().await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn streaming_and_buffered_outputs_are_byte_identical_with_binary_and_escapes() {
+        let binary = Bytes::from_static(b"\x00\x01\x02\r\n\xff\xfehello");
+        let build = || {
+            Multipart::new()
+                .with_boundary("ExactMatchBoundary-42")
+                .unwrap()
+                .part(
+                    Part::bytes("f\"\r\n1", binary.clone())
+                        .file_name("bin\r\n\"\\.dat")
+                        .mime_str("application/octet-stream")
+                        .header("X-Meta", "ok"),
+                )
+                .text("second", "plain")
+        };
+
+        let buffered = build().into_bytes();
+        let streamed = build()
+            .into_streaming_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(buffered, streamed);
+    }
+
+    #[tokio::test]
+    async fn streaming_skips_empty_data_frames_and_preserves_error_variant() {
+        struct EmptyThenDataBody {
+            step: u8,
+        }
+
+        impl Body for EmptyThenDataBody {
+            type Data = Bytes;
+            type Error = AioductError;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+                self.step += 1;
+                match self.step {
+                    1 => Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::new())))),
+                    2 => Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                        b"chunk",
+                    ))))),
+                    3 => Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::new())))),
+                    _ => Poll::Ready(None),
+                }
+            }
+        }
+
+        let mp = Multipart::new()
+            .with_boundary("SKIP_EMPTY")
+            .unwrap()
+            .part(Part::stream(
+                "s",
+                EmptyThenDataBody { step: 0 }.boxed_unsync(),
+            ));
+        let mut body = mp.into_streaming_body();
+        let mut collected = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            assert!(!data.is_empty(), "stream must not yield empty data frames");
+            collected.put_slice(&data);
+        }
+        assert_eq!(
+            collected.as_ref(),
+            b"--SKIP_EMPTY\r\nContent-Disposition: form-data; name=\"s\"\r\n\r\nchunk\r\n--SKIP_EMPTY--\r\n"
+        );
+
+        // Preserves original AioductError variant without stringifying into Other.
+        struct TimeoutBody;
+        impl Body for TimeoutBody {
+            type Data = Bytes;
+            type Error = AioductError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(Some(Err(AioductError::Timeout)))
+            }
+        }
+
+        let err = Multipart::new()
+            .part(Part::stream("t", TimeoutBody.boxed_unsync()))
+            .into_streaming_body()
+            .collect()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::Timeout),
+            "expected Timeout error preserved directly, got {err:?}"
+        );
     }
 }
