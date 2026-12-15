@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod membership;
+pub(crate) mod types;
 
 use std::io::ErrorKind;
 
@@ -12,6 +13,10 @@ use hickory_resolver::{
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use crate::AioductError;
 use crate::EndpointDiscoveryErrorKind;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use crate::dns::machine::exchange::{ExchangeError, ExchangeTransportError, ServerFailureKind};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use crate::dns::wire::Rcode;
 
 impl EndpointDiscoveryErrorKind {
     #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -19,6 +24,24 @@ impl EndpointDiscoveryErrorKind {
         match source.inner().unwrap_or(source) {
             AioductError::Io(io) => Self::Io(io.kind()),
             AioductError::Other(cause) => {
+                if let Some(error) = cause.downcast_ref::<ExchangeError>() {
+                    return match error {
+                        ExchangeError::TimedOut => Self::Timeout,
+                        ExchangeError::AllServersFailed { last_failure, .. } => {
+                            match last_failure {
+                                ServerFailureKind::TimedOut => Self::Timeout,
+                                ServerFailureKind::ServerRcode(Rcode::ServFail) => Self::ServFail,
+                                ServerFailureKind::Transport(
+                                    ExchangeTransportError::Connect { .. }
+                                    | ExchangeTransportError::Io { .. }
+                                    | ExchangeTransportError::UnexpectedEof,
+                                ) => Self::Transient,
+                                _ => Self::Permanent,
+                            }
+                        }
+                        ExchangeError::NoNameServers | ExchangeError::Encode(_) => Self::Permanent,
+                    };
+                }
                 #[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
                 if let Some(error) = cause.downcast_ref::<NetError>() {
                     return match error {

@@ -6,3 +6,4 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod exchange;
+pub(crate) mod lookup;

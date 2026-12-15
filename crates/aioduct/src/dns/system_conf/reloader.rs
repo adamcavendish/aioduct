@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 
 use super::{ReloadOutcome, ReloadStamp, reload_system_conf_if_changed};
 use crate::AioductError;
+pub(crate) use crate::dns::config::CurrentSystemConfig;
 use crate::dns::config::SystemConfigSnapshot;
 use crate::runtime::EndpointView;
 
@@ -18,20 +19,6 @@ use crate::runtime::EndpointView;
 pub(crate) const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 /// Default interval between automatic system DNS configuration checks.
 pub(crate) const DEFAULT_RELOAD_INTERVAL: Duration = MIN_RELOAD_INTERVAL;
-
-/// Atomic point-in-time snapshot of active system DNS configuration paired with
-/// its topology generation and [`EndpointView`].
-#[derive(Clone, Debug)]
-pub(crate) struct CurrentSystemConfig {
-    /// Active parsed system DNS configuration, hosts table, and OS policy notes.
-    pub(crate) snapshot: Arc<SystemConfigSnapshot>,
-    /// Stable view identity rotated whenever upstream `name_servers` or
-    /// `domain_routes` change across a reload.
-    pub(crate) view: EndpointView,
-    /// Monotonically increasing topology generation incremented in lockstep
-    /// with [`Self::view`] rotation.
-    pub(crate) generation: u64,
-}
 
 trait SystemConfLoader: Send + Sync + 'static {
     fn reload_if_changed(

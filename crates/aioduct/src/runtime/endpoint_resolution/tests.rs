@@ -1,8 +1,8 @@
 use std::future::ready;
 use std::io;
 use std::mem;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_channel::mpsc;
@@ -11,7 +11,10 @@ use tokio::time;
 
 use super::*;
 use crate::runtime::resolve_plan::TestRuntime;
-use crate::{EndpointPlan, FallbackResolver, Resolve, ResolvePlan, ResolveRequest, StaticResolver};
+use crate::{
+    AddressFamily, EndpointPlan, FallbackResolver, Resolve, ResolvePlan, ResolveRequest,
+    StaticResolver,
+};
 
 fn complete_endpoints(addresses: Vec<SocketAddr>) -> EndpointAnswer {
     EndpointAnswer {
