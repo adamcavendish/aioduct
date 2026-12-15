@@ -69,6 +69,38 @@ body {
     text-decoration: none;
 }
 
+.version-banner {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: baseline;
+    gap: var(--xxs) var(--md);
+    padding: var(--xs) var(--sm);
+    background: #15182b;
+    border-bottom: 1px solid #292e4c;
+    font-size: 14px;
+    text-align: center;
+    text-wrap: balance;
+}
+
+.version-banner code {
+    background: #292e4c;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font: 500 1em var(--font-mono);
+    color: var(--ink);
+}
+
+.version-banner a {
+    color: var(--accent);
+    font-weight: 550;
+}
+
+.version-banner a:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
 .topbar, .brand, .hero-links, .runtime-picker, .install, .capabilities h2 {
     display: flex;
     align-items: center;

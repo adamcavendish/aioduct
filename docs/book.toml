@@ -9,6 +9,7 @@ src = "src"
 build-dir = "book"
 
 [output.html]
+additional-css = ["theme/version-banner.css"]
 git-repository-url = "https://github.com/adamcavendish/aioduct"
 edit-url-template = "https://github.com/adamcavendish/aioduct/edit/main/docs/{path}"
 

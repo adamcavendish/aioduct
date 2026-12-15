@@ -1,0 +1,29 @@
+.version-banner {
+    /* mdBook offsets .page by the height of its menu hover area. */
+    position: relative;
+    top: var(--menu-bar-height);
+    z-index: 102;
+    margin-inline: calc(0px - var(--page-padding));
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: baseline;
+    gap: 4px 16px;
+    padding: 8px 12px;
+    background: var(--quote-bg);
+    font-size: 1.4rem;
+    line-height: 1.5;
+    text-align: center;
+    text-wrap: balance;
+}
+
+.version-banner code {
+    font-size: 1em;
+    font-weight: bold;
+}
+
+.version-banner a {
+    color: color-mix(in srgb, var(--links) 50%, var(--fg));
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
