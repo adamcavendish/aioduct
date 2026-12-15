@@ -1,14 +1,20 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "gzip")]
+use aioduct::Netrc;
 use aioduct::{HttpClient, RequestBuilderExt, ResponseExt};
 use aioduct_test_server::h1::H1Server;
+#[cfg(feature = "gzip")]
+use base64::engine::{Engine, general_purpose::STANDARD};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 #[cfg(feature = "deflate")]
 use flate2::write::ZlibEncoder;
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue};
+#[cfg(feature = "gzip")]
+use http::header::{AUTHORIZATION, LOCATION};
 use http::{Response, StatusCode};
 use http_body_util::Full;
 
@@ -302,6 +308,90 @@ async fn assert_gzip_max_decoded_size_rejected(client: impl HttpClient) {
     );
 }
 
+#[cfg(feature = "gzip")]
+struct RedirectGzipFixture {
+    server: H1Server,
+    compressed: Vec<u8>,
+    accept_encodings: Arc<Mutex<Vec<Option<HeaderValue>>>>,
+    netrc: Netrc,
+}
+
+#[cfg(feature = "gzip")]
+impl RedirectGzipFixture {
+    fn spawn() -> Self {
+        let password = aioduct_test_support::random_password();
+        let expected_auth = format!("Basic {}", STANDARD.encode(format!("user:{password}")));
+        let netrc = Netrc::parse(&format!("machine 127.0.0.1 login user password {password}"));
+        let compressed = gzip_compress(b"decoded redirect payload");
+        let server_compressed = compressed.clone();
+        let accept_encodings = Arc::new(Mutex::new(Vec::new()));
+        let capture = accept_encodings.clone();
+
+        let server = H1Server::spawn(move |request| {
+            let compressed = server_compressed.clone();
+            let capture = capture.clone();
+            let expected_auth = expected_auth.clone();
+            async move {
+                assert_eq!(
+                    request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(expected_auth.as_str())
+                );
+                capture
+                    .lock()
+                    .unwrap()
+                    .push(request.headers().get(ACCEPT_ENCODING).cloned());
+                Ok(if request.uri().path() == "/start" {
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(LOCATION, "/final")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .header(CONTENT_ENCODING, "gzip")
+                        .header(CONTENT_LENGTH, compressed.len().to_string())
+                        .body(Full::new(Bytes::from(compressed)))
+                        .unwrap()
+                })
+            }
+        });
+
+        Self {
+            server,
+            compressed,
+            accept_encodings,
+            netrc,
+        }
+    }
+
+    fn start_url(&self) -> String {
+        format!("http://{}/start", self.server.addr)
+    }
+
+    fn assert_accept_encodings(&self) {
+        let accepts = self.accept_encodings.lock().unwrap();
+        assert_eq!(accepts.len(), 6);
+        assert!(accepts[..2].iter().all(Option::is_none));
+        assert!(accepts[2..4].iter().all(|value| {
+            value
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .any(|coding| coding.trim() == "gzip")
+        }));
+        assert!(
+            accepts[4..]
+                .iter()
+                .all(|value| value.as_ref().unwrap() == "gzip")
+        );
+    }
+}
+
 #[cfg(feature = "brotli")]
 async fn brotli_decompresses_response_and_strips_headers(client: impl HttpClient) {
     let payload = "hello brotli multi-runtime contract payload";
@@ -406,6 +496,57 @@ macro_rules! decompression_contract {
                         super::super::super::assert_gzip_max_decoded_size_rejected(client).await;
                     })
                     .unwrap();
+                }
+
+                #[test]
+                fn netrc_and_no_decompression_survive_redirects() {
+                    let fixture = super::super::super::RedirectGzipFixture::spawn();
+                    let url = fixture.start_url();
+
+                    aioduct::runtime::$runtime::block_on(async {
+                        let client = aioduct::$client::builder()
+                            .netrc(fixture.netrc.clone())
+                            .build()
+                            .unwrap();
+
+                        let raw = client
+                            .get(&url)
+                            .unwrap()
+                            .no_decompression()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            raw.headers().get(http::header::CONTENT_ENCODING),
+                            Some(&http::header::HeaderValue::from_static("gzip"))
+                        );
+                        assert_eq!(
+                            raw.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+                            &fixture.compressed.len().to_string()
+                        );
+                        assert_eq!(raw.bytes().await.unwrap().as_ref(), fixture.compressed.as_slice());
+
+                        let decoded = client.get(&url).unwrap().send().await.unwrap();
+                        assert!(!decoded.headers().contains_key(http::header::CONTENT_ENCODING));
+                        assert_eq!(decoded.text().await.unwrap(), "decoded redirect payload");
+
+                        let explicit_raw = client
+                            .get(&url)
+                            .unwrap()
+                            .header_str("accept-encoding", "gzip")
+                            .unwrap()
+                            .no_decompression()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            explicit_raw.bytes().await.unwrap().as_ref(),
+                            fixture.compressed.as_slice()
+                        );
+                    })
+                    .unwrap();
+
+                    fixture.assert_accept_encodings();
                 }
             }
 

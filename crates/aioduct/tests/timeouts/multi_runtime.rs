@@ -4,7 +4,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use aioduct::{AioductError, HttpClient, RequestBuilderExt, ResponseExt, RuntimeCompletion};
+use aioduct::{
+    AioductError, HttpClient, RequestBuilderExt, Resolve, ResolvePlan, ResolveRequest, ResponseExt,
+    RuntimeCompletion,
+};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -163,6 +166,26 @@ async fn assert_stalled_body_read_timeout(response: impl ResponseExt) {
     assert_read_timeout(&error);
 }
 
+#[derive(Clone, Copy)]
+struct PendingResolver;
+
+impl Resolve for PendingResolver {
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::from_future(pending())
+    }
+}
+
+fn assert_connect_timeout(error: &AioductError) {
+    assert!(
+        error.is_timeout(),
+        "expected connect timeout error, got: {error:?}"
+    );
+    assert!(
+        matches!(error.inner().unwrap_or(error), AioductError::ConnectTimeout),
+        "expected inner AioductError::ConnectTimeout, got: {error:?}"
+    );
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! timeout_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -175,8 +198,10 @@ macro_rules! timeout_contract {
                 use http::StatusCode;
 
                 use super::super::super::{
+                    PendingResolver,
                     RawH1Server,
                     RuntimeCompletion,
+                    assert_connect_timeout,
                     assert_request_timeout,
                     assert_stalled_body_read_timeout,
                     spawn_delayed_server,
@@ -304,6 +329,47 @@ macro_rules! timeout_contract {
                             .unwrap();
                         assert_eq!(response.status(), StatusCode::OK);
                         assert_eq!(response.text().await.unwrap(), "012");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn per_request_read_timeout_tightens_client_default() {
+                    $runtime::block_on(async {
+                        let server = RawH1Server::spawn_stalled_body();
+                        let client = Client::builder()
+                            .read_timeout(Duration::from_secs(5))
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let response = client
+                            .get(&server.url())
+                            .unwrap()
+                            .read_timeout(Duration::from_millis(80))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_stalled_body_read_timeout(response).await;
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn connect_timeout_fires_on_stalled_resolve() {
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .resolver(PendingResolver)
+                            .connect_timeout(Duration::from_millis(80))
+                            .timeout(Duration::from_secs(2))
+                            .build()
+                            .unwrap();
+                        let error = client
+                            .get("http://stalled.invalid/")
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert_connect_timeout(&error);
                     })
                     .unwrap();
                 }

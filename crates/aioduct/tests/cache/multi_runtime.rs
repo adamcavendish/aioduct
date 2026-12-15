@@ -1,11 +1,12 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use aioduct::{HttpCache, ResponseExt, RuntimeCompletion};
+use aioduct::{HttpCache, ResponseExt, RetryConfig, RuntimeCompletion};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::header::{
     ACCEPT_LANGUAGE, AGE, CACHE_CONTROL, CONTENT_LANGUAGE, CONTENT_LENGTH, ETAG, HeaderName,
-    HeaderValue, IF_NONE_MATCH, VARY,
+    HeaderValue, IF_NONE_MATCH, RETRY_AFTER, VARY,
 };
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -149,6 +150,61 @@ impl CacheOrigin {
         })
     }
 
+    fn spawn_stale_if_error_5xx_resource() -> Self {
+        Self::spawn(|index, _req| {
+            if index == 0 {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CACHE_CONTROL, "max-age=0, stale-if-error=3600")
+                    .header(ETAG, "\"v1\"")
+                    .body(Full::new(Bytes::from_static(b"fresh-stale-data")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"server error")))
+                    .unwrap()
+            }
+        })
+    }
+
+    fn spawn_stale_if_error_ok_resource() -> Self {
+        Self::spawn(|_index, _req| {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "max-age=0, stale-if-error=3600")
+                .header(ETAG, "\"v1\"")
+                .body(Full::new(Bytes::from_static(b"cached-before-shutdown")))
+                .unwrap()
+        })
+    }
+
+    fn spawn_retry_revalidation_resource() -> Self {
+        Self::spawn(|index, req| match index {
+            0 => Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "max-age=0, must-revalidate")
+                .header(ETAG, "\"retry-v1\"")
+                .body(Full::new(Bytes::from_static(b"retry-cached")))
+                .unwrap(),
+            1 => {
+                assert_eq!(req.if_none_match.as_deref(), Some("\"retry-v1\""));
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(RETRY_AFTER, "0")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+            _ => {
+                assert_eq!(req.if_none_match.as_deref(), Some("\"retry-v1\""));
+                Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+        })
+    }
+
     fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.server.addr)
     }
@@ -275,8 +331,8 @@ macro_rules! cache_contract {
                 use http::header::{ACCEPT_LANGUAGE, HeaderValue};
 
                 use super::super::super::{
-                    CacheOrigin, HttpCache, RuntimeCompletion, assert_cached_ok_body,
-                    assert_etag_response, assert_ok_body,
+                    CacheOrigin, Duration, HttpCache, RetryConfig, RuntimeCompletion,
+                    assert_cached_ok_body, assert_etag_response, assert_ok_body,
                 };
 
                 #[test]
@@ -411,6 +467,76 @@ macro_rules! cache_contract {
                         assert_ok_body(after_post_get, "get-v2").await;
 
                         origin.assert_post_invalidation_sequence(b"mutate");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn stale_if_error_serves_cached_response_on_5xx() {
+                    $runtime::block_on(async {
+                        let origin = CacheOrigin::spawn_stale_if_error_5xx_resource();
+                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let url = origin.url("/stale-5xx");
+
+                        let first = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(first, "fresh-stale-data").await;
+
+                        $runtime::sleep(Duration::from_millis(10)).await;
+
+                        let second = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(second, "fresh-stale-data").await;
+                        assert_eq!(origin.requests().len(), 2);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn stale_if_error_serves_cached_response_on_network_error() {
+                    $runtime::block_on(async {
+                        let origin = CacheOrigin::spawn_stale_if_error_ok_resource();
+                        let url = origin.url("/stale-net");
+                        let client = Client::builder()
+                            .cache(HttpCache::new())
+                            .no_connection_reuse()
+                            .timeout(Duration::from_millis(500))
+                            .build()
+                            .unwrap();
+
+                        let first = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(first, "cached-before-shutdown").await;
+
+                        // Shut down the origin completely so the next attempt hits a connect error.
+                        drop(origin);
+                        $runtime::sleep(Duration::from_millis(10)).await;
+
+                        let second = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(second, "cached-before-shutdown").await;
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn configured_retry_preserves_cache_revalidation_state() {
+                    $runtime::block_on(async {
+                        let origin = CacheOrigin::spawn_retry_revalidation_resource();
+                        let client = Client::builder()
+                            .cache(HttpCache::new())
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(1)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .build()
+                            .unwrap();
+                        let url = origin.url("/retry-revalidation");
+
+                        let first = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(first, "retry-cached").await;
+
+                        let second = client.get(&url).unwrap().send().await.unwrap();
+                        assert_ok_body(second, "retry-cached").await;
+
+                        assert_eq!(origin.requests().len(), 3);
                     })
                     .unwrap();
                 }
