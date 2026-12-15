@@ -13,18 +13,64 @@ use http_body::Frame;
 
 use crate::error::AioductError;
 
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while matches!(value.first(), Some(b' ' | b'\t')) {
+        value = &value[1..];
+    }
+    while matches!(value.last(), Some(b' ' | b'\t')) {
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
 /// HTTP/1.0 persistence is opt-in. A close option always wins (RFC 9112 §9.3).
 pub(crate) fn connection_close(version: http::Version, headers: &HeaderMap) -> bool {
     if version == http::Version::HTTP_09 {
         return true;
     }
+    //= references/rfc/rfc9112.txt#section-6.1
+    //# A server or client that receives an HTTP/1.0 message containing a
+    //# Transfer-Encoding header field MUST treat the message as if the
+    //# framing is faulty, even if a Content-Length is present, and close the
+    //# connection after processing the message.
+    if version == http::Version::HTTP_10 && headers.contains_key(TRANSFER_ENCODING) {
+        return true;
+    }
+    //= references/rfc/rfc9112.txt#section-6.3
+    //# 3.  If a message is received with both a Transfer-Encoding and a
+    //#     Content-Length header field, the Transfer-Encoding overrides the
+    //#     Content-Length.  Such a message might indicate an attempt to
+    //#     perform request smuggling (Section 11.2) or response splitting
+    //#     (Section 11.1) and ought to be handled as an error.
+    if headers.contains_key(TRANSFER_ENCODING) && headers.contains_key(CONTENT_LENGTH) {
+        return true;
+    }
+    //= references/rfc/rfc9112.txt#section-9.3
+    //# A recipient determines whether a connection is persistent or not
+    //# based on the protocol version and Connection header field
+    //# (Section 7.6.1 of [HTTP]) in the most recently received message, if
+    //# any:
+    //#
+    //# *  If the "close" connection option is present (Section 9.6), the
+    //#    connection will not persist after the current response; else,
+    //#
+    //# *  If the received protocol is HTTP/1.1 (or later), the connection
+    //#    will persist after the current response; else,
+    //#
+    //# *  If the received protocol is HTTP/1.0, the "keep-alive" connection
+    //#    option is present, either the recipient is not a proxy or the
+    //#    message is a response, and the recipient wishes to honor the
+    //#    HTTP/1.0 "keep-alive" mechanism, the connection will persist after
+    //#    the current response; otherwise,
+    //#
+    //# *  The connection will close after the current response.
     let mut keep_alive = version != http::Version::HTTP_10;
     for token in headers
         .get_all(http::header::CONNECTION)
         .iter()
         .flat_map(|field| field.as_bytes().split(|&byte| byte == b','))
     {
-        let token = token.trim_ascii();
+        let token = trim_ows(token);
         if token.eq_ignore_ascii_case(b"close") {
             return true;
         }
@@ -58,6 +104,15 @@ pub(crate) fn parse_content_length(
     headers: &HeaderMap,
     context: &str,
 ) -> Result<Option<u64>, AioductError> {
+    //= references/rfc/rfc9112.txt#section-6.3
+    //# 5.  If a message is received without Transfer-Encoding and with an
+    //#     invalid Content-Length header field, then the message framing is
+    //#     invalid and the recipient MUST treat it as an unrecoverable
+    //#     error, unless the field value can be successfully parsed as a
+    //#     comma-separated list (Section 5.6.1 of [HTTP]), all values in the
+    //#     list are valid, and all values in the list are the same (in which
+    //#     case, the message is processed with that single value used as the
+    //#     Content-Length field value).
     let mut parsed = None;
     for value in headers.get_all(CONTENT_LENGTH) {
         let value = value.to_str().map_err(|error| {
@@ -86,6 +141,12 @@ pub(crate) fn parse_content_length(
 }
 
 pub(crate) fn known_h1_content_length(headers: &HeaderMap) -> Option<u64> {
+    //= references/rfc/rfc9112.txt#section-6.3
+    //# 3.  If a message is received with both a Transfer-Encoding and a
+    //#     Content-Length header field, the Transfer-Encoding overrides the
+    //#     Content-Length.  Such a message might indicate an attempt to
+    //#     perform request smuggling (Section 11.2) or response splitting
+    //#     (Section 11.1) and ought to be handled as an error.
     if headers.contains_key(TRANSFER_ENCODING) {
         return None;
     }
@@ -98,10 +159,13 @@ pub(crate) fn validate_response_content_length(
     headers: &mut HeaderMap,
     context: &str,
 ) -> Result<Option<u64>, AioductError> {
+    //= references/rfc/rfc9112.txt#section-6.3
+    //# 2.  Any 2xx (Successful) response to a CONNECT request implies that
+    //#     the connection will become a tunnel immediately after the empty
+    //#     line that concludes the header fields.  A client MUST ignore any
+    //#     Content-Length or Transfer-Encoding header fields received in
+    //#     such a message.
     if *request_method == http::Method::CONNECT && status.is_success() {
-        // RFC 7230 section 3.3.3 requires clients to ignore both fields on a
-        // successful CONNECT response, including values that would otherwise
-        // be invalid framing metadata.
         headers.remove(CONTENT_LENGTH);
         headers.remove(TRANSFER_ENCODING);
         return Ok(None);
@@ -162,6 +226,13 @@ impl BodyLengthValidator {
             return Ok(());
         }
         self.finished = true;
+        //= references/rfc/rfc9112.txt#section-6.3
+        //# 6.  If a valid Content-Length header field is present without
+        //#     Transfer-Encoding, its decimal value defines the expected message
+        //#     body length in octets.  If the sender closes the connection or
+        //#     the recipient times out before the indicated number of octets are
+        //#     received, the recipient MUST consider the message to be
+        //#     incomplete and close the connection.
         if let Some(expected) = self.expected
             && self.seen != expected
         {
@@ -304,6 +375,26 @@ mod tests {
         headers
     }
 
+    //= references/rfc/rfc9112.txt#section-9.3
+    //= type=test
+    //# A recipient determines whether a connection is persistent or not
+    //# based on the protocol version and Connection header field
+    //# (Section 7.6.1 of [HTTP]) in the most recently received message, if
+    //# any:
+    //#
+    //# *  If the "close" connection option is present (Section 9.6), the
+    //#    connection will not persist after the current response; else,
+    //#
+    //# *  If the received protocol is HTTP/1.1 (or later), the connection
+    //#    will persist after the current response; else,
+    //#
+    //# *  If the received protocol is HTTP/1.0, the "keep-alive" connection
+    //#    option is present, either the recipient is not a proxy or the
+    //#    message is a response, and the recipient wishes to honor the
+    //#    HTTP/1.0 "keep-alive" mechanism, the connection will persist after
+    //#    the current response; otherwise,
+    //#
+    //# *  The connection will close after the current response.
     #[test]
     fn persistence_uses_the_http_version_and_all_connection_options() {
         use http::{Version, header::CONNECTION};
@@ -313,15 +404,66 @@ mod tests {
         headers.append(CONNECTION, HeaderValue::from_static("x, Keep-Alive"));
         assert!(!connection_close(Version::HTTP_10, &headers));
         assert!(connection_close(Version::HTTP_09, &headers));
+
+        // Non-matching tokens with "close" as a substring must not trigger close.
+        let mut non_close = HeaderMap::new();
+        non_close.append(CONNECTION, HeaderValue::from_static("x-close, close-now"));
+        assert!(!connection_close(Version::HTTP_11, &non_close));
+
+        // Empty list elements and HTAB OWS around `close` are handled per RFC 9110 §5.6.1.2.
+        let mut tab_close = HeaderMap::new();
+        tab_close.append(CONNECTION, HeaderValue::from_static(" , \tclose\t , "));
+        assert!(connection_close(Version::HTTP_11, &tab_close));
+
         headers.append(CONNECTION, HeaderValue::from_static("Close, y"));
         for version in [Version::HTTP_10, Version::HTTP_11] {
             assert!(connection_close(version, &headers));
         }
+
+        let mut close_before_keep_alive = HeaderMap::new();
+        close_before_keep_alive.append(CONNECTION, HeaderValue::from_static("close, keep-alive"));
+        assert!(connection_close(Version::HTTP_10, &close_before_keep_alive));
+        assert!(connection_close(Version::HTTP_11, &close_before_keep_alive));
     }
 
+    //= references/rfc/rfc9112.txt#section-6.1
+    //= type=test
+    //# A server or client that receives an HTTP/1.0 message containing a
+    //# Transfer-Encoding header field MUST treat the message as if the
+    //# framing is faulty, even if a Content-Length is present, and close the
+    //# connection after processing the message.
+    #[test]
+    fn http10_with_transfer_encoding_forces_close_even_with_keep_alive_and_cl() {
+        use http::{Version, header::CONNECTION};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert!(connection_close(Version::HTTP_10, &headers));
+
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        assert!(connection_close(Version::HTTP_10, &headers));
+    }
+
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 5.  If a message is received without Transfer-Encoding and with an
+    //#     invalid Content-Length header field, then the message framing is
+    //#     invalid and the recipient MUST treat it as an unrecoverable
+    //#     error, unless the field value can be successfully parsed as a
+    //#     comma-separated list (Section 5.6.1 of [HTTP]), all values in the
+    //#     list are valid, and all values in the list are the same (in which
+    //#     case, the message is processed with that single value used as the
+    //#     Content-Length field value).
     #[test]
     fn normalizes_identical_content_length_values() {
-        for values in [&["5", "5"][..], &["5, 5"][..], &["005", "5"][..]] {
+        for values in [
+            &["5", "5"][..],
+            &["5, 5"][..],
+            &[" 5 , \t5\t "][..],
+            &["005", "5"][..],
+            &["5, 5", "05"][..],
+        ] {
             let mut headers = headers(values);
             assert_eq!(
                 normalize_content_length(&mut headers, "test").unwrap(),
@@ -330,27 +472,61 @@ mod tests {
             assert_eq!(headers.get_all(CONTENT_LENGTH).iter().count(), 1);
             assert_eq!(headers[CONTENT_LENGTH], "5");
         }
+
+        let mut max_headers = headers(&["18446744073709551615"]);
+        assert_eq!(
+            normalize_content_length(&mut max_headers, "test").unwrap(),
+            Some(u64::MAX)
+        );
     }
 
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 3.  If a message is received with both a Transfer-Encoding and a
+    //#     Content-Length header field, the Transfer-Encoding overrides the
+    //#     Content-Length.  Such a message might indicate an attempt to
+    //#     perform request smuggling (Section 11.2) or response splitting
+    //#     (Section 11.1) and ought to be handled as an error.
     #[test]
     fn known_h1_length_requires_unambiguous_content_length_framing() {
+        use http::{Version, header::CONNECTION};
+
         assert_eq!(known_h1_content_length(&headers(&["5", "005"])), Some(5));
 
         let mut chunked = headers(&["5"]);
         chunked.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        chunked.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
         assert_eq!(known_h1_content_length(&chunked), None);
+        assert!(connection_close(Version::HTTP_11, &chunked));
         assert_eq!(known_h1_content_length(&headers(&["5", "6"])), None);
         assert_eq!(known_h1_content_length(&headers(&["+5"])), None);
     }
 
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 5.  If a message is received without Transfer-Encoding and with an
+    //#     invalid Content-Length header field, then the message framing is
+    //#     invalid and the recipient MUST treat it as an unrecoverable
+    //#     error, unless the field value can be successfully parsed as a
+    //#     comma-separated list (Section 5.6.1 of [HTTP]), all values in the
+    //#     list are valid, and all values in the list are the same (in which
+    //#     case, the message is processed with that single value used as the
+    //#     Content-Length field value).
     #[test]
     fn rejects_malformed_conflicting_and_out_of_range_content_length() {
         for values in [
             &[""][..],
+            &["   "][..],
             &["5,"][..],
+            &[",5"][..],
+            &["5,,5"][..],
+            &["5, , 5"][..],
             &["+5"][..],
+            &["-5"][..],
             &["5 6"][..],
+            &["5, 6"][..],
             &["5", "6"][..],
+            &["5", "abc"][..],
             &["18446744073709551616"][..],
         ] {
             assert!(
@@ -358,6 +534,10 @@ mod tests {
                 "accepted {values:?}"
             );
         }
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(CONTENT_LENGTH, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(normalize_content_length(&mut non_utf8, "test").is_err());
     }
 
     #[test]
@@ -388,6 +568,13 @@ mod tests {
         assert_eq!(head[CONTENT_LENGTH], "9");
     }
 
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 2.  Any 2xx (Successful) response to a CONNECT request implies that
+    //#     the connection will become a tunnel immediately after the empty
+    //#     line that concludes the header fields.  A client MUST ignore any
+    //#     Content-Length or Transfer-Encoding header fields received in
+    //#     such a message.
     #[test]
     fn ignores_all_successful_connect_framing_fields() {
         let statuses = [
@@ -436,6 +623,14 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 6.  If a valid Content-Length header field is present without
+    //#     Transfer-Encoding, its decimal value defines the expected message
+    //#     body length in octets.  If the sender closes the connection or
+    //#     the recipient times out before the indicated number of octets are
+    //#     received, the recipient MUST consider the message to be
+    //#     incomplete and close the connection.
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn content_length_body_accepts_exact_and_rejects_short_or_long_streams() {
@@ -479,6 +674,14 @@ mod tests {
         assert!(error.to_string().contains("exceeds Content-Length 3"));
     }
 
+    //= references/rfc/rfc9112.txt#section-6.3
+    //= type=test
+    //# 6.  If a valid Content-Length header field is present without
+    //#     Transfer-Encoding, its decimal value defines the expected message
+    //#     body length in octets.  If the sender closes the connection or
+    //#     the recipient times out before the indicated number of octets are
+    //#     received, the recipient MUST consider the message to be
+    //#     incomplete and close the connection.
     #[test]
     fn body_length_validator_uses_declared_length_for_size_and_end_stream() {
         let validator = BodyLengthValidator::exact(3);
@@ -487,6 +690,10 @@ mod tests {
             Some(3)
         );
         assert!(!validator.is_end_stream(true));
+
+        let mut short = validator;
+        short.record(2, "test").unwrap();
+        assert!(short.finish("test").is_err());
 
         let mut validator = validator;
         validator.record(3, "test").unwrap();

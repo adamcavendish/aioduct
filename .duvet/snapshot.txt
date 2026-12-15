@@ -155,6 +155,69 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    directive (Section 5.2.2.10), a shared cache recipient MUST ignore
     TEXT[!MUST,implementation,test]:    the Expires header field.
 
+SPECIFICATION: references/rfc/rfc9112.txt
+  SECTION: [Transfer-Encoding](#section-6.1)
+    TEXT[!MUST,implementation,test]:    A server or client that receives an HTTP/1.0 message containing a
+    TEXT[!MUST,implementation,test]:    Transfer-Encoding header field MUST treat the message as if the
+    TEXT[!MUST,implementation,test]:    framing is faulty, even if a Content-Length is present, and close the
+    TEXT[!MUST,implementation,test]:    connection after processing the message.
+
+  SECTION: [Message Body Length](#section-6.3)
+    TEXT[!MUST,implementation,test]:    2.  Any 2xx (Successful) response to a CONNECT request implies that
+    TEXT[!MUST,implementation,test]:        the connection will become a tunnel immediately after the empty
+    TEXT[!MUST,implementation,test]:        line that concludes the header fields.  A client MUST ignore any
+    TEXT[!MUST,implementation,test]:        Content-Length or Transfer-Encoding header fields received in
+    TEXT[!MUST,implementation,test]:        such a message.
+    TEXT[implementation,test]:    3.  If a message is received with both a Transfer-Encoding and a
+    TEXT[implementation,test]:        Content-Length header field, the Transfer-Encoding overrides the
+    TEXT[implementation,test]:        Content-Length.  Such a message might indicate an attempt to
+    TEXT[implementation,test]:        perform request smuggling (Section 11.2) or response splitting
+    TEXT[implementation,test]:        (Section 11.1) and ought to be handled as an error.
+    TEXT[!MUST,implementation,test]:    5.  If a message is received without Transfer-Encoding and with an
+    TEXT[!MUST,implementation,test]:        invalid Content-Length header field, then the message framing is
+    TEXT[!MUST,implementation,test]:        invalid and the recipient MUST treat it as an unrecoverable
+    TEXT[!MUST,implementation,test]:        error, unless the field value can be successfully parsed as a
+    TEXT[!MUST,implementation,test]:        comma-separated list (Section 5.6.1 of [HTTP]), all values in the
+    TEXT[!MUST,implementation,test]:        list are valid, and all values in the list are the same (in which
+    TEXT[!MUST,implementation,test]:        case, the message is processed with that single value used as the
+    TEXT[!MUST,implementation,test]:        Content-Length field value).
+    TEXT[!MUST,implementation,test]:    6.  If a valid Content-Length header field is present without
+    TEXT[!MUST,implementation,test]:        Transfer-Encoding, its decimal value defines the expected message
+    TEXT[!MUST,implementation,test]:        body length in octets.  If the sender closes the connection or
+    TEXT[!MUST,implementation,test]:        the recipient times out before the indicated number of octets are
+    TEXT[!MUST,implementation,test]:        received, the recipient MUST consider the message to be
+    TEXT[!MUST,implementation,test]:        incomplete and close the connection.
+
+  SECTION: [Persistence](#section-9.3)
+    TEXT[implementation,test]:    A recipient determines whether a connection is persistent or not
+    TEXT[implementation,test]:    based on the protocol version and Connection header field
+    TEXT[implementation,test]:    (Section 7.6.1 of [HTTP]) in the most recently received message, if
+    TEXT[implementation,test]:    any:
+    TEXT[implementation,test]:    *  If the "close" connection option is present (Section 9.6), the
+    TEXT[implementation,test]:       connection will not persist after the current response; else,
+    TEXT[implementation,test]:    *  If the received protocol is HTTP/1.1 (or later), the connection
+    TEXT[implementation,test]:       will persist after the current response; else,
+    TEXT[implementation,test]:    *  If the received protocol is HTTP/1.0, the "keep-alive" connection
+    TEXT[implementation,test]:       option is present, either the recipient is not a proxy or the
+    TEXT[implementation,test]:       message is a response, and the recipient wishes to honor the
+    TEXT[implementation,test]:       HTTP/1.0 "keep-alive" mechanism, the connection will persist after
+    TEXT[implementation,test]:       the current response; otherwise,
+    TEXT[implementation,test]:    *  The connection will close after the current response.
+    TEXT[!MUST,implementation,test]: Likewise, a
+    TEXT[!MUST,implementation,test]:    client MUST read the entire response message body if it intends to
+    TEXT[!MUST,implementation,test]:    reuse the same connection for a subsequent request.
+
+  SECTION: [Tear-down](#section-9.6)
+    TEXT[!MUST,implementation,test]:    A client that sends a "close" connection option MUST NOT send further
+    TEXT[!MUST,implementation,test]:    requests on that connection (after the one containing the "close")
+    TEXT[!MUST,implementation,test]:    and MUST close the connection after reading the final response
+    TEXT[!MUST,implementation,test]:    message corresponding to this request.
+    TEXT[!MUST,implementation,test]:    A client that receives a "close" connection option MUST cease sending
+    TEXT[!MUST,implementation,test]:    requests on that connection and close the connection after reading
+    TEXT[!MUST,implementation,test]:    the response message containing the "close" connection option; if
+    TEXT[!MUST,implementation,test]:    additional pipelined requests had been sent on the connection, the
+    TEXT[!MUST,implementation,test]:    client SHOULD NOT assume that they will be processed by the server.
+
 SPECIFICATION: references/rfc/rfc9421.txt
   SECTION: [The Signature-Input HTTP Field](#section-4.1)
     TEXT[!MUST,implementation,test]:    Multiple Signature-Input fields MAY be included in a single HTTP

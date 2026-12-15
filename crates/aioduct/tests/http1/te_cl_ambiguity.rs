@@ -23,8 +23,14 @@ fn client_with_read_timeout() -> HttpEngineSend<TokioRuntime, TcpConnector> {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// When both Transfer-Encoding: chunked and Content-Length are present,
-/// the chunked encoding MUST take priority per RFC 7230 Section 3.3.3.
+/// the chunked encoding MUST take priority per RFC 9112 Section 6.3 item 3.
 /// The Content-Length header MUST be ignored.
+//= references/rfc/rfc9112.txt#section-6.3
+//# 3.  If a message is received with both a Transfer-Encoding and a
+//#     Content-Length header field, the Transfer-Encoding overrides the
+//#     Content-Length.  Such a message might indicate an attempt to
+//#     perform request smuggling (Section 11.2) or response splitting
+//#     (Section 11.1) and ought to be handled as an error.
 #[tokio::test]
 async fn chunked_takes_priority_over_content_length() {
     // Raw server sends:
@@ -77,6 +83,13 @@ async fn chunked_takes_priority_over_content_length() {
 /// Server declares Content-Length: 1048576 (1 MB) but sends only 100 bytes
 /// then closes the connection. The client MUST NOT return Ok with the
 /// truncated 100 bytes — it must produce a timeout or connect error.
+//= references/rfc/rfc9112.txt#section-6.3
+//# 6.  If a valid Content-Length header field is present without
+//#     Transfer-Encoding, its decimal value defines the expected message
+//#     body length in octets.  If the sender closes the connection or
+//#     the recipient times out before the indicated number of octets are
+//#     received, the recipient MUST consider the message to be
+//#     incomplete and close the connection.
 #[tokio::test]
 async fn oversized_content_length_early_close_errors() {
     // Use raw_streaming_server to send headers claiming 1 MB + 100 bytes of
