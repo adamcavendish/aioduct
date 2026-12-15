@@ -19,7 +19,12 @@ pub use store::{CacheStore, InMemoryCacheStore};
 
 #[cfg(test)]
 use crate::http_date::parse_http_date as httpdate_parse;
-use headers::{cache_timing, parse_cache_control};
+#[cfg(test)]
+use headers::cache_timing;
+use headers::{
+    cache_timing_with_receipt, merge_revalidation_headers, parse_cache_control,
+    sanitize_stored_headers, validators_match_for_freshen,
+};
 use policy::{is_cacheable_method, is_cacheable_status, is_unsafe_method, vary_matches};
 
 pub(crate) fn can_store_request(method: &Method, headers: &HeaderMap) -> bool {
@@ -219,83 +224,75 @@ impl HttpCache {
             return;
         }
 
-        let directives = parse_cache_control(headers);
-
-        //= references/rfc/rfc9111.txt#section-5.2.2.5
-        //# The no-store response directive indicates that a cache MUST NOT store
-        //# any part of either the immediate request or the response and MUST NOT
-        //# use the response to satisfy any other request.
-        //
-        //= references/rfc/rfc9111.txt#section-5.2.2.7
-        //# The unqualified private response directive indicates that a shared
-        //# cache MUST NOT store the response (i.e., the response is intended for
-        //# a single user).
-        if directives.no_store || directives.private {
-            return;
-        }
-
-        let has_validators = headers.contains_key(ETAG) || headers.contains_key(LAST_MODIFIED);
-        //= references/rfc/rfc9111.txt#section-5.2.2.4
-        //# The no-cache response directive, in its unqualified form (without an
-        //# argument), indicates that the response MUST NOT be used to satisfy
-        //# any other request without forwarding it for validation and receiving
-        //# a successful response; see Section 4.3.
-        if directives.no_cache && !has_validators {
-            return;
-        }
-
-        let mut names = Vec::new();
-        for value in headers.get_all(VARY) {
-            let Ok(value) = value.to_str() else {
-                return;
-            };
-            for field in value
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                let Ok(name) = HeaderName::from_bytes(field.as_bytes()) else {
-                    return;
-                };
-                if name == "*" || policy::unresolved_host(&name, request_headers) {
-                    return;
-                }
-                names.push(name);
-            }
-        }
-        names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        names.dedup();
-        let request_vary_headers = names
-            .into_iter()
-            .map(|name| {
-                let values = request_headers.get_all(&name).iter().cloned().collect();
-                (name, values)
-            })
-            .collect();
-
-        let (initial_age, max_age) = cache_timing(headers, directives.max_age, SystemTime::now());
-        let entry = CacheEntry {
+        let sanitized_headers = sanitize_stored_headers(headers);
+        let Some(entry) = build_cache_entry(
             status,
-            headers: headers.clone(),
-            body: body.clone(),
-            stored_at: Instant::now(),
-            max_age,
-            etag: headers
-                .get(ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from),
-            last_modified: headers
-                .get(LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from),
-            no_cache: directives.no_cache,
-            initial_age,
-            stale_while_revalidate: directives.stale_while_revalidate,
-            stale_if_error: directives.stale_if_error,
-            request_vary_headers,
+            sanitized_headers,
+            headers,
+            body.clone(),
+            request_headers,
+            Instant::now(),
+            SystemTime::now(),
+        ) else {
+            return;
         };
 
         self.store.put(method, uri, entry);
+    }
+
+    //= references/rfc/rfc9111.txt#section-4.3.4
+    //# For each stored response identified, the cache MUST update its header
+    //# fields with the header fields provided in the 304 (Not Modified)
+    //# response, as per Section 3.2.
+    pub(crate) fn revalidate(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        cached: CachedResponse,
+        not_modified_headers: &HeaderMap,
+        request_headers: &HeaderMap,
+    ) -> CachedResponse {
+        if !validators_match_for_freshen(&cached.headers, not_modified_headers) {
+            return cached;
+        }
+
+        let merged_headers = merge_revalidation_headers(&cached.headers, not_modified_headers);
+        let captured_at = Instant::now();
+        let now = SystemTime::now();
+        let directives = parse_cache_control(&merged_headers);
+        let (initial_age, _max_age) = cache_timing_with_receipt(
+            &merged_headers,
+            not_modified_headers,
+            directives.max_age,
+            now,
+        );
+
+        let updated = CachedResponse {
+            status: cached.status,
+            headers: merged_headers.clone(),
+            body: cached.body.clone(),
+            age: initial_age,
+            captured_at,
+            staleness: Duration::ZERO,
+        };
+
+        if can_store_request(method, request_headers) && is_cacheable_status(cached.status) {
+            if let Some(entry) = build_cache_entry(
+                cached.status,
+                merged_headers,
+                not_modified_headers,
+                cached.body,
+                request_headers,
+                captured_at,
+                now,
+            ) {
+                self.store.put(method, uri, entry);
+            } else {
+                self.store.remove(method, uri);
+            }
+        }
+
+        updated
     }
 
     pub(crate) fn invalidate(&self, method: &Method, uri: &Uri) {
@@ -366,9 +363,99 @@ impl CachedResponse {
         );
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers;
-        let _ = response.headers_mut().try_insert(AGE, age.as_secs().into());
+        response.headers_mut().insert(AGE, age.as_secs().into());
         response
     }
+}
+
+fn build_cache_entry(
+    status: StatusCode,
+    stored_headers: HeaderMap,
+    receipt_headers: &HeaderMap,
+    body: Bytes,
+    request_headers: &HeaderMap,
+    stored_at: Instant,
+    now: SystemTime,
+) -> Option<CacheEntry> {
+    let directives = parse_cache_control(&stored_headers);
+
+    //= references/rfc/rfc9111.txt#section-5.2.2.5
+    //# The no-store response directive indicates that a cache MUST NOT store
+    //# any part of either the immediate request or the response and MUST NOT
+    //# use the response to satisfy any other request.
+    //
+    //= references/rfc/rfc9111.txt#section-5.2.2.7
+    //# The unqualified private response directive indicates that a shared
+    //# cache MUST NOT store the response (i.e., the response is intended for
+    //# a single user).
+    if directives.no_store || directives.private {
+        return None;
+    }
+
+    let has_validators =
+        stored_headers.contains_key(ETAG) || stored_headers.contains_key(LAST_MODIFIED);
+    //= references/rfc/rfc9111.txt#section-5.2.2.4
+    //# The no-cache response directive, in its unqualified form (without an
+    //# argument), indicates that the response MUST NOT be used to satisfy
+    //# any other request without forwarding it for validation and receiving
+    //# a successful response; see Section 4.3.
+    if directives.no_cache && !has_validators {
+        return None;
+    }
+
+    let mut names = Vec::new();
+    for value in stored_headers.get_all(VARY) {
+        let Ok(value) = value.to_str() else {
+            return None;
+        };
+        for field in value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let Ok(name) = HeaderName::from_bytes(field.as_bytes()) else {
+                return None;
+            };
+            if name == "*" || policy::unresolved_host(&name, request_headers) {
+                return None;
+            }
+            names.push(name);
+        }
+    }
+    names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    names.dedup();
+    let request_vary_headers = names
+        .into_iter()
+        .map(|name| {
+            let values = request_headers.get_all(&name).iter().cloned().collect();
+            (name, values)
+        })
+        .collect();
+
+    let (initial_age, max_age) =
+        cache_timing_with_receipt(&stored_headers, receipt_headers, directives.max_age, now);
+    let etag = stored_headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let last_modified = stored_headers
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    Some(CacheEntry {
+        status,
+        headers: stored_headers,
+        body,
+        stored_at,
+        max_age,
+        etag,
+        last_modified,
+        no_cache: directives.no_cache,
+        initial_age,
+        stale_while_revalidate: directives.stale_while_revalidate,
+        stale_if_error: directives.stale_if_error,
+        request_vary_headers,
+    })
 }
 
 #[cfg(test)]

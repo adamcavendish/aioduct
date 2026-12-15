@@ -1280,7 +1280,8 @@ impl<'a, B> ExecuteMachine<'a, B> {
         match action {
             PostExecuteAction::Done => {
                 if resp.status() == StatusCode::NOT_MODIFIED
-                    && let Some(cached) = hop.cache.as_mut().and_then(|cache| cache.entry.take())
+                    && let Some(cache_hop) = hop.cache.as_mut()
+                    && let Some(cached) = cache_hop.entry.take()
                 {
                     let attempt = self.current_attempt();
                     observer.response_disposition(
@@ -1289,6 +1290,17 @@ impl<'a, B> ExecuteMachine<'a, B> {
                         ResponseDisposition::CacheRevalidation,
                     );
                     observer.stop_cleanup(attempt);
+                    let cached = if let Some(cache) = &self.core.cache {
+                        cache.revalidate(
+                            &self.current_method,
+                            &self.current_uri,
+                            cached,
+                            resp.headers(),
+                            &cache_hop.request_headers,
+                        )
+                    } else {
+                        cached
+                    };
                     drop(resp);
                     let http_resp = cached.into_http_response();
                     let mut final_resp = Response::from_boxed(http_resp, self.current_uri.clone());

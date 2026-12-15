@@ -4,12 +4,15 @@ use aioduct::{HttpCache, ResponseExt, RuntimeCompletion};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_LANGUAGE, AGE, CACHE_CONTROL, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, VARY,
+    ACCEPT_LANGUAGE, AGE, CACHE_CONTROL, CONTENT_LANGUAGE, CONTENT_LENGTH, ETAG, HeaderName,
+    HeaderValue, IF_NONE_MATCH, VARY,
 };
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 
 const X_CACHED: HeaderName = HeaderName::from_static("x-cached");
+const X_VERSION: HeaderName = HeaderName::from_static("x-version");
+const X_REVALIDATED: HeaderName = HeaderName::from_static("x-revalidated");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedCacheRequest {
@@ -94,12 +97,18 @@ impl CacheOrigin {
                     .header(CACHE_CONTROL, "max-age=0, must-revalidate")
                     .header(ETAG, "\"v1\"")
                     .header(X_CACHED, "yes")
+                    .header(X_VERSION, "1")
+                    .header(CONTENT_LANGUAGE, "en")
                     .body(Full::new(Bytes::from_static(b"revalidated-body")))
                     .unwrap()
             } else if req.if_none_match.as_deref() == Some("\"v1\"") {
                 Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(ETAG, "\"v1\"")
+                    .header(CACHE_CONTROL, "max-age=3600")
+                    .header(X_VERSION, "2")
+                    .header(X_REVALIDATED, "yes")
+                    .header(CONTENT_LANGUAGE, "en-US")
                     .body(Full::new(Bytes::new()))
                     .unwrap()
             } else {
@@ -210,7 +219,7 @@ async fn assert_etag_response(
     response: impl ResponseExt,
     expected_etag: &'static str,
     expected_body: &str,
-    expect_age: bool,
+    revalidated: bool,
 ) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -221,10 +230,36 @@ async fn assert_etag_response(
         response.headers().get(&X_CACHED),
         Some(&HeaderValue::from_static("yes"))
     );
-    if expect_age {
+    if revalidated {
         assert!(
             response.headers().contains_key(AGE),
             "revalidated response should include Age header"
+        );
+        assert_eq!(
+            response.headers().get(&X_VERSION),
+            Some(&HeaderValue::from_static("2"))
+        );
+        assert_eq!(
+            response.headers().get(&X_REVALIDATED),
+            Some(&HeaderValue::from_static("yes"))
+        );
+        assert_eq!(
+            response.headers().get(CONTENT_LANGUAGE),
+            Some(&HeaderValue::from_static("en-US"))
+        );
+        assert_ne!(
+            response.headers().get(CONTENT_LENGTH),
+            Some(&HeaderValue::from_static("0")),
+            "304 must not overwrite stored Content-Length with 0"
+        );
+    } else {
+        assert_eq!(
+            response.headers().get(&X_VERSION),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            response.headers().get(CONTENT_LANGUAGE),
+            Some(&HeaderValue::from_static("en"))
         );
     }
     assert_eq!(response.text().await.unwrap(), expected_body);
@@ -292,6 +327,10 @@ macro_rules! send_cache_contract {
 
                         let second = client.get(&url).unwrap().send().await.unwrap();
                         assert_etag_response(second, "\"v1\"", "revalidated-body", true).await;
+
+                        // Third GET must hit the freshened cache entry directly (max-age=3600 from 304).
+                        let third = client.get(&url).unwrap().send().await.unwrap();
+                        assert_etag_response(third, "\"v1\"", "revalidated-body", true).await;
 
                         origin.assert_revalidated_with_if_none_match("\"v1\"");
                     })
@@ -456,6 +495,10 @@ mod contract {
 
                     let second = client.get_local(&url).unwrap().send().await.unwrap();
                     assert_etag_response(second, "\"v1\"", "revalidated-body", true).await;
+
+                    // Third GET must hit the freshened cache entry directly (max-age=3600 from 304).
+                    let third = client.get_local(&url).unwrap().send().await.unwrap();
+                    assert_etag_response(third, "\"v1\"", "revalidated-body", true).await;
 
                     origin.assert_revalidated_with_if_none_match("\"v1\"");
                 })

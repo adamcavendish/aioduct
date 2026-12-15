@@ -13,6 +13,27 @@ conveniently represent.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9111.txt#section-3.1"
+level = "MUST"
+quote = '''
+Header fields that are specific to the proxy that a cache uses
+when forwarding a request MUST NOT be stored, unless the cache
+incorporates the identity of the proxy into the cache key.
+Effectively, this is limited to Proxy-Authenticate (Section 11.7.1
+of [HTTP]), Proxy-Authentication-Info (Section 11.7.3 of [HTTP]),
+and Proxy-Authorization (Section 11.7.2 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3.2"
+level = "MUST"
+quote = '''
+When doing so, the cache MUST add each header field in the provided
+response to the stored response, replacing field values that are
+already present, with the following exceptions:
+'''
+
+[[spec]]
 target = "references/rfc/rfc9111.txt#section-4.2.4"
 level = "MUST"
 quote = '''
@@ -20,6 +41,29 @@ A cache MUST NOT generate a stale response if it is prohibited by an
 explicit in-protocol directive (e.g., by a no-cache response
 directive, a must-revalidate response directive, or an applicable
 s-maxage or proxy-revalidate response directive; see Section 5.2.2).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.3.4"
+level = "MUST"
+quote = '''
+If the new response contains one or more "strong validators" (see
+Section 8.8.1 of [HTTP]), then each of those strong validators
+identifies a selected representation for update.  All the stored
+responses in the initial set with one of those same strong
+validators are identified for update.  If none of the initial set
+contains at least one of the same strong validators, then the
+cache MUST NOT use the new response to update any stored
+responses.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.3.4"
+level = "MUST"
+quote = '''
+For each stored response identified, the cache MUST update its header
+fields with the header fields provided in the 304 (Not Modified)
+response, as per Section 3.2.
 '''
 
 [[spec]]

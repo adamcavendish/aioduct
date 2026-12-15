@@ -1693,3 +1693,407 @@ fn max_age_and_s_maxage_ignore_conflicting_expires_header() {
         }
     }
 }
+
+//= references/rfc/rfc9111.txt#section-3.1
+//= type=test
+//# Header fields that are specific to the proxy that a cache uses
+//# when forwarding a request MUST NOT be stored, unless the cache
+//# incorporates the identity of the proxy into the cache key.
+//# Effectively, this is limited to Proxy-Authenticate (Section 11.7.1
+//# of [HTTP]), Proxy-Authentication-Info (Section 11.7.3 of [HTTP]),
+//# and Proxy-Authorization (Section 11.7.2 of [HTTP]).
+#[test]
+fn store_strips_hop_by_hop_connection_nominated_and_proxy_headers() {
+    use http::header::{
+        CONNECTION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING,
+        UPGRADE,
+    };
+
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/sanitized".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+    headers.insert(CONNECTION, "keep-alive, x-hop-custom".parse().unwrap());
+    headers.insert("keep-alive", "timeout=5".parse().unwrap());
+    headers.insert("x-hop-custom", "drop-me".parse().unwrap());
+    headers.insert("proxy-connection", "keep-alive".parse().unwrap());
+    headers.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+    headers.insert(UPGRADE, "h2c".parse().unwrap());
+    headers.insert(TE, "trailers".parse().unwrap());
+    headers.insert(TRAILER, "x-trailer".parse().unwrap());
+    headers.insert(PROXY_AUTHENTICATE, "Basic realm=\"proxy\"".parse().unwrap());
+    headers.insert(
+        "proxy-authentication-info",
+        "nextnonce=\"abc\"".parse().unwrap(),
+    );
+    headers.insert(PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+    headers.insert("x-unrecognized-keep", "preserved".parse().unwrap());
+
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"payload"),
+        &HeaderMap::new(),
+    );
+
+    let CacheLookup::Fresh(cached) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
+        panic!("expected fresh cache entry");
+    };
+    for forbidden in [
+        "connection",
+        "keep-alive",
+        "x-hop-custom",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-authenticate",
+        "proxy-authentication-info",
+        "proxy-authorization",
+    ] {
+        assert!(
+            !cached.headers.contains_key(forbidden),
+            "header `{forbidden}` must not be stored"
+        );
+    }
+    assert_eq!(
+        cached.headers.get("x-unrecognized-keep").unwrap(),
+        "preserved"
+    );
+}
+
+//= references/rfc/rfc9111.txt#section-3.2
+//= type=test
+//# When doing so, the cache MUST add each header field in the provided
+//# response to the stored response, replacing field values that are
+//# already present, with the following exceptions:
+//
+//= references/rfc/rfc9111.txt#section-4.3.4
+//= type=test
+//# For each stored response identified, the cache MUST update its header
+//# fields with the header fields provided in the 304 (Not Modified)
+//# response, as per Section 3.2.
+#[test]
+fn revalidate_304_merges_headers_freshens_store_and_enforces_exclusions() {
+    use http::header::{
+        CONNECTION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION,
+        CONTENT_RANGE, DATE, PROXY_AUTHENTICATE,
+    };
+
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/freshen".parse().unwrap();
+    let mut stored_headers = HeaderMap::new();
+    stored_headers.insert(CACHE_CONTROL, "max-age=0, must-revalidate".parse().unwrap());
+    stored_headers.insert(ETAG, "\"v1\"".parse().unwrap());
+    stored_headers.insert(CONTENT_LENGTH, "16".parse().unwrap());
+    stored_headers.insert(CONTENT_LANGUAGE, "en".parse().unwrap());
+    stored_headers.insert(CONTENT_LOCATION, "/old".parse().unwrap());
+    stored_headers.insert(AGE, "90".parse().unwrap());
+    stored_headers.insert(DATE, "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap());
+    stored_headers.append("x-multi", "old-1".parse().unwrap());
+    stored_headers.append("x-multi", "old-2".parse().unwrap());
+    stored_headers.insert("x-keep", "unchanged".parse().unwrap());
+
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &stored_headers,
+        &Bytes::from_static(b"revalidated-body"),
+        &HeaderMap::new(),
+    );
+
+    let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+    else {
+        panic!("expected stale entry before revalidation");
+    };
+
+    let mut not_modified = HeaderMap::new();
+    not_modified.insert(ETAG, "\"v1\"".parse().unwrap());
+    not_modified.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+    not_modified.insert(CONTENT_LANGUAGE, "en-US".parse().unwrap());
+    not_modified.insert(CONTENT_LOCATION, "/new".parse().unwrap());
+    not_modified.insert("x-added", "from-304".parse().unwrap());
+    not_modified.append("x-multi", "new-1".parse().unwrap());
+    not_modified.append("x-multi", "new-2".parse().unwrap());
+    // Must be excluded from update per RFC 9111 §3.1 and §3.2.
+    not_modified.insert(CONTENT_LENGTH, "0".parse().unwrap());
+    not_modified.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+    not_modified.insert(CONTENT_RANGE, "bytes 0-15/16".parse().unwrap());
+    not_modified.insert(CONNECTION, "x-304-hop".parse().unwrap());
+    not_modified.insert("x-304-hop", "drop".parse().unwrap());
+    not_modified.insert(PROXY_AUTHENTICATE, "Basic realm=\"p\"".parse().unwrap());
+
+    let updated = cache.revalidate(&Method::GET, &uri, cached, &not_modified, &HeaderMap::new());
+    let resp = updated.into_http_response();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[CACHE_CONTROL], "max-age=3600");
+    assert_eq!(resp.headers()[CONTENT_LANGUAGE], "en-US");
+    assert_eq!(resp.headers()[CONTENT_LOCATION], "/new");
+    assert_eq!(resp.headers()["x-added"], "from-304");
+    assert_eq!(resp.headers()["x-keep"], "unchanged");
+    let multi: Vec<&str> = resp
+        .headers()
+        .get_all("x-multi")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(multi, vec!["new-1", "new-2"]);
+
+    // Excluded headers must not overwrite or leak into the stored entry.
+    assert_eq!(resp.headers()[CONTENT_LENGTH], "16");
+    assert!(!resp.headers().contains_key(CONTENT_ENCODING));
+    assert!(!resp.headers().contains_key(CONTENT_RANGE));
+    assert!(!resp.headers().contains_key(CONNECTION));
+    assert!(!resp.headers().contains_key("x-304-hop"));
+    assert!(!resp.headers().contains_key(PROXY_AUTHENTICATE));
+
+    // Stale Age (90) and old Date (1994) must not bleed into the freshened entry.
+    let age_secs: u64 = resp.headers()[AGE].to_str().unwrap().parse().unwrap();
+    assert!(
+        age_secs < 5,
+        "freshened entry should reset Age instead of inheriting stale 90s/1994 Date, got {age_secs}"
+    );
+
+    // Subsequent lookup must now be Fresh directly from the updated CacheStore.
+    let CacheLookup::Fresh(fresh) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
+        panic!("expected freshened entry to be Fresh on subsequent lookup");
+    };
+    assert_eq!(fresh.headers[CONTENT_LANGUAGE], "en-US");
+    assert_eq!(fresh.headers["x-added"], "from-304");
+    assert_eq!(fresh.headers[CONTENT_LENGTH], "16");
+}
+
+//= references/rfc/rfc9111.txt#section-4.3.4
+//= type=test
+//# If the new response contains one or more "strong validators" (see
+//# Section 8.8.1 of [HTTP]), then each of those strong validators
+//# identifies a selected representation for update.  All the stored
+//# responses in the initial set with one of those same strong
+//# validators are identified for update.  If none of the initial set
+//# contains at least one of the same strong validators, then the
+//# cache MUST NOT use the new response to update any stored
+//# responses.
+#[test]
+fn revalidate_304_enforces_validator_matching_rules() {
+    let uri: Uri = "http://example.com/validators".parse().unwrap();
+
+    // 1. Mismatched strong ETag must not update stored entry.
+    {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0, must-revalidate".parse().unwrap());
+        stored.insert(ETAG, "\"v1\"".parse().unwrap());
+        stored.insert("x-ver", "1".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"body"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut mismatch = HeaderMap::new();
+        mismatch.insert(ETAG, "\"v2\"".parse().unwrap());
+        mismatch.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+        mismatch.insert("x-ver", "2".parse().unwrap());
+
+        let returned = cache.revalidate(&Method::GET, &uri, cached, &mismatch, &HeaderMap::new());
+        assert_eq!(returned.headers["x-ver"], "1");
+        let CacheLookup::Stale { cached: after, .. } =
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("mismatched strong ETag must not freshen stored entry");
+        };
+        assert_eq!(after.headers["x-ver"], "1");
+    }
+
+    // 2. Strong 304 ETag must not match a weak stored ETag (RFC 9110 §8.8.3.2).
+    {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+        stored.insert(ETAG, "W/\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"body"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut strong_304 = HeaderMap::new();
+        strong_304.insert(ETAG, "\"v1\"".parse().unwrap());
+        strong_304.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+
+        let _ = cache.revalidate(&Method::GET, &uri, cached, &strong_304, &HeaderMap::new());
+        assert!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Stale { .. }
+            ),
+            "strong 304 ETag must not freshen a weak stored ETag"
+        );
+    }
+
+    // 3. Matching weak ETag and matching Last-Modified both freshen the stored entry.
+    {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+        stored.insert(ETAG, "\"v1\"".parse().unwrap());
+        stored.insert(
+            LAST_MODIFIED,
+            "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+        );
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"body"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut weak_304 = HeaderMap::new();
+        weak_304.insert(ETAG, "W/\"v1\"".parse().unwrap());
+        weak_304.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+        let _ = cache.revalidate(&Method::GET, &uri, cached, &weak_304, &HeaderMap::new());
+        assert!(matches!(
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+            CacheLookup::Fresh(_)
+        ));
+    }
+
+    {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+        stored.insert(
+            LAST_MODIFIED,
+            "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+        );
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"body"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut lm_304 = HeaderMap::new();
+        lm_304.insert(
+            LAST_MODIFIED,
+            "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+        );
+        lm_304.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+        let _ = cache.revalidate(&Method::GET, &uri, cached, &lm_304, &HeaderMap::new());
+        assert!(matches!(
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+            CacheLookup::Fresh(_)
+        ));
+    }
+
+    // 4. Validator-less 304 must not freshen a stored entry that carries a validator.
+    {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+        stored.insert(ETAG, "\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"body"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut bare_304 = HeaderMap::new();
+        bare_304.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
+        let _ = cache.revalidate(&Method::GET, &uri, cached, &bare_304, &HeaderMap::new());
+        assert!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Stale { .. }
+            ),
+            "validator-less 304 must not freshen a validator-bearing stored entry"
+        );
+    }
+}
+
+#[test]
+fn revalidate_304_evicts_entry_when_updated_to_no_store_or_private() {
+    let uri: Uri = "http://example.com/evict".parse().unwrap();
+    for directive in ["no-store", "private"] {
+        let cache = HttpCache::new();
+        let mut stored = HeaderMap::new();
+        stored.insert(CACHE_CONTROL, "max-age=0".parse().unwrap());
+        stored.insert(ETAG, "\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored,
+            &Bytes::from_static(b"secret"),
+            &HeaderMap::new(),
+        );
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale");
+        };
+        let mut not_modified = HeaderMap::new();
+        not_modified.insert(ETAG, "\"v1\"".parse().unwrap());
+        not_modified.insert(CACHE_CONTROL, directive.parse().unwrap());
+
+        let returned =
+            cache.revalidate(&Method::GET, &uri, cached, &not_modified, &HeaderMap::new());
+        assert_eq!(returned.headers[CACHE_CONTROL], directive);
+        assert!(
+            matches!(
+                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+                CacheLookup::Miss
+            ),
+            "304 with `{directive}` must evict the stored entry"
+        );
+    }
+}
+
+#[test]
+fn into_http_response_overwrites_stale_age_header() {
+    let mut headers = HeaderMap::new();
+    headers.insert(AGE, "10".parse().unwrap());
+    let cached = CachedResponse {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::from_static(b"ok"),
+        age: Duration::from_secs(42),
+        captured_at: Instant::now(),
+        staleness: Duration::ZERO,
+    };
+    let resp = cached.into_http_response();
+    assert_eq!(resp.headers().get_all(AGE).iter().count(), 1);
+    assert_eq!(resp.headers()[AGE], "42");
+}
