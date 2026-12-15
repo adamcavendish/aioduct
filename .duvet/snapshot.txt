@@ -63,6 +63,237 @@ SPECIFICATION: references/rfc/rfc5452.txt
     TEXT[!MUST,implementation,test,todo]:    [RFC2181]).
     TEXT[!MUST,implementation,test,todo]:    A mismatch and the response MUST be considered invalid.
 
+SPECIFICATION: references/rfc/rfc6265.txt
+  SECTION: [Dates](#section-5.1.1)
+    TEXT[!MUST,implementation,test]:    3.  If the year-value is greater than or equal to 70 and less than or
+    TEXT[!MUST,implementation,test]:        equal to 99, increment the year-value by 1900.
+    TEXT[!MUST,implementation,test]:    4.  If the year-value is greater than or equal to 0 and less than or
+    TEXT[!MUST,implementation,test]:        equal to 69, increment the year-value by 2000.
+    TEXT[!MUST,implementation,test]:    5.  Abort these steps and fail to parse the cookie-date if:
+    TEXT[!MUST,implementation,test]:        *  at least one of the found-day-of-month, found-month, found-
+    TEXT[!MUST,implementation,test]:           year, or found-time flags is not set,
+    TEXT[!MUST,implementation,test]:        *  the day-of-month-value is less than 1 or greater than 31,
+    TEXT[!MUST,implementation,test]:        *  the year-value is less than 1601,
+    TEXT[!MUST,implementation,test]:        *  the hour-value is greater than 23,
+    TEXT[!MUST,implementation,test]:        *  the minute-value is greater than 59, or
+    TEXT[!MUST,implementation,test]:        *  the second-value is greater than 59.
+
+  SECTION: [Domain Matching](#section-5.1.3)
+    TEXT[implementation,test]:    A string domain-matches a given domain string if at least one of the
+    TEXT[implementation,test]:    following conditions hold:
+    TEXT[implementation,test]:    o  The domain string and the string are identical.  (Note that both
+    TEXT[implementation,test]:       the domain string and the string will have been canonicalized to
+    TEXT[implementation,test]:       lower case at this point.)
+    TEXT[implementation,test]:    o  All of the following conditions hold:
+    TEXT[implementation,test]:       *  The domain string is a suffix of the string.
+    TEXT[implementation,test]:       *  The last character of the string that is not included in the
+    TEXT[implementation,test]:          domain string is a %x2E (".") character.
+    TEXT[implementation,test]:       *  The string is a host name (i.e., not an IP address).
+
+  SECTION: [Paths and Path-Match](#section-5.1.4)
+    TEXT[!MUST,implementation,test]:    2.  If the uri-path is empty or if the first character of the uri-
+    TEXT[!MUST,implementation,test]:        path is not a %x2F ("/") character, output %x2F ("/") and skip
+    TEXT[!MUST,implementation,test]:        the remaining steps.
+    TEXT[!MUST,implementation,test]:    3.  If the uri-path contains no more than one %x2F ("/") character,
+    TEXT[!MUST,implementation,test]:        output %x2F ("/") and skip the remaining step.
+    TEXT[!MUST,implementation,test]:    4.  Output the characters of the uri-path from the first character up
+    TEXT[!MUST,implementation,test]:        to, but not including, the right-most %x2F ("/").
+    TEXT[implementation,test]:    A request-path path-matches a given cookie-path if at least one of
+    TEXT[implementation,test]:    the following conditions holds:
+    TEXT[implementation,test]:    o  The cookie-path and the request-path are identical.
+    TEXT[implementation,test]:    o  The cookie-path is a prefix of the request-path, and the last
+    TEXT[implementation,test]:       character of the cookie-path is %x2F ("/").
+    TEXT[implementation,test]:    o  The cookie-path is a prefix of the request-path, and the first
+    TEXT[implementation,test]:       character of the request-path that is not included in the cookie-
+    TEXT[implementation,test]:       path is a %x2F ("/") character.
+
+  SECTION: [The Set-Cookie Header](#section-5.2)
+    TEXT[!MUST,implementation,test]:    2.  If the name-value-pair string lacks a %x3D ("=") character,
+    TEXT[!MUST,implementation,test]:        ignore the set-cookie-string entirely.
+    TEXT[!MUST,implementation,test]:    3.  The (possibly empty) name string consists of the characters up
+    TEXT[!MUST,implementation,test]:        to, but not including, the first %x3D ("=") character, and the
+    TEXT[!MUST,implementation,test]:        (possibly empty) value string consists of the characters after
+    TEXT[!MUST,implementation,test]:        the first %x3D ("=") character.
+    TEXT[!MUST,implementation,test]:    4.  Remove any leading or trailing WSP characters from the name
+    TEXT[!MUST,implementation,test]:        string and the value string.
+    TEXT[!MUST,implementation,test]:    5.  If the name string is empty, ignore the set-cookie-string
+    TEXT[!MUST,implementation,test]:        entirely.
+
+  SECTION: [The Max-Age Attribute](#section-5.2.2)
+    TEXT[!MUST,implementation,test]:    If the first character of the attribute-value is not a DIGIT or a "-"
+    TEXT[!MUST,implementation,test]:    character, ignore the cookie-av.
+    TEXT[!MUST,implementation,test]:    If the remainder of attribute-value contains a non-DIGIT character,
+    TEXT[!MUST,implementation,test]:    ignore the cookie-av.
+    TEXT[!MUST,implementation,test]:    Let delta-seconds be the attribute-value converted to an integer.
+    TEXT[!MUST,implementation,test]:    If delta-seconds is less than or equal to zero (0), let expiry-time
+    TEXT[!MUST,implementation,test]:    be the earliest representable date and time.  Otherwise, let the
+    TEXT[!MUST,implementation,test]:    expiry-time be the current date and time plus delta-seconds seconds.
+
+  SECTION: [The Domain Attribute](#section-5.2.3)
+    TEXT[!MUST,implementation,test]:    If the attribute-value is empty, the behavior is undefined.  However,
+    TEXT[!MUST,implementation,test]:    the user agent SHOULD ignore the cookie-av entirely.
+    TEXT[!MUST,implementation,test]:    If the first character of the attribute-value string is %x2E ("."):
+    TEXT[!MUST,implementation,test]:       Let cookie-domain be the attribute-value without the leading %x2E
+    TEXT[!MUST,implementation,test]:       (".") character.
+    TEXT[!MUST,implementation,test]:    Otherwise:
+    TEXT[!MUST,implementation,test]:       Let cookie-domain be the entire attribute-value.
+    TEXT[!MUST,implementation,test]:    Convert the cookie-domain to lower case.
+
+  SECTION: [The Path Attribute](#section-5.2.4)
+    TEXT[!MUST,implementation,test]:    If the attribute-value is empty or if the first character of the
+    TEXT[!MUST,implementation,test]:    attribute-value is not %x2F ("/"):
+    TEXT[!MUST,implementation,test]:       Let cookie-path be the default-path.
+    TEXT[!MUST,implementation,test]:    Otherwise:
+    TEXT[!MUST,implementation,test]:       Let cookie-path be the attribute-value.
+
+  SECTION: [The Secure Attribute](#section-5.2.5)
+    TEXT[!MUST,implementation,test]:    If the attribute-name case-insensitively matches the string "Secure",
+    TEXT[!MUST,implementation,test]:    the user agent MUST append an attribute to the cookie-attribute-list
+    TEXT[!MUST,implementation,test]:    with an attribute-name of Secure and an empty attribute-value.
+
+  SECTION: [The HttpOnly Attribute](#section-5.2.6)
+    TEXT[!MUST,implementation,test]:    If the attribute-name case-insensitively matches the string
+    TEXT[!MUST,implementation,test]:    "HttpOnly", the user agent MUST append an attribute to the cookie-
+    TEXT[!MUST,implementation,test]:    attribute-list with an attribute-name of HttpOnly and an empty
+    TEXT[!MUST,implementation,test]:    attribute-value.
+
+  SECTION: [Storage Model](#section-5.3)
+    TEXT[!MUST,implementation,test]:    3.   If the cookie-attribute-list contains an attribute with an
+    TEXT[!MUST,implementation,test]:         attribute-name of "Max-Age":
+    TEXT[!MUST,implementation,test]:            Set the cookie's persistent-flag to true.
+    TEXT[!MUST,implementation,test]:            Set the cookie's expiry-time to attribute-value of the last
+    TEXT[!MUST,implementation,test]:            attribute in the cookie-attribute-list with an attribute-name
+    TEXT[!MUST,implementation,test]:            of "Max-Age".
+    TEXT[!MUST,implementation,test]:         Otherwise, if the cookie-attribute-list contains an attribute
+    TEXT[!MUST,implementation,test]:         with an attribute-name of "Expires" (and does not contain an
+    TEXT[!MUST,implementation,test]:         attribute with an attribute-name of "Max-Age"):
+    TEXT[!MUST,implementation,test]:            Set the cookie's persistent-flag to true.
+    TEXT[!MUST,implementation,test]:            Set the cookie's expiry-time to attribute-value of the last
+    TEXT[!MUST,implementation,test]:            attribute in the cookie-attribute-list with an attribute-name
+    TEXT[!MUST,implementation,test]:            of "Expires".
+    TEXT[!MUST,implementation,test]:    6.   If the domain-attribute is non-empty:
+    TEXT[!MUST,implementation,test]:            If the canonicalized request-host does not domain-match the
+    TEXT[!MUST,implementation,test]:            domain-attribute:
+    TEXT[!MUST,implementation,test]:               Ignore the cookie entirely and abort these steps.
+    TEXT[!MUST,implementation,test]:            Otherwise:
+    TEXT[!MUST,implementation,test]:               Set the cookie's host-only-flag to false.
+    TEXT[!MUST,implementation,test]:               Set the cookie's domain to the domain-attribute.
+    TEXT[!MUST,implementation,test]:         Otherwise:
+    TEXT[!MUST,implementation,test]:            Set the cookie's host-only-flag to true.
+    TEXT[!MUST,implementation,test]:            Set the cookie's domain to the canonicalized request-host.
+    TEXT[!MUST,implementation,test]:         3.  Update the creation-time of the newly created cookie to
+    TEXT[!MUST,implementation,test]:             match the creation-time of the old-cookie.
+    TEXT[!MUST,implementation,test]:         4.  Remove the old-cookie from the cookie store.
+    TEXT[!MUST,implementation,test]:    The user agent MUST evict all expired cookies from the cookie store
+    TEXT[!MUST,implementation,test]:    if, at any time, an expired cookie exists in the cookie store.
+
+  SECTION: [The Cookie Header](#section-5.4)
+    TEXT[!MUST,implementation,test]:    When the user agent generates an HTTP request, the user agent MUST
+    TEXT[!MUST,implementation,test]:    NOT attach more than one Cookie header field.
+    TEXT[!MUST,implementation,test]:    1.  Let cookie-list be the set of cookies from the cookie store that
+    TEXT[!MUST,implementation,test]:        meets all of the following requirements:
+    TEXT[!MUST,implementation,test]:        *  Either:
+    TEXT[!MUST,implementation,test]:              The cookie's host-only-flag is true and the canonicalized
+    TEXT[!MUST,implementation,test]:              request-host is identical to the cookie's domain.
+    TEXT[!MUST,implementation,test]:           Or:
+    TEXT[!MUST,implementation,test]:              The cookie's host-only-flag is false and the canonicalized
+    TEXT[!MUST,implementation,test]:              request-host domain-matches the cookie's domain.
+    TEXT[!MUST,implementation,test]:        *  The request-uri's path path-matches the cookie's path.
+    TEXT[!MUST,implementation,test]:        *  If the cookie's secure-only-flag is true, then the request-
+    TEXT[!MUST,implementation,test]:           uri's scheme must denote a "secure" protocol (as defined by
+    TEXT[!MUST,implementation,test]:           the user agent).
+    TEXT[!SHOULD,implementation,test]:    2.  The user agent SHOULD sort the cookie-list in the following
+    TEXT[!SHOULD,implementation,test]:        order:
+    TEXT[!SHOULD,implementation,test]:        *  Cookies with longer paths are listed before cookies with
+    TEXT[!SHOULD,implementation,test]:           shorter paths.
+    TEXT[!SHOULD,implementation,test]:        *  Among cookies that have equal-length path fields, cookies with
+    TEXT[!SHOULD,implementation,test]:           earlier creation-times are listed before cookies with later
+    TEXT[!SHOULD,implementation,test]:           creation-times.
+    TEXT[!MUST,implementation,test]:    4.  Serialize the cookie-list into a cookie-string by processing each
+    TEXT[!MUST,implementation,test]:        cookie in the cookie-list in order:
+    TEXT[!MUST,implementation,test]:        1.  Output the cookie's name, the %x3D ("=") character, and the
+    TEXT[!MUST,implementation,test]:            cookie's value.
+    TEXT[!MUST,implementation,test]:        2.  If there is an unprocessed cookie in the cookie-list, output
+    TEXT[!MUST,implementation,test]:            the characters %x3B and %x20 ("; ").
+
+SPECIFICATION: references/rfc/rfc6797.txt
+  SECTION: [Strict-Transport-Security HTTP Response Header Field](#section-6.1)
+    TEXT[!MUST,implementation,test]:    2.  All directives MUST appear only once in an STS header field.
+    TEXT[!MUST,implementation,test]:        Directives are either optional or required, as stipulated in
+    TEXT[!MUST,implementation,test]:        their definitions.
+    TEXT[!MUST,implementation,test]:    4.  UAs MUST ignore any STS header field containing directives, or
+    TEXT[!MUST,implementation,test]:        other header field value data, that does not conform to the
+    TEXT[!MUST,implementation,test]:        syntax defined in this specification.
+    TEXT[!MUST,implementation,test]:    5.  If an STS header field contains directive(s) not recognized by
+    TEXT[!MUST,implementation,test]:        the UA, the UA MUST ignore the unrecognized directives, and if
+    TEXT[!MUST,implementation,test]:        the STS header field otherwise satisfies the above requirements
+    TEXT[!MUST,implementation,test]:        (1 through 4), the UA MUST process the recognized directives.
+
+  SECTION: [The max-age Directive](#section-6.1.1)
+    TEXT[!MUST,implementation,test]:    The syntax of the max-age directive's REQUIRED value (after
+    TEXT[!MUST,implementation,test]:    quoted-string unescaping, if necessary) is defined as:
+    TEXT[!MUST,implementation,test]:     max-age-value = delta-seconds
+    TEXT[!MUST,implementation,test]:     delta-seconds = <1*DIGIT, defined in [RFC2616], Section 3.3.2>
+
+  SECTION: [The includeSubDomains Directive](#section-6.1.2)
+    TEXT[implementation,test]:    The OPTIONAL "includeSubDomains" directive is a valueless directive
+    TEXT[implementation,test]:    which, if present (i.e., it is "asserted"), signals the UA that the
+    TEXT[implementation,test]:    HSTS Policy applies to this HSTS Host as well as any subdomains of
+    TEXT[implementation,test]:    the host's domain name.
+
+  SECTION: [Strict-Transport-Security Response Header Field Processing](#section-8.1)
+    TEXT[!MUST,implementation,test]:       If the max-age header field value token has a value of zero, the
+    TEXT[!MUST,implementation,test]:       UA MUST remove its cached HSTS Policy information (including the
+    TEXT[!MUST,implementation,test]:       includeSubDomains directive, if asserted) if the HSTS Host is
+    TEXT[!MUST,implementation,test]:       known, or the UA MUST NOT note this HSTS Host if it is not yet
+    TEXT[!MUST,implementation,test]:       known.
+    TEXT[!MUST,implementation,test]:       If a UA receives more than one STS header field in an HTTP
+    TEXT[!MUST,implementation,test]:       response message over secure transport, then the UA MUST process
+    TEXT[!MUST,implementation,test]:       only the first such header field.
+    TEXT[!MUST,implementation,test]: If an HTTP response is received over insecure transport, the UA
+    TEXT[!MUST,implementation,test]:       MUST ignore any present STS header field(s).
+
+  SECTION: [Noting an HSTS Host - Storage Model](#section-8.1.1)
+    TEXT[!MUST,implementation,test]:    If the substring matching the host production from the Request-URI
+    TEXT[!MUST,implementation,test]:    (of the message to which the host responded) syntactically matches
+    TEXT[!MUST,implementation,test]:    the IP-literal or IPv4address productions from Section 3.2.2 of
+    TEXT[!MUST,implementation,test]:    [RFC3986], then the UA MUST NOT note this host as a Known HSTS Host.
+    TEXT[!MUST,implementation,test]:    The UA MUST NOT modify the expiry time or the includeSubDomains
+    TEXT[!MUST,implementation,test]:    directive of any superdomain matched Known HSTS Host.
+
+  SECTION: [Known HSTS Host Domain Name Matching](#section-8.2)
+    TEXT[implementation,test]:       Compare the given domain name with the domain name of each of the
+    TEXT[implementation,test]:       UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
+    TEXT[implementation,test]:       domain name, the comparison is done with the given domain name
+    TEXT[implementation,test]:       label-by-label (comparing only labels) using an ASCII case-
+    TEXT[implementation,test]:       insensitive comparison beginning with the rightmost label, and
+    TEXT[implementation,test]:       continuing right-to-left.
+
+  SECTION: [URI Loading and Port Mapping](#section-8.3)
+    TEXT[!MUST,implementation,test]:    3.  Else, if the substring is non-null and syntactically matches the
+    TEXT[!MUST,implementation,test]:        IP-literal or IPv4address productions from Section 3.2.2 of
+    TEXT[!MUST,implementation,test]:        [RFC3986], then there is no match with any Known HSTS Host.
+    TEXT[!MUST,implementation,test]:    5.  If, when performing domain name matching any superdomain match
+    TEXT[!MUST,implementation,test]:        with an asserted includeSubDomains directive is found, or, if no
+    TEXT[!MUST,implementation,test]:        superdomain matches with asserted includeSubDomains directives
+    TEXT[!MUST,implementation,test]:        are found and a congruent match is found (with or without an
+    TEXT[!MUST,implementation,test]:        asserted includeSubDomains directive), then before proceeding
+    TEXT[!MUST,implementation,test]:        with the load:
+    TEXT[!MUST,implementation,test]:           The UA MUST replace the URI scheme with "https" [RFC2818], and
+    TEXT[!MUST,implementation,test]:           if the URI contains an explicit port component of "80", then
+    TEXT[!MUST,implementation,test]:           the UA MUST convert the port component to be "443", or
+    TEXT[!MUST,implementation,test]:           if the URI contains an explicit port component that is not
+    TEXT[!MUST,implementation,test]:           equal to "80", the port component value MUST be preserved;
+    TEXT[!MUST,implementation,test]:           otherwise,
+    TEXT[!MUST,implementation,test]:           if the URI does not contain an explicit port component, the UA
+    TEXT[!MUST,implementation,test]:           MUST NOT add one.
+
+  SECTION: [Missing Strict-Transport-Security Response Header Field](#section-8.6)
+    TEXT[!MUST,implementation,test]:    If a UA receives HTTP responses from a Known HSTS Host over a secure
+    TEXT[!MUST,implementation,test]:    channel but the responses are missing the STS header field, the UA
+    TEXT[!MUST,implementation,test]:    MUST continue to treat the host as a Known HSTS Host until the
+    TEXT[!MUST,implementation,test]:    max-age value for the knowledge of that Known HSTS Host is reached.
+
 SPECIFICATION: references/rfc/rfc6891.txt
   SECTION: [Basic Elements](#section-6.1.1)
     TEXT[!MUST,implementation,test]:    When an OPT RR is included within any DNS message, it MUST be the

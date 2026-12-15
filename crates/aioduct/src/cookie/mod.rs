@@ -89,6 +89,9 @@ struct CookieJarInner {
 
 impl CookieJarInner {
     /// Evict all expired cookies per RFC 6265 §5.3.
+    //= references/rfc/rfc6265.txt#section-5.3
+    //# The user agent MUST evict all expired cookies from the cookie store
+    //# if, at any time, an expired cookie exists in the cookie store.
     fn evict_expired(&mut self, now: SystemTime) {
         self.by_domain.retain(|_, cookies| {
             cookies.retain(|c| !c.expires_at.is_some_and(|exp| exp <= now));
@@ -149,7 +152,11 @@ impl CookieJar {
                     if let Some(existing) = cookies.iter_mut().find(|c| {
                         c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
                     }) {
-                        // RFC 6265 §5.3 Step 11.3: preserve original creation-time.
+                        //= references/rfc/rfc6265.txt#section-5.3
+                        //# 3.  Update the creation-time of the newly created cookie to
+                        //#     match the creation-time of the old-cookie.
+                        //#
+                        //# 4.  Remove the old-cookie from the cookie store.
                         cookie.creation_order = existing.creation_order;
                         *existing = cookie;
                     } else {
@@ -212,6 +219,25 @@ impl CookieJar {
 
         let mut matching_cookies = Vec::new();
 
+        //= references/rfc/rfc6265.txt#section-5.4
+        //# 1.  Let cookie-list be the set of cookies from the cookie store that
+        //#     meets all of the following requirements:
+        //#
+        //#     *  Either:
+        //#
+        //#           The cookie's host-only-flag is true and the canonicalized
+        //#           request-host is identical to the cookie's domain.
+        //#
+        //#        Or:
+        //#
+        //#           The cookie's host-only-flag is false and the canonicalized
+        //#           request-host domain-matches the cookie's domain.
+        //#
+        //#     *  The request-uri's path path-matches the cookie's path.
+        //#
+        //#     *  If the cookie's secure-only-flag is true, then the request-
+        //#        uri's scheme must denote a "secure" protocol (as defined by
+        //#        the user agent).
         for (stored_domain, cookies) in &jar.by_domain {
             for c in cookies {
                 let cookie_domain = c.domain.as_deref().unwrap_or(stored_domain);
@@ -239,7 +265,16 @@ impl CookieJar {
             return None;
         }
 
-        // RFC 6265 §5.4 Step 2: longer paths first, then earlier creation-time.
+        //= references/rfc/rfc6265.txt#section-5.4
+        //# 2.  The user agent SHOULD sort the cookie-list in the following
+        //#     order:
+        //#
+        //#     *  Cookies with longer paths are listed before cookies with
+        //#        shorter paths.
+        //#
+        //#     *  Among cookies that have equal-length path fields, cookies with
+        //#        earlier creation-times are listed before cookies with later
+        //#        creation-times.
         matching_cookies.sort_by(|a, b| {
             b.path
                 .len()
@@ -247,12 +282,24 @@ impl CookieJar {
                 .then_with(|| a.creation_order.cmp(&b.creation_order))
         });
 
+        //= references/rfc/rfc6265.txt#section-5.4
+        //# 4.  Serialize the cookie-list into a cookie-string by processing each
+        //#     cookie in the cookie-list in order:
+        //#
+        //#     1.  Output the cookie's name, the %x3D ("=") character, and the
+        //#         cookie's value.
+        //#
+        //#     2.  If there is an unprocessed cookie in the cookie-list, output
+        //#         the characters %x3B and %x20 ("; ").
         let cookie_header: String = matching_cookies
             .iter()
             .map(|c| format!("{}={}", c.name, c.value))
             .collect::<Vec<_>>()
             .join("; ");
 
+        //= references/rfc/rfc6265.txt#section-5.4
+        //# When the user agent generates an HTTP request, the user agent MUST
+        //# NOT attach more than one Cookie header field.
         let value = cookie_header.parse::<HeaderValue>().ok()?;
         let existing_parts: Vec<&str> = headers
             .get_all(COOKIE)

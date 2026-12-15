@@ -1,0 +1,156 @@
+# Curated RFC 6797 HTTP Strict Transport Security (HSTS) user-agent
+# requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-6.1"
+level = "MUST"
+quote = '''
+2.  All directives MUST appear only once in an STS header field.
+    Directives are either optional or required, as stipulated in
+    their definitions.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-6.1"
+level = "MUST"
+quote = '''
+4.  UAs MUST ignore any STS header field containing directives, or
+    other header field value data, that does not conform to the
+    syntax defined in this specification.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-6.1"
+level = "MUST"
+quote = '''
+5.  If an STS header field contains directive(s) not recognized by
+    the UA, the UA MUST ignore the unrecognized directives, and if
+    the STS header field otherwise satisfies the above requirements
+    (1 through 4), the UA MUST process the recognized directives.
+'''
+
+# Normative syntax for the required max-age directive value.
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-6.1.1"
+level = "MUST"
+quote = '''
+The syntax of the max-age directive's REQUIRED value (after
+quoted-string unescaping, if necessary) is defined as:
+
+ max-age-value = delta-seconds
+
+ delta-seconds = <1*DIGIT, defined in [RFC2616], Section 3.3.2>
+'''
+
+# Semantic definition of the optional valueless includeSubDomains directive.
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-6.1.2"
+quote = '''
+The OPTIONAL "includeSubDomains" directive is a valueless directive
+which, if present (i.e., it is "asserted"), signals the UA that the
+HSTS Policy applies to this HSTS Host as well as any subdomains of
+the host's domain name.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.1"
+level = "MUST"
+quote = '''
+If the max-age header field value token has a value of zero, the
+UA MUST remove its cached HSTS Policy information (including the
+includeSubDomains directive, if asserted) if the HSTS Host is
+known, or the UA MUST NOT note this HSTS Host if it is not yet
+known.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.1"
+level = "MUST"
+quote = '''
+If a UA receives more than one STS header field in an HTTP
+response message over secure transport, then the UA MUST process
+only the first such header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.1"
+level = "MUST"
+quote = '''
+If an HTTP response is received over insecure transport, the UA
+MUST ignore any present STS header field(s).
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.1.1"
+level = "MUST"
+quote = '''
+If the substring matching the host production from the Request-URI
+(of the message to which the host responded) syntactically matches
+the IP-literal or IPv4address productions from Section 3.2.2 of
+[RFC3986], then the UA MUST NOT note this host as a Known HSTS Host.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.1.1"
+level = "MUST"
+quote = '''
+The UA MUST NOT modify the expiry time or the includeSubDomains
+directive of any superdomain matched Known HSTS Host.
+'''
+
+# Normative matching algorithm referenced by Section 8.3 Step 4.
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.2"
+quote = '''
+Compare the given domain name with the domain name of each of the
+UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
+domain name, the comparison is done with the given domain name
+label-by-label (comparing only labels) using an ASCII case-
+insensitive comparison beginning with the rightmost label, and
+continuing right-to-left.
+'''
+
+# Carries the MUST strength from RFC 6797 Section 8.3's lead-in sentence.
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.3"
+level = "MUST"
+quote = '''
+3.  Else, if the substring is non-null and syntactically matches the
+    IP-literal or IPv4address productions from Section 3.2.2 of
+    [RFC3986], then there is no match with any Known HSTS Host.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.3"
+level = "MUST"
+quote = '''
+5.  If, when performing domain name matching any superdomain match
+    with an asserted includeSubDomains directive is found, or, if no
+    superdomain matches with asserted includeSubDomains directives
+    are found and a congruent match is found (with or without an
+    asserted includeSubDomains directive), then before proceeding
+    with the load:
+
+       The UA MUST replace the URI scheme with "https" [RFC2818], and
+
+       if the URI contains an explicit port component of "80", then
+       the UA MUST convert the port component to be "443", or
+
+       if the URI contains an explicit port component that is not
+       equal to "80", the port component value MUST be preserved;
+       otherwise,
+
+       if the URI does not contain an explicit port component, the UA
+       MUST NOT add one.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6797.txt#section-8.6"
+level = "MUST"
+quote = '''
+If a UA receives HTTP responses from a Known HSTS Host over a secure
+channel but the responses are missing the STS header field, the UA
+MUST continue to treat the host as a Known HSTS Host until the
+max-age value for the knowledge of that Known HSTS Host is reached.
+'''

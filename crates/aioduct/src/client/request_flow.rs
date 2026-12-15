@@ -166,6 +166,25 @@ impl<B> HttpEngineCore<B> {
     #[cold]
     #[inline(never)]
     pub(super) fn maybe_upgrade_hsts(&self, uri: Uri) -> Uri {
+        //= references/rfc/rfc6797.txt#section-8.3
+        //# 5.  If, when performing domain name matching any superdomain match
+        //#     with an asserted includeSubDomains directive is found, or, if no
+        //#     superdomain matches with asserted includeSubDomains directives
+        //#     are found and a congruent match is found (with or without an
+        //#     asserted includeSubDomains directive), then before proceeding
+        //#     with the load:
+        //#
+        //#        The UA MUST replace the URI scheme with "https" [RFC2818], and
+        //#
+        //#        if the URI contains an explicit port component of "80", then
+        //#        the UA MUST convert the port component to be "443", or
+        //#
+        //#        if the URI contains an explicit port component that is not
+        //#        equal to "80", the port component value MUST be preserved;
+        //#        otherwise,
+        //#
+        //#        if the URI does not contain an explicit port component, the UA
+        //#        MUST NOT add one.
         if let Some(ref hsts) = self.hsts
             && uri.scheme() == Some(&http::uri::Scheme::HTTP)
             && let Some(authority) = uri.authority()
@@ -174,7 +193,8 @@ impl<B> HttpEngineCore<B> {
             let host = authority.host();
             let port = authority.port_u16();
             let authority_str = match port {
-                Some(80) | Some(443) | None => host.to_owned(),
+                None => host.to_owned(),
+                Some(80) => format!("{host}:443"),
                 Some(p) => format!("{host}:{p}"),
             };
             let upgraded = format!(
@@ -344,6 +364,9 @@ impl<B> HttpEngineCore<B> {
             jar.store_from_response(authority.host(), current_uri.path(), resp.headers());
         }
 
+        //= references/rfc/rfc6797.txt#section-8.1
+        //# If an HTTP response is received over insecure transport, the UA
+        //# MUST ignore any present STS header field(s).
         if let Some(ref hsts) = self.hsts
             && current_uri.scheme() == Some(&http::uri::Scheme::HTTPS)
             && let Some(authority) = current_uri.authority()
