@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use aioduct::{Http3Config, TokioClient};
 use aioduct_dpdk::{
-    DpdkH3ServerEndpoint, DpdkUdpWorker, HybridH3SocketFactory, Ipv4Cidr, NoopFlowHook, PollMode,
+    DpdkH3ServerEndpoint, DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, NoopFlowHook, PollMode,
 };
 use aioduct_dpdk_net::{LinkProfile, MacAddr, NetConfig, SimNetwork};
 use atomic_waker::AtomicWaker;
@@ -106,7 +106,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
         Arc::new(AtomicWaker::new()),
     );
 
-    let client_worker = DpdkUdpWorker::spawn(
+    let client_worker = DpdkWorker::spawn(
         "dpdk-sim-client".to_owned(),
         client_dev,
         NetConfig::new(Ipv4Addr::new(10, 77, 0, 1), 24, Ipv4Addr::new(10, 77, 0, 1)),
@@ -118,7 +118,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
         None,
     )
     .unwrap();
-    let server_worker = DpdkUdpWorker::spawn(
+    let server_worker = DpdkWorker::spawn(
         "dpdk-sim-server".to_owned(),
         server_dev,
         NetConfig::new(Ipv4Addr::new(10, 77, 0, 2), 24, Ipv4Addr::new(10, 77, 0, 1)),
@@ -132,7 +132,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
     .unwrap();
 
     let (dpdk_server_cfg, _cert) = make_dpdk_server_tls();
-    let dpdk_server_sock = server_worker.binder().bind_udp(Some(4433)).unwrap();
+    let dpdk_server_sock = server_worker.handle().bind_udp(Some(4433)).unwrap();
     let dpdk_server_ep = DpdkH3ServerEndpoint::new(dpdk_server_sock, dpdk_server_cfg).unwrap();
     let dpdk_server_task = spawn_dpdk_echo_server(dpdk_server_ep).await;
 
@@ -140,7 +140,7 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
     //    and everything else (including 127.0.0.1) -> OS kernel UDP fallback.
     let dpdk_cidr: Ipv4Cidr = "10.77.0.0/24".parse().unwrap();
     let factory = Arc::new(HybridH3SocketFactory::new(
-        client_worker.binder(),
+        client_worker.handle(),
         vec![dpdk_cidr],
     ));
 

@@ -144,20 +144,25 @@ pub fn pin_current_thread(cpu: usize) {
 mod native {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, CString, c_char, c_void};
+    use std::fmt;
     use std::mem;
     use std::net::Ipv4Addr;
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use aioduct_dpdk_net::{MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TxPacket};
+    use aioduct_dpdk_net::{
+        MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TcpTuple, TxPacket,
+    };
     use aioduct_dpdk_sys::{
         AIODUCT_DPDK_MODE_DEDICATED_VF, AIODUCT_DPDK_MODE_SHARED_BIFURCATED,
         AIODUCT_RX_FLAG_IPV4_CKSUM_BAD, AIODUCT_RX_FLAG_IPV4_CKSUM_GOOD,
+        AIODUCT_RX_FLAG_TCP_CKSUM_BAD, AIODUCT_RX_FLAG_TCP_CKSUM_GOOD,
         AIODUCT_RX_FLAG_UDP_CKSUM_BAD, AIODUCT_RX_FLAG_UDP_CKSUM_GOOD, AIODUCT_TX_FLAG_IPV4_CKSUM,
-        AIODUCT_TX_FLAG_UDP_CKSUM, AioductDpdkActiveCaps, AioductDpdkPortCfg,
-        AioductDpdkPortHandle, AioductDpdkPortInfo, AioductDpdkRxDesc, AioductDpdkStats,
-        AioductDpdkTxDesc, aioduct_dpdk_eal_cleanup, aioduct_dpdk_eal_init,
+        AIODUCT_TX_FLAG_TCP_CKSUM, AIODUCT_TX_FLAG_TCP_TSO, AIODUCT_TX_FLAG_UDP_CKSUM,
+        AioductDpdkActiveCaps, AioductDpdkPortCfg, AioductDpdkPortHandle, AioductDpdkPortInfo,
+        AioductDpdkRxDesc, AioductDpdkStats, AioductDpdkTcpFlowSpec, AioductDpdkTxDesc,
+        aioduct_dpdk_eal_cleanup, aioduct_dpdk_eal_init, aioduct_dpdk_flow_create_tcp_rx,
         aioduct_dpdk_flow_create_udp_rx, aioduct_dpdk_flow_destroy, aioduct_dpdk_port_count,
         aioduct_dpdk_port_probe, aioduct_dpdk_port_setup, aioduct_dpdk_port_stats,
         aioduct_dpdk_port_stop_and_close, aioduct_dpdk_rx_burst, aioduct_dpdk_tx_burst,
@@ -169,7 +174,7 @@ mod native {
     use crate::error::DpdkError;
     use crate::pmd::{ActivePortCaps, PortInfo, PortStats, ensure_cleared_capacity};
     use crate::steering::Steering;
-    use crate::worker::FlowHook;
+    use crate::worker::{FlowHook, NoopFlowHook};
 
     // DPDK forbids reinitialization after cleanup. This flag reserves the
     // one initialization attempt, never permission to call into EAL.
@@ -302,6 +307,9 @@ mod native {
             offloads.tx_ipv4_cksum = raw.has_tx_ipv4_cksum != 0;
             offloads.rx_udp_cksum = raw.has_rx_udp_cksum != 0;
             offloads.tx_udp_cksum = raw.has_tx_udp_cksum != 0;
+            offloads.rx_tcp_cksum = raw.has_rx_tcp_cksum != 0;
+            offloads.tx_tcp_cksum = raw.has_tx_tcp_cksum != 0;
+            offloads.tx_tcp_tso = raw.has_tx_tcp_tso != 0;
             offloads.tx_multi_segs = raw.has_tx_multi_segs != 0;
             offloads.max_rx_pktlen = raw.max_rx_pktlen.min(u32::from(u16::MAX)) as u16;
             Ok(PortInfo {
@@ -338,6 +346,7 @@ mod native {
                 ownership_mode,
                 disable_hw_rx_cksum: u8::from(config.offloads.disable_hw_rx_cksum),
                 disable_hw_tx_cksum: u8::from(config.offloads.disable_hw_tx_cksum),
+                disable_hw_tso: u8::from(config.offloads.disable_hw_tso),
                 disable_hw_multi_segs: u8::from(config.offloads.disable_hw_multi_segs),
                 promiscuous: u8::from(config.promiscuous),
             };
@@ -371,6 +380,10 @@ mod native {
             offloads.tx_ipv4_cksum = raw_caps.tx_ipv4_cksum != 0;
             offloads.rx_udp_cksum = raw_caps.rx_udp_cksum != 0;
             offloads.tx_udp_cksum = raw_caps.tx_udp_cksum != 0;
+            offloads.rx_tcp_cksum = raw_caps.rx_tcp_cksum != 0;
+            offloads.tx_tcp_cksum = raw_caps.tx_tcp_cksum != 0;
+            offloads.tx_tcp_tso = raw_caps.tx_tcp_tso != 0;
+            offloads.max_tso_payload = raw_caps.max_tso_payload;
             offloads.tx_multi_segs = raw_caps.tx_multi_segs != 0;
             offloads.max_rx_pktlen = raw_caps.max_rx_pktlen;
             let caps = ActivePortCaps {
@@ -408,6 +421,13 @@ mod native {
     // SAFETY: See `Send` invariant above.
     unsafe impl Sync for PortHandlePtr {}
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum FlowKey {
+        UdpPort(u16),
+        TcpListener(u16),
+        TcpConn(TcpTuple),
+    }
+
     enum Flow {
         Installed(*mut c_void),
         // rte_flow_destroy failed. The handle cannot safely be reused.
@@ -419,35 +439,35 @@ mod native {
     unsafe impl Send for Flow {}
 
     fn destroy_flow(
-        flows: &mut HashMap<u16, Flow>,
-        port: u16,
+        flows: &mut HashMap<FlowKey, Flow>,
+        key: FlowKey,
         destroy: impl FnOnce(*mut c_void) -> i32,
     ) -> Result<(), DpdkError> {
-        let code = match flows.get(&port) {
+        let code = match flows.get(&key) {
             None => return Ok(()),
             Some(Flow::Unconfirmed(code)) => *code,
             Some(Flow::Installed(raw)) => destroy(*raw),
         };
         if code != 0 {
-            flows.insert(port, Flow::Unconfirmed(code));
+            flows.insert(key, Flow::Unconfirmed(code));
             return Err(DpdkError::Ffi {
                 op: "rte_flow_destroy",
                 code,
             });
         }
-        flows.remove(&port);
+        flows.remove(&key);
         Ok(())
     }
 
     #[cfg(test)]
     #[test]
     fn failed_destroy_preserves_the_reservation_without_reusing_the_handle() {
-        let port = 44000;
-        let mut flows = HashMap::from([(port, Flow::Installed(ptr::dangling_mut()))]);
-        assert!(destroy_flow(&mut flows, port, |_| -libc::EIO).is_err());
+        let key = FlowKey::UdpPort(44000);
+        let mut flows = HashMap::from([(key, Flow::Installed(ptr::dangling_mut()))]);
+        assert!(destroy_flow(&mut flows, key, |_| -libc::EIO).is_err());
         assert_eq!(flows.len(), 1);
-        assert!(matches!(flows.get(&port), Some(Flow::Unconfirmed(_))));
-        assert!(destroy_flow(&mut flows, port, |_| unreachable!()).is_err());
+        assert!(matches!(flows.get(&key), Some(Flow::Unconfirmed(_))));
+        assert!(destroy_flow(&mut flows, key, |_| unreachable!()).is_err());
         assert_eq!(flows.len(), 1);
     }
 
@@ -462,7 +482,7 @@ mod native {
         vlan_id: Option<u16>,
         caps: ActivePortCaps,
         handle: PortHandlePtr,
-        flows: Mutex<HashMap<u16, Flow>>,
+        flows: Mutex<HashMap<FlowKey, Flow>>,
         steering: Option<Steering>,
         claimed_queues: Mutex<Vec<bool>>,
         _eal: Arc<EalGuard>,
@@ -532,19 +552,64 @@ mod native {
             })
         }
 
-        /// Build the required [`FlowHook`] for this worker. Shared ports use
-        /// exact hardware rules. Dedicated multi-queue ports forward RSS
-        /// misses in software, including when the PMD lacks RSS support.
+        /// Build the required [`FlowHook`] for this worker (covering both UDP and TCP).
+        ///
+        /// Shared ports install exact hardware `rte_flow` ingress rules. Dedicated multi-queue
+        /// ports forward RSS misses in software, including when the PMD lacks RSS support.
         #[must_use]
-        pub fn udp_flow_hook(
-            self: &Arc<Self>,
+        pub fn flow_hook(self: &Arc<Self>, queue_id: u16, local_ip: Ipv4Addr) -> Arc<dyn FlowHook> {
+            if self.ownership_mode == PortOwnershipMode::SharedBifurcated {
+                Arc::new(SharedBifurcatedFlowHook {
+                    port: Arc::clone(self),
+                    queue_id,
+                    local_ip,
+                })
+            } else if self.steering.is_some() {
+                Arc::new(SteeringFlowHook {
+                    port: Arc::clone(self),
+                    queue_id,
+                    local_ip,
+                })
+            } else {
+                Arc::new(NoopFlowHook)
+            }
+        }
+
+        fn install_rx_flow(
+            &self,
+            key: FlowKey,
             queue_id: u16,
-            local_ip: Ipv4Addr,
-        ) -> Arc<dyn FlowHook> {
-            Arc::new(DpdkUdpFlowHook {
-                port: Arc::clone(self),
-                queue_id,
-                local_ip,
+            op: &'static str,
+            label: impl fmt::Display,
+            create: impl FnOnce(i32, u16, *mut *mut c_void) -> i32,
+        ) -> Result<(), DpdkError> {
+            let mut guard = self.flows.lock();
+            if queue_id >= self.num_queues || guard.contains_key(&key) {
+                return Err(DpdkError::InvalidConfig(format!(
+                    "cannot install a second or invalid {label} flow on queue {queue_id}"
+                )));
+            }
+            let mut flow_raw: *mut c_void = ptr::null_mut();
+            let (has_vlan, vlan_id) = match self.vlan_id {
+                Some(vid) => (1, vid),
+                None => (0, 0),
+            };
+            let ret = create(has_vlan, vlan_id, &mut flow_raw);
+            if ret != 0 || flow_raw.is_null() {
+                return Err(DpdkError::Ffi {
+                    op,
+                    code: if ret != 0 { ret } else { -libc::EIO },
+                });
+            }
+            guard.insert(key, Flow::Installed(flow_raw));
+            Ok(())
+        }
+
+        fn remove_rx_flow(&self, key: FlowKey) -> Result<(), DpdkError> {
+            destroy_flow(&mut self.flows.lock(), key, |raw| {
+                // SAFETY: The port is live and the registry lock excludes
+                // simultaneous use or destruction of this installed handle.
+                unsafe { aioduct_dpdk_flow_destroy(self.port_id, raw) }
             })
         }
 
@@ -555,50 +620,111 @@ mod native {
             local_ip: Ipv4Addr,
             local_port: u16,
         ) -> Result<(), DpdkError> {
-            let mut guard = self.flows.lock();
-            if queue_id >= self.num_queues || guard.contains_key(&local_port) {
-                return Err(DpdkError::InvalidConfig(format!(
-                    "cannot install a second or invalid UDP flow for port {local_port} on queue {queue_id}"
-                )));
-            }
-            let mut flow_raw: *mut c_void = ptr::null_mut();
             let dst_ip_be = u32::from_ne_bytes(local_ip.octets());
             let dst_port_be = local_port.to_be();
-            let (has_vlan, vlan_id) = match self.vlan_id {
-                Some(vid) => (1, vid),
-                None => (0, 0),
-            };
-            // SAFETY: `dst_mac` points to 6 valid bytes and `flow_raw` is a valid out pointer;
-            // the port is started and remains open while `&self` is borrowed.
-            let ret = unsafe {
-                aioduct_dpdk_flow_create_udp_rx(
-                    self.port_id,
-                    queue_id,
-                    self.caps.mac.as_bytes().as_ptr(),
-                    dst_ip_be,
-                    dst_port_be,
-                    has_vlan,
-                    vlan_id,
-                    &mut flow_raw,
-                )
-            };
-            if ret != 0 || flow_raw.is_null() {
-                return Err(DpdkError::Ffi {
-                    op: "rte_flow_create(udp_rx)",
-                    code: if ret != 0 { ret } else { -libc::EIO },
-                });
-            }
-            guard.insert(local_port, Flow::Installed(flow_raw));
-            Ok(())
+            self.install_rx_flow(
+                FlowKey::UdpPort(local_port),
+                queue_id,
+                "rte_flow_create(udp_rx)",
+                format_args!("UDP port {local_port}"),
+                |has_vlan, vlan_id, out_flow| {
+                    // SAFETY: `dst_mac` points to 6 valid bytes and `out_flow` is a valid out
+                    // pointer; the port is started and remains open while `&self` is borrowed.
+                    unsafe {
+                        aioduct_dpdk_flow_create_udp_rx(
+                            self.port_id,
+                            queue_id,
+                            self.caps.mac.as_bytes().as_ptr(),
+                            dst_ip_be,
+                            dst_port_be,
+                            has_vlan,
+                            vlan_id,
+                            out_flow,
+                        )
+                    }
+                },
+            )
         }
 
         /// Remove a previously installed ingress UDP `rte_flow` rule for `local_port`.
         pub fn remove_udp_rx_flow(&self, local_port: u16) -> Result<(), DpdkError> {
-            destroy_flow(&mut self.flows.lock(), local_port, |raw| {
-                // SAFETY: The port is live and the registry lock excludes
-                // simultaneous use or destruction of this installed handle.
-                unsafe { aioduct_dpdk_flow_destroy(self.port_id, raw) }
-            })
+            self.remove_rx_flow(FlowKey::UdpPort(local_port))
+        }
+
+        /// Install an ingress TCP listener `rte_flow` steering `(local_mac, local_ip, local_port)` to `queue_id`.
+        pub fn install_tcp_listener_rx_flow(
+            &self,
+            queue_id: u16,
+            local_ip: Ipv4Addr,
+            local_port: u16,
+        ) -> Result<(), DpdkError> {
+            self.install_rx_flow(
+                FlowKey::TcpListener(local_port),
+                queue_id,
+                "rte_flow_create(tcp_listener_rx)",
+                format_args!("TCP listener port {local_port}"),
+                |has_vlan, vlan_id, out_flow| {
+                    let spec = AioductDpdkTcpFlowSpec {
+                        dst_mac: *self.caps.mac.as_bytes(),
+                        dst_port_be: local_port.to_be(),
+                        dst_ip_be: u32::from_ne_bytes(local_ip.octets()),
+                        src_ip_be: 0,
+                        src_port_be: 0,
+                        vlan_id,
+                        has_remote: 0,
+                        has_vlan: u8::from(has_vlan != 0),
+                        _pad: [0; 2],
+                    };
+                    // SAFETY: `spec` and `out_flow` are valid pointers for the duration of the
+                    // call, and the port is started and remains open while `&self` is borrowed.
+                    unsafe {
+                        aioduct_dpdk_flow_create_tcp_rx(self.port_id, queue_id, &spec, out_flow)
+                    }
+                },
+            )
+        }
+
+        /// Remove a previously installed ingress TCP listener `rte_flow` rule for `local_port`.
+        pub fn remove_tcp_listener_rx_flow(&self, local_port: u16) -> Result<(), DpdkError> {
+            self.remove_rx_flow(FlowKey::TcpListener(local_port))
+        }
+
+        /// Install an ingress 4-tuple TCP connection `rte_flow` steering `tuple` to `queue_id`.
+        pub fn install_tcp_conn_rx_flow(
+            &self,
+            queue_id: u16,
+            local_ip: Ipv4Addr,
+            tuple: TcpTuple,
+        ) -> Result<(), DpdkError> {
+            self.install_rx_flow(
+                FlowKey::TcpConn(tuple),
+                queue_id,
+                "rte_flow_create(tcp_conn_rx)",
+                format_args!("TCP {local_ip}:{} <-> {}", tuple.local_port, tuple.remote),
+                |has_vlan, vlan_id, out_flow| {
+                    let spec = AioductDpdkTcpFlowSpec {
+                        dst_mac: *self.caps.mac.as_bytes(),
+                        dst_port_be: tuple.local_port.to_be(),
+                        dst_ip_be: u32::from_ne_bytes(local_ip.octets()),
+                        src_ip_be: u32::from_ne_bytes(tuple.remote.ip().octets()),
+                        src_port_be: tuple.remote.port().to_be(),
+                        vlan_id,
+                        has_remote: 1,
+                        has_vlan: u8::from(has_vlan != 0),
+                        _pad: [0; 2],
+                    };
+                    // SAFETY: `spec` and `out_flow` are valid pointers for the duration of the
+                    // call, and the port is started and remains open while `&self` is borrowed.
+                    unsafe {
+                        aioduct_dpdk_flow_create_tcp_rx(self.port_id, queue_id, &spec, out_flow)
+                    }
+                },
+            )
+        }
+
+        /// Remove a previously installed ingress 4-tuple TCP connection `rte_flow` rule.
+        pub fn remove_tcp_conn_rx_flow(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            self.remove_rx_flow(FlowKey::TcpConn(tuple))
         }
 
         /// Count installed rules including any whose removal is unconfirmed.
@@ -663,31 +789,90 @@ mod native {
         }
     }
 
-    struct DpdkUdpFlowHook {
+    struct SharedBifurcatedFlowHook {
         port: Arc<DpdkPort>,
         queue_id: u16,
         local_ip: Ipv4Addr,
     }
 
-    impl FlowHook for DpdkUdpFlowHook {
+    impl FlowHook for SharedBifurcatedFlowHook {
         fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
-            if self.port.ownership_mode() == PortOwnershipMode::SharedBifurcated {
-                self.port
-                    .install_udp_rx_flow(self.queue_id, self.local_ip, port)?;
-            } else if let Some(steering) = &self.port.steering {
-                steering.bind(self.queue_id, self.local_ip, port)?;
+            self.port
+                .install_udp_rx_flow(self.queue_id, self.local_ip, port)
+        }
+
+        fn on_release_udp(&self, port: u16) {
+            if let Err(error) = self.port.remove_udp_rx_flow(port) {
+                eprintln!("UDP port {port}: {error}");
+            }
+        }
+
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+            self.port
+                .install_tcp_listener_rx_flow(self.queue_id, self.local_ip, port)
+        }
+
+        fn on_release_tcp_listener(&self, port: u16) {
+            if let Err(error) = self.port.remove_tcp_listener_rx_flow(port) {
+                eprintln!("TCP listener port {port}: {error}");
+            }
+        }
+
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            self.port
+                .install_tcp_conn_rx_flow(self.queue_id, self.local_ip, tuple)
+        }
+
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            self.port.remove_tcp_conn_rx_flow(tuple)
+        }
+    }
+
+    struct SteeringFlowHook {
+        port: Arc<DpdkPort>,
+        queue_id: u16,
+        local_ip: Ipv4Addr,
+    }
+
+    impl FlowHook for SteeringFlowHook {
+        fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+            if let Some(steering) = &self.port.steering {
+                steering.bind_udp(self.queue_id, self.local_ip, port)?;
             }
             Ok(())
         }
 
         fn on_release_udp(&self, port: u16) {
-            if self.port.ownership_mode() == PortOwnershipMode::SharedBifurcated {
-                if let Err(error) = self.port.remove_udp_rx_flow(port) {
-                    eprintln!("UDP port {port}: {error}");
-                }
-            } else if let Some(steering) = &self.port.steering {
-                steering.release(self.queue_id, self.local_ip, port);
+            if let Some(steering) = &self.port.steering {
+                steering.release_udp(self.queue_id, self.local_ip, port);
             }
+        }
+
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+            if let Some(steering) = &self.port.steering {
+                steering.bind_tcp_listener(self.queue_id, self.local_ip, port)?;
+            }
+            Ok(())
+        }
+
+        fn on_release_tcp_listener(&self, port: u16) {
+            if let Some(steering) = &self.port.steering {
+                steering.release_tcp_listener(self.queue_id, self.local_ip, port);
+            }
+        }
+
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            if let Some(steering) = &self.port.steering {
+                steering.bind_tcp_conn(self.queue_id, self.local_ip, tuple)?;
+            }
+            Ok(())
+        }
+
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            if let Some(steering) = &self.port.steering {
+                steering.release_tcp_conn(self.queue_id, self.local_ip, tuple);
+            }
+            Ok(())
         }
     }
 
@@ -806,7 +991,8 @@ mod native {
                         rx_ipv4_cksum_bad: (f & AIODUCT_RX_FLAG_IPV4_CKSUM_BAD) != 0,
                         rx_udp_cksum_good: (f & AIODUCT_RX_FLAG_UDP_CKSUM_GOOD) != 0,
                         rx_udp_cksum_bad: (f & AIODUCT_RX_FLAG_UDP_CKSUM_BAD) != 0,
-                        ..RxFrameMeta::default()
+                        rx_tcp_cksum_good: (f & AIODUCT_RX_FLAG_TCP_CKSUM_GOOD) != 0,
+                        rx_tcp_cksum_bad: (f & AIODUCT_RX_FLAG_TCP_CKSUM_BAD) != 0,
                     },
                 };
                 if let Some(steering) = &self.port.steering {
@@ -821,7 +1007,15 @@ mod native {
         fn tx_burst(&mut self, frames: &mut Vec<TxPacket>) -> usize {
             // Drop any leading malformed empty or oversized frames before FFI so an invalid
             // frame cannot wedge the contiguous TX prefix or cause index drift.
-            let max_tx_len = self.buf_cap;
+            let max_tx_len = if self.port.caps.offloads.tx_tcp_tso
+                && self.port.caps.offloads.max_tso_payload > 0
+            {
+                (self.port.caps.offloads.max_tso_payload as usize + 128)
+                    .min(usize::from(u16::MAX))
+                    .max(self.buf_cap)
+            } else {
+                self.buf_cap
+            };
             while let Some(front) = frames.first() {
                 if front.data.is_empty() || front.data.len() > max_tx_len {
                     let mut dropped = frames.remove(0);
@@ -843,6 +1037,8 @@ mod native {
                 tx_flags: 0,
                 l2_len: 0,
                 l3_len: 0,
+                l4_len: 0,
+                tso_segsz: 0,
             }; 64];
             for frame in frames.iter().take(64) {
                 if frame.data.is_empty() || frame.data.len() > max_tx_len {
@@ -855,12 +1051,20 @@ mod native {
                 if frame.meta.tx_udp_cksum {
                     tx_flags |= AIODUCT_TX_FLAG_UDP_CKSUM;
                 }
+                if frame.meta.tx_tcp_cksum {
+                    tx_flags |= AIODUCT_TX_FLAG_TCP_CKSUM;
+                }
+                if frame.meta.tx_tcp_tso {
+                    tx_flags |= AIODUCT_TX_FLAG_TCP_TSO;
+                }
                 descs[batch] = AioductDpdkTxDesc {
                     data: frame.data.as_ptr(),
                     len: frame.data.len() as u32,
                     tx_flags,
                     l2_len: frame.meta.l2_len,
                     l3_len: frame.meta.l3_len,
+                    l4_len: frame.meta.l4_len,
+                    tso_segsz: frame.meta.tso_segsz,
                 };
                 batch += 1;
             }

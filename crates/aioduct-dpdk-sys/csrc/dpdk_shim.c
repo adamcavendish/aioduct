@@ -27,9 +27,13 @@
 #define AIODUCT_RX_FLAG_IPV4_CKSUM_BAD  (1u << 1)
 #define AIODUCT_RX_FLAG_UDP_CKSUM_GOOD  (1u << 2)
 #define AIODUCT_RX_FLAG_UDP_CKSUM_BAD   (1u << 3)
+#define AIODUCT_RX_FLAG_TCP_CKSUM_GOOD  (1u << 4)
+#define AIODUCT_RX_FLAG_TCP_CKSUM_BAD   (1u << 5)
 
 #define AIODUCT_TX_FLAG_IPV4_CKSUM      (1u << 0)
 #define AIODUCT_TX_FLAG_UDP_CKSUM       (1u << 1)
+#define AIODUCT_TX_FLAG_TCP_CKSUM       (1u << 2)
+#define AIODUCT_TX_FLAG_TCP_TSO         (1u << 3)
 
 struct aioduct_dpdk_port_info {
     char driver_name[64];
@@ -44,8 +48,11 @@ struct aioduct_dpdk_port_info {
     uint64_t flow_type_rss_offloads;
     uint8_t has_rx_ipv4_cksum;
     uint8_t has_rx_udp_cksum;
+    uint8_t has_rx_tcp_cksum;
     uint8_t has_tx_ipv4_cksum;
     uint8_t has_tx_udp_cksum;
+    uint8_t has_tx_tcp_cksum;
+    uint8_t has_tx_tcp_tso;
     uint8_t has_tx_multi_segs;
 };
 
@@ -60,6 +67,7 @@ struct aioduct_dpdk_port_cfg {
     uint8_t ownership_mode;
     uint8_t disable_hw_rx_cksum;
     uint8_t disable_hw_tx_cksum;
+    uint8_t disable_hw_tso;
     uint8_t disable_hw_multi_segs;
     uint8_t promiscuous;
 };
@@ -68,10 +76,14 @@ struct aioduct_dpdk_active_caps {
     uint8_t mac[6];
     uint16_t mtu;
     uint16_t max_rx_pktlen;
+    uint32_t max_tso_payload;
     uint8_t rx_ipv4_cksum;
     uint8_t tx_ipv4_cksum;
     uint8_t rx_udp_cksum;
     uint8_t tx_udp_cksum;
+    uint8_t rx_tcp_cksum;
+    uint8_t tx_tcp_cksum;
+    uint8_t tx_tcp_tso;
     uint8_t tx_multi_segs;
     uint8_t rss_enabled;
     uint8_t flow_isolated;
@@ -90,6 +102,8 @@ struct aioduct_dpdk_tx_desc {
     uint32_t tx_flags;
     uint8_t l2_len;
     uint8_t l3_len;
+    uint8_t l4_len;
+    uint16_t tso_segsz;
 };
 
 struct aioduct_dpdk_stats {
@@ -105,11 +119,30 @@ struct aioduct_dpdk_stats {
     uint32_t mempool_in_use;
 };
 
+struct aioduct_dpdk_tcp_flow_spec {
+    uint8_t dst_mac[6];
+    uint16_t dst_port_be;
+    uint32_t dst_ip_be;
+    uint32_t src_ip_be;
+    uint16_t src_port_be;
+    uint16_t vlan_id;
+    uint8_t has_remote;
+    uint8_t has_vlan;
+    uint8_t _pad[2];
+};
+
 struct aioduct_dpdk_port_handle {
     uint16_t port_id;
     uint16_t num_queues;
+    uint16_t max_tx_segs;
     uint8_t ownership_mode;
+    uint8_t rx_ipv4_cksum;
+    uint8_t rx_udp_cksum;
+    uint8_t rx_tcp_cksum;
+    uint8_t tx_multi_segs;
+    uint8_t tx_tcp_tso;
     struct rte_mempool **mbuf_pools;
+    struct rte_mempool **tso_pools;
 };
 
 /* Symmetric Toeplitz RSS key (RFC / RSS++ standard) for stable bidirectional hashing. */
@@ -190,8 +223,11 @@ int aioduct_dpdk_port_probe(uint16_t port_id, struct aioduct_dpdk_port_info *out
     out->flow_type_rss_offloads = info.flow_type_rss_offloads;
     out->has_rx_ipv4_cksum = (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) ? 1 : 0;
     out->has_rx_udp_cksum = (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) ? 1 : 0;
+    out->has_rx_tcp_cksum = (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) ? 1 : 0;
     out->has_tx_ipv4_cksum = (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) ? 1 : 0;
     out->has_tx_udp_cksum = (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) ? 1 : 0;
+    out->has_tx_tcp_cksum = (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) ? 1 : 0;
+    out->has_tx_tcp_tso = (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) ? 1 : 0;
     out->has_tx_multi_segs = (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) ? 1 : 0;
     return 0;
 }
@@ -210,11 +246,15 @@ static int close_port(struct aioduct_dpdk_port_handle *h, int stop) {
         return ret;
     }
     for (uint16_t q = 0; q < h->num_queues; q++) {
-        if (h->mbuf_pools[q]) {
+        if (h->mbuf_pools && h->mbuf_pools[q]) {
             rte_mempool_free(h->mbuf_pools[q]);
+        }
+        if (h->tso_pools && h->tso_pools[q]) {
+            rte_mempool_free(h->tso_pools[q]);
         }
     }
     free(h->mbuf_pools);
+    free(h->tso_pools);
     free(h);
     return 0;
 }
@@ -267,6 +307,9 @@ int aioduct_dpdk_port_setup(
         if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) {
             rx_offloads |= RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
         }
+        if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) {
+            rx_offloads |= RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
+        }
     }
 
     uint64_t tx_offloads = 0;
@@ -276,6 +319,9 @@ int aioduct_dpdk_port_setup(
         }
         if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) {
             tx_offloads |= RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
+        }
+        if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) {
+            tx_offloads |= RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
         }
     }
 
@@ -309,13 +355,71 @@ int aioduct_dpdk_port_setup(
             }
         }
     }
+
+    uint16_t data_room = RTE_MBUF_DEFAULT_BUF_SIZE;
+    uint32_t needed_room = desired_pktlen + RTE_PKTMBUF_HEADROOM + 128;
+    if (needed_room > data_room) {
+        uint32_t aligned = (needed_room + 63u) & ~63u;
+        if (aligned <= 65472u) {
+            data_room = (uint16_t)aligned;
+        } else {
+            data_room = 65472u;
+        }
+    }
+
+    /* Enable hardware TCP TSO when IPv4/TCP TX checksum and TSO are supported and not overridden.
+     * Prefer single-segment linear TSO mbufs (`tso_pools`, 34 KiB data_room) so every TSO
+     * super-segment is a single contiguous DMA descriptor (`nb_segs == 1`) on mlx5 and standard
+     * PMDs without multi-segment WQE overhead. */
+    uint16_t max_tx_segs = 1;
+    uint32_t max_tso_payload = 0;
+    uint16_t tso_data_room = 0;
+    if (!cfg->disable_hw_tx_cksum && !cfg->disable_hw_tso
+        && (tx_offloads & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM)
+        && (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)
+        && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO)) {
+        uint32_t tso_cap = 32768u;
+        uint16_t seg_tailroom =
+            (data_room > RTE_PKTMBUF_HEADROOM) ? (uint16_t)(data_room - RTE_PKTMBUF_HEADROOM) : 0;
+        if (!cfg->disable_hw_multi_segs
+            && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS)) {
+            uint16_t seg_lim = info.tx_desc_lim.nb_mtu_seg_max;
+            if (seg_lim == 0 || seg_lim == UINT16_MAX) {
+                seg_lim = info.tx_desc_lim.nb_seg_max;
+            }
+            if (seg_lim == 0 || seg_lim == UINT16_MAX) {
+                seg_lim = 32;
+            }
+            if (seg_lim > 32) {
+                seg_lim = 32;
+            }
+            if (seg_lim >= 2) {
+                tx_offloads |= RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
+                max_tx_segs = seg_lim;
+                uint32_t chain_bytes = (uint32_t)seg_lim * (uint32_t)seg_tailroom;
+                if (chain_bytes > 128u && chain_bytes - 128u < tso_cap) {
+                    tso_cap = chain_bytes - 128u;
+                }
+            }
+        }
+        if (tso_cap >= (uint32_t)logical_mtu * 2u) {
+            tx_offloads |= RTE_ETH_TX_OFFLOAD_TCP_TSO;
+            max_tso_payload = tso_cap;
+            tso_data_room = (uint16_t)(tso_cap + RTE_PKTMBUF_HEADROOM + 256u);
+        } else {
+            tx_offloads &= ~RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
+            max_tx_segs = 1;
+        }
+    }
+
     port_conf.rxmode.mtu = port_mtu;
     port_conf.rxmode.offloads = rx_offloads;
     port_conf.txmode.offloads = tx_offloads;
 
     uint8_t rss_enabled = 0;
     if (cfg->ownership_mode == AIODUCT_DPDK_MODE_DEDICATED_VF && cfg->num_queues > 1) {
-        uint64_t rss_hf = (RTE_ETH_RSS_IP | RTE_ETH_RSS_UDP) & info.flow_type_rss_offloads;
+        uint64_t rss_hf =
+            (RTE_ETH_RSS_IP | RTE_ETH_RSS_UDP | RTE_ETH_RSS_TCP) & info.flow_type_rss_offloads;
         if (rss_hf != 0) {
             port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
             port_conf.rx_adv_conf.rss_conf.rss_key = symmetric_rss_key;
@@ -340,13 +444,30 @@ int aioduct_dpdk_port_setup(
         free(handle);
         return -ENOMEM;
     }
+    struct rte_mempool **tso_pools = NULL;
+    if (tso_data_room > 0) {
+        tso_pools = calloc(cfg->num_queues, sizeof(*tso_pools));
+        if (!tso_pools) {
+            free(pools);
+            free(handle);
+            return -ENOMEM;
+        }
+    }
     handle->port_id = cfg->port_id;
     handle->num_queues = cfg->num_queues;
+    handle->max_tx_segs = max_tx_segs;
     handle->ownership_mode = cfg->ownership_mode;
+    handle->rx_ipv4_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) ? 1 : 0;
+    handle->rx_udp_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) ? 1 : 0;
+    handle->rx_tcp_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) ? 1 : 0;
+    handle->tx_multi_segs = (tx_offloads & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) ? 1 : 0;
+    handle->tx_tcp_tso = (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO) ? 1 : 0;
     handle->mbuf_pools = pools;
+    handle->tso_pools = tso_pools;
     int attempted_start = 0;
     ret = rte_eth_dev_configure(cfg->port_id, cfg->num_queues, cfg->num_queues, &port_conf);
     if (ret != 0) {
+        free(tso_pools);
         free(pools);
         free(handle);
         return ret;
@@ -376,17 +497,6 @@ int aioduct_dpdk_port_setup(
         cache_sz = 0;
     }
 
-    uint16_t data_room = RTE_MBUF_DEFAULT_BUF_SIZE;
-    uint32_t needed_room = desired_pktlen + RTE_PKTMBUF_HEADROOM + 128;
-    if (needed_room > data_room) {
-        uint32_t aligned = (needed_room + 63u) & ~63u;
-        if (aligned <= 65472u) {
-            data_room = (uint16_t)aligned;
-        } else {
-            data_room = 65472u;
-        }
-    }
-
     struct rte_eth_rxconf rxconf = info.default_rxconf;
     rxconf.offloads = port_conf.rxmode.offloads;
     struct rte_eth_txconf txconf = info.default_txconf;
@@ -413,6 +523,29 @@ int aioduct_dpdk_port_setup(
         if (!pools[q]) {
             ret = rte_errno > 0 ? -rte_errno : -ENOMEM;
             goto rollback;
+        }
+        if (tso_pools) {
+            char tso_name[64];
+            snprintf(
+                tso_name,
+                sizeof(tso_name),
+                "aioduct_tso_p%u_q%u_%u",
+                cfg->port_id,
+                q,
+                (unsigned)getpid()
+            );
+            tso_pools[q] = rte_pktmbuf_pool_create(
+                tso_name,
+                511,
+                64,
+                0,
+                tso_data_room,
+                socket_id
+            );
+            if (!tso_pools[q]) {
+                ret = rte_errno > 0 ? -rte_errno : -ENOMEM;
+                goto rollback;
+            }
         }
         ret = rte_eth_rx_queue_setup(
             cfg->port_id,
@@ -454,11 +587,15 @@ int aioduct_dpdk_port_setup(
         out_caps->mtu = actual_mtu;
     }
     out_caps->max_rx_pktlen = (uint16_t)(desired_pktlen > 65535 ? 65535 : desired_pktlen);
+    out_caps->max_tso_payload = max_tso_payload;
     out_caps->rx_ipv4_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) ? 1 : 0;
     out_caps->rx_udp_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) ? 1 : 0;
+    out_caps->rx_tcp_cksum = (rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) ? 1 : 0;
     out_caps->tx_ipv4_cksum = (tx_offloads & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) ? 1 : 0;
     out_caps->tx_udp_cksum = (tx_offloads & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) ? 1 : 0;
-    out_caps->tx_multi_segs = 0;
+    out_caps->tx_tcp_cksum = (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) ? 1 : 0;
+    out_caps->tx_tcp_tso = (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO) ? 1 : 0;
+    out_caps->tx_multi_segs = (tx_offloads & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) ? 1 : 0;
     out_caps->rss_enabled = rss_enabled;
     out_caps->flow_isolated = flow_isolated;
 
@@ -489,12 +626,17 @@ int aioduct_dpdk_port_stop_and_close(struct aioduct_dpdk_port_handle *h) {
     return close_port(h, 1);
 }
 
-int aioduct_dpdk_flow_create_udp_rx(
+static int aioduct_dpdk_flow_create_l4_rx(
     uint16_t port_id,
     uint16_t queue_id,
     const uint8_t dst_mac[6],
     uint32_t dst_ip_be,
-    uint16_t dst_port_be,
+    int has_remote,
+    uint32_t src_ip_be,
+    enum rte_flow_item_type l4_type,
+    const void *l4_spec,
+    const void *l4_mask,
+    uint32_t preferred_priority,
     int has_vlan,
     uint16_t vlan_id,
     void **out_flow
@@ -507,6 +649,7 @@ int aioduct_dpdk_flow_create_udp_rx(
     struct rte_flow_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.ingress = 1;
+    attr.priority = preferred_priority;
 
     struct rte_flow_item_eth eth_spec;
     struct rte_flow_item_eth eth_mask;
@@ -530,13 +673,10 @@ int aioduct_dpdk_flow_create_udp_rx(
     memset(&ip_mask, 0, sizeof(ip_mask));
     ip_spec.hdr.dst_addr = dst_ip_be;
     ip_mask.hdr.dst_addr = 0xffffffffu;
-
-    struct rte_flow_item_udp udp_spec;
-    struct rte_flow_item_udp udp_mask;
-    memset(&udp_spec, 0, sizeof(udp_spec));
-    memset(&udp_mask, 0, sizeof(udp_mask));
-    udp_spec.hdr.dst_port = dst_port_be;
-    udp_mask.hdr.dst_port = 0xffffu;
+    if (has_remote) {
+        ip_spec.hdr.src_addr = src_ip_be;
+        ip_mask.hdr.src_addr = 0xffffffffu;
+    }
 
     struct rte_flow_item pattern[5];
     memset(pattern, 0, sizeof(pattern));
@@ -558,9 +698,9 @@ int aioduct_dpdk_flow_create_udp_rx(
     pattern[idx].mask = &ip_mask;
     idx++;
 
-    pattern[idx].type = RTE_FLOW_ITEM_TYPE_UDP;
-    pattern[idx].spec = &udp_spec;
-    pattern[idx].mask = &udp_mask;
+    pattern[idx].type = l4_type;
+    pattern[idx].spec = l4_spec;
+    pattern[idx].mask = l4_mask;
     idx++;
 
     pattern[idx].type = RTE_FLOW_ITEM_TYPE_END;
@@ -578,6 +718,11 @@ int aioduct_dpdk_flow_create_udp_rx(
     struct rte_flow_error flow_err;
     memset(&flow_err, 0, sizeof(flow_err));
     int valid = rte_flow_validate(port_id, &attr, pattern, actions, &flow_err);
+    if (valid != 0 && attr.priority != 0) {
+        attr.priority = 0;
+        memset(&flow_err, 0, sizeof(flow_err));
+        valid = rte_flow_validate(port_id, &attr, pattern, actions, &flow_err);
+    }
     if (valid != 0) {
         return valid < 0 ? valid : -EINVAL;
     }
@@ -589,6 +734,80 @@ int aioduct_dpdk_flow_create_udp_rx(
     }
     *out_flow = (void *)flow;
     return 0;
+}
+
+int aioduct_dpdk_flow_create_udp_rx(
+    uint16_t port_id,
+    uint16_t queue_id,
+    const uint8_t dst_mac[6],
+    uint32_t dst_ip_be,
+    uint16_t dst_port_be,
+    int has_vlan,
+    uint16_t vlan_id,
+    void **out_flow
+) {
+    struct rte_flow_item_udp udp_spec;
+    struct rte_flow_item_udp udp_mask;
+    memset(&udp_spec, 0, sizeof(udp_spec));
+    memset(&udp_mask, 0, sizeof(udp_mask));
+    udp_spec.hdr.dst_port = dst_port_be;
+    udp_mask.hdr.dst_port = 0xffffu;
+
+    return aioduct_dpdk_flow_create_l4_rx(
+        port_id,
+        queue_id,
+        dst_mac,
+        dst_ip_be,
+        0,
+        0,
+        RTE_FLOW_ITEM_TYPE_UDP,
+        &udp_spec,
+        &udp_mask,
+        0,
+        has_vlan,
+        vlan_id,
+        out_flow
+    );
+}
+
+int aioduct_dpdk_flow_create_tcp_rx(
+    uint16_t port_id,
+    uint16_t queue_id,
+    const struct aioduct_dpdk_tcp_flow_spec *spec,
+    void **out_flow
+) {
+    if (!spec || !out_flow) {
+        return -EINVAL;
+    }
+    struct rte_flow_item_tcp tcp_spec;
+    struct rte_flow_item_tcp tcp_mask;
+    memset(&tcp_spec, 0, sizeof(tcp_spec));
+    memset(&tcp_mask, 0, sizeof(tcp_mask));
+    tcp_spec.hdr.dst_port = spec->dst_port_be;
+    tcp_mask.hdr.dst_port = 0xffffu;
+    if (spec->has_remote) {
+        tcp_spec.hdr.src_port = spec->src_port_be;
+        tcp_mask.hdr.src_port = 0xffffu;
+    }
+
+    /* Give exact 4-tuple connection rules higher priority than passive listener rules when
+     * the PMD supports multiple priority groups, falling back to priority 0 otherwise. */
+    uint32_t preferred_priority = spec->has_remote ? 0u : 1u;
+    return aioduct_dpdk_flow_create_l4_rx(
+        port_id,
+        queue_id,
+        spec->dst_mac,
+        spec->dst_ip_be,
+        spec->has_remote ? 1 : 0,
+        spec->src_ip_be,
+        RTE_FLOW_ITEM_TYPE_TCP,
+        &tcp_spec,
+        &tcp_mask,
+        preferred_priority,
+        spec->has_vlan ? 1 : 0,
+        spec->vlan_id,
+        out_flow
+    );
 }
 
 int aioduct_dpdk_flow_destroy(uint16_t port_id, void *flow) {
@@ -628,15 +847,27 @@ uint16_t aioduct_dpdk_rx_burst(
                 }
                 uint32_t flags = 0;
                 uint64_t ol = m->ol_flags;
-                if ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) {
-                    flags |= AIODUCT_RX_FLAG_IPV4_CKSUM_GOOD;
-                } else if ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_BAD) {
-                    flags |= AIODUCT_RX_FLAG_IPV4_CKSUM_BAD;
+                if (h->rx_ipv4_cksum) {
+                    if ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) {
+                        flags |= AIODUCT_RX_FLAG_IPV4_CKSUM_GOOD;
+                    } else if ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_BAD) {
+                        flags |= AIODUCT_RX_FLAG_IPV4_CKSUM_BAD;
+                    }
                 }
                 if ((ol & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_GOOD) {
-                    flags |= AIODUCT_RX_FLAG_UDP_CKSUM_GOOD;
+                    if (h->rx_udp_cksum) {
+                        flags |= AIODUCT_RX_FLAG_UDP_CKSUM_GOOD;
+                    }
+                    if (h->rx_tcp_cksum) {
+                        flags |= AIODUCT_RX_FLAG_TCP_CKSUM_GOOD;
+                    }
                 } else if ((ol & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_BAD) {
-                    flags |= AIODUCT_RX_FLAG_UDP_CKSUM_BAD;
+                    if (h->rx_udp_cksum) {
+                        flags |= AIODUCT_RX_FLAG_UDP_CKSUM_BAD;
+                    }
+                    if (h->rx_tcp_cksum) {
+                        flags |= AIODUCT_RX_FLAG_TCP_CKSUM_BAD;
+                    }
                 }
                 out[delivered].pkt_len = total_len;
                 out[delivered].rx_flags = flags;
@@ -649,6 +880,48 @@ uint16_t aioduct_dpdk_rx_burst(
     }
 
     return delivered;
+}
+
+static int aioduct_tx_desc_valid(
+    const struct aioduct_dpdk_port_handle *h,
+    const struct aioduct_dpdk_tx_desc *d
+) {
+    if (!d->data || d->len == 0 || d->len > UINT16_MAX) {
+        return 0;
+    }
+    if ((d->tx_flags & AIODUCT_TX_FLAG_TCP_TSO) && (!h->tx_tcp_tso || d->tso_segsz == 0)) {
+        return 0;
+    }
+    return 1;
+}
+
+static void aioduct_apply_tx_offload(
+    struct rte_mbuf *m,
+    const struct aioduct_dpdk_tx_desc *d
+) {
+    uint32_t tf = d->tx_flags;
+    uint64_t ol = 0;
+    if (tf & (AIODUCT_TX_FLAG_IPV4_CKSUM | AIODUCT_TX_FLAG_UDP_CKSUM
+              | AIODUCT_TX_FLAG_TCP_CKSUM | AIODUCT_TX_FLAG_TCP_TSO)) {
+        ol |= RTE_MBUF_F_TX_IPV4;
+        m->l2_len = d->l2_len;
+        m->l3_len = d->l3_len;
+        if (tf & AIODUCT_TX_FLAG_IPV4_CKSUM) {
+            ol |= RTE_MBUF_F_TX_IP_CKSUM;
+        }
+        if (tf & AIODUCT_TX_FLAG_UDP_CKSUM) {
+            ol |= RTE_MBUF_F_TX_UDP_CKSUM;
+        }
+        if (tf & AIODUCT_TX_FLAG_TCP_TSO) {
+            ol |= RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_TCP_SEG;
+            m->l4_len = d->l4_len;
+            m->tso_segsz = d->tso_segsz;
+        } else if (tf & AIODUCT_TX_FLAG_TCP_CKSUM) {
+            ol |= RTE_MBUF_F_TX_TCP_CKSUM;
+            m->l4_len = d->l4_len;
+        }
+    }
+    m->ol_flags = ol;
 }
 
 uint16_t aioduct_dpdk_tx_burst(
@@ -664,47 +937,137 @@ uint16_t aioduct_dpdk_tx_burst(
     if (!pool) {
         return 0;
     }
+    struct rte_mempool *tso_pool = h->tso_pools ? h->tso_pools[queue_id] : NULL;
     if (count > 64) {
         count = 64;
     }
 
-    struct rte_mbuf *bufs[64];
-    if (rte_pktmbuf_alloc_bulk(pool, bufs, count) != 0) {
-        return 0;
-    }
+    uint16_t default_room = rte_pktmbuf_data_room_size(pool);
+    uint16_t default_tailroom =
+        (default_room > RTE_PKTMBUF_HEADROOM) ? (uint16_t)(default_room - RTE_PKTMBUF_HEADROOM) : 0;
 
-    /* Build a strictly contiguous prefix [0..ready) so returned `sent` maps 1:1 to `descs[0..sent)`. */
-    uint16_t ready = 0;
+    /* Fast path: when all frames fit inside the standard MTU pool, use one bulk allocation. */
+    int all_small = 1;
     for (uint16_t i = 0; i < count; i++) {
-        struct rte_mbuf *m = bufs[i];
-        uint32_t len = descs[i].len;
-        if (!descs[i].data || len == 0 || len > UINT16_MAX || rte_pktmbuf_tailroom(m) < len) {
+        if (descs[i].len > default_tailroom) {
+            all_small = 0;
             break;
         }
-        char *dst = rte_pktmbuf_append(m, (uint16_t)len);
-        if (!dst) {
-            break;
-        }
-        memcpy(dst, descs[i].data, len);
-
-        uint64_t ol = 0;
-        if (descs[i].tx_flags & (AIODUCT_TX_FLAG_IPV4_CKSUM | AIODUCT_TX_FLAG_UDP_CKSUM)) {
-            ol |= RTE_MBUF_F_TX_IPV4;
-            m->l2_len = descs[i].l2_len;
-            m->l3_len = descs[i].l3_len;
-            if (descs[i].tx_flags & AIODUCT_TX_FLAG_IPV4_CKSUM) {
-                ol |= RTE_MBUF_F_TX_IP_CKSUM;
-            }
-            if (descs[i].tx_flags & AIODUCT_TX_FLAG_UDP_CKSUM) {
-                ol |= RTE_MBUF_F_TX_UDP_CKSUM;
-            }
-        }
-        m->ol_flags = ol;
-        ready++;
     }
 
-    if (ready < count) {
-        rte_pktmbuf_free_bulk(&bufs[ready], (unsigned int)(count - ready));
+    struct rte_mbuf *bufs[64];
+    uint16_t ready = 0;
+    if (all_small) {
+        if (rte_pktmbuf_alloc_bulk(pool, bufs, count) != 0) {
+            return 0;
+        }
+        for (uint16_t i = 0; i < count; i++) {
+            struct rte_mbuf *m = bufs[i];
+            if (!aioduct_tx_desc_valid(h, &descs[i])) {
+                break;
+            }
+            char *dst = rte_pktmbuf_append(m, (uint16_t)descs[i].len);
+            if (!dst) {
+                break;
+            }
+            memcpy(dst, descs[i].data, descs[i].len);
+            aioduct_apply_tx_offload(m, &descs[i]);
+            ready++;
+        }
+        if (ready < count) {
+            rte_pktmbuf_free_bulk(&bufs[ready], (unsigned int)(count - ready));
+        }
+    } else {
+        /* Mixed or TSO super-segment burst: prefer the per-queue single-segment linear TSO pool,
+         * falling back to multi-segment mbuf chains from `pool` when `tso_pool` is absent or empty. */
+        if (count > 16) {
+            count = 16;
+        }
+        for (uint16_t i = 0; i < count; i++) {
+            if (!aioduct_tx_desc_valid(h, &descs[i])) {
+                break;
+            }
+            uint32_t len = descs[i].len;
+            struct rte_mbuf *m = NULL;
+            if (len <= default_tailroom) {
+                m = rte_pktmbuf_alloc(pool);
+            } else {
+                if (tso_pool) {
+                    m = rte_pktmbuf_alloc(tso_pool);
+                }
+                if (!m && h->tx_multi_segs) {
+                    m = rte_pktmbuf_alloc(pool);
+                }
+            }
+            if (!m) {
+                break;
+            }
+            uint16_t head_tailroom = rte_pktmbuf_tailroom(m);
+            if (len <= head_tailroom) {
+                char *dst = rte_pktmbuf_append(m, (uint16_t)len);
+                if (!dst) {
+                    rte_pktmbuf_free(m);
+                    break;
+                }
+                memcpy(dst, descs[i].data, len);
+            } else {
+                if (!h->tx_multi_segs || head_tailroom == 0) {
+                    rte_pktmbuf_free(m);
+                    break;
+                }
+                uint32_t offset = 0;
+                uint16_t seg_count = 1;
+                char *first_dst = rte_pktmbuf_append(m, head_tailroom);
+                if (!first_dst) {
+                    rte_pktmbuf_free(m);
+                    break;
+                }
+                memcpy(first_dst, descs[i].data, head_tailroom);
+                offset += head_tailroom;
+
+                struct rte_mbuf *tail = m;
+                int chain_ok = 1;
+                while (offset < len) {
+                    if (seg_count >= h->max_tx_segs) {
+                        chain_ok = 0;
+                        break;
+                    }
+                    struct rte_mbuf *seg = rte_pktmbuf_alloc(pool);
+                    if (!seg) {
+                        chain_ok = 0;
+                        break;
+                    }
+                    uint16_t room = rte_pktmbuf_tailroom(seg);
+                    uint32_t rem = len - offset;
+                    uint16_t take = (rem < (uint32_t)room) ? (uint16_t)rem : room;
+                    if (take == 0) {
+                        rte_pktmbuf_free(seg);
+                        chain_ok = 0;
+                        break;
+                    }
+                    char *seg_dst = rte_pktmbuf_append(seg, take);
+                    if (!seg_dst) {
+                        rte_pktmbuf_free(seg);
+                        chain_ok = 0;
+                        break;
+                    }
+                    memcpy(seg_dst, descs[i].data + offset, take);
+                    tail->next = seg;
+                    tail = seg;
+                    seg_count++;
+                    offset += take;
+                    m->nb_segs = seg_count;
+                    m->pkt_len = offset;
+                }
+                if (!chain_ok) {
+                    rte_pktmbuf_free(m);
+                    break;
+                }
+            }
+
+            aioduct_apply_tx_offload(m, &descs[i]);
+            bufs[ready++] = m;
+        }
     }
     if (ready == 0) {
         return 0;
@@ -736,13 +1099,17 @@ int aioduct_dpdk_port_stats(struct aioduct_dpdk_port_handle *h, struct aioduct_d
     out->ierrors = st.ierrors;
     out->oerrors = st.oerrors;
     out->rx_nombuf = st.rx_nombuf;
-    if (h->mbuf_pools) {
+    if (h->mbuf_pools || h->tso_pools) {
         uint32_t avail = 0;
         uint32_t in_use = 0;
         for (uint16_t q = 0; q < h->num_queues; q++) {
-            if (h->mbuf_pools[q]) {
+            if (h->mbuf_pools && h->mbuf_pools[q]) {
                 avail += rte_mempool_avail_count(h->mbuf_pools[q]);
                 in_use += rte_mempool_in_use_count(h->mbuf_pools[q]);
+            }
+            if (h->tso_pools && h->tso_pools[q]) {
+                avail += rte_mempool_avail_count(h->tso_pools[q]);
+                in_use += rte_mempool_in_use_count(h->tso_pools[q]);
             }
         }
         out->mempool_avail = avail;

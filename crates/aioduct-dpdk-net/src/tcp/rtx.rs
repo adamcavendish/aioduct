@@ -120,8 +120,18 @@ pub(crate) struct RetransmitQueue {
     rtt_sampled_since_tlp: bool,
     /// Total SACKed bytes currently outstanding.
     sacked_bytes: u32,
+    /// Number of SACKed segments currently outstanding.
+    sacked_count: usize,
     /// Total lost (and not yet retransmitted) bytes currently outstanding.
     lost_bytes: u32,
+    /// Number of lost (and not yet retransmitted) segments currently outstanding.
+    lost_count: usize,
+    /// Number of segments currently marked `retransmitted`.
+    retransmitted_count: usize,
+    /// Most recent transmission timestamp appended to `segments`.
+    last_recorded_xmit_ns: u64,
+    /// True while un-retransmitted entries in `segments` are in non-decreasing `xmit_ns` order.
+    xmit_monotonic: bool,
 }
 
 impl RetransmitQueue {
@@ -152,7 +162,12 @@ impl RetransmitQueue {
             tlp_probe_seq: None,
             rtt_sampled_since_tlp: true,
             sacked_bytes: 0,
+            sacked_count: 0,
             lost_bytes: 0,
+            lost_count: 0,
+            retransmitted_count: 0,
+            last_recorded_xmit_ns: 0,
+            xmit_monotonic: true,
         }
     }
 
@@ -192,6 +207,9 @@ impl RetransmitQueue {
 
     /// Peek the next lost un-SACKed segment without marking it retransmitted yet.
     pub(crate) fn peek_next_lost_retransmit(&self) -> Option<SentSegment> {
+        if self.lost_count == 0 {
+            return None;
+        }
         self.segments
             .iter()
             .find(|seg| seg.lost && !seg.sacked)
@@ -208,6 +226,15 @@ impl RetransmitQueue {
             && front.is_syn
         {
             front.xmit_ns = now_ns;
+            if self.segments.len() == 1 {
+                self.last_recorded_xmit_ns = now_ns;
+            } else if self
+                .segments
+                .get(1)
+                .is_some_and(|next| now_ns > next.xmit_ns)
+            {
+                self.xmit_monotonic = false;
+            }
         }
     }
 
@@ -261,6 +288,7 @@ impl RetransmitQueue {
             .segments
             .iter()
             .filter(|s| s.len > 0 || s.is_syn)
+            .take(2)
             .count()
             <= 1
         {
@@ -277,6 +305,13 @@ impl RetransmitQueue {
         self.rack_fack = iss;
         self.rack_end_seq = iss;
         self.segments.clear();
+        self.sacked_bytes = 0;
+        self.sacked_count = 0;
+        self.lost_bytes = 0;
+        self.lost_count = 0;
+        self.retransmitted_count = 0;
+        self.last_recorded_xmit_ns = now_ns;
+        self.xmit_monotonic = true;
         self.segments.push_back(SentSegment {
             seq: iss,
             len: 0,
@@ -300,6 +335,14 @@ impl RetransmitQueue {
     ) {
         let is_fin = fin == RecordFin::Yes;
         let mss = mss.max(512);
+        if self.segments.is_empty() {
+            self.last_recorded_xmit_ns = now_ns;
+            self.xmit_monotonic = true;
+        } else if now_ns < self.last_recorded_xmit_ns {
+            self.xmit_monotonic = false;
+        } else {
+            self.last_recorded_xmit_ns = now_ns;
+        }
         if self.payload.is_empty() {
             self.payload_base = self.snd_nxt;
         }
@@ -473,6 +516,17 @@ impl RetransmitQueue {
                 let end = front.end_seq();
                 if end.le(ack) {
                     if let Some(seg) = self.segments.pop_front() {
+                        let span = seg.seq_span();
+                        if seg.sacked {
+                            self.sacked_bytes = self.sacked_bytes.saturating_sub(span);
+                            self.sacked_count = self.sacked_count.saturating_sub(1);
+                        } else if seg.lost {
+                            self.lost_bytes = self.lost_bytes.saturating_sub(span);
+                            self.lost_count = self.lost_count.saturating_sub(1);
+                        }
+                        if seg.retransmitted {
+                            self.retransmitted_count = self.retransmitted_count.saturating_sub(1);
+                        }
                         if seg.is_syn {
                             outcome.syn_acked = true;
                         }
@@ -500,6 +554,7 @@ impl RetransmitQueue {
                     // Partial ACK inside a segment.
                     let trim = front.seq.distance_to(ack);
                     if let Some(seg) = self.segments.front_mut() {
+                        let old_span = seg.seq_span();
                         if seg.is_syn && trim >= 1 {
                             seg.is_syn = false;
                             outcome.syn_acked = true;
@@ -521,11 +576,21 @@ impl RetransmitQueue {
                                     outcome.newly_acked_unsacked.saturating_add(acked_part);
                             }
                         }
+                        let delta = old_span.saturating_sub(seg.seq_span());
+                        if seg.sacked {
+                            self.sacked_bytes = self.sacked_bytes.saturating_sub(delta);
+                        } else if seg.lost {
+                            self.lost_bytes = self.lost_bytes.saturating_sub(delta);
+                        }
                     }
                     break;
                 } else {
                     break;
                 }
+            }
+            if self.segments.is_empty() {
+                self.last_recorded_xmit_ns = 0;
+                self.xmit_monotonic = true;
             }
 
             if ack.gt(self.rack_fack) {
@@ -570,8 +635,15 @@ impl RetransmitQueue {
                 }
                 let seg_end = seg.end_seq();
                 if seg.seq.ge(sl) && seg_end.le(sr) && !seg.sacked {
+                    let span = seg.seq_span();
+                    if seg.lost {
+                        seg.lost = false;
+                        self.lost_bytes = self.lost_bytes.saturating_sub(span);
+                        self.lost_count = self.lost_count.saturating_sub(1);
+                    }
                     seg.sacked = true;
-                    seg.lost = false;
+                    self.sacked_bytes = self.sacked_bytes.saturating_add(span);
+                    self.sacked_count += 1;
                     outcome.newly_sacked_bytes = outcome.newly_sacked_bytes.saturating_add(seg.len);
                     // RFC 8985 §6.2 Step 3: never-retransmitted segment strictly below existing
                     // RACK.fack arriving via SACK proves reordering (not pure packet loss).
@@ -618,11 +690,9 @@ impl RetransmitQueue {
         }
 
         // 5. Run RFC 8985 RACK loss detection.
-        self.recompute_counters();
         let (newly_lost, deadline) = self.detect_rack_losses(now_ns);
         outcome.newly_lost = newly_lost;
         outcome.rack_reorder_deadline_ns = deadline;
-        self.recompute_counters();
 
         outcome
     }
@@ -634,19 +704,25 @@ impl RetransmitQueue {
         }
 
         let reo_wnd = self.rack_reo_wnd_ns();
+        let monotonic = self.retransmitted_count == 0 && self.xmit_monotonic;
         let mut newly_lost = false;
         let mut earliest_deadline: Option<u64> = None;
 
         for seg in &mut self.segments {
-            if seg.sacked || seg.lost {
-                continue;
-            }
             // RFC 8985 §6.2 Step 5: ONLY mark segments sent strictly before RACK.xmit_ts
             // (or same timestamp with lower end_seq) so newly retransmitted segments are never
-            // re-marked lost on subsequent SACKs in the same flight.
+            // re-marked lost on subsequent SACKs in the same flight. When no segment has been
+            // retransmitted and timestamps are monotonic, the queue is strictly ordered in
+            // `(xmit_ns, end_seq)`, so we can stop as soon as we reach or pass RACK.
             let sent_before_rack = seg.xmit_ns < self.rack_xmit_ts
                 || (seg.xmit_ns == self.rack_xmit_ts && seg.end_seq().lt(self.rack_end_seq));
             if !sent_before_rack {
+                if monotonic {
+                    break;
+                }
+                continue;
+            }
+            if seg.sacked || seg.lost {
                 continue;
             }
 
@@ -656,6 +732,8 @@ impl RetransmitQueue {
 
             if rack_elapsed >= reo_wnd || elapsed_since_xmit >= required_wait {
                 seg.lost = true;
+                self.lost_bytes = self.lost_bytes.saturating_add(seg.seq_span());
+                self.lost_count += 1;
                 newly_lost = true;
             } else {
                 let remaining = required_wait.saturating_sub(elapsed_since_xmit);
@@ -667,22 +745,28 @@ impl RetransmitQueue {
             }
         }
 
-        self.recompute_counters();
         (newly_lost, earliest_deadline)
     }
 
     /// Return the next segment marked `lost` and mark it as retransmitted at `now_ns`.
     pub(crate) fn pop_next_lost_retransmit(&mut self, now_ns: u64) -> Option<SentSegment> {
+        if self.lost_count == 0 {
+            return None;
+        }
         for seg in &mut self.segments {
             if seg.lost && !seg.sacked {
+                let span = seg.seq_span();
                 seg.lost = false;
-                seg.retransmitted = true;
+                self.lost_bytes = self.lost_bytes.saturating_sub(span);
+                self.lost_count = self.lost_count.saturating_sub(1);
+                if !seg.retransmitted {
+                    seg.retransmitted = true;
+                    self.retransmitted_count += 1;
+                }
                 seg.xmit_ns = now_ns;
                 self.prior_retransmit_seq = Some(seg.seq);
                 self.prior_retransmit_round_end = Some(self.snd_nxt);
-                let copy = *seg;
-                self.recompute_counters();
-                return Some(copy);
+                return Some(*seg);
             }
         }
         None
@@ -703,15 +787,21 @@ impl RetransmitQueue {
             .rposition(|seg| !seg.sacked && seg.len > 0)
             .or_else(|| self.segments.iter().rposition(|seg| !seg.sacked))?;
         let seg = &mut self.segments[target_idx];
-        seg.lost = false;
-        seg.retransmitted = true;
+        if seg.lost {
+            let span = seg.seq_span();
+            seg.lost = false;
+            self.lost_bytes = self.lost_bytes.saturating_sub(span);
+            self.lost_count = self.lost_count.saturating_sub(1);
+        }
+        if !seg.retransmitted {
+            seg.retransmitted = true;
+            self.retransmitted_count += 1;
+        }
         seg.xmit_ns = now_ns;
         self.tlp_probe_seq = Some(seg.seq);
         self.tlp_high_rxt = Some(self.snd_nxt);
         self.rtt_sampled_since_tlp = false;
-        let copy = *seg;
-        self.recompute_counters();
-        Some(copy)
+        Some(*seg)
     }
 
     /// Handle an RTO expiration: back off RTO (RFC 6298 §5.5), clear SACK bits (RFC 2018 §5.1),
@@ -755,11 +845,8 @@ impl RetransmitQueue {
             self.srtt_ns.unwrap_or(1_000_000)
         };
         let srtt = self.srtt_ns.unwrap_or(min_rtt);
-        if !self.reordering_seen {
-            let sacked_segs = self.segments.iter().filter(|s| s.sacked).count();
-            if sacked_segs >= 3 {
-                return 0;
-            }
+        if !self.reordering_seen && self.sacked_count >= 3 {
+            return 0;
         }
         let base = (min_rtt / 4).saturating_mul(u64::from(self.reo_wnd_mult));
         base.min(srtt)
@@ -790,17 +877,28 @@ impl RetransmitQueue {
 
     fn recompute_counters(&mut self) {
         let mut sacked = 0u32;
+        let mut sacked_count = 0usize;
         let mut lost = 0u32;
+        let mut lost_count = 0usize;
+        let mut retransmitted_count = 0usize;
         for seg in &self.segments {
             let span = seg.seq_span();
             if seg.sacked {
                 sacked = sacked.saturating_add(span);
+                sacked_count += 1;
             } else if seg.lost {
                 lost = lost.saturating_add(span);
+                lost_count += 1;
+            }
+            if seg.retransmitted {
+                retransmitted_count += 1;
             }
         }
         self.sacked_bytes = sacked;
+        self.sacked_count = sacked_count;
         self.lost_bytes = lost;
+        self.lost_count = lost_count;
+        self.retransmitted_count = retransmitted_count;
     }
 }
 
@@ -992,5 +1090,80 @@ mod tests {
         rtx2.record_data_sent(&vec![8u8; 1000], 1000, RecordFin::No, 23_000_000);
         let o_next = rtx2.on_ack(ack_in(2101, &[], Some(2_000_000), 25_000_000));
         assert!(!o_next.tlp_loss_repaired);
+    }
+
+    fn assert_counters_match(rtx: &mut RetransmitQueue) {
+        let before = (
+            rtx.sacked_bytes,
+            rtx.sacked_count,
+            rtx.lost_bytes,
+            rtx.lost_count,
+            rtx.retransmitted_count,
+        );
+        rtx.recompute_counters();
+        let after = (
+            rtx.sacked_bytes,
+            rtx.sacked_count,
+            rtx.lost_bytes,
+            rtx.lost_count,
+            rtx.retransmitted_count,
+        );
+        assert_eq!(before, after, "incremental rtx counters diverged");
+    }
+
+    #[test]
+    fn incremental_counters_match_recompute_across_sack_partial_ack_rack_tlp_and_rto() {
+        let mut rtx = RetransmitQueue::new(SeqNum(1000), 50_000_000);
+        rtx.record_syn(SeqNum(1000), 0);
+        assert_counters_match(&mut rtx);
+        let _ = rtx.on_ack(ack_in(1001, &[], Some(2_000_000), 2_000_000));
+        assert_counters_match(&mut rtx);
+
+        // Record a 32 KiB TSO burst sliced at 1448 B.
+        rtx.record_data_sent(&vec![0x5a; 32 * 1024], 1448, RecordFin::No, 10_000_000);
+        assert_counters_match(&mut rtx);
+
+        // Partial ACK inside first MSS slice.
+        let _ = rtx.on_ack(ack_in(1501, &[], None, 10_500_000));
+        assert_counters_match(&mut rtx);
+
+        // SACK blocks 3..6 -> triggers RACK loss on front partial + block 2.
+        let _ = rtx.on_ack(ack_in(
+            1501,
+            &[(1001 + 2 * 1448, 1001 + 6 * 1448)],
+            None,
+            13_000_000,
+        ));
+        assert_counters_match(&mut rtx);
+
+        // Partial ACK trimming a lost front segment.
+        let _ = rtx.on_ack(ack_in(1701, &[], None, 13_100_000));
+        assert_counters_match(&mut rtx);
+
+        // Pop one lost retransmit.
+        assert!(rtx.pop_next_lost_retransmit(13_200_000).is_some());
+        assert_counters_match(&mut rtx);
+
+        // SACK a previously lost segment.
+        let _ = rtx.on_ack(ack_in(
+            1701,
+            &[(1001 + 1448, 1001 + 2 * 1448)],
+            None,
+            13_300_000,
+        ));
+        assert_counters_match(&mut rtx);
+
+        // TLP retransmit + RTO + PMTU split + full drain.
+        let _ = rtx.select_tlp_retransmit(20_000_000);
+        assert_counters_match(&mut rtx);
+        let _ = rtx.on_rto(80_000_000);
+        assert_counters_match(&mut rtx);
+        rtx.split_segments_for_mss(536);
+        assert_counters_match(&mut rtx);
+        let end = rtx.snd_nxt;
+        let _ = rtx.on_ack(ack_in(end.0, &[], Some(2_000_000), 82_000_000));
+        assert_counters_match(&mut rtx);
+        assert_eq!(rtx.pipe_bytes(), 0);
+        assert!(rtx.xmit_monotonic);
     }
 }

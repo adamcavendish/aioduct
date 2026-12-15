@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
@@ -392,6 +393,23 @@ impl<D: PacketDevice> NetStack<D> {
         remote: SocketAddrV4,
         local_port: Option<u16>,
     ) -> Result<DpdkTcpConnect, NetError> {
+        match self.connect_tcp_with_hook(remote, local_port, |_| Ok::<(), Infallible>(()))? {
+            Ok(conn) => Ok(conn),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Initiate an active TCP connection to `remote`, invoking `install_flow` with the allocated
+    /// 4-tuple *before* the initial `SYN` segment is enqueued for transmission.
+    ///
+    /// If `install_flow` returns `Err(err)`, the TCB and its pending `SYN` are aborted cleanly
+    /// so no unsteered `SYN` ever leaves the wire.
+    pub fn connect_tcp_with_hook<E>(
+        &mut self,
+        remote: SocketAddrV4,
+        local_port: Option<u16>,
+        install_flow: impl FnOnce(TcpTuple) -> Result<(), E>,
+    ) -> Result<Result<DpdkTcpConnect, E>, NetError> {
         if !self.device.receives_arp() {
             let next_hop = self.arp.next_hop(*remote.ip());
             if self.arp.lookup_pinned(next_hop).is_none() {
@@ -400,15 +418,41 @@ impl<D: PacketDevice> NetStack<D> {
         }
         let mut scratch = mem::take(&mut self.tx_tcp_scratch);
         scratch.clear();
-        let res = self
+        let conn = match self
             .tcp
-            .connect(remote, local_port, self.now_ns, true, &mut scratch);
+            .connect(remote, local_port, self.now_ns, true, &mut scratch)
+        {
+            Ok(conn) => conn,
+            Err(err) => {
+                scratch.clear();
+                self.tx_tcp_scratch = scratch;
+                return Err(err);
+            }
+        };
+        let Some(local_addr) = conn.local_addr() else {
+            scratch.clear();
+            self.tx_tcp_scratch = scratch;
+            return Err(NetError::InvalidConfig(
+                "active TCP connect future missing local address",
+            ));
+        };
+        let tuple = TcpTuple {
+            local_port: local_addr.port(),
+            remote,
+        };
+        if let Err(err) = install_flow(tuple) {
+            drop(conn);
+            self.tcp.abort_untransmitted(tuple);
+            scratch.clear();
+            self.tx_tcp_scratch = scratch;
+            return Ok(Err(err));
+        }
         let max_ctrl_tx_queue = self.max_ctrl_tx_queue();
         for seg in scratch.drain(..) {
             self.enqueue_tcp_tx(seg, self.now_ns, max_ctrl_tx_queue);
         }
         self.tx_tcp_scratch = scratch;
-        res
+        Ok(Ok(conn))
     }
 
     /// Return `true` if the TCP engine still has ready outbound work queued for the next poll.
@@ -476,6 +520,28 @@ impl<D: PacketDevice> NetStack<D> {
 
     /// Drive one non-blocking RX → protocol → timer → TX cycle using monotonic timestamp `now_ns`.
     pub fn poll_once(&mut self, now_ns: u64) -> PollStats {
+        self.poll_once_inner(now_ns, None)
+    }
+
+    /// Drive one non-blocking RX → protocol → timer → TX cycle using monotonic timestamp `now_ns`,
+    /// delivering RX-phase [`TcpPortEvent`]s in exact FIFO order *before* any `SYN-ACK` leaves
+    /// the wire.
+    ///
+    /// Returning `false` for a [`TcpPortEvent::ConnectionBound`] event drops the pending
+    /// `SYN-ACK`, aborts the passive TCB, and restores any reincarnated `TIME_WAIT` entry.
+    pub fn poll_once_with_tcp_event_hook(
+        &mut self,
+        now_ns: u64,
+        mut on_tcp_event: impl FnMut(TcpPortEvent) -> bool,
+    ) -> PollStats {
+        self.poll_once_inner(now_ns, Some(&mut on_tcp_event))
+    }
+
+    fn poll_once_inner(
+        &mut self,
+        now_ns: u64,
+        mut on_tcp_event: Option<&mut dyn FnMut(TcpPortEvent) -> bool>,
+    ) -> PollStats {
         self.now_ns = now_ns;
         let mut stats = PollStats::default();
         self.udp.reap_closed();
@@ -597,6 +663,7 @@ impl<D: PacketDevice> NetStack<D> {
                                     match TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta) {
                                         Ok(tcp_seg) => {
                                             stats.tcp_rx_segments += 1;
+                                            let scratch_before = tcp_tx_scratch.len();
                                             let handled = self.tcp.on_rx(
                                                 ip.src,
                                                 &tcp_seg,
@@ -605,6 +672,19 @@ impl<D: PacketDevice> NetStack<D> {
                                             );
                                             if !handled {
                                                 stats.tcp_rx_dropped += 1;
+                                            }
+                                            // Deliver any TCP lifecycle events emitted by THIS
+                                            // packet immediately so a rejected passive SYN only
+                                            // truncates its own SYN-ACK and restores TIME_WAIT
+                                            // before any subsequent packet in the same RX batch.
+                                            if let Some(on_event) = on_tcp_event.as_deref_mut() {
+                                                if self.tcp.has_events()
+                                                    && self.tcp.process_rx_events(on_event)
+                                                {
+                                                    tcp_tx_scratch.truncate(scratch_before);
+                                                }
+                                            } else {
+                                                self.tcp.clear_pending_reincarnations();
                                             }
                                         }
                                         Err(_) => stats.rx_malformed += 1,

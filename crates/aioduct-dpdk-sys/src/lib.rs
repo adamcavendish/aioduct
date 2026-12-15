@@ -24,11 +24,19 @@ pub const AIODUCT_RX_FLAG_IPV4_CKSUM_BAD: u32 = 1 << 1;
 pub const AIODUCT_RX_FLAG_UDP_CKSUM_GOOD: u32 = 1 << 2;
 /// RX descriptor flag: hardware reported a bad L4 UDP checksum.
 pub const AIODUCT_RX_FLAG_UDP_CKSUM_BAD: u32 = 1 << 3;
+/// RX descriptor flag: hardware validated the L4 TCP checksum as good.
+pub const AIODUCT_RX_FLAG_TCP_CKSUM_GOOD: u32 = 1 << 4;
+/// RX descriptor flag: hardware reported a bad L4 TCP checksum.
+pub const AIODUCT_RX_FLAG_TCP_CKSUM_BAD: u32 = 1 << 5;
 
 /// TX descriptor flag: request hardware IPv4 header checksum insertion.
 pub const AIODUCT_TX_FLAG_IPV4_CKSUM: u32 = 1 << 0;
 /// TX descriptor flag: request hardware UDP checksum insertion.
 pub const AIODUCT_TX_FLAG_UDP_CKSUM: u32 = 1 << 1;
+/// TX descriptor flag: request hardware TCP checksum insertion.
+pub const AIODUCT_TX_FLAG_TCP_CKSUM: u32 = 1 << 2;
+/// TX descriptor flag: request hardware TCP Segmentation Offload (TSO).
+pub const AIODUCT_TX_FLAG_TCP_TSO: u32 = 1 << 3;
 
 /// Opaque handle to an initialized DPDK Ethernet port and its mbuf mempool.
 #[repr(C)]
@@ -64,10 +72,16 @@ pub struct AioductDpdkPortInfo {
     pub has_rx_ipv4_cksum: u8,
     /// Non-zero if hardware UDP RX checksum offload is supported.
     pub has_rx_udp_cksum: u8,
+    /// Non-zero if hardware TCP RX checksum offload is supported.
+    pub has_rx_tcp_cksum: u8,
     /// Non-zero if hardware IPv4 TX checksum offload is supported.
     pub has_tx_ipv4_cksum: u8,
     /// Non-zero if hardware UDP TX checksum offload is supported.
     pub has_tx_udp_cksum: u8,
+    /// Non-zero if hardware TCP TX checksum offload is supported.
+    pub has_tx_tcp_cksum: u8,
+    /// Non-zero if hardware TCP TSO offload is supported.
+    pub has_tx_tcp_tso: u8,
     /// Non-zero if multi-segment TX descriptors are supported.
     pub has_tx_multi_segs: u8,
 }
@@ -87,8 +101,11 @@ impl Default for AioductDpdkPortInfo {
             flow_type_rss_offloads: 0,
             has_rx_ipv4_cksum: 0,
             has_rx_udp_cksum: 0,
+            has_rx_tcp_cksum: 0,
             has_tx_ipv4_cksum: 0,
             has_tx_udp_cksum: 0,
+            has_tx_tcp_cksum: 0,
+            has_tx_tcp_tso: 0,
             has_tx_multi_segs: 0,
         }
     }
@@ -118,6 +135,8 @@ pub struct AioductDpdkPortCfg {
     pub disable_hw_rx_cksum: u8,
     /// Force software TX checksum computation even when PMD advertises hardware offload.
     pub disable_hw_tx_cksum: u8,
+    /// Force software MSS segmentation even when PMD advertises hardware TCP TSO.
+    pub disable_hw_tso: u8,
     /// Force linear single-segment TX even when PMD advertises multi-segment support.
     pub disable_hw_multi_segs: u8,
     /// Enable promiscuous mode in DedicatedVf mode.
@@ -134,6 +153,8 @@ pub struct AioductDpdkActiveCaps {
     pub mtu: u16,
     /// Effective maximum RX Ethernet frame length.
     pub max_rx_pktlen: u16,
+    /// Maximum TCP payload bytes per single hardware TSO super-segment (`0` if TSO disabled).
+    pub max_tso_payload: u32,
     /// Active hardware RX IPv4 checksum offload (`0` or `1`).
     pub rx_ipv4_cksum: u8,
     /// Active hardware TX IPv4 checksum offload (`0` or `1`).
@@ -142,6 +163,12 @@ pub struct AioductDpdkActiveCaps {
     pub rx_udp_cksum: u8,
     /// Active hardware TX UDP checksum offload (`0` or `1`).
     pub tx_udp_cksum: u8,
+    /// Active hardware RX TCP checksum offload (`0` or `1`).
+    pub rx_tcp_cksum: u8,
+    /// Active hardware TX TCP checksum offload (`0` or `1`).
+    pub tx_tcp_cksum: u8,
+    /// Active hardware TCP TSO offload (`0` or `1`).
+    pub tx_tcp_tso: u8,
     /// Active hardware multi-segment TX offload (`0` or `1`).
     pub tx_multi_segs: u8,
     /// Non-zero if RSS multi-queue distribution is enabled.
@@ -178,6 +205,35 @@ pub struct AioductDpdkTxDesc {
     pub l2_len: u8,
     /// L3 IPv4 header length in bytes (20).
     pub l3_len: u8,
+    /// L4 TCP header length in bytes (20..=60) when TCP offload or TSO is requested.
+    pub l4_len: u8,
+    /// Maximum TCP segment payload size (MSS) for hardware TSO (`0` when TSO is unused).
+    pub tso_segsz: u16,
+}
+
+/// Descriptor passed to `aioduct_dpdk_flow_create_tcp_rx` specifying a passive TCP listener
+/// (`has_remote == 0`) or exact 4-tuple TCP connection (`has_remote != 0`) ingress flow.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AioductDpdkTcpFlowSpec {
+    /// Local destination Ethernet MAC address.
+    pub dst_mac: [u8; 6],
+    /// Local TCP destination port in network byte order.
+    pub dst_port_be: u16,
+    /// Local IPv4 destination address in network byte order.
+    pub dst_ip_be: u32,
+    /// Remote IPv4 source address in network byte order (used when `has_remote != 0`).
+    pub src_ip_be: u32,
+    /// Remote TCP source port in network byte order (used when `has_remote != 0`).
+    pub src_port_be: u16,
+    /// 12-bit 802.1Q VLAN ID (used when `has_vlan != 0`).
+    pub vlan_id: u16,
+    /// Non-zero for an exact 4-tuple flow; zero for a passive listener rule.
+    pub has_remote: u8,
+    /// Non-zero when matching an 802.1Q VLAN tag.
+    pub has_vlan: u8,
+    /// Explicit tail padding matching the C struct layout.
+    pub _pad: [u8; 2],
 }
 
 /// Port and mempool counters returned by `aioduct_dpdk_port_stats`.
@@ -248,6 +304,14 @@ unsafe extern "C" {
         dst_port_be: u16,
         has_vlan: c_int,
         vlan_id: u16,
+        out_flow: *mut *mut c_void,
+    ) -> c_int;
+    /// Install an ingress TCP `rte_flow` rule steering matching listener (`spec.has_remote == 0`)
+    /// or 4-tuple connection (`spec.has_remote != 0`) frames to `queue_id`.
+    pub fn aioduct_dpdk_flow_create_tcp_rx(
+        port_id: u16,
+        queue_id: u16,
+        spec: *const AioductDpdkTcpFlowSpec,
         out_flow: *mut *mut c_void,
     ) -> c_int;
     /// Destroy a previously installed `rte_flow` handle.

@@ -1,9 +1,9 @@
-//! DPDK dual-mode transport runtime and hybrid HTTP/3 adapter for `aioduct`.
+//! DPDK dual-mode transport runtime and hybrid TCP/UDP adapters for `aioduct`.
 //!
 //! Native builds require Linux and DPDK 24.11.2 or later.
 //!
 //! All `unsafe` FFI interactions with DPDK are strictly confined to [`pmd`];
-//! L2/L3/ARP/ICMP/UDP packet processing lives in the `#![forbid(unsafe_code)]`
+//! L2/L3/ARP/ICMP/UDP/TCP packet processing lives in the `#![forbid(unsafe_code)]`
 //! `aioduct-dpdk-net` crate.
 
 #![deny(missing_docs)]
@@ -22,9 +22,12 @@ pub mod pmd;
 pub mod server;
 #[cfg(any(test, all(target_os = "linux", feature = "dpdk")))]
 mod steering;
-/// Dedicated per-queue worker thread and synchronous UDP socket binder.
+/// DPDK user-space TCP connectors (`DpdkTcpConnector`, `HybridTcpConnector`) for `aioduct`.
+pub mod tcp;
+/// Dedicated per-queue dual-exit worker thread (`DpdkWorker`) and control handle (`WorkerHandle`).
 pub mod worker;
 
+pub use aioduct_dpdk_net::{DpdkTcpListener, DpdkTcpStream};
 #[cfg(target_os = "linux")]
 pub use config::read_linux_proc_arp;
 pub use config::{
@@ -37,4 +40,5 @@ pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin
 #[cfg(all(target_os = "linux", feature = "dpdk"))]
 pub use pmd::{DpdkPort, DpdkQueueDevice, DpdkRuntime};
 pub use server::DpdkH3ServerEndpoint;
-pub use worker::{DpdkUdpWorker, FlowHook, NoopFlowHook, PollMode, UdpBinder};
+pub use tcp::{DpdkTcpConnector, DpdkTcpTransport, HybridTcpConnector, HybridTcpStream};
+pub use worker::{DpdkWorker, FlowHook, NoopFlowHook, PollMode, WorkerHandle};

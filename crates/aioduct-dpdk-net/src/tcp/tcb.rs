@@ -1404,8 +1404,11 @@ impl Tcb {
                     }
                 }
 
-                let chunk_cap = if use_tso && budget > mss {
-                    budget.min(max_tso)
+                let chunk_cap = if use_tso && budget >= mss * 2 {
+                    let raw = budget.min(max_tso);
+                    // Align TSO super-segments to whole MSS multiples so hardware TSO never
+                    // emits unnecessary runt tail segments mid-stream.
+                    (raw / mss) * mss
                 } else {
                     budget.min(mss)
                 };
