@@ -295,6 +295,20 @@ impl<B: 'static> HttpEngineCore<B> {
     #[cfg(not(feature = "rustls"))]
     fn populate_sans(_conn: &mut PooledConnection<B>) {}
 
+    //= references/rfc/rfc9110.txt#section-15.2.2
+    //# The 101 (Switching Protocols) status code indicates that the server
+    //# understands and is willing to comply with the client's request, via
+    //# the Upgrade header field (Section 7.8), for a change in the
+    //# application protocol being used on this connection.  The server MUST
+    //# generate an Upgrade header field in the response that indicates which
+    //# protocol(s) will be in effect after this response.
+    //
+    //= references/rfc/rfc9110.txt#section-15.5.22
+    //# The 426 (Upgrade Required) status code indicates that the server
+    //# refuses to perform the request using the current protocol but might
+    //# be willing to do so after the client upgrades to a different
+    //# protocol.  The server MUST send an Upgrade header field in a 426
+    //# response to indicate the required protocol(s) (Section 7.8).
     fn is_handoff(resp: &Response, method: &http::Method) -> bool {
         resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
             || (*method == http::Method::CONNECT
@@ -953,6 +967,9 @@ fn prepare_h2_or_h3_request_target<B>(
     if request.method() == http::Method::CONNECT {
         // Extended CONNECT retains :scheme and :path (RFC 8441 §4).
         if request.extensions().get::<hyper::ext::Protocol>().is_some() {
+            if version == http::Version::HTTP_2 {
+                crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+            }
             return Ok(());
         }
         // HTTP/2 and HTTP/3 CONNECT use authority-form.  Leaving the
@@ -973,9 +990,15 @@ fn prepare_h2_or_h3_request_target<B>(
             .map_err(|error| {
                 AioductError::InvalidUrl(format!("invalid CONNECT authority: {error}"))
             })?;
+        if version == http::Version::HTTP_2 {
+            crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+        }
         return Ok(());
     }
     if request.uri().scheme().is_some() {
+        if version == http::Version::HTTP_2 {
+            crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+        }
         return Ok(());
     }
     if request.uri().path() == "*" {
@@ -1003,6 +1026,9 @@ fn prepare_h2_or_h3_request_target<B>(
     *request.uri_mut() = Uri::from_parts(parts).map_err(|error| {
         AioductError::InvalidUrl(format!("invalid {version:?} request target: {error}"))
     })?;
+    if version == http::Version::HTTP_2 {
+        crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+    }
     Ok(())
 }
 

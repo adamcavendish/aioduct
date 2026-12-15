@@ -237,6 +237,40 @@ pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, A
     explicit_authority_port(authority)
 }
 
+pub(crate) fn validate_h2_authority_and_host(
+    uri: &http::Uri,
+    headers: &HeaderMap,
+) -> Result<(), AioductError> {
+    let Some(authority) = uri.authority() else {
+        return Ok(());
+    };
+    //= references/rfc/rfc9113.txt#section-8.3.1
+    //# ":authority" MUST NOT include the deprecated userinfo subcomponent
+    //# for "http" or "https" schemed URIs.
+    if matches!(
+        uri.scheme(),
+        Some(scheme)
+            if scheme.as_str().eq_ignore_ascii_case("http")
+                || scheme.as_str().eq_ignore_ascii_case("https")
+    ) && authority.as_str().contains('@')
+    {
+        return Err(AioductError::InvalidUrl(
+            "HTTP/2 :authority must not contain userinfo".to_owned(),
+        ));
+    }
+    //= references/rfc/rfc9113.txt#section-8.3.1
+    //# Clients MUST NOT generate a request with a Host header field that
+    //# differs from the ":authority" pseudo-header field.
+    let host = single_host_field(headers)?;
+    validate_uri_host_match(
+        http::Version::HTTP_2,
+        authority,
+        &host,
+        uri.scheme(),
+        "HTTP/2 authority and Host field disagree",
+    )
+}
+
 fn validate_uri_host_match(
     version: http::Version,
     authority: &Authority,
@@ -403,6 +437,10 @@ mod tests {
         assert_eq!(target.preserved_authority().unwrap(), "example.test");
     }
 
+    //= references/rfc/rfc9113.txt#section-8.3.1
+    //= type=test
+    //# Clients MUST NOT generate a request with a Host header field that
+    //# differs from the ":authority" pseudo-header field.
     #[test]
     fn h2_authorities_compare_with_default_port_and_canonical_ip() {
         let equivalent = parts(

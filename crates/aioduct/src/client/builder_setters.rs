@@ -573,26 +573,40 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     /// Set the HTTP/2 initial stream-level flow-control window size (bytes).
+    ///
+    /// # Panics
+    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647) (RFC 9113 Sections 6.5.2 and 6.9.1).
     pub fn http2_initial_stream_window_size(mut self, size: u32) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .initial_stream_window_size = Some(size);
+        let config = self
+            .http2
+            .take()
+            .unwrap_or_default()
+            .initial_stream_window_size(size);
+        self.http2 = Some(config);
         self
     }
 
     /// Set the HTTP/2 initial connection-level flow-control window size (bytes).
+    ///
+    /// # Panics
+    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647) (RFC 9113 Section 6.9.1).
     pub fn http2_initial_connection_window_size(mut self, size: u32) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .initial_connection_window_size = Some(size);
+        let config = self
+            .http2
+            .take()
+            .unwrap_or_default()
+            .initial_connection_window_size(size);
+        self.http2 = Some(config);
         self
     }
 
     /// Set the HTTP/2 max frame size (bytes).
+    ///
+    /// # Panics
+    /// Panics if `size` is outside the range 16,384..=16,777,215 (RFC 9113 Section 4.2).
     pub fn http2_max_frame_size(mut self, size: u32) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .max_frame_size = Some(size);
+        let config = self.http2.take().unwrap_or_default().max_frame_size(size);
+        self.http2 = Some(config);
         self
     }
 

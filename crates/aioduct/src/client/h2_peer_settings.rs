@@ -17,7 +17,6 @@ const SETTINGS_ENABLE_PUSH: u16 = 0x02;
 const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
 const SETTINGS_MAX_FRAME_SIZE: u16 = 0x05;
 const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
-const MAX_FLOW_CONTROL_WINDOW: u32 = 0x7fff_ffff;
 const GOAWAY_FRAME_TYPE: u8 = 0x07;
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -346,10 +345,24 @@ impl SettingsFrameDetector {
             self.setting[5],
         ]);
         match identifier {
-            // RFC 9113 Section 6.5.2 permits a server to omit ENABLE_PUSH or
-            // explicitly send 0, but a client must reject any value of 1.
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# A server MUST NOT explicitly set this value to 1.  A server MAY
+            //# choose to omit this setting when it sends a SETTINGS frame, but if
+            //# a server does include a value, it MUST be 0.  A client MUST treat
+            //# receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+            //# a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
             SETTINGS_ENABLE_PUSH => value == 0,
-            SETTINGS_INITIAL_WINDOW_SIZE => value <= MAX_FLOW_CONTROL_WINDOW,
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# Values above the maximum flow-control window size of 2^31-1 MUST
+            //# be treated as a connection error (Section 5.4.1) of type
+            //# FLOW_CONTROL_ERROR.
+            SETTINGS_INITIAL_WINDOW_SIZE => value <= Http2Config::MAX_FLOW_CONTROL_WINDOW,
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# The initial value is 2^14 (16,384) octets.  The value advertised
+            //# by an endpoint MUST be between this initial value and the maximum
+            //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+            //# Values outside this range MUST be treated as a connection error
+            //# (Section 5.4.1) of type PROTOCOL_ERROR.
             SETTINGS_MAX_FRAME_SIZE => (crate::http2::Http2Config::MIN_MAX_FRAME_SIZE
                 ..=crate::http2::Http2Config::MAX_MAX_FRAME_SIZE)
                 .contains(&value),
@@ -542,6 +555,27 @@ mod tests {
         assert_eq!(detector().observe(&header), Some(false));
     }
 
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# A server MUST NOT explicitly set this value to 1.  A server MAY
+    //# choose to omit this setting when it sends a SETTINGS frame, but if
+    //# a server does include a value, it MUST be 0.  A client MUST treat
+    //# receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+    //# a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    //
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# Values above the maximum flow-control window size of 2^31-1 MUST
+    //# be treated as a connection error (Section 5.4.1) of type
+    //# FLOW_CONTROL_ERROR.
+    //
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# The initial value is 2^14 (16,384) octets.  The value advertised
+    //# by an endpoint MUST be between this initial value and the maximum
+    //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+    //# Values outside this range MUST be treated as a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
     #[test]
     fn validates_every_constrained_server_setting() {
         for invalid in [

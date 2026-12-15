@@ -647,6 +647,42 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    than 50 years in the future as representing the most recent year in
     TEXT[!MUST,implementation,test]:    the past that had the same last two digits.
 
+  SECTION: [Connection](#section-7.6.1)
+    TEXT[!MUST,implementation,test]:    Intermediaries MUST parse a received Connection header field before a
+    TEXT[!MUST,implementation,test]:    message is forwarded and, for each connection-option in this field,
+    TEXT[!MUST,implementation,test]:    remove any header or trailer field(s) from the message with the same
+    TEXT[!MUST,implementation,test]:    name as the connection-option, and then remove the Connection header
+    TEXT[!MUST,implementation,test]:    field itself (or replace it with the intermediary's own control
+    TEXT[!MUST,implementation,test]:    options for the forwarded message).
+
+  SECTION: [Upgrade](#section-7.8)
+    TEXT[implementation,test]:    The "Upgrade" header field is intended to provide a simple mechanism
+    TEXT[implementation,test]:    for transitioning from HTTP/1.1 to some other protocol on the same
+    TEXT[implementation,test]:    connection.
+    TEXT[implementation,test]:    A client MAY send a list of protocol names in the Upgrade header
+    TEXT[implementation,test]:    field of a request to invite the server to switch to one or more of
+    TEXT[implementation,test]:    the named protocols, in order of descending preference, before
+    TEXT[implementation,test]:    sending the final response.  A server MAY ignore a received Upgrade
+    TEXT[implementation,test]:    header field if it wishes to continue using the current protocol on
+    TEXT[implementation,test]:    that connection.  Upgrade cannot be used to insist on a protocol
+    TEXT[implementation,test]:    change.
+    TEXT[implementation,test]:      Upgrade          = #protocol
+    TEXT[implementation,test]:      protocol         = protocol-name ["/" protocol-version]
+    TEXT[implementation,test]:      protocol-name    = token
+    TEXT[implementation,test]:      protocol-version = token
+    TEXT[!SHOULD,implementation,test]:    Although protocol names are registered with a preferred case,
+    TEXT[!SHOULD,implementation,test]:    recipients SHOULD use case-insensitive comparison when matching each
+    TEXT[!SHOULD,implementation,test]:    protocol-name to supported protocols.
+    TEXT[!MUST,implementation,test]:    A server that sends a 101 (Switching Protocols) response MUST send an
+    TEXT[!MUST,implementation,test]:    Upgrade header field to indicate the new protocol(s) to which the
+    TEXT[!MUST,implementation,test]:    connection is being switched; if multiple protocol layers are being
+    TEXT[!MUST,implementation,test]:    switched, the sender MUST list the protocols in layer-ascending
+    TEXT[!MUST,implementation,test]:    order.  A server MUST NOT switch to a protocol that was not indicated
+    TEXT[!MUST,implementation,test]:    by the client in the corresponding request's Upgrade header field.
+    TEXT[!MUST,implementation,test]:    A sender of Upgrade MUST also send an "Upgrade" connection option in
+    TEXT[!MUST,implementation,test]:    the Connection header field (Section 7.6.1) to inform intermediaries
+    TEXT[!MUST,implementation,test]:    not to forward this field.
+
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
     TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
@@ -678,6 +714,14 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    do not explicitly describe its semantic.  For this specification,
     TEXT[implementation,test]:    only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
     TEXT[implementation,test]:    codes describe a meaning for Content-Range.
+
+  SECTION: [101 Switching Protocols](#section-15.2.2)
+    TEXT[!MUST,implementation,test]:    The 101 (Switching Protocols) status code indicates that the server
+    TEXT[!MUST,implementation,test]:    understands and is willing to comply with the client's request, via
+    TEXT[!MUST,implementation,test]:    the Upgrade header field (Section 7.8), for a change in the
+    TEXT[!MUST,implementation,test]:    application protocol being used on this connection.  The server MUST
+    TEXT[!MUST,implementation,test]:    generate an Upgrade header field in the response that indicates which
+    TEXT[!MUST,implementation,test]:    protocol(s) will be in effect after this response.
 
   SECTION: [206 Partial Content](#section-15.3.7)
     TEXT[!MUST,implementation,test]:    A client MUST inspect a 206 response's Content-Type and Content-Range
@@ -714,6 +758,13 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:       |  received a complete representation.  Thus, clients cannot
     TEXT[implementation,test]:       |  depend on receiving a 416 (Range Not Satisfiable) response even
     TEXT[implementation,test]:       |  when it is most appropriate.
+
+  SECTION: [426 Upgrade Required](#section-15.5.22)
+    TEXT[!MUST,implementation,test]:    The 426 (Upgrade Required) status code indicates that the server
+    TEXT[!MUST,implementation,test]:    refuses to perform the request using the current protocol but might
+    TEXT[!MUST,implementation,test]:    be willing to do so after the client upgrades to a different
+    TEXT[!MUST,implementation,test]:    protocol.  The server MUST send an Upgrade header field in a 426
+    TEXT[!MUST,implementation,test]:    response to indicate the required protocol(s) (Section 7.8).
 
 SPECIFICATION: references/rfc/rfc9111.txt
   SECTION: [Delta Seconds](#section-1.2.2)
@@ -853,6 +904,85 @@ SPECIFICATION: references/rfc/rfc9112.txt
     TEXT[!MUST,implementation,test]:    the response message containing the "close" connection option; if
     TEXT[!MUST,implementation,test]:    additional pipelined requests had been sent on the connection, the
     TEXT[!MUST,implementation,test]:    client SHOULD NOT assume that they will be processed by the server.
+
+SPECIFICATION: references/rfc/rfc9113.txt
+  SECTION: [Frame Size](#section-4.2)
+    TEXT[implementation,test]:    The size of a frame payload is limited by the maximum size that a
+    TEXT[implementation,test]:    receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
+    TEXT[implementation,test]:    setting can have any value between 2^14 (16,384) and 2^24-1
+    TEXT[implementation,test]:    (16,777,215) octets, inclusive.
+
+  SECTION: [Defined Settings](#section-6.5.2)
+    TEXT[!MUST,implementation,test]:       A server MUST NOT explicitly set this value to 1.  A server MAY
+    TEXT[!MUST,implementation,test]:       choose to omit this setting when it sends a SETTINGS frame, but if
+    TEXT[!MUST,implementation,test]:       a server does include a value, it MUST be 0.  A client MUST treat
+    TEXT[!MUST,implementation,test]:       receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+    TEXT[!MUST,implementation,test]:       a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:       Values above the maximum flow-control window size of 2^31-1 MUST
+    TEXT[!MUST,implementation,test]:       be treated as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:       FLOW_CONTROL_ERROR.
+    TEXT[!MUST,implementation,test]:       The initial value is 2^14 (16,384) octets.  The value advertised
+    TEXT[!MUST,implementation,test]:       by an endpoint MUST be between this initial value and the maximum
+    TEXT[!MUST,implementation,test]:       allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+    TEXT[!MUST,implementation,test]:       Values outside this range MUST be treated as a connection error
+    TEXT[!MUST,implementation,test]:       (Section 5.4.1) of type PROTOCOL_ERROR.
+
+  SECTION: [The Flow-Control Window](#section-6.9.1)
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT allow a flow-control window to exceed 2^31-1
+    TEXT[!MUST,implementation,test]:    octets.
+
+  SECTION: [HTTP Fields](#section-8.2)
+    TEXT[!MUST,implementation,test]:    Field names MUST be converted to lowercase when constructing an
+    TEXT[!MUST,implementation,test]:    HTTP/2 message.
+
+  SECTION: [Field Validity](#section-8.2.1)
+    TEXT[!MUST,implementation,test]:    *  A field name MUST NOT contain characters in the ranges 0x00-0x20,
+    TEXT[!MUST,implementation,test]:       0x41-0x5a, or 0x7f-0xff (all ranges inclusive).  This specifically
+    TEXT[!MUST,implementation,test]:       excludes all non-visible ASCII characters, ASCII SP (0x20), and
+    TEXT[!MUST,implementation,test]:       uppercase characters ('A' to 'Z', ASCII 0x41 to 0x5a).
+    TEXT[!MUST,implementation,test]:    *  With the exception of pseudo-header fields (Section 8.3), which
+    TEXT[!MUST,implementation,test]:       have a name that starts with a single colon, field names MUST NOT
+    TEXT[!MUST,implementation,test]:       include a colon (ASCII COLON, 0x3a).
+    TEXT[!MUST,implementation,test]:    *  A field value MUST NOT contain the zero value (ASCII NUL, 0x00),
+    TEXT[!MUST,implementation,test]:       line feed (ASCII LF, 0x0a), or carriage return (ASCII CR, 0x0d) at
+    TEXT[!MUST,implementation,test]:       any position.
+    TEXT[!MUST,implementation,test]:    *  A field value MUST NOT start or end with an ASCII whitespace
+    TEXT[!MUST,implementation,test]:       character (ASCII SP or HTAB, 0x20 or 0x09).
+
+  SECTION: [Connection-Specific Header Fields](#section-8.2.2)
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT generate an HTTP/2 message containing
+    TEXT[!MUST,implementation,test]:    connection-specific header fields.  This includes the Connection
+    TEXT[!MUST,implementation,test]:    header field and those listed as having connection-specific semantics
+    TEXT[!MUST,implementation,test]:    in Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
+    TEXT[!MUST,implementation,test]:    Transfer-Encoding, and Upgrade).  Any message containing connection-
+    TEXT[!MUST,implementation,test]:    specific header fields MUST be treated as malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]:    The only exception to this is the TE header field, which MAY be
+    TEXT[!MUST,implementation,test]:    present in an HTTP/2 request; when it is, it MUST NOT contain any
+    TEXT[!MUST,implementation,test]:    value other than "trailers".
+    TEXT[!MUST,implementation,test]:    An intermediary transforming an HTTP/1.x message to HTTP/2 MUST
+    TEXT[!MUST,implementation,test]:    remove connection-specific header fields as discussed in
+    TEXT[!MUST,implementation,test]:    Section 7.6.1 of [HTTP], or their messages will be treated by other
+    TEXT[!MUST,implementation,test]:    HTTP/2 endpoints as malformed (Section 8.1.1).
+
+  SECTION: [Request Pseudo-Header Fields](#section-8.3.1)
+    TEXT[!MUST,implementation,test]:       Clients MUST NOT generate a request with a Host header field that
+    TEXT[!MUST,implementation,test]:       differs from the ":authority" pseudo-header field.
+    TEXT[!MUST,implementation,test]:       ":authority" MUST NOT include the deprecated userinfo subcomponent
+    TEXT[!MUST,implementation,test]:       for "http" or "https" schemed URIs.
+
+SPECIFICATION: references/rfc/rfc9114.txt
+  SECTION: [HTTP Fields](#section-4.2)
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT generate
+    TEXT[!MUST,implementation,test]:    an HTTP/3 field section containing connection-specific fields; any
+    TEXT[!MUST,implementation,test]:    message containing connection-specific fields MUST be treated as
+    TEXT[!MUST,implementation,test]:    malformed.
+    TEXT[!MUST,implementation,test]:    The only exception to this is the TE header field, which MAY be
+    TEXT[!MUST,implementation,test]:    present in an HTTP/3 request header; when it is, it MUST NOT contain
+    TEXT[!MUST,implementation,test]:    any value other than "trailers".
+    TEXT[!MUST,implementation,test]:    An intermediary transforming an HTTP/1.x message to HTTP/3 MUST
+    TEXT[!MUST,implementation,test]:    remove connection-specific header fields as discussed in
+    TEXT[!MUST,implementation,test]:    Section 7.6.1 of [HTTP], or their messages will be treated by other
+    TEXT[!MUST,implementation,test]:    HTTP/3 endpoints as malformed.
 
 SPECIFICATION: references/rfc/rfc9421.txt
   SECTION: [The Signature-Input HTTP Field](#section-4.1)

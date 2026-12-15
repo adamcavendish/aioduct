@@ -1,0 +1,171 @@
+# Curated RFC 9113 HTTP/2 (and shared RFC 9114 HTTP/3) field policy,
+# authority/Host consistency, and SETTINGS bounds tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-4.2"
+quote = '''
+The size of a frame payload is limited by the maximum size that a
+receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
+setting can have any value between 2^14 (16,384) and 2^24-1
+(16,777,215) octets, inclusive.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.2"
+level = "MUST"
+quote = '''
+A server MUST NOT explicitly set this value to 1.  A server MAY
+choose to omit this setting when it sends a SETTINGS frame, but if
+a server does include a value, it MUST be 0.  A client MUST treat
+receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.2"
+level = "MUST"
+quote = '''
+Values above the maximum flow-control window size of 2^31-1 MUST
+be treated as a connection error (Section 5.4.1) of type
+FLOW_CONTROL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.2"
+level = "MUST"
+quote = '''
+The initial value is 2^14 (16,384) octets.  The value advertised
+by an endpoint MUST be between this initial value and the maximum
+allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+Values outside this range MUST be treated as a connection error
+(Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9.1"
+level = "MUST"
+quote = '''
+A sender MUST NOT allow a flow-control window to exceed 2^31-1
+octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2"
+level = "MUST"
+quote = '''
+Field names MUST be converted to lowercase when constructing an
+HTTP/2 message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.1"
+level = "MUST"
+quote = '''
+*  A field name MUST NOT contain characters in the ranges 0x00-0x20,
+   0x41-0x5a, or 0x7f-0xff (all ranges inclusive).  This specifically
+   excludes all non-visible ASCII characters, ASCII SP (0x20), and
+   uppercase characters ('A' to 'Z', ASCII 0x41 to 0x5a).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.1"
+level = "MUST"
+quote = '''
+*  With the exception of pseudo-header fields (Section 8.3), which
+   have a name that starts with a single colon, field names MUST NOT
+   include a colon (ASCII COLON, 0x3a).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.1"
+level = "MUST"
+quote = '''
+*  A field value MUST NOT contain the zero value (ASCII NUL, 0x00),
+   line feed (ASCII LF, 0x0a), or carriage return (ASCII CR, 0x0d) at
+   any position.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.1"
+level = "MUST"
+quote = '''
+*  A field value MUST NOT start or end with an ASCII whitespace
+   character (ASCII SP or HTAB, 0x20 or 0x09).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.2"
+level = "MUST"
+quote = '''
+An endpoint MUST NOT generate an HTTP/2 message containing
+connection-specific header fields.  This includes the Connection
+header field and those listed as having connection-specific semantics
+in Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
+Transfer-Encoding, and Upgrade).  Any message containing connection-
+specific header fields MUST be treated as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.2"
+level = "MUST"
+quote = '''
+The only exception to this is the TE header field, which MAY be
+present in an HTTP/2 request; when it is, it MUST NOT contain any
+value other than "trailers".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.2"
+level = "MUST"
+quote = '''
+An intermediary transforming an HTTP/1.x message to HTTP/2 MUST
+remove connection-specific header fields as discussed in
+Section 7.6.1 of [HTTP], or their messages will be treated by other
+HTTP/2 endpoints as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3.1"
+level = "MUST"
+quote = '''
+Clients MUST NOT generate a request with a Host header field that
+differs from the ":authority" pseudo-header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3.1"
+level = "MUST"
+quote = '''
+":authority" MUST NOT include the deprecated userinfo subcomponent
+for "http" or "https" schemed URIs.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.2"
+level = "MUST"
+quote = '''
+An endpoint MUST NOT generate
+an HTTP/3 field section containing connection-specific fields; any
+message containing connection-specific fields MUST be treated as
+malformed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.2"
+level = "MUST"
+quote = '''
+The only exception to this is the TE header field, which MAY be
+present in an HTTP/3 request header; when it is, it MUST NOT contain
+any value other than "trailers".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.2"
+level = "MUST"
+quote = '''
+An intermediary transforming an HTTP/1.x message to HTTP/3 MUST
+remove connection-specific header fields as discussed in
+Section 7.6.1 of [HTTP], or their messages will be treated by other
+HTTP/3 endpoints as malformed.
+'''

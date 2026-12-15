@@ -31,6 +31,7 @@ impl Http2Config {
     pub(crate) const MIN_MAX_FRAME_SIZE: u32 = 16_384;
     pub(crate) const MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
     pub(crate) const DEFAULT_MAX_FRAME_SIZE: usize = Self::MIN_MAX_FRAME_SIZE as usize;
+    pub(crate) const MAX_FLOW_CONTROL_WINDOW: u32 = 0x7fff_ffff;
 
     /// Create a new HTTP/2 config with all fields set to `None` (use hyper defaults).
     pub fn new() -> Self {
@@ -50,20 +51,45 @@ impl Http2Config {
 
     /// Set the initial stream-level flow control window size (bytes).
     ///
+    /// Must be between 1 and 2,147,483,647 (`2^31 - 1`), inclusive (RFC 9113 Sections 6.5.2 and 6.9.1).
+    ///
     /// # Panics
-    /// Panics if `size` is 0.
+    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647).
     pub fn initial_stream_window_size(mut self, size: u32) -> Self {
         assert!(size > 0, "initial_stream_window_size must be > 0");
+        //= references/rfc/rfc9113.txt#section-6.5.2
+        //# Values above the maximum flow-control window size of 2^31-1 MUST
+        //# be treated as a connection error (Section 5.4.1) of type
+        //# FLOW_CONTROL_ERROR.
+        //
+        //= references/rfc/rfc9113.txt#section-6.9.1
+        //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
+        //# octets.
+        assert!(
+            size <= Self::MAX_FLOW_CONTROL_WINDOW,
+            "initial_stream_window_size must be <= {}, got {size}",
+            Self::MAX_FLOW_CONTROL_WINDOW
+        );
         self.initial_stream_window_size = Some(size);
         self
     }
 
     /// Set the initial connection-level flow control window size (bytes).
     ///
+    /// Must be between 1 and 2,147,483,647 (`2^31 - 1`), inclusive (RFC 9113 Section 6.9.1).
+    ///
     /// # Panics
-    /// Panics if `size` is 0.
+    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647).
     pub fn initial_connection_window_size(mut self, size: u32) -> Self {
         assert!(size > 0, "initial_connection_window_size must be > 0");
+        //= references/rfc/rfc9113.txt#section-6.9.1
+        //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
+        //# octets.
+        assert!(
+            size <= Self::MAX_FLOW_CONTROL_WINDOW,
+            "initial_connection_window_size must be <= {}, got {size}",
+            Self::MAX_FLOW_CONTROL_WINDOW
+        );
         self.initial_connection_window_size = Some(size);
         self
     }
@@ -73,6 +99,18 @@ impl Http2Config {
     /// # Panics
     /// Panics if `size` is outside the range 16,384..=16,777,215 (RFC 9113 Section 4.2).
     pub fn max_frame_size(mut self, size: u32) -> Self {
+        //= references/rfc/rfc9113.txt#section-4.2
+        //# The size of a frame payload is limited by the maximum size that a
+        //# receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
+        //# setting can have any value between 2^14 (16,384) and 2^24-1
+        //# (16,777,215) octets, inclusive.
+        //
+        //= references/rfc/rfc9113.txt#section-6.5.2
+        //# The initial value is 2^14 (16,384) octets.  The value advertised
+        //# by an endpoint MUST be between this initial value and the maximum
+        //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+        //# Values outside this range MUST be treated as a connection error
+        //# (Section 5.4.1) of type PROTOCOL_ERROR.
         assert!(
             (Self::MIN_MAX_FRAME_SIZE..=Self::MAX_MAX_FRAME_SIZE).contains(&size),
             "max_frame_size must be between 16,384 and 16,777,215, got {size}"
@@ -239,6 +277,28 @@ mod tests {
         assert_eq!(format!("{d:?}"), format!("{n:?}"));
     }
 
+    //= references/rfc/rfc9113.txt#section-4.2
+    //= type=test
+    //# The size of a frame payload is limited by the maximum size that a
+    //# receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
+    //# setting can have any value between 2^14 (16,384) and 2^24-1
+    //# (16,777,215) octets, inclusive.
+    //
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# The initial value is 2^14 (16,384) octets.  The value advertised
+    //# by an endpoint MUST be between this initial value and the maximum
+    //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+    //# Values outside this range MUST be treated as a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
+    #[test]
+    fn max_frame_size_boundaries_accepted() {
+        let min = Http2Config::new().max_frame_size(16_384);
+        assert_eq!(min.max_frame_size, Some(16_384));
+        let max = Http2Config::new().max_frame_size(16_777_215);
+        assert_eq!(max.max_frame_size, Some(16_777_215));
+    }
+
     #[test]
     #[should_panic(expected = "max_frame_size must be between")]
     fn max_frame_size_too_small() {
@@ -261,5 +321,68 @@ mod tests {
     #[should_panic(expected = "initial_connection_window_size must be > 0")]
     fn connection_window_size_zero() {
         Http2Config::new().initial_connection_window_size(0);
+    }
+
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# Values above the maximum flow-control window size of 2^31-1 MUST
+    //# be treated as a connection error (Section 5.4.1) of type
+    //# FLOW_CONTROL_ERROR.
+    //
+    //= references/rfc/rfc9113.txt#section-6.9.1
+    //= type=test
+    //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
+    //# octets.
+    #[test]
+    fn window_size_max_accepted() {
+        let config = Http2Config::new()
+            .initial_stream_window_size(0x7fff_ffff)
+            .initial_connection_window_size(0x7fff_ffff);
+        assert_eq!(config.initial_stream_window_size, Some(0x7fff_ffff));
+        assert_eq!(config.initial_connection_window_size, Some(0x7fff_ffff));
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_stream_window_size must be <=")]
+    fn stream_window_size_exceeds_max() {
+        Http2Config::new().initial_stream_window_size(0x8000_0000);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_connection_window_size must be <=")]
+    fn connection_window_size_exceeds_max() {
+        Http2Config::new().initial_connection_window_size(0x8000_0000);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
+    #[test]
+    fn engine_builder_http2_setters_enforce_rfc9113_bounds() {
+        assert!(
+            std::panic::catch_unwind(|| crate::TokioClient::builder().http2_max_frame_size(16_383))
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                crate::TokioClient::builder().http2_max_frame_size(16_777_216)
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                crate::TokioClient::builder().http2_initial_stream_window_size(0x8000_0000)
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                crate::TokioClient::builder().http2_initial_connection_window_size(0x8000_0000)
+            })
+            .is_err()
+        );
+        let builder = crate::TokioClient::builder()
+            .http2_max_frame_size(16_384)
+            .http2_initial_stream_window_size(0x7fff_ffff)
+            .http2_initial_connection_window_size(0x7fff_ffff);
+        assert!(builder.build().is_ok());
     }
 }

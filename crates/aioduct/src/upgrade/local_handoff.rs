@@ -32,6 +32,13 @@ impl LocalH1Handoff {
         debug_assert!(matches!(previous, State::Idle));
     }
 
+    //= references/rfc/rfc9110.txt#section-15.2.2
+    //# The 101 (Switching Protocols) status code indicates that the server
+    //# understands and is willing to comply with the client's request, via
+    //# the Upgrade header field (Section 7.8), for a change in the
+    //# application protocol being used on this connection.  The server MUST
+    //# generate an Upgrade header field in the response that indicates which
+    //# protocol(s) will be in effect after this response.
     pub(crate) fn finish_headers(&self, tunnel: bool) -> Option<LocalUpgrade> {
         let mut state = self.0.lock();
         match (std::mem::take(&mut *state), tunnel) {

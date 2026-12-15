@@ -40,6 +40,10 @@ impl HandoffRequest {
         if !interest.intersects(Interest::RESPONSE_CHANNEL_HANDOFF | Interest::CHANNEL_LIFECYCLE) {
             return None;
         }
+        //= references/rfc/rfc9110.txt#section-7.8
+        //# A sender of Upgrade MUST also send an "Upgrade" connection option in
+        //# the Connection header field (Section 7.6.1) to inform intermediaries
+        //# not to forward this field.
         let upgrade_offered = request.headers().contains_key(http::header::UPGRADE)
             && request
                 .headers()
@@ -70,6 +74,10 @@ impl HandoffMetadata {
         connection: impl FnOnce() -> ConnectionAssociation,
     ) -> Option<Self> {
         let (mode, protocol) = match version {
+            //= references/rfc/rfc9110.txt#section-7.8
+            //# The "Upgrade" header field is intended to provide a simple mechanism
+            //# for transitioning from HTTP/1.1 to some other protocol on the same
+            //# connection.
             http::Version::HTTP_11
                 if request.upgrade_offered && status == http::StatusCode::SWITCHING_PROTOCOLS =>
             {

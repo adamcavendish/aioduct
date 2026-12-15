@@ -4,7 +4,7 @@ use http::header::{
 };
 
 use crate::error::AioductError;
-use crate::h2_h3_field_policy::{FieldDirection, H2H3FieldPolicy};
+use crate::h2_h3_field_policy::{FieldDirection, H2H3FieldPolicy, has_only_te_trailers};
 
 use super::trailer_policy::{TrailerPolicy, connection_options};
 
@@ -218,6 +218,15 @@ impl ResponseHeaderPolicy {
             sanitize_bodyless_framing(status, &self.request_method, headers);
         }
         let preserve_upgrade = if status == http::StatusCode::SWITCHING_PROTOCOLS {
+            //= references/rfc/rfc9110.txt#section-7.8
+            //# The "Upgrade" header field is intended to provide a simple mechanism
+            //# for transitioning from HTTP/1.1 to some other protocol on the same
+            //# connection.
+            if source_version.is_some_and(|version| version != http::Version::HTTP_11) {
+                return Err(AioductError::InvalidHeader(
+                    "101 Switching Protocols is valid only from an HTTP/1.1 upstream".to_owned(),
+                ));
+            }
             self.validate_switching_protocols(headers)?;
             true
         } else {
@@ -333,17 +342,40 @@ impl ResponseHeaderPolicy {
     }
 
     fn validate_switching_protocols(&self, headers: &HeaderMap) -> Result<(), AioductError> {
+        //= references/rfc/rfc9110.txt#section-7.8
+        //# The "Upgrade" header field is intended to provide a simple mechanism
+        //# for transitioning from HTTP/1.1 to some other protocol on the same
+        //# connection.
         if self.protocol != HeaderProtocol::Http11 {
             return Err(AioductError::InvalidHeader(
                 "101 Switching Protocols is valid only on an HTTP/1.1 downstream connection"
                     .to_owned(),
             ));
         }
+        //= references/rfc/rfc9110.txt#section-7.8
+        //# A server that sends a 101 (Switching Protocols) response MUST send an
+        //# Upgrade header field to indicate the new protocol(s) to which the
+        //# connection is being switched; if multiple protocol layers are being
+        //# switched, the sender MUST list the protocols in layer-ascending
+        //# order.  A server MUST NOT switch to a protocol that was not indicated
+        //# by the client in the corresponding request's Upgrade header field.
+        //
+        //= references/rfc/rfc9110.txt#section-15.2.2
+        //# The 101 (Switching Protocols) status code indicates that the server
+        //# understands and is willing to comply with the client's request, via
+        //# the Upgrade header field (Section 7.8), for a change in the
+        //# application protocol being used on this connection.  The server MUST
+        //# generate an Upgrade header field in the response that indicates which
+        //# protocol(s) will be in effect after this response.
         let Some(offer) = self.h1_upgrade_offer.as_ref() else {
             return Err(AioductError::InvalidHeader(
                 "upstream sent an unsolicited 101 Switching Protocols response".to_owned(),
             ));
         };
+        //= references/rfc/rfc9110.txt#section-7.8
+        //# A sender of Upgrade MUST also send an "Upgrade" connection option in
+        //# the Connection header field (Section 7.6.1) to inform intermediaries
+        //# not to forward this field.
         if !connection_options(headers).contains(&UPGRADE) {
             return Err(AioductError::InvalidHeader(
                 "101 Switching Protocols requires `Connection: upgrade`".to_owned(),
@@ -606,6 +638,25 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
+//= references/rfc/rfc9110.txt#section-7.6.1
+//# Intermediaries MUST parse a received Connection header field before a
+//# message is forwarded and, for each connection-option in this field,
+//# remove any header or trailer field(s) from the message with the same
+//# name as the connection-option, and then remove the Connection header
+//# field itself (or replace it with the intermediary's own control
+//# options for the forwarded message).
+//
+//= references/rfc/rfc9113.txt#section-8.2.2
+//# An intermediary transforming an HTTP/1.x message to HTTP/2 MUST
+//# remove connection-specific header fields as discussed in
+//# Section 7.6.1 of [HTTP], or their messages will be treated by other
+//# HTTP/2 endpoints as malformed (Section 8.1.1).
+//
+//= references/rfc/rfc9114.txt#section-4.2
+//# An intermediary transforming an HTTP/1.x message to HTTP/3 MUST
+//# remove connection-specific header fields as discussed in
+//# Section 7.6.1 of [HTTP], or their messages will be treated by other
+//# HTTP/3 endpoints as malformed.
 pub(crate) fn strip_hop_by_hop_with_policy(
     headers: &mut HeaderMap,
     trailer_policy: &TrailerPolicy,
@@ -636,6 +687,12 @@ fn collect_upgrade_values(headers: &HeaderMap) -> Option<Vec<HeaderValue>> {
     Some(values)
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//#   Upgrade          = #protocol
+//#
+//#   protocol         = protocol-name ["/" protocol-version]
+//#   protocol-name    = token
+//#   protocol-version = token
 fn valid_upgrade_value(value: &[u8]) -> bool {
     let Ok(value) = std::str::from_utf8(value) else {
         return false;
@@ -665,6 +722,10 @@ fn contains_h2c(values: &[HeaderValue]) -> bool {
     })
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//# Although protocol names are registered with a preferred case,
+//# recipients SHOULD use case-insensitive comparison when matching each
+//# protocol-name to supported protocols.
 fn normalized_upgrade_protocols(values: &[HeaderValue]) -> Vec<String> {
     values
         .iter()
@@ -733,14 +794,7 @@ pub(crate) fn valid_token(value: &[u8]) -> bool {
 }
 
 fn validate_te_trailers(values: &[HeaderValue]) -> Result<(), AioductError> {
-    let valid = values.iter().all(|value| {
-        value.to_str().ok().is_some_and(|value| {
-            let mut tokens = value.split(',').map(str::trim).peekable();
-            tokens.peek().is_some()
-                && tokens.all(|token| !token.is_empty() && token.eq_ignore_ascii_case("trailers"))
-        })
-    });
-    if valid {
+    if has_only_te_trailers(values.iter()) {
         Ok(())
     } else {
         Err(AioductError::InvalidHeader(

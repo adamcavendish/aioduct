@@ -362,6 +362,69 @@ fn accepted_wire_modes_are_not_inferred_from_status_alone() {
     assert!(metadata.connection.is_none());
 }
 
+//= references/rfc/rfc9110.txt#section-7.8
+//= type=test
+//# A sender of Upgrade MUST also send an "Upgrade" connection option in
+//# the Connection header field (Section 7.6.1) to inform intermediaries
+//# not to forward this field.
+#[test]
+fn handoff_request_requires_both_upgrade_and_connection_upgrade() {
+    use crate::observer::{
+        NoopConnectionObservation, Observer, RequestInfo, RequestObservation,
+        SendRequestObservationHandle,
+    };
+
+    #[derive(Clone)]
+    struct HandoffObs;
+    impl Observer for HandoffObs {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = NoopConnectionObservation;
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (Interest::RESPONSE_CHANNEL_HANDOFF, Self)
+        }
+    }
+    impl RequestObservation for HandoffObs {}
+
+    let method = http::Method::GET;
+    let uri: http::Uri = "http://localhost/ws".parse().unwrap();
+    let handle = SendRequestObservationHandle::new(
+        &HandoffObs,
+        RequestInfo {
+            method: &method,
+            initial_uri: &uri,
+        },
+        None,
+    )
+    .unwrap();
+    let counter = handle.attempt_counter().unwrap();
+
+    for (connection, upgrade, expected) in [
+        (Some("keep-alive, Upgrade"), Some("websocket"), true),
+        (None, Some("websocket"), false),
+        (Some("keep-alive"), Some("websocket"), false),
+        (Some("upgrade"), None, false),
+    ] {
+        let mut builder = http::Request::builder().uri("/ws");
+        if let Some(conn) = connection {
+            builder = builder.header(http::header::CONNECTION, conn);
+        }
+        if let Some(upg) = upgrade {
+            builder = builder.header(http::header::UPGRADE, upg);
+        }
+        let mut req = builder.body(()).unwrap();
+        req.extensions_mut().insert(counter.clone());
+        let captured = HandoffRequest::capture(&req).unwrap();
+        assert_eq!(
+            captured.upgrade_offered, expected,
+            "connection={connection:?} upgrade={upgrade:?}"
+        );
+    }
+}
+
 #[test]
 fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
     #[derive(Clone)]

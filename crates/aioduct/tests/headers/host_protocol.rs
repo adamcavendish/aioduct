@@ -98,15 +98,41 @@ async fn explicit_host_is_preserved() {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
+        let url = format!("https://localhost:{}/explicit", addr.port());
+        let expected_host = if alpn == b"h2" {
+            format!("localhost:{}", addr.port())
+        } else {
+            "caller.test".to_owned()
+        };
         let response = client
-            .get(&format!("https://localhost:{}/explicit", addr.port()))
+            .get(&url)
             .unwrap()
-            .header_str("host", "caller.test")
+            .header_str("host", &expected_host)
             .unwrap()
             .send()
             .await
             .unwrap();
-        assert_eq!(response.text().await.unwrap(), "caller.test");
+        assert_eq!(response.text().await.unwrap(), expected_host);
+
+        if alpn == b"h2" {
+            // RFC 9113 §8.3.1: HTTP/2 clients MUST NOT send a Host header that
+            // differs from the :authority pseudo-header.
+            let err = client
+                .get(&url)
+                .unwrap()
+                .header_str("host", "caller.test")
+                .unwrap()
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.inner().unwrap_or(&err),
+                    AioductError::InvalidHeader(msg) if msg.contains("HTTP/2 authority and Host field disagree")
+                ),
+                "expected RFC 9113 §8.3.1 mismatch error, got {err:?}"
+            );
+        }
     }
 }
 

@@ -312,12 +312,27 @@ impl<B: 'static> HttpEngineCore<B> {
         resp: &Response,
         method: &http::Method,
     ) -> Option<H1Return<B>> {
+        //= references/rfc/rfc9110.txt#section-15.2.2
+        //# The 101 (Switching Protocols) status code indicates that the server
+        //# understands and is willing to comply with the client's request, via
+        //# the Upgrade header field (Section 7.8), for a change in the
+        //# application protocol being used on this connection.  The server MUST
+        //# generate an Upgrade header field in the response that indicates which
+        //# protocol(s) will be in effect after this response.
         if Self::is_handoff(resp, method) && conn.is_h1() {
             if resp.pending_upgrade.is_some() {
                 conn.detach_h1_for_upgrade();
             }
             return None;
         }
+        //= references/rfc/rfc9110.txt#section-7.8
+        //# A client MAY send a list of protocol names in the Upgrade header
+        //# field of a request to invite the server to switch to one or more of
+        //# the named protocols, in order of descending preference, before
+        //# sending the final response.  A server MAY ignore a received Upgrade
+        //# header field if it wishes to continue using the current protocol on
+        //# that connection.  Upgrade cannot be used to insist on a protocol
+        //# change.
         if conn.is_h1() {
             //= references/rfc/rfc9112.txt#section-9.6
             //# A client that sends a "close" connection option MUST NOT send further
