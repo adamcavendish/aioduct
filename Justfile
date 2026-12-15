@@ -2,8 +2,8 @@
 default:
     @just --list
 
-all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
-all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasm,wasi-p2,wasmtime"
+all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 wasmtime_features_smol_ring := "wasmtime,smol,rustls,rustls-ring"
 wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
 
@@ -156,17 +156,6 @@ test-wasi-p2:
     CARGO_TARGET_WASM32_WASIP2_RUNNER="wasmtime run --" \
         cargo test -p aioduct --target wasm32-wasip2 --features wasi-p2,json --lib
 
-# Run WASM integration tests in headless Chrome (requires wasm-pack + Chrome)
-test-wasm:
-    cargo run -p wasm-test-server & SERVER_PID=$!; \
-    sleep 1; \
-    cd crates/aioduct && wasm-pack test --headless --chrome --features wasm,json; \
-    STATUS=$?; kill $SERVER_PID 2>/dev/null; exit $STATUS
-
-# Run WASM integration tests in workerd through worker-rs
-test-wasm-worker:
-    bash tests/fixtures/cloudflare-worker/test.sh
-
 # ---------- Coverage ----------
 
 # Show coverage summary table
@@ -252,7 +241,7 @@ publish:
 # ---------- CI (run everything) ----------
 
 # Run the full CI pipeline locally
-ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasm test-wasm-worker test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
+ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
 
 # Cross-check the CLI for all cargo-dist targets (requires cross-compilers)
 cross-check:
@@ -264,29 +253,19 @@ cross-check:
 
 # ---------- Site ----------
 
-# Build the landing page WASM demo (requires wasm-pack)
-site-wasm:
-    wasm-pack build examples/wasm/demo \
-        --target web \
-        --out-dir ../../../site/wasm \
-        --out-name aioduct_wasm_demo \
-        --release
-
 # Check that all comparison site snippets compile
 check-snippets:
     bash scripts/check-snippets.sh
-    rm -f site/wasm/.gitignore site/wasm/package.json
 
 # Check benchmark dashboard data normalization
 check-benchmark-dashboard:
     node --test scripts/benchmark-dashboard.test.mjs
 
 # Assemble the full site (landing page + mdBook docs)
-site-build: book site-wasm check-benchmark-dashboard
+site-build: book check-benchmark-dashboard
     rm -rf _site
     mkdir -p _site
     cp site/index.html site/style.css site/app.js _site/
-    cp -r site/wasm _site/wasm
     cp -r docs/book _site/docs
 
 # Serve the site locally on port 8080 (requires: cargo install miniserve)

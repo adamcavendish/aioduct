@@ -26,9 +26,9 @@ reviewing a PR. For general Rust rules, see
 - **Hold a `compio` socket clone across `bind`/`connect`.** On completion-based
   I/O, retain a socket handle before starting a dial so failed or cancelled
   connects can await asynchronous close cleanly.
-- **Check portable targets when editing portable modules.** Code outside
+- **Check the WASI target when editing portable modules.** Code outside
   `#[cfg(not(target_arch = "wasm32"))]` must compile cleanly for
-  `wasm32-unknown-unknown --features wasm` and `wasm32-wasip2 --features wasi-p2`.
+  `wasm32-wasip2 --features wasi-p2`.
 - **Group integration tests into existing domain binaries.** Adding standalone
   top-level `crates/aioduct/tests/*.rs` binaries multiplies link artifacts and
   disk usage across feature combinations.

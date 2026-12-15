@@ -27,7 +27,7 @@ aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **t
 |---------------------|-------------------------------|-------------------------------|
 | hyper version       | 1.x via hyper-util legacy     | 1.x direct                    |
 | hyper-util          | Required                      | Not used                      |
-| Runtime             | tokio only                    | tokio / smol / compio / wasm  |
+| Native async runtimes | tokio                       | tokio / smol / compio         |
 | TLS                 | rustls or native-tls          | rustls (`native-tls` reserved) |
 | HTTP/3              | Experimental                  | Experimental                  |
 | io_uring            | No                            | Via compio feature             |

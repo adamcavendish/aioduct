@@ -14,3 +14,6 @@ edit-url-template = "https://github.com/adamcavendish/aioduct/edit/main/docs/{pa
 
 [output.html.search]
 enable = true
+
+[output.html.redirect]
+"wasm_parity.html" = "wasi_p2.html"

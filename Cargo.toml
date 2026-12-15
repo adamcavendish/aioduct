@@ -52,7 +52,6 @@ httpdate = "1"
 httparse = "1"
 hyper = "1.13"
 indicatif = "0.18"
-js-sys = "0.3"
 libc = "0.2"
 lru = { version = "0.19", default-features = false }
 memchr = "2"
@@ -93,13 +92,9 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = "0.3"
 url = "2"
 wasi = "0.14"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-wasm-bindgen-test = "0.3"
 wasmtime = { version = "51.0.0", default-features = false }
 wasmtime-wasi = { version = "51.0.0", default-features = false }
 wasmtime-wasi-http = { version = "51.0.0", default-features = false }
-web-sys = "0.3"
 webpki-roots = "1"
 zstd = { version = "0.14", default-features = false }
 

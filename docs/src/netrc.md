@@ -75,5 +75,5 @@ let netrc = Netrc::parse(
 - Cross-origin redirects clear the old Authorization field before matching the new destination.
 - Same-target retries reuse prepared authentication; Digest authentication is not overwritten.
 - Native Tokio, smol, compio and their blocking wrappers share this configuration.
-  Fetch and WASI guest clients have no automatic netrc integration; applications can use
-  the portable parser/lookup with their existing request authentication methods.
+  WASI guests can use the portable parser and lookup functions to supply
+  credentials explicitly.

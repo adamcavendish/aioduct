@@ -217,8 +217,7 @@ pub struct ResponseInfo {
     /// The HTTP status code.
     pub status: StatusCode,
     /// The HTTP version used by the selected response, when the execution
-    /// backend can observe it. Host-managed fetch/WASI paths may leave it
-    /// unknown.
+    /// backend can observe it. WASI guests report `None`.
     pub version: Option<http::Version>,
     /// The execution branch that selected the response.
     pub source: ResponseSource,
@@ -420,7 +419,7 @@ pub trait ConnectionObservation: 'static {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod connection_owner;
-#[cfg(any(target_arch = "wasm32", feature = "wasm", feature = "wasi-p2"))]
+#[cfg(feature = "wasi-p2")]
 mod host;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod transport;
@@ -429,7 +428,7 @@ pub(crate) use connection_owner::{
     ConnectAttemptObserver, ConnectionObservationOwner, EligibilityChange,
     LocalConnectionObservationOwner,
 };
-#[cfg(any(target_arch = "wasm32", feature = "wasm", feature = "wasi-p2"))]
+#[cfg(feature = "wasi-p2")]
 pub(crate) use host::HostRequestObservation;
 
 /// A request-level observation created by [`Observer::begin`].

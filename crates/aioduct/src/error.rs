@@ -217,7 +217,7 @@ pub enum AioductError {
 pub(crate) enum BuilderError {
     InvalidHeader(String),
     InvalidUrl(String),
-    #[cfg(any(feature = "wasm", feature = "wasi-p2"))]
+    #[cfg(feature = "wasi-p2")]
     Unsupported(String),
 }
 
@@ -240,7 +240,7 @@ impl BuilderError {
         match self {
             Self::InvalidHeader(message) => AioductError::InvalidHeader(message),
             Self::InvalidUrl(message) => AioductError::InvalidUrl(message),
-            #[cfg(any(feature = "wasm", feature = "wasi-p2"))]
+            #[cfg(feature = "wasi-p2")]
             Self::Unsupported(message) => AioductError::Unsupported(message),
         }
     }

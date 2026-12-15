@@ -206,9 +206,7 @@ bridge because its `HttpEngineLocal` body and connection state are not `Send`:
 | `SmolClient`   | Yes                              | Explicit `smol` feature and transport |
 | `CompioClient` | Yes                              | Explicit `compio` feature via `CompioHostTransport` |
 
-Browser `wasm` also does not have a host adapter. Browser WASM delegates
-networking to Fetch in the browser process; there is no Wasmtime host hook to
-install.
+For the component side of this interface, see the [WASI Preview 2 guest](wasi_p2.md).
 
 ## Policy Boundary
 

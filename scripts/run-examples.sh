@@ -4,7 +4,6 @@
 #
 # Native runtimes (tokio, smol, compio) are built and run with cargo.
 # wasi-p2 is cross-compiled and run with wasmtime (if installed).
-# wasm is compile-checked only (requires a browser to run).
 #
 # Each runtime's examples run in parallel, but runtimes run sequentially
 # to avoid overwhelming external test servers (httpbin.org).
@@ -25,12 +24,11 @@ JOBS="${JOBS:-4}"
 
 NATIVE_RUNTIMES=(tokio smol compio)
 WASI_RUNTIMES=(wasi-p2)
-WASM_RUNTIMES=(wasm)
 
 if [ $# -gt 0 ]; then
     RUNTIMES=("$@")
 else
-    RUNTIMES=("${NATIVE_RUNTIMES[@]}" "${WASI_RUNTIMES[@]}" "${WASM_RUNTIMES[@]}")
+    RUNTIMES=("${NATIVE_RUNTIMES[@]}" "${WASI_RUNTIMES[@]}")
 fi
 
 pkg_from_path() {
@@ -56,7 +54,6 @@ trap 'rm -rf "$RESULTS_DIR"' EXIT
 
 NATIVE_PKGS=()
 WASI_PKGS=()
-WASM_PKGS=()
 ALL_TOMLS=()
 RUNTIME_FOR_TOML=()
 
@@ -70,8 +67,6 @@ for runtime in "${RUNTIMES[@]}"; do
             NATIVE_PKGS+=("$pkg")
         elif is_in_list "$runtime" "${WASI_RUNTIMES[@]}"; then
             WASI_PKGS+=("$pkg")
-        elif is_in_list "$runtime" "${WASM_RUNTIMES[@]}"; then
-            WASM_PKGS+=("$pkg")
         fi
     done
 done
@@ -85,16 +80,9 @@ if [ ${#NATIVE_PKGS[@]} -gt 0 ]; then
     cargo build "${BUILD_ARGS[@]}" --quiet 2>&1 || true
 fi
 
-HAS_WASM32_TARGET=false
-if [ ${#WASI_PKGS[@]} -gt 0 ] || [ ${#WASM_PKGS[@]} -gt 0 ]; then
-    if rustup target list --installed 2>/dev/null | grep -q wasm32; then
-        HAS_WASM32_TARGET=true
-    fi
-fi
-
 HAS_WASMTIME=false
 if [ ${#WASI_PKGS[@]} -gt 0 ]; then
-    if command -v wasmtime &>/dev/null && $HAS_WASM32_TARGET; then
+    if command -v wasmtime &>/dev/null && rustup target list --installed | grep -qx wasm32-wasip2; then
         HAS_WASMTIME=true
         echo "Building ${#WASI_PKGS[@]} wasi-p2 examples..."
         BUILD_ARGS=()
@@ -104,22 +92,6 @@ if [ ${#WASI_PKGS[@]} -gt 0 ]; then
         cargo build "${BUILD_ARGS[@]}" --target wasm32-wasip2 --quiet 2>&1 || true
     else
         echo "Skipping wasi-p2 examples (requires wasmtime + wasm32-wasip2 target)"
-    fi
-fi
-
-HAS_WASM_TARGET=false
-if [ ${#WASM_PKGS[@]} -gt 0 ]; then
-    if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-        HAS_WASM_TARGET=true
-        echo "Building ${#WASM_PKGS[@]} wasm examples (compile-check only)..."
-        BUILD_ARGS=()
-        for pkg in "${WASM_PKGS[@]}"; do
-            BUILD_ARGS+=(-p "$pkg")
-        done
-        cargo build "${BUILD_ARGS[@]}" --target wasm32-unknown-unknown --quiet 2>&1
-        WASM_BUILD_STATUS=$?
-    else
-        echo "Skipping wasm examples (requires wasm32-unknown-unknown target)"
     fi
 fi
 
@@ -222,31 +194,6 @@ for runtime in "${RUNTIMES[@]}"; do
 
         printf '%s\n' "${TOMLS[@]}" | xargs -P "$JOBS" -I{} \
             bash -c 'run_wasi "$1" "$2" "$3"' _ {} "$RESULTS_DIR" "$TIMEOUT"
-
-    elif is_in_list "$runtime" "${WASM_RUNTIMES[@]}"; then
-        echo "══════════════════════════════════════════"
-        echo "  Runtime: $runtime  (${#TOMLS[@]} examples, compile-check)"
-        echo "══════════════════════════════════════════"
-
-        if ! $HAS_WASM_TARGET; then
-            for toml in "${TOMLS[@]}"; do
-                short=$(short_from_path "$toml")
-                printf "  %-45s SKIP (no wasm32-unknown-unknown target)\n" "$short"
-                TOTAL_SKIP=$((TOTAL_SKIP + 1))
-            done
-            echo ""
-            continue
-        fi
-
-        for toml in "${TOMLS[@]}"; do
-            short=$(short_from_path "$toml")
-            result_file="$RESULTS_DIR/$(echo "$short" | tr '/' '_')"
-            if [ "${WASM_BUILD_STATUS:-1}" -eq 0 ]; then
-                echo "PASS|$short|compile-check" > "$result_file"
-            else
-                echo "FAIL|$short|compile failed" > "$result_file"
-            fi
-        done
 
     else
         echo "══════════════════════════════════════════"

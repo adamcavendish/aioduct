@@ -37,21 +37,6 @@ jobs:
       - uses: taiki-e/install-action@mdbook
       - run: just book
 
-      # --- Build WASM demo ---
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
-
-      - name: Build WASM demo
-        run: |
-          wasm-pack build examples/wasm/demo \
-            --target web \
-            --out-dir ../../../site/wasm \
-            --out-name aioduct_wasm_demo \
-            --release
-
-      - name: Clean wasm-pack metadata
-        run: rm -f site/wasm/.gitignore site/wasm/package.json
-
       # --- Verify code snippets compile ---
       - name: Check aioduct snippets
         run: |
@@ -60,11 +45,6 @@ jobs:
             # Extract features from header comment
             features=$(head -1 "$snippet" | sed -n 's|^// features: ||p')
             if [ -z "$features" ]; then
-              continue
-            fi
-            # Skip WASM snippets (need wasm32 target, not native)
-            if echo "$features" | grep -q "wasm"; then
-              echo "SKIP (wasm target): $snippet"
               continue
             fi
             echo "Checking $snippet with features: $features"
@@ -86,7 +66,6 @@ jobs:
           mkdir -p _site
           # Landing page at root
           cp site/index.html site/style.css site/app.js _site/
-          cp -r site/wasm _site/wasm
           cp -r site/dev _site/dev
           if [ -f .benchmark-cache/benchmark-data.json ]; then
             cp .benchmark-cache/benchmark-data.json _site/dev/bench/benchmark-data.json

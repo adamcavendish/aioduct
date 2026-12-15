@@ -1,4 +1,4 @@
-//! Observation state for host-managed Fetch/WASI clients.
+//! Observation state for host-managed WASI clients.
 //!
 //! These clients can observe the request, selected response headers, and the
 //! lifecycle of the body/SSE carrier. They cannot observe the host's DNS,

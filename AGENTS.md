@@ -24,7 +24,7 @@ same PR when observable behavior changes:
 | ---------------------------------------------------- | -------------------------------------------------------------- |
 | Overall crate architecture and layering              | [docs/src/architecture.md](docs/src/architecture.md)           |
 | Runtime traits, `Send` vs `Local`, DNS timing        | [docs/src/runtime.md](docs/src/runtime.md)                     |
-| WASM / WASI-P2 portable behavior and host adapter    | [docs/src/wasm_parity.md](docs/src/wasm_parity.md), [docs/src/wasmtime_host.md](docs/src/wasmtime_host.md) |
+| WASI-P2 guest behavior and Wasmtime host adapter    | [docs/src/wasi_p2.md](docs/src/wasi_p2.md), [docs/src/wasmtime_host.md](docs/src/wasmtime_host.md) |
 | Feature flags and Cargo feature combinations         | [docs/src/feature_flags.md](docs/src/feature_flags.md)         |
 | Connection pool, H2/H3 reuse, limits                 | [docs/src/connection_pool.md](docs/src/connection_pool.md)     |
 | Request dispatch, retries, timeouts                  | [docs/src/request_dispatch.md](docs/src/request_dispatch.md), [docs/src/retry.md](docs/src/retry.md) |
@@ -58,4 +58,4 @@ relevant to your change before handing off:
   `just check-test-matrix`, `just check-test-matrix-all`
 - RFC traceability: `just duvet-check`
 - Docs and MSRV: `just doc-check`, `just book`, `just msrv`
-- Suites: `just test-all`, `just test-wasm`, `just test-wasi-p2`, `just miri`
+- Suites: `just test-all`, `just test-wasi-p2`, `just miri`

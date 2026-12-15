@@ -122,9 +122,8 @@ following URL schemes are recognised: `http://`, `https://`, `socks4://`,
 `socks4a://`, `socks5://`, and `socks5h://`.
 
 System proxy support is environment-based on native runtimes and blocking
-clients. Wasm/browser and wasi-p2 transports are host-managed; proxy discovery,
-DNS, and bypass behavior come from the browser or WASI host rather than
-aioduct's native proxy stack.
+clients. The WASI host controls proxy discovery, DNS, and bypass rules for
+`wasi-p2` guests.
 
 ### Runtime Scope
 
@@ -134,7 +133,6 @@ aioduct's native proxy stack.
 | smol | Native stack | `NoProxy` | Same behavior as Tokio for send clients |
 | compio | Native stack | `NoProxy` | Same behavior through local clients |
 | blocking | Wrapped native client | Wrapped native client | Inherits the configured async client behavior |
-| wasm | Browser-managed | Browser-managed | The browser decides proxy routing and bypass rules |
 | wasi-p2 | Host-managed | Host-managed | The WASI host decides proxy routing and bypass rules |
 
 ### NO_PROXY Rules
@@ -444,27 +442,25 @@ aioduct http -x http://proxy:8080 --noproxy localhost,127.0.0.1,.internal \
 ## Proxy Compatibility Matrix
 
 Every proxy feature is listed below across all runtimes and deployment
-targets. Platform-managed transports (wasm, wasi-p2) delegate proxy routing
-and bypass to the browser or WASI host; aioduct does not control proxy
-behavior on those targets.
+targets. The WASI host controls proxy routing and bypass rules for guests.
 
-| Feature | Tokio / smol / compio | blocking | wasm | wasi-p2 |
-|---------|-----------------------|----------|------|---------|
-| HTTP proxy (CONNECT tunnel) | Yes | Yes, via wrapped async client | Browser-managed | Host-managed |
-| HTTPS proxy (TLS to proxy) | Yes | Yes | Browser-managed | Host-managed |
-| Origin ECH configuration through HTTPS proxy | Rejected before proxy transport I/O | Rejected before proxy transport I/O | Browser-managed | Host-managed |
-| SOCKS4 / SOCKS4a | Yes | Yes | Not available | Not available |
-| SOCKS5 / SOCKS5h | Yes | Yes | Not available | Not available |
-| Proxy auth (Basic, URI-embedded) | Yes | Yes | Browser-managed | Host-managed |
-| Credential resolver | Yes | Yes | Not available | Not available |
-| Custom CONNECT headers | Yes | Yes | Not available | Not available |
-| System proxy (env vars) | Yes | Yes | Not available | Not available |
-| NO_PROXY bypass rules | Yes | Yes | Not available | Not available |
-| Custom proxy selection | Yes | Yes | Not available | Not available |
-| Proxy chaining (up to 2 hops) | Yes | Yes | Not available | Not available |
-| HTTP/3 with proxy (CONNECT tunnel fallback) | Yes | Yes | N/A | N/A |
-| Redirect through proxy (auth survives hops) | Yes | Yes | Browser-managed | Host-managed |
-| TCP keepalive on proxy tunnel | Yes | Yes | N/A | N/A |
+| Feature | Tokio / smol / compio | blocking | wasi-p2 |
+|---------|-----------------------|----------|---------|
+| HTTP proxy (CONNECT tunnel) | Yes | Yes, via wrapped async client | Host-managed |
+| HTTPS proxy (TLS to proxy) | Yes | Yes | Host-managed |
+| Origin ECH configuration through HTTPS proxy | Rejected before proxy transport I/O | Rejected before proxy transport I/O | Host-managed |
+| SOCKS4 / SOCKS4a | Yes | Yes | Not available |
+| SOCKS5 / SOCKS5h | Yes | Yes | Not available |
+| Proxy auth (Basic, URI-embedded) | Yes | Yes | Host-managed |
+| Credential resolver | Yes | Yes | Not available |
+| Custom CONNECT headers | Yes | Yes | Not available |
+| System proxy (env vars) | Yes | Yes | Not available |
+| NO_PROXY bypass rules | Yes | Yes | Not available |
+| Custom proxy selection | Yes | Yes | Not available |
+| Proxy chaining (up to 2 hops) | Yes | Yes | Not available |
+| HTTP/3 with proxy (CONNECT tunnel fallback) | Yes | Yes | N/A |
+| Redirect through proxy (auth survives hops) | Yes | Yes | Host-managed |
+| TCP keepalive on proxy tunnel | Yes | Yes | N/A |
 
 ### Future Work
 

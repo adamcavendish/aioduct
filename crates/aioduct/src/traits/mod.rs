@@ -1,7 +1,7 @@
 //! Consumer-facing client trait and extension traits.
 //!
 //! These traits provide a unified interface across `HttpEngineSend`,
-//! `HttpEngineLocal`, `WasmClient`, and `WasiClient`.
+//! `HttpEngineLocal`, and `WasiClient`.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_local;
@@ -11,8 +11,6 @@ mod native_send;
 mod tests;
 #[cfg(feature = "wasi-p2")]
 mod wasi;
-#[cfg(feature = "wasm")]
-mod wasm;
 
 use std::future::Future;
 use std::time::Duration;
@@ -262,5 +260,3 @@ pub use native_local::OwnedRequestBuilderLocal;
 pub use native_send::OwnedRequestBuilderSend;
 #[cfg(feature = "wasi-p2")]
 pub use wasi::OwnedWasiRequestBuilder;
-#[cfg(feature = "wasm")]
-pub use wasm::OwnedWasmRequestBuilder;

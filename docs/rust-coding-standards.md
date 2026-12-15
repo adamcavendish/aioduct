@@ -151,7 +151,7 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
 ## Runtimes, `Send` vs `Local`, and feature gates
 
 - **Treat multi-runtime support as first-class.** Every change must consider
-  `tokio`, `smol`, `compio`, `blocking`, `wasm`, `wasi-p2`, `wasmtime`, and the
+  `tokio`, `smol`, `compio`, `blocking`, `wasi-p2`, `wasmtime`, and the
   feature combinations defined in `Justfile`.
 - **Preserve the `Send` vs `!Send` engine boundary.** `HttpEngineSend` serves
   poll-based runtimes (`tokio`, `smol`); `HttpEngineLocal` serves
@@ -168,9 +168,9 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
   `compile_error!` in `lib.rs`. When a policy cannot be enforced because a
   feature is disabled, return `AioductError::Unsupported` rather than silently
   skipping the policy.
-- **Keep portable modules compiling on WASM targets.** Portable code must check
-  cleanly on `wasm32-unknown-unknown` (`wasm`) and `wasm32-wasip2` (`wasi-p2`);
-  native-only modules sit behind `#[cfg(not(target_arch = "wasm32"))]`.
+- **Keep portable modules compiling on WASI Preview 2.** Portable code must check
+  cleanly on `wasm32-wasip2` with `wasi-p2`.
+  Native-only modules sit behind `#[cfg(not(target_arch = "wasm32"))]`.
 - **Never block an async executor.** Do not call `std::fs`, `std::thread::sleep`,
   or the blocking client from an async runtime.
 
@@ -231,7 +231,7 @@ check the rest.
 | Lints, `missing_docs`, no panics in library | `just clippy`, `just clippy-all` (`-D warnings`)                                |
 | Rustdoc warnings and links                  | `just doc-check` (`RUSTDOCFLAGS=-Dwarnings`)                                    |
 | Multi-runtime contract symmetry & leakage   | `just check-test-matrix`, `just check-test-matrix-all` (`cargo xtask`)          |
-| Functional and unit suites                  | `just test-all`, `just test-wasm`, `just test-wasi-p2`                          |
+| Functional and unit suites                  | `just test-all`, `just test-wasi-p2`                                            |
 | RFC clause traceability                     | `just duvet-check`                                                              |
 | Unsafe soundness (covered modules)          | `just miri`                                                                     |
 | Minimum supported Rust version (1.97)       | `just msrv`                                                                     |

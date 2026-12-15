@@ -325,9 +325,8 @@ for DNS and transport setup.
 
 [pool-limit]: https://docs.rs/aioduct/latest/aioduct/enum.PoolLimitKind.html
 
-Tokio, smol, compio, and blocking clients use this native pool. Wasm and
-wasi-p2 transports are platform-managed, so pooling and DNS reuse behavior are
-provided by the browser or WASI host rather than by `ConnectionPool`.
+Tokio, smol, compio, and blocking clients use this native pool. The WASI
+host manages connection pooling and DNS reuse for guest requests.
 
 ## Connection Health
 
@@ -390,7 +389,7 @@ keeps its physical slot until disposal. Other connections for the same origin
 retain their reservations. GOAWAY alone does not establish whether a submitted
 request is safe to replay. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
-Coalesced exchanges count against the physical owner's row. A waiter counts against its requested key until claim. An alternate DNS address being considered for a dial counts when it obtains its own reservation. Browser and WASI transports manage their own connections.
+Coalesced exchanges count against the physical owner's row. A waiter counts against its requested key until claim. An alternate DNS address being considered for a dial counts when it obtains its own reservation. The WASI host manages guest connections.
 
 The CLI surfaces these stats directly: `aioduct http -v` shows a pool summary, and `aioduct download` reports pool counters and inventory alongside its progress output.
 

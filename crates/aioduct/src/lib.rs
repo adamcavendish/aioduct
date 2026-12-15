@@ -12,15 +12,12 @@
     feature = "tokio",
     feature = "smol",
     feature = "compio",
-    feature = "wasm",
     feature = "wasi-p2",
     feature = "wasmtime",
     feature = "__internal-no-runtime",
     doc
 )))]
-compile_error!(
-    "aioduct: enable at least one runtime feature: tokio, smol, compio, wasm, or wasi-p2"
-);
+compile_error!("aioduct: enable at least one runtime feature: tokio, smol, compio, or wasi-p2");
 
 #[cfg(all(feature = "http3", not(feature = "rustls")))]
 compile_error!("aioduct: the `http3` feature currently requires the `rustls` TLS backend feature");
@@ -157,10 +154,6 @@ pub mod upgrade;
 
 // ── Platform-specific client modules ─────────────────────────────────────────
 
-/// Compatible WebAssembly browser and worker runtime support.
-#[cfg(feature = "wasm")]
-pub mod wasm;
-
 /// WASI Preview 2 HTTP client using wasi:http/outgoing-handler.
 #[cfg(feature = "wasi-p2")]
 pub mod wasi_p2;
@@ -282,8 +275,6 @@ pub use runtime::{
 pub use sse::{SseNext, SseStream};
 #[cfg(feature = "wasi-p2")]
 pub use traits::OwnedWasiRequestBuilder;
-#[cfg(feature = "wasm")]
-pub use traits::OwnedWasmRequestBuilder;
 #[cfg(not(target_arch = "wasm32"))]
 pub use traits::{OwnedRequestBuilderLocal, OwnedRequestBuilderSend};
 
@@ -316,10 +307,6 @@ pub type CompioClient<O = NoopObserver> =
 /// Alias for [`CompioClient`].
 #[cfg(feature = "compio")]
 pub type CompioEngine<O = NoopObserver> = CompioClient<O>;
-
-/// Convenience alias for the compatible WebAssembly host Fetch API client.
-#[cfg(feature = "wasm")]
-pub type WasmClient<O = NoopObserver> = wasm::WasmClient<O>;
 
 /// Convenience alias for the WASI Preview 2 HTTP client.
 #[cfg(feature = "wasi-p2")]

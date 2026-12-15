@@ -24,7 +24,7 @@ src/
   upgrade/                # Upgraded<M> and RawUpgraded<M>
   chunk_download/         # Send/local parallel range downloaders
   cache/ cookie/ sse/     # Higher-level HTTP facilities
-  wasm.rs / wasi_p2.rs    # Platform-managed guest transports
+  wasi_p2.rs              # WASI Preview 2 guest transport
   wasmtime/               # Host-side WASI HTTP adapter
 ```
 
@@ -105,7 +105,7 @@ Each runtime module provides a default `TcpConnector` that implements the approp
 
 ### Portable Traits
 
-The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, `ByteStreamExt`, `SseResponseExt`, and `SseStreamExt` traits provide a common interface across `Send`, `Local`, `wasm`, and `wasi-p2` clients, enabling generic code that is runtime-agnostic.
+The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, `ByteStreamExt`, `SseResponseExt`, and `SseStreamExt` traits provide a common interface across `Send`, `Local`, and `wasi-p2` clients, enabling generic code that is runtime-agnostic.
 
 ### Connection Pool
 
