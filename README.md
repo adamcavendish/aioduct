@@ -459,15 +459,16 @@ it after releasing the socket and its pending operations, including when a
 dial fails before it returns a stream. [Connector contract](docs/src/runtime.md#connectorsend)
 
 ```rust
-/// Base runtime: timing and synchronous entry.
+/// Base runtime: execution mode, timing, and synchronous entry.
 pub trait RuntimeCompletion: 'static {
+    type Mode: ExecutionMode;
     type Sleep: Future<Output = ()>;
     fn sleep(duration: Duration) -> Self::Sleep;
     fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 
 /// Send-capable runtime: spawn Send futures (Tokio and smol).
-pub trait RuntimePoll: RuntimeCompletion<Sleep: Send> + Send + Sync {
+pub trait RuntimePoll: RuntimeCompletion<Mode = SendMode, Sleep: Send> + Send + Sync {
     fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F);
 }
 

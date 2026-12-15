@@ -98,6 +98,7 @@ where
 
 // The deadline and the primary's head start use the same monotonic clock.
 pub(super) trait Clock: Copy + Unpin + 'static {
+    type Mode: crate::mode::ExecutionMode;
     type Sleep: Future + 'static;
 
     fn now(self) -> Instant;
@@ -180,6 +181,7 @@ impl<R: RuntimeCompletion> RuntimeClock<R> {
 }
 
 impl<R: RuntimeCompletion> Clock for RuntimeClock<R> {
+    type Mode = R::Mode;
     type Sleep = R::Sleep;
 
     fn now(self) -> Instant {

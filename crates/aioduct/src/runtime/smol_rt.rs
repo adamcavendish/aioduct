@@ -30,6 +30,7 @@ thread_local! {
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 
 impl RuntimeCompletion for SmolRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = SmolSleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {

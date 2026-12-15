@@ -1064,6 +1064,7 @@ fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
 struct PausedClock;
 
 impl Clock for PausedClock {
+    type Mode = crate::mode::SendMode;
     type Sleep = time::Sleep;
 
     fn now(self) -> Instant {

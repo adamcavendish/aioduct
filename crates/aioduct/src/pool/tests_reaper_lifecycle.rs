@@ -32,6 +32,7 @@ impl Future for YieldOnce {
 }
 
 impl RuntimeCompletion for TestRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = YieldOnce;
 
     fn sleep(_duration: Duration) -> Self::Sleep {

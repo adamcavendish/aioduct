@@ -18,10 +18,10 @@ pub use endpoint_resolution::{
     EndpointScope, EndpointSelection, EndpointView,
 };
 pub use fallback_resolver::FallbackResolver;
-pub(crate) use resolve_plan::LocalEndpointAnswers;
 pub use resolve_plan::{
     EndpointPlan, EndpointPlanStream, ResolvePlan, ResolvePlanFuture, ResolveRequest,
 };
+pub(crate) use resolve_plan::{LocalEndpointAnswers, LocalResolveFuture, SendResolveFuture};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub use system_resolver::SystemResolver;
 pub use traits::{
@@ -212,6 +212,7 @@ mod plan_tests {
     struct LocalOnlyRuntime;
 
     impl RuntimeCompletion for LocalOnlyRuntime {
+        type Mode = crate::mode::LocalMode;
         type Sleep = LocalSleep;
 
         fn sleep(duration: Duration) -> Self::Sleep {
@@ -229,6 +230,7 @@ mod plan_tests {
     struct EarlyWakeRuntime;
 
     impl RuntimeCompletion for EarlyWakeRuntime {
+        type Mode = crate::mode::SendMode;
         type Sleep = std::future::Ready<()>;
 
         fn sleep(_duration: Duration) -> Self::Sleep {
@@ -244,6 +246,7 @@ mod plan_tests {
         let mut static_res = StaticResolver::new(None);
         static_res.add(host.into(), vec![addr]);
         let resolver = FallbackResolver::new(StaticResolver::new(None), static_res);
+        let async_resolver = move |_request: ResolveRequest| async move { Ok(vec![addr]) };
 
         R::block_on(async {
             let addrs = resolver
@@ -252,6 +255,13 @@ mod plan_tests {
                 .await
                 .unwrap();
             assert_eq!(addrs, vec![addr]);
+
+            let async_addrs = async_resolver
+                .resolve(ResolveRequest::new(host, addr.port()))
+                .drive::<R>()
+                .await
+                .unwrap();
+            assert_eq!(async_addrs, vec![addr]);
 
             let mut answers = resolver
                 .resolve_endpoints(EndpointQuery {
@@ -276,26 +286,41 @@ mod plan_tests {
         fn assert_send<T: Send>() {}
         fn assert_send_sync<T: Send + Sync>() {}
         fn assert_unpin<T: Unpin>() {}
+        #[cfg(any(feature = "tokio", feature = "smol"))]
+        fn assert_poll_runtime_carriers<R: RuntimePoll>() {
+            assert_send::<ResolvePlanFuture<R>>();
+            assert_send::<EndpointPlanStream<R>>();
+            assert_unpin::<EndpointPlanStream<R>>();
+        }
 
         assert_send::<ResolvePlan>();
         assert_send::<EndpointPlan>();
         assert_send_sync::<ResolveRequest>();
+        assert_unpin::<ResolvePlanFuture<LocalOnlyRuntime>>();
         assert_unpin::<EndpointPlanStream<LocalOnlyRuntime>>();
+        assert_send::<ResolvePlanFuture<TestRuntime>>();
+        assert_unpin::<ResolvePlanFuture<TestRuntime>>();
+        assert_send::<EndpointPlanStream<TestRuntime>>();
+        assert_unpin::<EndpointPlanStream<TestRuntime>>();
 
         #[cfg(feature = "tokio")]
         {
+            assert_poll_runtime_carriers::<TokioRuntime>();
             assert_send::<ResolvePlanFuture<TokioRuntime>>();
             assert_send::<EndpointPlanStream<TokioRuntime>>();
             assert_unpin::<EndpointPlanStream<TokioRuntime>>();
         }
         #[cfg(feature = "smol")]
         {
+            assert_poll_runtime_carriers::<SmolRuntime>();
             assert_send::<ResolvePlanFuture<SmolRuntime>>();
+            assert_unpin::<ResolvePlanFuture<SmolRuntime>>();
             assert_send::<EndpointPlanStream<SmolRuntime>>();
             assert_unpin::<EndpointPlanStream<SmolRuntime>>();
         }
         #[cfg(feature = "compio")]
         {
+            assert_unpin::<ResolvePlanFuture<CompioRuntime>>();
             assert_unpin::<EndpointPlanStream<CompioRuntime>>();
         }
     }
@@ -306,6 +331,11 @@ mod plan_tests {
             "local-only.example",
             "10.0.0.7:8080".parse().unwrap(),
         );
+    }
+
+    #[test]
+    fn test_runtime_drives_resolve_plan_and_endpoint_plan() {
+        assert_drives_plans::<TestRuntime>("test-rt.example", "10.0.0.8:8080".parse().unwrap());
     }
 
     #[test]
@@ -377,6 +407,12 @@ mod plan_tests {
         .unwrap()
         .unwrap();
         assert_eq!(only_v6, vec![v6]);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn resolve_plan_and_endpoint_plan_drive_on_tokio() {
+        assert_drives_plans::<TokioRuntime>("tokio.example", "10.0.0.4:8080".parse().unwrap());
     }
 
     #[cfg(feature = "smol")]

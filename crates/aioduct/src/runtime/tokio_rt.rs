@@ -27,6 +27,7 @@ pub struct TokioBlockingSession(std::sync::Arc<(tokio::runtime::Runtime, std::sy
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 
 impl RuntimeCompletion for TokioRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = TokioSleep;
 
     fn sleep(duration: Duration) -> Self::Sleep {

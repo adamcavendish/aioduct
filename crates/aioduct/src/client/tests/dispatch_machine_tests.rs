@@ -156,6 +156,7 @@ where
 struct SyncTestRuntime;
 
 impl RuntimeCompletion for SyncTestRuntime {
+    type Mode = crate::mode::SendMode;
     type Sleep = std::future::Ready<()>;
 
     fn sleep(_duration: Duration) -> Self::Sleep {

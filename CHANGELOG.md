@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Associate an `ExecutionMode` with `RuntimeCompletion` via
+  `type Mode: ExecutionMode` (`SendMode` on `TokioRuntime` and `SmolRuntime`;
+  `LocalMode` on `CompioRuntime`), tighten `RuntimePoll` to require
+  `RuntimeCompletion<Mode = SendMode, Sleep: Send> + Send + Sync`, and wire
+  `ResolvePlanFuture<R>` and `EndpointPlanStream<R>` through the mode-indexed
+  resolution carriers so `LocalMode` runtimes produce `!Send` resolution
+  futures and streams without changing `.drive::<R>()` signatures.
 - **Breaking** Unify `ChunkDownloadSend`/`ChunkDownloadLocal` into
   `ChunkDownload<R, C, O = NoopObserver, M = SendMode>`,
   `ForwardBuilderSend`/`ForwardBuilderLocal` into

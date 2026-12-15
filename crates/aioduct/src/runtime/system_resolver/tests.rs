@@ -19,6 +19,7 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
     struct CustomRuntime;
 
     impl RuntimeCompletion for CustomRuntime {
+        type Mode = crate::mode::SendMode;
         type Sleep = Ready<()>;
 
         fn sleep(_: Duration) -> Self::Sleep {

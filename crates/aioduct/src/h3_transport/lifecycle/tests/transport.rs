@@ -668,6 +668,7 @@ async fn quic_connect(
 struct PausedH3Runtime;
 
 impl RuntimeCompletion for PausedH3Runtime {
+    type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
