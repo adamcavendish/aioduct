@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use event_listener::{Event, EventListener};
 use futures_core::Stream;
@@ -86,6 +87,7 @@ pin_project! {
             client: Arc<Client>,
             inner: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
+            outer_deadline: Option<Instant>,
             clock: Cl,
         },
         Active {
@@ -101,12 +103,14 @@ impl<Cl: Clock> ClientScopedStream<Cl> {
         client: Arc<Client>,
         inner: Arc<dyn Resolve>,
         query: EndpointQuery,
+        outer_deadline: Option<Instant>,
         clock: Cl,
     ) -> Self {
         Self::Lazy {
             client,
             inner: Some(inner),
             query: Some(query),
+            outer_deadline,
             clock,
         }
     }
@@ -120,6 +124,7 @@ impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
             client,
             inner,
             query,
+            outer_deadline,
             clock,
         } = self.as_mut().project()
         {
@@ -135,8 +140,13 @@ impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
                 return Poll::Ready(None);
             };
             let client = client.clone();
+            let outer_deadline = *outer_deadline;
             let answers = CLIENT.set(&client, || {
-                EndpointStream::new(inner.resolve_endpoints(query).kind, *clock)
+                EndpointStream::new_with_deadline(
+                    inner.resolve_endpoints(query).kind,
+                    *clock,
+                    outer_deadline,
+                )
             });
             self.set(Self::Active {
                 active: ClientScopedActive {

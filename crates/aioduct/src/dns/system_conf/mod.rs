@@ -151,6 +151,7 @@ pub(crate) fn assemble_unix_snapshot(
         search: parsed_resolv.search,
         domain_routes: Vec::new(),
         options,
+        ..DnsConfig::default()
     };
 
     SystemConfigSnapshot {

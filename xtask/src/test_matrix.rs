@@ -66,6 +66,7 @@ pub(crate) enum Capability {
     Tls,
     Blocking,
     Http3,
+    Dns,
     HickoryDns,
     Json,
     Gzip,
@@ -83,6 +84,7 @@ impl Capability {
             Self::Tls => "tls",
             Self::Blocking => "blocking",
             Self::Http3 => "http3",
+            Self::Dns => "dns",
             Self::HickoryDns => "hickory_dns",
             Self::Json => "json",
             Self::Gzip => "gzip",
@@ -100,6 +102,7 @@ impl Capability {
             "tls" => Some(Self::Tls),
             "blocking" => Some(Self::Blocking),
             "http3" => Some(Self::Http3),
+            "dns" => Some(Self::Dns),
             "hickory_dns" => Some(Self::HickoryDns),
             "json" => Some(Self::Json),
             "gzip" => Some(Self::Gzip),
@@ -118,6 +121,7 @@ impl Capability {
             Self::Tls => &["rustls"],
             Self::Blocking => &["blocking"],
             Self::Http3 => &["http3", "rustls"],
+            Self::Dns => &["dns"],
             Self::HickoryDns => &["hickory-dns"],
             Self::Json => &["json"],
             Self::Gzip => &["gzip"],
@@ -673,6 +677,28 @@ fn verify_matrix(
         }
     }
 
+    if Capability::Dns.is_enabled(&config.features) {
+        let dns_suite_key = config.suite_key("dns");
+        let has_dns_suite = list.rust_suites.contains_key(&dns_suite_key);
+        if !has_dns_suite {
+            violations.push(format!(
+                "missing required DNS test binary `{dns_suite_key}` in nextest discovery output while `dns` is enabled"
+            ));
+        }
+        for runtime in &enabled_runtimes {
+            if index.count_capability(*runtime, Capability::Dns) == 0 {
+                violations.push(format!(
+                    "no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
+                ));
+            }
+            if has_dns_suite && index.count_for(&dns_suite_key, *runtime, Capability::Dns) == 0 {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
+                ));
+            }
+        }
+    }
+
     if let [isolated_rt] = enabled_runtimes.as_slice()
         && matches!(isolated_rt, Runtime::Smol | Runtime::Compio)
     {
@@ -1153,10 +1179,42 @@ mod tests {
     }
 
     #[test]
+    fn catches_missing_dns_suite_contract_tests() {
+        let mut config = all_runtimes_config();
+        config.features.insert("dns".to_owned());
+
+        let missing_binary = valid_full_list();
+        let violations = verify_matrix(&missing_binary, &config).unwrap_err();
+        assert!(
+            violations
+                .iter()
+                .any(|msg| msg.contains("missing required DNS test binary `aioduct::dns`")),
+            "unexpected violations: {violations:?}"
+        );
+
+        let mut empty_dns_suite = valid_full_list();
+        empty_dns_suite
+            .rust_suites
+            .insert("aioduct::dns".to_owned(), suite(&[("tokio_only", false)]));
+        let violations = verify_matrix(&empty_dns_suite, &config).unwrap_err();
+        for runtime in ["tokio", "smol", "compio"] {
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::dns::*"))),
+                "missing violation for `{runtime}` in {violations:?}"
+            );
+        }
+    }
+
+    #[test]
     fn resolves_aioduct_feature_implications() {
         let features = resolve_features("doh,rustls-native-roots");
         assert!(features.contains("hickory-dns"));
         assert!(features.contains("tokio"));
         assert!(features.contains("rustls"));
+
+        let dns_only = resolve_features("dns");
+        assert!(dns_only.contains("dns"));
+        assert!(!dns_only.contains("tokio"));
     }
 }

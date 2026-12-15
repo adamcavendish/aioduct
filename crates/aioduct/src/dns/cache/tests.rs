@@ -1561,6 +1561,9 @@ fn shared_dns_cache_coordinates_operations_and_generation_sync() {
     assert_eq!(shared.generation(), 1);
     assert!(shared.is_empty());
 
+    let observed_gen = shared.with_cache(|cache| cache.generation());
+    assert_eq!(observed_gen, 1);
+
     shared.clear();
     assert!(shared.is_empty());
 }

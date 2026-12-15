@@ -20,6 +20,8 @@ rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-pars
 rustls-ring = ["rustls?/ring", "quinn?/rustls-ring"]
 rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
 rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
+# Runtime-agnostic Sans-IO DNS resolver (UDP + TCP; works across tokio, smol, compio)
+dns = ["dep:getrandom"]
 # Note: hickory-dns implies tokio (hickory-resolver requires tokio)
 hickory-dns = ["dep:hickory-resolver", "tokio"]
 # DoH/DoT: encrypted DNS via hickory-resolver's HTTPS/TLS transport
@@ -104,6 +106,7 @@ atomic-waker.workspace = true
 blocking = { workspace = true, optional = true }
 event-listener.workspace = true
 futures-util.workspace = true
+getrandom = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde_urlencoded = { workspace = true, optional = true }
 socket2.workspace = true
@@ -161,6 +164,7 @@ features = [
     "rustls",
     "rustls-ring",
     "rustls-native-roots",
+    "dns",
     "hickory-dns",
     "doh",
     "dot",

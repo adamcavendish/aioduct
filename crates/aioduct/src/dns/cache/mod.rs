@@ -833,6 +833,13 @@ impl SharedDnsCache {
         }
     }
 
+    /// Executes a short synchronous closure against the underlying [`DnsCache`]
+    /// without exposing the lock guard outside this owner.
+    pub(crate) fn with_cache<R>(&self, f: impl FnOnce(&mut DnsCache) -> R) -> R {
+        let mut guard = self.inner.lock();
+        f(&mut guard)
+    }
+
     /// Returns the normalized cache configuration.
     pub(crate) fn config(&self) -> DnsCacheConfig {
         self.inner.lock().config()

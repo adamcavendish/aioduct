@@ -48,6 +48,11 @@ pub struct ResolvePlan {
 enum ResolvePlanKind {
     Ready(Result<Vec<SocketAddr>, AioductError>),
     Async(SendResolveFuture),
+    #[cfg(feature = "dns")]
+    SansIo {
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        request: ResolveRequest,
+    },
     Delegate {
         resolver: Arc<dyn Resolve>,
         request: ResolveRequest,
@@ -92,6 +97,18 @@ impl ResolvePlan {
             },
             None => self,
         }
+    }
+
+    #[cfg(feature = "dns")]
+    pub(crate) fn sans_io(
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        request: ResolveRequest,
+    ) -> Self {
+        let deadline = request.deadline;
+        Self {
+            kind: ResolvePlanKind::SansIo { state, request },
+        }
+        .with_deadline(deadline)
     }
 
     pub(super) fn delegate(resolver: Arc<dyn Resolve>, request: ResolveRequest) -> Self {
@@ -258,6 +275,16 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                         ResolvePlanKind::Async(future) => {
                             *this.state = ResolveState::Future(R::Mode::lift_send_resolve(future));
                         }
+                        #[cfg(feature = "dns")]
+                        ResolvePlanKind::SansIo { state, mut request } => {
+                            if let Some(outer) = *this.deadline {
+                                request.deadline =
+                                    Some(request.deadline.map_or(outer, |inner| inner.min(outer)));
+                            }
+                            *this.state = ResolveState::Future(
+                                crate::dns::driver::drive_resolve::<R>(state, request),
+                            );
+                        }
                         ResolvePlanKind::Delegate { resolver, request } => {
                             let next = resolver.resolve(request).kind;
                             *this.state = ResolveState::Plan(next);
@@ -345,6 +372,11 @@ pub struct EndpointPlan {
 
 pub(super) enum EndpointPlanKind {
     Stream(EndpointAnswers),
+    #[cfg(feature = "dns")]
+    SansIo {
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        query: EndpointQuery,
+    },
     Delegate {
         resolver: Arc<dyn Resolve>,
         query: EndpointQuery,
@@ -401,6 +433,19 @@ impl EndpointPlan {
                 },
             },
             None => self,
+        }
+    }
+
+    #[cfg(feature = "dns")]
+    pub(crate) fn sans_io(
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        query: EndpointQuery,
+    ) -> Self {
+        // `drive_endpoints` enforces `query.deadline` natively via the driver's
+        // single monotonic timer; any outer `.with_deadline(...)` narrows
+        // `query.deadline` inside `EndpointStream::new_with_deadline`.
+        Self {
+            kind: EndpointPlanKind::SansIo { state, query },
         }
     }
 
@@ -496,6 +541,7 @@ pin_project! {
         Delegate {
             resolver: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
+            outer_deadline: Option<Instant>,
             clock: Cl,
             inner: Option<EndpointStream<Cl>>,
         },
@@ -510,42 +556,93 @@ pin_project! {
     }
 }
 
+fn narrow_deadline(existing: Option<Instant>, outer: Option<Instant>) -> Option<Instant> {
+    match (existing, outer) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 impl<Cl: Clock> EndpointStream<Cl> {
     pub(super) fn new(kind: EndpointPlanKind, clock: Cl) -> Self {
+        Self::new_with_deadline(kind, clock, None)
+    }
+
+    /// Builds an endpoint stream while propagating `outer_deadline`, which is
+    /// `Some(d)` if and only if an enclosing `LimitedStream` is already
+    /// actively enforcing deadline `d` on this stream.
+    pub(super) fn new_with_deadline(
+        kind: EndpointPlanKind,
+        clock: Cl,
+        outer_deadline: Option<Instant>,
+    ) -> Self {
         let inner = match kind {
             EndpointPlanKind::Stream(answers) => {
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
                     answers: Cl::Mode::lift_send_answers(answers),
                 }))
             }
-            EndpointPlanKind::Delegate { resolver, query } => {
+            #[cfg(feature = "dns")]
+            EndpointPlanKind::SansIo { state, mut query } => {
+                query.deadline = narrow_deadline(query.deadline, outer_deadline);
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
+                    answers: crate::dns::driver::drive_endpoints::<Cl::Mode>(
+                        clock.runtime_type_id(),
+                        state,
+                        query,
+                    ),
+                }))
+            }
+            EndpointPlanKind::Delegate {
+                resolver,
+                mut query,
+            } => {
+                query.deadline = narrow_deadline(query.deadline, outer_deadline);
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Delegate {
                     resolver: Some(resolver),
                     query: Some(query),
+                    outer_deadline,
                     clock,
                     inner: None,
                 }))
             }
             EndpointPlanKind::WithDeadline { deadline, inner } => {
+                if outer_deadline.is_some_and(|outer| outer <= deadline) {
+                    return Self::new_with_deadline(*inner, clock, outer_deadline);
+                }
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::WithDeadline {
-                    limited: LimitedStream::new(clock, deadline, Self::new(*inner, clock)),
+                    limited: LimitedStream::new(
+                        clock,
+                        deadline,
+                        Self::new_with_deadline(*inner, clock, Some(deadline)),
+                    ),
                 }))
             }
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
             EndpointPlanKind::ClientScoped {
                 client,
                 inner,
-                query,
-            } => EndpointStreamInner::ClientScoped(Box::pin(ClientScopedStream::new(
-                client, inner, query, clock,
-            ))),
+                mut query,
+            } => {
+                query.deadline = narrow_deadline(query.deadline, outer_deadline);
+                EndpointStreamInner::ClientScoped(Box::pin(ClientScopedStream::new(
+                    client,
+                    inner,
+                    query,
+                    outer_deadline,
+                    clock,
+                )))
+            }
             EndpointPlanKind::Fallback {
                 primary,
                 fallback,
-                query,
-            } => EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
-                fallback: FallbackStream::new(primary, fallback, query, clock),
-            })),
+                mut query,
+            } => {
+                query.deadline = narrow_deadline(query.deadline, outer_deadline);
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
+                    fallback: FallbackStream::new(primary, fallback, query, outer_deadline, clock),
+                }))
+            }
         };
         Self { inner }
     }
@@ -561,13 +658,18 @@ impl<Cl: Clock> Stream for EndpointStream<Cl> {
                 EndpointStreamNodeProj::Delegate {
                     resolver,
                     query,
+                    outer_deadline,
                     clock,
                     inner,
                 } => {
                     if inner.is_none()
                         && let (Some(resolver), Some(query)) = (resolver.take(), query.take())
                     {
-                        *inner = Some(Self::new(resolver.resolve_endpoints(query).kind, *clock));
+                        *inner = Some(Self::new_with_deadline(
+                            resolver.resolve_endpoints(query).kind,
+                            *clock,
+                            *outer_deadline,
+                        ));
                     }
                     match inner.as_mut() {
                         Some(stream) => Pin::new(stream).poll_next(cx),

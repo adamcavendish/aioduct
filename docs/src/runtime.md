@@ -82,10 +82,10 @@ pub trait Resolve: Send + Sync + 'static {
   than runtime-bound futures or streams. Custom resolvers return
   `ResolvePlan::ready`, `ResolvePlan::from_future`, `EndpointPlan::from_stream`,
   or `EndpointPlan::from_answers`. Built-in combinators (`StaticResolver`,
-  `FallbackResolver`) preserve plan structure so future sans-IO DNS resolvers
-  can run on any `RuntimeCompletion` runtime (`TokioRuntime`, `SmolRuntime`,
-  `CompioRuntime`, or a custom runtime) without splitting `Resolve` into
-  separate `Send` and `Local` traits.
+  `FallbackResolver`) preserve plan structure so built-in and custom sans-IO
+  DNS resolvers (such as `DnsResolver`) can run on any `RuntimeCompletion`
+  runtime (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`, or a custom runtime)
+  without splitting `Resolve` into separate `Send` and `Local` traits.
 - Drive plans on a chosen runtime with `ResolvePlan::drive::<R>()` (returning
   `ResolvePlanFuture<R>`) or `EndpointPlan::drive::<R>()` (returning
   `EndpointPlanStream<R>`). Both types carry `R::Mode` internally, implementing
@@ -95,6 +95,30 @@ pub trait Resolve: Send + Sync + 'static {
 - Any async closure `Fn(ResolveRequest) -> Fut + Send + Sync + 'static` where
   `Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static`
   implements `Resolve` automatically (without manual `Box::pin`).
+
+### Built-in Sans-IO DNS resolver
+
+Enable the `dns` feature for a runtime-agnostic DNS resolver (`DnsResolver`)
+that implements both `Resolve::resolve` and `Resolve::resolve_endpoints` across
+`TokioRuntime`, `SmolRuntime`, `CompioRuntime`, and `blocking` clients without
+pulling in Tokio:
+
+- Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
+  `DomainRoute`, and `LookupSource` from `aioduct::dns`) or
+  `.dns_from_system()?` to load the host resolver configuration.
+- `DnsResolver::from_system()?` reloads OS DNS settings lazily (at most once
+  every five seconds) without blocking the async executor, rotating its
+  `EndpointView` generation whenever configuration changes so cached answers
+  and endpoint discovery never mix views across network changes.
+- `DnsResolver::from_config(config)` runs against a static `DnsConfig` with a
+  stable `EndpointView`, per-query UDP source port randomization and 0x20
+  transaction matching (RFC 5452 §9.1), automatic TCP fallback on truncation
+  (`TC=1`), EDNS0 downgrade retry on `FORMERR`/`BADVERS`, and inline structured
+  concurrency that releases sockets immediately when a lookup future or
+  discovery stream is dropped.
+- On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
+  each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
+  `!Send` on `CompioRuntime`). Custom runtimes use `async-io` sockets.
 
 ### RuntimePoll (Send-capable runtimes)
 

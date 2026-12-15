@@ -680,6 +680,18 @@ pub(crate) mod sealed {
 
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers;
 
+        fn resolve_future_by_mode<C>(
+            ctx: C,
+            send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
+            local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
+        ) -> Self::ResolveFuture;
+
+        fn discovery_answers_by_mode<C>(
+            ctx: C,
+            send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
+            local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
+        ) -> Self::DiscoveryAnswers;
+
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation;
 
         async fn upgrade_response(
@@ -715,6 +727,24 @@ pub(crate) mod sealed {
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
+        }
+
+        #[inline]
+        fn resolve_future_by_mode<C>(
+            ctx: C,
+            send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
+            _local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
+        ) -> Self::ResolveFuture {
+            send(ctx)
+        }
+
+        #[inline]
+        fn discovery_answers_by_mode<C>(
+            ctx: C,
+            send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
+            _local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
+        ) -> Self::DiscoveryAnswers {
+            send(ctx)
         }
 
         #[inline]
@@ -760,6 +790,24 @@ pub(crate) mod sealed {
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
+        }
+
+        #[inline]
+        fn resolve_future_by_mode<C>(
+            ctx: C,
+            _send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
+            local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
+        ) -> Self::ResolveFuture {
+            local(ctx)
+        }
+
+        #[inline]
+        fn discovery_answers_by_mode<C>(
+            ctx: C,
+            _send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
+            local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
+        ) -> Self::DiscoveryAnswers {
+            local(ctx)
         }
 
         #[inline]

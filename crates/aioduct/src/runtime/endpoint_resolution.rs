@@ -1,5 +1,6 @@
 pub(crate) mod evidence;
 
+use std::any::TypeId;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -105,6 +106,11 @@ pub(super) trait Clock: Copy + Unpin + 'static {
 
     #[must_use = "the deadline cannot wake the caller unless the timer is polled"]
     fn until(self, end: Instant) -> Self::Sleep;
+
+    #[cfg_attr(not(feature = "dns"), allow(dead_code))]
+    fn runtime_type_id(self) -> TypeId {
+        TypeId::of::<Self>()
+    }
 }
 
 pub(super) fn poll_until<Cl: Clock>(
@@ -190,6 +196,10 @@ impl<R: RuntimeCompletion> Clock for RuntimeClock<R> {
 
     fn until(self, end: Instant) -> Self::Sleep {
         R::sleep(end.saturating_duration_since(Instant::now()))
+    }
+
+    fn runtime_type_id(self) -> TypeId {
+        TypeId::of::<R>()
     }
 }
 
