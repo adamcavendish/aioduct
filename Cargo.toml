@@ -79,6 +79,7 @@ sha2 = "0.11"
 serde_urlencoded = "0.7"
 smol = "2"
 socket2 = { version = "0.6", features = ["all"] }
+system-configuration = "0.8"
 windows-sys = "0.101"
 tempfile = "3"
 thiserror = "2"
