@@ -322,7 +322,17 @@ fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration
         return None;
     }
 
-    // RFC 9110 §10.2.3: delay-seconds = 1*DIGIT (non-negative decimal integer).
+    //= references/rfc/rfc9110.txt#section-10.2.3
+    //# The Retry-After field value can be either an HTTP-date or a number of
+    //# seconds to delay after receiving the response.
+    //#
+    //#   Retry-After = HTTP-date / delay-seconds
+
+    //= references/rfc/rfc9110.txt#section-10.2.3
+    //# A delay-seconds value is a non-negative decimal integer, representing
+    //# time in seconds.
+    //#
+    //#   delay-seconds  = 1*DIGIT
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let secs = trimmed.parse::<u64>().unwrap_or(u64::MAX);
         return Some(Duration::from_secs(secs));
@@ -954,6 +964,12 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9110.txt#section-10.2.3
+    //= type=test
+    //# A delay-seconds value is a non-negative decimal integer, representing
+    //# time in seconds.
+    //#
+    //#   delay-seconds  = 1*DIGIT
     #[test]
     fn parse_retry_after_delay_seconds_strict_and_saturating() {
         // Valid 1*DIGIT forms including leading zeros, OWS, u64::MAX, and overflow saturation.
@@ -1013,6 +1029,12 @@ mod tests {
         assert_eq!(parse_retry_after(&non_utf8), None);
     }
 
+    //= references/rfc/rfc9110.txt#section-10.2.3
+    //= type=test
+    //# The Retry-After field value can be either an HTTP-date or a number of
+    //# seconds to delay after receiving the response.
+    //#
+    //#   Retry-After = HTTP-date / delay-seconds
     #[test]
     fn parse_retry_after_http_date_future_exact_past_and_all_formats() {
         // Fixed reference time: 2026-12-11T00:00:00.000Z

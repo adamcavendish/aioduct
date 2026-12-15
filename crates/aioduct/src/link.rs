@@ -39,6 +39,16 @@ impl Link {
 
 /// Parse all `Link` headers from a response header map.
 pub fn parse_link_headers(headers: &HeaderMap) -> Vec<Link> {
+    //= references/rfc/rfc8288.txt#section-3.5
+    //# Finally, this header field:
+    //#
+    //# Link: <https://example.org/>; rel="start",
+    //#       <https://example.org/index>; rel="index"
+    //#
+    //# is equivalent to these:
+    //#
+    //# Link: <https://example.org/>; rel="start"
+    //# Link: <https://example.org/index>; rel="index"
     let mut links = Vec::new();
     for value in headers.get_all(http::header::LINK) {
         if let Ok(s) = value.to_str() {
@@ -87,8 +97,17 @@ fn parse_link_value(mut rest: &str, links: &mut Vec<Link>) {
             media_type: None,
             anchor: None,
         };
+        let mut title_star_state = TitleStarState::default();
 
-        rest = parse_link_params(rest, &mut link);
+        rest = parse_link_params(rest, &mut link, &mut title_star_state);
+
+        //= references/rfc/rfc8288.txt#section-3.4.1
+        //# If both the title and title* link-params appear in a link,
+        //# applications SHOULD use the title* link-param's value for the title
+        //# attribute.
+        if let Some(decoded_title) = title_star_state.decoded {
+            link.title = Some(decoded_title);
+        }
 
         if !link.uri.is_empty() {
             links.push(link);
@@ -96,9 +115,19 @@ fn parse_link_value(mut rest: &str, links: &mut Vec<Link>) {
     }
 }
 
+#[derive(Default)]
+struct TitleStarState {
+    seen: bool,
+    decoded: Option<String>,
+}
+
 /// Parses RFC 8288 Appendix B.3 parameters for one link-value and returns the
 /// remaining input after its terminating `,` (or empty slice at end of input).
-fn parse_link_params<'a>(mut rest: &'a str, link: &mut Link) -> &'a str {
+fn parse_link_params<'a>(
+    mut rest: &'a str,
+    link: &mut Link,
+    title_star: &mut TitleStarState,
+) -> &'a str {
     loop {
         rest = trim_ows_start(rest);
         if rest.is_empty() {
@@ -118,6 +147,10 @@ fn parse_link_params<'a>(mut rest: &'a str, link: &mut Link) -> &'a str {
         let name = &rest[..name_end];
         rest = trim_ows_start(&rest[name_end..]);
 
+        //= references/rfc/rfc8288.txt#section-3
+        //# Note that any link-param can be generated with values using either
+        //# the token or the quoted-string syntax; therefore, recipients MUST be
+        //# able to parse both forms.
         let value = if let Some(after_eq) = rest.strip_prefix('=') {
             rest = trim_ows_start(after_eq);
             if rest.starts_with('"') {
@@ -125,7 +158,7 @@ fn parse_link_params<'a>(mut rest: &'a str, link: &mut Link) -> &'a str {
                 rest = trim_ows_start(remainder);
                 if !rest.is_empty() && !rest.starts_with(';') && !rest.starts_with(',') {
                     rest = skip_to_next_entry(rest);
-                    record_param(link, name, unescaped);
+                    record_param(link, title_star, name, unescaped);
                     return rest;
                 }
                 unescaped
@@ -139,22 +172,48 @@ fn parse_link_params<'a>(mut rest: &'a str, link: &mut Link) -> &'a str {
             String::new()
         };
 
-        record_param(link, name, value);
+        record_param(link, title_star, name, value);
     }
 }
 
 /// Records the first occurrence of each single-valued RFC 8288 parameter
-/// (`rel`, `title`, `type`, `anchor`), ignoring subsequent duplicates.
-fn record_param(link: &mut Link, name: &str, value: String) {
+/// (`rel`, `title`, `title*`, `type`, `anchor`), ignoring subsequent duplicates.
+fn record_param(link: &mut Link, title_star: &mut TitleStarState, name: &str, value: String) {
+    //= references/rfc/rfc8288.txt#section-2.2
+    //# The names of target attributes SHOULD conform to the token rule, but
+    //# SHOULD NOT include any of the characters "%", "'", or "*", for
+    //# portability across serialisations and MUST be compared in a case-
+    //# insensitive fashion.
     if name.eq_ignore_ascii_case("rel") {
+        //= references/rfc/rfc8288.txt#section-3.3
+        //# The rel parameter MUST be
+        //# present but MUST NOT appear more than once in a given link-value;
+        //# occurrences after the first MUST be ignored by parsers.
         if link.rel.is_none() {
             link.rel = Some(value);
         }
     } else if name.eq_ignore_ascii_case("title") {
+        //= references/rfc/rfc8288.txt#section-3.4.1
+        //# The title attribute MUST NOT
+        //# appear more than once in a given link; occurrences after the first
+        //# MUST be ignored by parsers.
         if link.title.is_none() {
             link.title = Some(value);
         }
+    } else if name.eq_ignore_ascii_case("title*") {
+        //= references/rfc/rfc8288.txt#section-3.4.1
+        //# The title* link-param MUST NOT appear more than once in a
+        //# given link-value; occurrences after the first MUST be ignored by
+        //# parsers.
+        if !title_star.seen {
+            title_star.seen = true;
+            title_star.decoded = decode_rfc8187_ext_value(&value);
+        }
     } else if name.eq_ignore_ascii_case("type") {
+        //= references/rfc/rfc8288.txt#section-3.4.1
+        //# The type attribute MUST NOT appear more than
+        //# once in a given link-value; occurrences after the first MUST be
+        //# ignored by parsers.
         if link.media_type.is_none() {
             link.media_type = Some(value);
         }
@@ -163,8 +222,47 @@ fn record_param(link: &mut Link, name: &str, value: String) {
     }
 }
 
+/// Decodes an RFC 8187 `ext-value` (`charset "'" [ language ] "'" value-chars`)
+/// for UTF-8 encoded `title*` parameters.
+fn decode_rfc8187_ext_value(raw: &str) -> Option<String> {
+    let (charset, rest) = raw.split_once('\'')?;
+    let (_language, encoded) = rest.split_once('\'')?;
+    if !charset.eq_ignore_ascii_case("utf-8") {
+        return None;
+    }
+
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = hex_nibble(*bytes.get(idx + 1)?)?;
+            let lo = hex_nibble(*bytes.get(idx + 2)?)?;
+            decoded.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Parses an RFC 8288 Appendix B.4 quoted-string and returns `(unescaped, rest)`.
 fn parse_quoted_string(input: &str) -> (String, &str) {
+    //= references/rfc/rfc8288.txt#section-3
+    //# Individual link-params specify their syntax in terms of the value
+    //# after any necessary unquoting (as per [RFC7230], Section 3.2.6).
     let mut output = String::new();
     let Some(after_open) = input.strip_prefix('"') else {
         return (output, input);
@@ -248,14 +346,29 @@ mod tests {
         assert_eq!(links[1].rel(), Some("prev"));
     }
 
+    //= references/rfc/rfc8288.txt#section-3.5
+    //= type=test
+    //# Finally, this header field:
+    //#
+    //# Link: <https://example.org/>; rel="start",
+    //#       <https://example.org/index>; rel="index"
+    //#
+    //# is equivalent to these:
+    //#
+    //# Link: <https://example.org/>; rel="start"
+    //# Link: <https://example.org/index>; rel="index"
     #[test]
     fn multiple_link_headers() {
-        let headers = link_headers(&[
-            "<https://example.com/1>; rel=\"next\"",
-            "<https://example.com/0>; rel=\"prev\"",
+        let single_header = link_headers(&[
+            "<https://example.org/>; rel=\"start\", <https://example.org/index>; rel=\"index\"",
         ]);
-        let links = parse_link_headers(&headers);
+        let multi_header = link_headers(&[
+            "<https://example.org/>; rel=\"start\"",
+            "<https://example.org/index>; rel=\"index\"",
+        ]);
+        let links = parse_link_headers(&multi_header);
         assert_eq!(links.len(), 2);
+        assert_eq!(parse_link_headers(&single_header), links);
     }
 
     #[test]
@@ -386,6 +499,10 @@ mod tests {
         assert_eq!(links[0].rel(), Some("next"));
     }
 
+    //= references/rfc/rfc8288.txt#section-3
+    //= type=test
+    //# Individual link-params specify their syntax in terms of the value
+    //# after any necessary unquoting (as per [RFC7230], Section 3.2.6).
     #[test]
     fn quoted_pair_escapes_are_unescaped() {
         let headers = link_headers(&[r#"<https://example.com/1>; title="a\"b\\c"; rel="next""#]);
@@ -408,6 +525,11 @@ mod tests {
         assert_eq!(links[1].rel(), Some("second"));
     }
 
+    //= references/rfc/rfc8288.txt#section-3
+    //= type=test
+    //# Note that any link-param can be generated with values using either
+    //# the token or the quoted-string syntax; therefore, recipients MUST be
+    //# able to parse both forms.
     #[test]
     fn token_and_quoted_param_values_are_equivalent() {
         let token_form = link_headers(&["<https://example.com/next>; rel=next; title=Next"]);
@@ -419,6 +541,11 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc8288.txt#section-3.3
+    //= type=test
+    //# The rel parameter MUST be
+    //# present but MUST NOT appear more than once in a given link-value;
+    //# occurrences after the first MUST be ignored by parsers.
     #[test]
     fn duplicate_rel_keeps_first_occurrence() {
         let headers = link_headers(&[r#"<https://example.com/1>; rel="first"; rel="second""#]);
@@ -427,6 +554,16 @@ mod tests {
         assert_eq!(links[0].rel(), Some("first"));
     }
 
+    //= references/rfc/rfc8288.txt#section-3.4.1
+    //= type=test
+    //# The title attribute MUST NOT
+    //# appear more than once in a given link; occurrences after the first
+    //# MUST be ignored by parsers.
+    //= references/rfc/rfc8288.txt#section-3.4.1
+    //= type=test
+    //# The type attribute MUST NOT appear more than
+    //# once in a given link-value; occurrences after the first MUST be
+    //# ignored by parsers.
     #[test]
     fn duplicate_title_type_and_anchor_keep_first_occurrence() {
         let headers = link_headers(&[
@@ -461,5 +598,96 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].title(), Some("unterminated"));
         assert_eq!(links[1].title(), Some("also-unterminated"));
+    }
+
+    //= references/rfc/rfc8288.txt#section-2.2
+    //= type=test
+    //# The names of target attributes SHOULD conform to the token rule, but
+    //# SHOULD NOT include any of the characters "%", "'", or "*", for
+    //# portability across serialisations and MUST be compared in a case-
+    //# insensitive fashion.
+    #[test]
+    fn parameter_names_are_case_insensitive() {
+        let headers = link_headers(&[
+            r##"<https://example.com/doc>; REL="next"; TITLE="Chapter"; TYPE="text/html"; ANCHOR="#top""##,
+        ]);
+        let links = parse_link_headers(&headers);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].rel(), Some("next"));
+        assert_eq!(links[0].title(), Some("Chapter"));
+        assert_eq!(links[0].media_type(), Some("text/html"));
+        assert_eq!(links[0].anchor(), Some("#top"));
+
+        let star = link_headers(&[
+            r#"<https://example.com/doc>; rel="next"; TITLE*=utf-8'en'Hello%20World"#,
+        ]);
+        let star_links = parse_link_headers(&star);
+        assert_eq!(star_links.len(), 1);
+        assert_eq!(star_links[0].title(), Some("Hello World"));
+    }
+
+    //= references/rfc/rfc8288.txt#section-3.4.1
+    //= type=test
+    //# The title* link-param MUST NOT appear more than once in a
+    //# given link-value; occurrences after the first MUST be ignored by
+    //# parsers.
+    #[test]
+    fn title_star_decodes_rfc8187_and_ignores_duplicates() {
+        let rfc_example = link_headers(&[
+            "</TheBook/chapter2>; rel=\"previous\"; title*=UTF-8'de'letztes%20Kapitel, \
+             </TheBook/chapter4>; rel=\"next\"; title*=UTF-8'de'n%c3%a4chstes%20Kapitel",
+        ]);
+        let links = parse_link_headers(&rfc_example);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].uri(), "/TheBook/chapter2");
+        assert_eq!(links[0].title(), Some("letztes Kapitel"));
+        assert_eq!(links[1].uri(), "/TheBook/chapter4");
+        assert_eq!(links[1].title(), Some("nächstes Kapitel"));
+
+        let dup_valid = link_headers(&[
+            "<https://example.com/1>; rel=\"next\"; title*=UTF-8'en'First%20Title; title*=UTF-8'en'Second%20Title",
+        ]);
+        let dup_links = parse_link_headers(&dup_valid);
+        assert_eq!(dup_links[0].title(), Some("First Title"));
+
+        // Even if the first title* fails to decode, subsequent title* occurrences are ignored.
+        let dup_invalid_first = link_headers(&[
+            r#"<https://example.com/1>; rel="next"; title*=INVALID; title*=UTF-8'en'Second; title="Fallback""#,
+        ]);
+        let fallback_links = parse_link_headers(&dup_invalid_first);
+        assert_eq!(fallback_links[0].title(), Some("Fallback"));
+    }
+
+    //= references/rfc/rfc8288.txt#section-3.4.1
+    //= type=test
+    //# If both the title and title* link-params appear in a link,
+    //# applications SHOULD use the title* link-param's value for the title
+    //# attribute.
+    #[test]
+    fn title_star_takes_precedence_over_title_with_fallback() {
+        let title_first = link_headers(&[
+            r#"<https://example.com/1>; rel="next"; title="ASCII fallback"; title*=UTF-8''Caf%C3%A9"#,
+        ]);
+        assert_eq!(parse_link_headers(&title_first)[0].title(), Some("Café"));
+
+        let star_first = link_headers(&[
+            r#"<https://example.com/1>; rel="next"; title*=UTF-8''Caf%C3%A9; title="ASCII fallback""#,
+        ]);
+        assert_eq!(parse_link_headers(&star_first)[0].title(), Some("Café"));
+
+        // Unsupported charset, bad percent-escape, or invalid UTF-8 fall back to title.
+        for bad_star in [
+            r#"<https://example.com/1>; title="Fallback"; title*=ISO-8859-1'en'abc"#,
+            r#"<https://example.com/1>; title="Fallback"; title*=UTF-8'en'bad%2"#,
+            r#"<https://example.com/1>; title="Fallback"; title*=UTF-8'en'bad%GG"#,
+            r#"<https://example.com/1>; title="Fallback"; title*=UTF-8'en'%FF"#,
+        ] {
+            let headers = link_headers(&[bad_star]);
+            assert_eq!(
+                parse_link_headers(&headers)[0].title(),
+                Some("Fallback"),
+                "failed fallback for {bad_star}"
+            );
+        }
     }
 }

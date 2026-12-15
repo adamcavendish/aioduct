@@ -761,11 +761,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
             .headers()
             .get(http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|ct| {
-                let ct = ct.to_lowercase();
-                ct.starts_with("application/problem+json")
-            })
-            .unwrap_or(false);
+            .is_some_and(crate::problem::is_problem_json_content_type);
         if !is_problem {
             return None;
         }

@@ -1,0 +1,90 @@
+# Curated RFC 8288 Web Linking (`Link` header field) parser requirements
+# tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-2.2"
+level = "MUST"
+quote = '''
+The names of target attributes SHOULD conform to the token rule, but
+SHOULD NOT include any of the characters "%", "'", or "*", for
+portability across serialisations and MUST be compared in a case-
+insensitive fashion.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3"
+level = "MUST"
+quote = '''
+Note that any link-param can be generated with values using either
+the token or the quoted-string syntax; therefore, recipients MUST be
+able to parse both forms.
+'''
+
+# Normative unquoting semantics for Link header parameters.
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3"
+quote = '''
+Individual link-params specify their syntax in terms of the value
+after any necessary unquoting (as per [RFC7230], Section 3.2.6).
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.3"
+level = "MUST"
+quote = '''
+The rel parameter MUST be
+present but MUST NOT appear more than once in a given link-value;
+occurrences after the first MUST be ignored by parsers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.4.1"
+level = "MUST"
+quote = '''
+The title attribute MUST NOT
+appear more than once in a given link; occurrences after the first
+MUST be ignored by parsers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.4.1"
+level = "MUST"
+quote = '''
+The title* link-param MUST NOT appear more than once in a
+given link-value; occurrences after the first MUST be ignored by
+parsers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.4.1"
+level = "SHOULD"
+quote = '''
+If both the title and title* link-params appear in a link,
+applications SHOULD use the title* link-param's value for the title
+attribute.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.4.1"
+level = "MUST"
+quote = '''
+The type attribute MUST NOT appear more than
+once in a given link-value; occurrences after the first MUST be
+ignored by parsers.
+'''
+
+# Multi-header and comma-separated Link header field equivalence.
+[[spec]]
+target = "references/rfc/rfc8288.txt#section-3.5"
+quote = '''
+Finally, this header field:
+
+Link: <https://example.org/>; rel="start",
+      <https://example.org/index>; rel="index"
+
+is equivalent to these:
+
+Link: <https://example.org/>; rel="start"
+Link: <https://example.org/index>; rel="index"
+'''
