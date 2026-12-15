@@ -10,6 +10,7 @@ const DEFAULT_PACKAGE: &str = "aioduct";
 const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "basic_requests",
     "cache",
+    "conn_lifecycle",
     "decompression",
     "headers",
     "redirects",

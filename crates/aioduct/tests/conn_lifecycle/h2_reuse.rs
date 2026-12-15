@@ -1,4 +1,6 @@
-use super::{Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime};
+use super::common::{
+    Bytes, Duration, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime,
+};
 
 #[tokio::test]
 async fn h2_lifetime_at_publication_with_zero_idle_retention() {
