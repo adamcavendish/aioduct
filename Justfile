@@ -35,6 +35,7 @@ msrv:
 
 # Run clippy across selected feature combinations
 clippy:
+    cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime -- -D warnings
     cargo clippy -p aioduct --features tokio              --all-targets -- -D warnings
     cargo clippy -p aioduct --features smol               --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio             --all-targets -- -D warnings
