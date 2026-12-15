@@ -1,0 +1,3270 @@
+//! Sans-IO single-query DNS exchange state machine.
+//!
+//! Drives a single `(QNAME, QTYPE, QCLASS)` transaction across configured
+//! upstream name servers with zero sockets, zero hidden clock reads, and
+//! `#![forbid(unsafe_code)]`:
+//! - Fresh random 16-bit transaction ID per transmission
+//! - DNS 0x20 QNAME case randomization and strict echo verification
+//! - RFC 5452 §9.1 source address/port, transport, and wire response matching
+//! - RFC 6891 §6.2.2 / §7 EDNS0 fallback on `FORMERR`/`BADVERS`/`NOTIMP`
+//! - RFC 1035 §4.2.1 / RFC 7766 `TC=1` UDP-to-TCP fallback and `use-vc` TCP
+//! - Untrusted negative response (`!trust_negative_responses`) continuation
+//! - Multi-server, multi-round failover with strict overall deadline clamping
+
+#![forbid(unsafe_code)]
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+use crate::dns::config::{LookupOptions, NameServer, NameServerProtocol};
+use crate::dns::servers::{ServerTracker, add_duration_clamped};
+use crate::dns::wire::{
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, OptRecord, QueryOptions, Rcode,
+    RecordType, ResponseMismatch, WireError, WireMode, build_query, decode_message, encode_message,
+    validate_response_matches_query,
+};
+
+/// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
+///
+/// Production drivers supply cryptographic entropy; deterministic tests and
+/// Miri runs use [`SeededDnsRng`].
+pub(crate) trait DnsRng {
+    /// Generate a 16-bit random value (used for DNS transaction IDs).
+    fn next_u16(&mut self) -> u16;
+    /// Generate a 64-bit random value (used for DNS 0x20 case entropy).
+    fn next_u64(&mut self) -> u64;
+}
+
+/// Pure-`std` deterministic SplitMix64 PRNG for reproducible tests and Miri
+/// verification without external RNG dependencies.
+///
+/// Not cryptographically secure; network drivers must inject a cryptographic
+/// [`DnsRng`] implementation for live traffic.
+#[derive(Clone, Debug)]
+pub(crate) struct SeededDnsRng {
+    state: u64,
+}
+
+impl SeededDnsRng {
+    /// Create a new deterministic RNG seeded with `seed`.
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+}
+
+impl DnsRng for SeededDnsRng {
+    fn next_u16(&mut self) -> u16 {
+        (self.next_u64() >> 48) as u16
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Apply DNS 0x20 ASCII case randomization to `name` using fresh bits from
+/// `rng`, preserving exact wire structure and non-alphabetic octets.
+pub(crate) fn randomize_name_case(name: &Name, rng: &mut (impl DnsRng + ?Sized)) -> Name {
+    let alpha_count: usize = name
+        .labels()
+        .flat_map(|label| label.iter())
+        .filter(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if alpha_count == 0 {
+        return name.clone();
+    }
+
+    // A valid DNS wire name has at most 253 label octets (<= 253 ASCII letters),
+    // so at most four 64-bit words (32 bytes = 256 bits) suffice without bit reuse.
+    let words = alpha_count.div_ceil(64).min(4);
+    let mut entropy = [0u8; 32];
+    for word_idx in 0..words {
+        let bytes = rng.next_u64().to_le_bytes();
+        let start = word_idx * 8;
+        entropy[start..start + 8].copy_from_slice(&bytes);
+    }
+    name.apply_0x20_bits(&entropy[..words * 8])
+}
+
+/// Configuration for a single-query Sans-IO DNS exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExchangeConfig {
+    /// Resolver options (`timeout`, `attempts`, `rotate`, `edns0`, `use_vc`,
+    /// `trust_ad`).
+    pub(crate) options: LookupOptions,
+    /// Randomize ASCII letter case on outbound QNAMEs (DNS 0x20) and enforce
+    /// exact-case echo on responses (default `true`).
+    pub(crate) use_0x20: bool,
+    /// Set the EDNS0 `DO` (DNSSEC OK) bit on outbound OPT records (default
+    /// `false`; seam for future DNSSEC validation).
+    pub(crate) dnssec_ok: bool,
+    /// Wire encoding/decoding mode (default [`WireMode::Unicast`]; seam for
+    /// future mDNS support).
+    pub(crate) wire_mode: WireMode,
+    /// Advertised EDNS0 UDP payload size in octets (default `1232`; clamped up
+    /// to `512` per RFC 6891 §6.2.3).
+    pub(crate) edns_udp_payload_size: u16,
+}
+
+impl Default for ExchangeConfig {
+    fn default() -> Self {
+        Self::from_options(LookupOptions::default())
+    }
+}
+
+impl ExchangeConfig {
+    /// Construct an [`ExchangeConfig`] from [`LookupOptions`] with safe
+    /// defaults (`use_0x20: true`, `dnssec_ok: false`, `WireMode::Unicast`,
+    /// `edns_udp_payload_size: 1232`).
+    pub(crate) fn from_options(options: LookupOptions) -> Self {
+        Self {
+            options,
+            use_0x20: true,
+            dnssec_ok: false,
+            wire_mode: WireMode::Unicast,
+            edns_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
+        }
+    }
+}
+
+/// Transport protocol to use when executing an [`ExchangeAction::SendQuery`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QueryTransport {
+    /// Standard DNS over UDP (RFC 1035 §4.2.1).
+    Udp,
+    /// DNS over TCP (RFC 1035 §4.2.2, RFC 7766); stream drivers apply 2-byte
+    /// length framing via `dns::wire::encode_tcp_frame` / `decode_tcp_frame`.
+    Tcp,
+    /// DNS over TLS (RFC 7858).
+    DoT {
+        /// TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: String,
+    },
+    /// DNS over HTTPS (RFC 8484).
+    DoH {
+        /// Target HTTPS endpoint URL.
+        endpoint_url: String,
+    },
+    /// DNS over QUIC (RFC 9250).
+    DoQ {
+        /// TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: String,
+    },
+    /// Multicast DNS transport seam (RFC 6762).
+    Mdns,
+}
+
+impl QueryTransport {
+    /// Return the discriminant [`QueryTransportKind`] for this transport.
+    pub(crate) fn kind(&self) -> QueryTransportKind {
+        match self {
+            Self::Udp => QueryTransportKind::Udp,
+            Self::Tcp => QueryTransportKind::Tcp,
+            Self::DoT { .. } => QueryTransportKind::DoT,
+            Self::DoH { .. } => QueryTransportKind::DoH,
+            Self::DoQ { .. } => QueryTransportKind::DoQ,
+            Self::Mdns => QueryTransportKind::Mdns,
+        }
+    }
+
+    /// Returns `true` for connectionless datagram transports (`Udp`, `Mdns`).
+    pub(crate) fn is_datagram(&self) -> bool {
+        self.kind().is_datagram()
+    }
+
+    /// Returns `true` for connected stream/request-response transports
+    /// (`Tcp`, `DoT`, `DoH`, `DoQ`).
+    pub(crate) fn is_stream(&self) -> bool {
+        self.kind().is_stream()
+    }
+
+    /// Select the initial [`QueryTransport`] for `server` given `use_vc` and
+    /// `wire_mode`.
+    fn from_server(server: &NameServer, use_vc: bool, wire_mode: WireMode) -> Self {
+        match &server.protocol {
+            NameServerProtocol::Udp => {
+                if wire_mode == WireMode::Multicast {
+                    Self::Mdns
+                } else if use_vc {
+                    //= references/rfc/rfc7766.txt#section-5
+                    //# Stub resolvers and recursive
+                    //# resolvers MAY elect to send either TCP or UDP queries depending on
+                    //# local operational reasons.  TCP MAY be used before sending any UDP
+                    //# queries.
+                    Self::Tcp
+                } else {
+                    Self::Udp
+                }
+            }
+            NameServerProtocol::Tcp => {
+                //= references/rfc/rfc7766.txt#section-5
+                //# o  Stub resolver implementations (e.g., an operating system's DNS
+                //#    resolution library) MUST support TCP since to do otherwise would
+                //#    limit the interoperability between their own clients and upstream
+                //#    servers.
+                Self::Tcp
+            }
+            NameServerProtocol::DoT { tls_server_name } => Self::DoT {
+                tls_server_name: tls_server_name.clone(),
+            },
+            NameServerProtocol::DoH { endpoint_url } => Self::DoH {
+                endpoint_url: endpoint_url.clone(),
+            },
+            NameServerProtocol::DoQ { tls_server_name } => Self::DoQ {
+                tls_server_name: tls_server_name.clone(),
+            },
+        }
+    }
+}
+
+/// Tag identifying which transport delivered a response or transport error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QueryTransportKind {
+    Udp,
+    Tcp,
+    DoT,
+    DoH,
+    DoQ,
+    Mdns,
+}
+
+impl QueryTransportKind {
+    /// Returns `true` for connectionless datagram transports (`Udp`, `Mdns`).
+    pub(crate) const fn is_datagram(self) -> bool {
+        matches!(self, Self::Udp | Self::Mdns)
+    }
+
+    /// Returns `true` for connected stream/request-response transports
+    /// (`Tcp`, `DoT`, `DoH`, `DoQ`).
+    pub(crate) const fn is_stream(self) -> bool {
+        !self.is_datagram()
+    }
+}
+
+/// Transport-layer failure reported by a driver for an in-flight DNS query.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub(crate) enum ExchangeTransportError {
+    /// Failed to connect to the upstream server.
+    #[error("DNS transport connect error: {message}")]
+    Connect { message: String },
+    /// Underlying socket or stream I/O failure.
+    #[error("DNS transport I/O error: {message}")]
+    Io { message: String },
+    /// Peer closed the stream before returning a complete DNS message.
+    #[error("DNS upstream closed stream prematurely")]
+    UnexpectedEof,
+    /// Stream framing failure (such as a zero-length TCP DNS frame).
+    #[error("DNS stream framing error: {message}")]
+    Framing { message: String },
+    /// Requested transport protocol is unsupported by the active driver.
+    #[error("DNS transport protocol is unsupported")]
+    Unsupported,
+}
+
+/// Reason a single upstream server attempt failed.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub(crate) enum ServerFailureKind {
+    /// Attempt deadline elapsed without a matching response.
+    #[error("attempt timed out")]
+    TimedOut,
+    /// Driver reported a transport-layer failure.
+    #[error("{0}")]
+    Transport(#[from] ExchangeTransportError),
+    /// Upstream server returned an error RCODE (`SERVFAIL`, `REFUSED`, etc.).
+    #[error("server returned RCODE {0:?}")]
+    ServerRcode(Rcode),
+    /// Connected stream transport delivered a corrupt DNS wire message.
+    #[error("malformed DNS wire response: {0}")]
+    MalformedResponse(#[from] WireError),
+    /// Connected stream transport delivered a response that did not match the
+    /// active query.
+    #[error("mismatched DNS response: {0}")]
+    MismatchedResponse(#[from] ResponseMismatch),
+    /// Upstream server set `TC=1` on a TCP/stream response.
+    #[error("truncated DNS response over stream transport")]
+    TruncatedTcpResponse,
+}
+
+/// Terminal error produced when an [`ExchangeMachine`] fails to obtain a
+/// usable DNS response.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub(crate) enum ExchangeError {
+    /// No upstream name servers were provided.
+    #[error("no upstream DNS name servers configured")]
+    NoNameServers,
+    /// Overall query deadline expired or all upstream attempts timed out.
+    #[error("DNS exchange timed out")]
+    TimedOut,
+    /// Outbound DNS wire query encoding failed.
+    #[error("failed to encode DNS query: {0}")]
+    Encode(#[from] WireError),
+    /// All upstream server attempts failed without a usable response.
+    #[error("all upstream DNS servers failed (last server {last_server}: {last_failure})")]
+    AllServersFailed {
+        /// Last upstream server attempted.
+        last_server: SocketAddr,
+        /// Failure reason observed on `last_server`.
+        last_failure: ServerFailureKind,
+    },
+}
+
+/// Validated response produced by a completed [`ExchangeMachine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExchangeResponse {
+    /// Decoded and RFC 5452-validated DNS response message.
+    pub(crate) message: Message,
+    /// Upstream server that answered (preserving `trust_negative_responses`).
+    pub(crate) server: NameServer,
+    /// Measured round-trip time of the successful transmission.
+    pub(crate) rtt: Duration,
+    /// `true` if the response arrived over plain DNS-over-TCP.
+    pub(crate) used_tcp: bool,
+    /// `true` if an EDNS0 OPT record was advertised on the query that elicited
+    /// this response.
+    pub(crate) edns0_used: bool,
+}
+
+/// Action emitted by [`ExchangeMachine::start`] or
+/// [`ExchangeMachine::handle_event`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExchangeAction {
+    /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
+    /// TCP length framing) to `server` via `transport`, waiting until
+    /// `deadline`.
+    SendQuery {
+        server: NameServer,
+        transport: QueryTransport,
+        packet: Vec<u8>,
+        deadline: Instant,
+    },
+    /// The exchange reached a terminal result.
+    Complete(Result<ExchangeResponse, ExchangeError>),
+}
+
+/// I/O or timer event fed into [`ExchangeMachine::handle_event`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExchangeEvent<'a> {
+    /// A raw DNS wire message (deframed for stream transports) arrived from
+    /// `from` over `transport` at `now`.
+    Response {
+        from: SocketAddr,
+        transport: QueryTransportKind,
+        packet: &'a [u8],
+        now: Instant,
+    },
+    /// The active attempt deadline elapsed at `now`.
+    Timeout { now: Instant },
+    /// A transport-layer error occurred for `(server, transport)` at `now`.
+    TransportError {
+        server: SocketAddr,
+        transport: QueryTransportKind,
+        error: ExchangeTransportError,
+        now: Instant,
+    },
+}
+
+struct TransmissionPlan {
+    server_idx: usize,
+    transport: QueryTransport,
+    edns0_used: bool,
+    edns0_retried: bool,
+    tcp_fallback_used: bool,
+    attempt_deadline: Instant,
+}
+
+#[derive(Debug)]
+struct InFlightAttempt {
+    server_idx: usize,
+    transport: QueryTransport,
+    query: Message,
+    sent_at: Instant,
+    attempt_deadline: Instant,
+    edns0_used: bool,
+    edns0_retried: bool,
+    tcp_fallback_used: bool,
+}
+
+#[derive(Debug)]
+enum MachineState {
+    Idle,
+    InFlight(Box<InFlightAttempt>),
+    Completed,
+}
+
+/// Pure Sans-IO state machine for one `(QNAME, QTYPE, QCLASS)` DNS exchange.
+#[derive(Debug)]
+pub(crate) struct ExchangeMachine {
+    name: Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+    servers: Vec<NameServer>,
+    config: ExchangeConfig,
+    deadline: Option<Instant>,
+    state: MachineState,
+    server_order: Vec<usize>,
+    untrusted_negative_servers: Vec<bool>,
+    round: usize,
+    max_rounds: usize,
+    cursor: usize,
+    fallback_negative: Option<ExchangeResponse>,
+    last_failure: Option<(SocketAddr, ServerFailureKind)>,
+    any_non_timeout_failure: bool,
+    had_timeout_failure: bool,
+}
+
+impl ExchangeMachine {
+    /// Create a new idle exchange state machine for `(name, qtype, qclass)`
+    /// against `servers` under `config` and optional overall `deadline`.
+    pub(crate) fn new(
+        name: Name,
+        qtype: RecordType,
+        qclass: DnsClass,
+        servers: Vec<NameServer>,
+        config: ExchangeConfig,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let server_count = servers.len();
+        let max_rounds = usize::from(config.options.attempts.max(1));
+        Self {
+            name,
+            qtype,
+            qclass,
+            servers,
+            config,
+            deadline,
+            state: MachineState::Idle,
+            server_order: Vec::new(),
+            untrusted_negative_servers: vec![false; server_count],
+            round: 0,
+            max_rounds,
+            cursor: 0,
+            fallback_negative: None,
+            last_failure: None,
+            any_non_timeout_failure: false,
+            had_timeout_failure: false,
+        }
+    }
+
+    /// Returns `true` once the exchange has reached a terminal state.
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(self.state, MachineState::Completed)
+    }
+
+    /// Start the exchange at `now`, returning the first [`ExchangeAction`]
+    /// (`SendQuery` or immediate `Complete`).
+    pub(crate) fn start(
+        &mut self,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) -> ExchangeAction {
+        if !matches!(self.state, MachineState::Idle) {
+            return ExchangeAction::Complete(Err(ExchangeError::TimedOut));
+        }
+        if self.servers.is_empty() {
+            return self.finish_err(ExchangeError::NoNameServers);
+        }
+        if self.is_deadline_expired(now) {
+            return self.finish_err(ExchangeError::TimedOut);
+        }
+
+        self.server_order = tracker.select_order(&self.servers, self.config.options.rotate, now);
+        self.round = 0;
+        self.cursor = 0;
+        self.dispatch_next_server(tracker, rng, now)
+    }
+
+    /// Process an incoming I/O or timer [`ExchangeEvent`].
+    ///
+    /// Returns `None` when the event is ignored (for example, a spoofed or
+    /// malformed UDP packet, a stale event from an earlier server, or any
+    /// event delivered after completion) so the driver continues waiting.
+    pub(crate) fn handle_event(
+        &mut self,
+        event: ExchangeEvent<'_>,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+    ) -> Option<ExchangeAction> {
+        let MachineState::InFlight(attempt) = &self.state else {
+            return None;
+        };
+
+        match event {
+            ExchangeEvent::Timeout { now } => {
+                let server_idx = attempt.server_idx;
+                let server_addr = self.servers[server_idx].addr;
+                tracker.record_failure(&self.servers[server_idx], now);
+                self.record_attempt_failure(server_addr, ServerFailureKind::TimedOut);
+                Some(self.dispatch_next_server(tracker, rng, now))
+            }
+            ExchangeEvent::TransportError {
+                server: err_addr,
+                transport: err_transport,
+                error,
+                now,
+            } => {
+                if self.is_deadline_expired(now) {
+                    return Some(self.finish_deadline_expired());
+                }
+                let server_idx = attempt.server_idx;
+                let expected_addr = self.servers[server_idx].addr;
+                if err_addr != expected_addr || err_transport != attempt.transport.kind() {
+                    return None;
+                }
+                tracker.record_failure(&self.servers[server_idx], now);
+                self.record_attempt_failure(expected_addr, ServerFailureKind::Transport(error));
+                Some(self.dispatch_next_server(tracker, rng, now))
+            }
+            ExchangeEvent::Response {
+                from,
+                transport,
+                packet,
+                now,
+            } => self.handle_response(from, transport, packet, now, tracker, rng),
+        }
+    }
+
+    fn handle_response(
+        &mut self,
+        from: SocketAddr,
+        transport: QueryTransportKind,
+        packet: &[u8],
+        now: Instant,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+    ) -> Option<ExchangeAction> {
+        if self.is_deadline_expired(now) {
+            return Some(self.finish_deadline_expired());
+        }
+
+        let MachineState::InFlight(attempt) = &self.state else {
+            return None;
+        };
+
+        let server_idx = attempt.server_idx;
+        let expected_addr = self.servers[server_idx].addr;
+        let expected_transport = attempt.transport.kind();
+
+        //= references/rfc/rfc5452.txt#section-9.1
+        //# A resolver implementation MUST match responses to all of the
+        //# following attributes of the query:
+        //#
+        //# o  Source address against query destination address
+        //#
+        //# o  Destination address against query source address
+        //#
+        //# o  Destination port against query source port
+        //#
+        //# o  Query ID
+        //#
+        //# o  Query name
+        //#
+        //# o  Query class and type
+        //#
+        //# before applying DNS trustworthiness rules (see Section 5.4.1 of
+        //# [RFC2181]).
+        //#
+        //# A mismatch and the response MUST be considered invalid.
+        if from != expected_addr || transport != expected_transport {
+            return None;
+        }
+
+        let response = match decode_message(packet, self.config.wire_mode) {
+            Ok(msg) => msg,
+            Err(wire_err) => {
+                if attempt.transport.is_datagram() {
+                    return None;
+                }
+                tracker.record_failure(&self.servers[server_idx], now);
+                self.record_attempt_failure(
+                    expected_addr,
+                    ServerFailureKind::MalformedResponse(wire_err),
+                );
+                return Some(self.dispatch_next_server(tracker, rng, now));
+            }
+        };
+
+        if let Err(mismatch) =
+            validate_exchange_response(&attempt.query, &response, self.config.use_0x20)
+        {
+            if attempt.transport.is_datagram() {
+                return None;
+            }
+            tracker.record_failure(&self.servers[server_idx], now);
+            self.record_attempt_failure(
+                expected_addr,
+                ServerFailureKind::MismatchedResponse(mismatch),
+            );
+            return Some(self.dispatch_next_server(tracker, rng, now));
+        }
+
+        let sent_at = attempt.sent_at;
+        let attempt_deadline = attempt.attempt_deadline;
+        let edns0_used = attempt.edns0_used;
+        let edns0_retried = attempt.edns0_retried;
+        let tcp_fallback_used = attempt.tcp_fallback_used;
+        let active_transport = attempt.transport.clone();
+        let rcode = response.rcode();
+
+        // RFC 6891 §6.2.2 / §7: if EDNS0 was advertised and the server returns
+        // FORMERR, BADVERS, or NOTIMP, cache EDNS0 downgrade and retry the same
+        // server once without an OPT record.
+        if edns0_used
+            && !edns0_retried
+            && matches!(rcode, Rcode::FormErr | Rcode::BadVers | Rcode::NotImp)
+        {
+            //= references/rfc/rfc6891.txt#section-7
+            //# Extended agents MUST be prepared for handling interactions with
+            //# unextended clients in the face of new protocol elements and fall back
+            //# gracefully to unextended DNS when needed.
+            tracker.record_edns0_failure(&self.servers[server_idx], now);
+            return Some(self.emit_transmission(
+                TransmissionPlan {
+                    server_idx,
+                    transport: active_transport,
+                    edns0_used: false,
+                    edns0_retried: true,
+                    tcp_fallback_used,
+                    attempt_deadline,
+                },
+                rng,
+                now,
+            ));
+        }
+
+        // Server-side error RCODEs fail this attempt and advance to the next server.
+        if !matches!(rcode, Rcode::NoError | Rcode::NxDomain) {
+            tracker.record_failure(&self.servers[server_idx], now);
+            self.record_attempt_failure(expected_addr, ServerFailureKind::ServerRcode(rcode));
+            return Some(self.dispatch_next_server(tracker, rng, now));
+        }
+
+        // RFC 1035 §4.2.1 / RFC 7766 §4: truncated UDP response triggers an
+        // immediate TCP retry against the same server with a fresh TXID.
+        if response.header.tc {
+            //= references/rfc/rfc1035.txt#section-4.2.1
+            //# Messages carried by UDP are restricted to 512 bytes (not counting the IP
+            //# or UDP headers).  Longer messages are truncated and the TC bit is set in
+            //# the header.
+            if active_transport == QueryTransport::Udp && !tcp_fallback_used {
+                //= references/rfc/rfc7766.txt#section-4
+                //# When the client receives
+                //# such a response, it takes the TC flag as an indication that it should
+                //# retry over TCP instead.
+                let next_edns0 = edns0_used
+                    && self.config.options.edns0
+                    && tracker.edns0_allowed(&self.servers[server_idx], now);
+                return Some(self.emit_transmission(
+                    TransmissionPlan {
+                        server_idx,
+                        transport: QueryTransport::Tcp,
+                        edns0_used: next_edns0,
+                        edns0_retried,
+                        tcp_fallback_used: true,
+                        attempt_deadline,
+                    },
+                    rng,
+                    now,
+                ));
+            }
+            if active_transport.is_stream() || tcp_fallback_used {
+                tracker.record_failure(&self.servers[server_idx], now);
+                self.record_attempt_failure(expected_addr, ServerFailureKind::TruncatedTcpResponse);
+                return Some(self.dispatch_next_server(tracker, rng, now));
+            }
+        }
+
+        let rtt = now.saturating_duration_since(sent_at);
+        tracker.record_success(&self.servers[server_idx], rtt, now);
+
+        let negative = is_negative_response(&response, &self.name, self.qtype, self.qclass);
+        let exchange_response = ExchangeResponse {
+            message: response,
+            server: self.servers[server_idx].clone(),
+            rtt,
+            used_tcp: active_transport == QueryTransport::Tcp,
+            edns0_used,
+        };
+
+        if negative && !exchange_response.server.trust_negative_responses {
+            self.untrusted_negative_servers[server_idx] = true;
+            if self.fallback_negative.is_none() {
+                self.fallback_negative = Some(exchange_response);
+            }
+            return Some(self.dispatch_next_server(tracker, rng, now));
+        }
+
+        Some(self.finish_ok(exchange_response))
+    }
+
+    fn dispatch_next_server(
+        &mut self,
+        tracker: &ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) -> ExchangeAction {
+        if self.is_deadline_expired(now) {
+            return self.finish_deadline_expired();
+        }
+
+        //= references/rfc/rfc1035.txt#section-4.2.1
+        //# - The client should try other servers and server addresses
+        //#   before repeating a query to a specific address of a server.
+        while self.round < self.max_rounds {
+            while self.cursor < self.server_order.len() {
+                let server_idx = self.server_order[self.cursor];
+                self.cursor += 1;
+                if !self.untrusted_negative_servers[server_idx] {
+                    return self.send_fresh_attempt(server_idx, tracker, rng, now);
+                }
+            }
+            self.round += 1;
+            self.cursor = 0;
+        }
+
+        if let Some(fallback) = self.fallback_negative.take() {
+            return self.finish_ok(fallback);
+        }
+
+        self.finish_exhausted()
+    }
+
+    fn send_fresh_attempt(
+        &mut self,
+        server_idx: usize,
+        tracker: &ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) -> ExchangeAction {
+        let server = &self.servers[server_idx];
+        let transport =
+            QueryTransport::from_server(server, self.config.options.use_vc, self.config.wire_mode);
+        let edns0_used = self.config.options.edns0 && tracker.edns0_allowed(server, now);
+        let attempt_deadline = clamp_deadline(
+            add_duration_clamped(now, self.config.options.timeout),
+            self.deadline,
+        );
+        self.emit_transmission(
+            TransmissionPlan {
+                server_idx,
+                transport,
+                edns0_used,
+                edns0_retried: false,
+                tcp_fallback_used: false,
+                attempt_deadline,
+            },
+            rng,
+            now,
+        )
+    }
+
+    fn emit_transmission(
+        &mut self,
+        plan: TransmissionPlan,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) -> ExchangeAction {
+        if self.is_deadline_expired(now) {
+            return self.finish_deadline_expired();
+        }
+
+        let edns = if plan.edns0_used {
+            let effective_size =
+                OptRecord::new(self.config.edns_udp_payload_size).effective_udp_payload_size();
+            Some(OptRecord::new(effective_size).with_dnssec_ok(self.config.dnssec_ok))
+        } else {
+            None
+        };
+
+        let query_options = QueryOptions {
+            rd: true,
+            cd: false,
+            ad: self.config.options.trust_ad,
+            edns,
+            mode: self.config.wire_mode,
+            unicast_response: false,
+        };
+
+        let txid = rng.next_u16();
+        let qname = if self.config.use_0x20 {
+            randomize_name_case(&self.name, rng)
+        } else {
+            self.name.clone()
+        };
+
+        let query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
+        let packet = match encode_message(&query, self.config.wire_mode) {
+            Ok(packet) => packet,
+            Err(err) => return self.finish_err(ExchangeError::Encode(err)),
+        };
+
+        let bounded_deadline = clamp_deadline(plan.attempt_deadline.max(now), self.deadline);
+        let server = self.servers[plan.server_idx].clone();
+
+        self.state = MachineState::InFlight(Box::new(InFlightAttempt {
+            server_idx: plan.server_idx,
+            transport: plan.transport.clone(),
+            query,
+            sent_at: now,
+            attempt_deadline: bounded_deadline,
+            edns0_used: plan.edns0_used,
+            edns0_retried: plan.edns0_retried,
+            tcp_fallback_used: plan.tcp_fallback_used,
+        }));
+
+        ExchangeAction::SendQuery {
+            server,
+            transport: plan.transport,
+            packet,
+            deadline: bounded_deadline,
+        }
+    }
+
+    fn is_deadline_expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn record_attempt_failure(&mut self, server: SocketAddr, kind: ServerFailureKind) {
+        if matches!(kind, ServerFailureKind::TimedOut) {
+            self.had_timeout_failure = true;
+        } else {
+            self.any_non_timeout_failure = true;
+        }
+        self.last_failure = Some((server, kind));
+    }
+
+    fn finish_ok(&mut self, response: ExchangeResponse) -> ExchangeAction {
+        self.state = MachineState::Completed;
+        ExchangeAction::Complete(Ok(response))
+    }
+
+    fn finish_err(&mut self, err: ExchangeError) -> ExchangeAction {
+        self.state = MachineState::Completed;
+        ExchangeAction::Complete(Err(err))
+    }
+
+    fn finish_deadline_expired(&mut self) -> ExchangeAction {
+        if let Some(fallback) = self.fallback_negative.take() {
+            return self.finish_ok(fallback);
+        }
+        self.finish_err(ExchangeError::TimedOut)
+    }
+
+    fn finish_exhausted(&mut self) -> ExchangeAction {
+        self.state = MachineState::Completed;
+        if !self.any_non_timeout_failure && self.had_timeout_failure {
+            return ExchangeAction::Complete(Err(ExchangeError::TimedOut));
+        }
+        match self.last_failure.take() {
+            Some((last_server, last_failure)) => {
+                ExchangeAction::Complete(Err(ExchangeError::AllServersFailed {
+                    last_server,
+                    last_failure,
+                }))
+            }
+            None => ExchangeAction::Complete(Err(ExchangeError::NoNameServers)),
+        }
+    }
+}
+
+fn clamp_deadline(candidate: Instant, overall: Option<Instant>) -> Instant {
+    match overall {
+        Some(limit) => candidate.min(limit),
+        None => candidate,
+    }
+}
+
+/// Validate `response` against `query` under RFC 5452 §9.1.
+///
+/// When `enforce_0x20` is `false`, a case-only QNAME difference
+/// (`QnameCaseMismatch`) is permitted while still enforcing `QTYPE` and
+/// `QCLASS` equality.
+fn validate_exchange_response(
+    query: &Message,
+    response: &Message,
+    enforce_0x20: bool,
+) -> Result<(), ResponseMismatch> {
+    match validate_response_matches_query(query, response) {
+        Ok(()) => Ok(()),
+        Err(ResponseMismatch::QnameCaseMismatch) if !enforce_0x20 => {
+            let Some(query_q) = query.questions.first() else {
+                return Err(ResponseMismatch::InvalidQuery);
+            };
+            let Some(resp_q) = response.questions.first() else {
+                return Err(ResponseMismatch::QuestionCountMismatch {
+                    expected: 1,
+                    actual: 0,
+                });
+            };
+            if resp_q.qtype != query_q.qtype {
+                return Err(ResponseMismatch::QtypeMismatch {
+                    expected: query_q.qtype,
+                    actual: resp_q.qtype,
+                });
+            }
+            if resp_q.qclass != query_q.qclass {
+                return Err(ResponseMismatch::QclassMismatch {
+                    expected: query_q.qclass,
+                    actual: resp_q.qclass,
+                });
+            }
+            Ok(())
+        }
+        Err(mismatch) => Err(mismatch),
+    }
+}
+
+/// Returns `true` if `message` is a negative DNS response (`NXDOMAIN`, or
+/// `NOERROR` with no matching answer RR or `CNAME` for `qname`).
+fn is_negative_response(
+    message: &Message,
+    qname: &Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+) -> bool {
+    match message.rcode() {
+        Rcode::NxDomain => true,
+        Rcode::NoError => !message.answers.iter().any(|record| {
+            let class_matches = qclass == DnsClass::Any || record.class == qclass;
+            let name_matches = record.name.eq_ignore_ascii_case(qname);
+            let type_matches = qtype == RecordType::Any
+                || record.rtype() == qtype
+                || record.rtype() == RecordType::Cname;
+            class_matches && name_matches && type_matches
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::dns::servers::DEFAULT_EDNS0_DISABLE_DURATION;
+    use crate::dns::wire::{Opcode, Rdata, Record, SoaRecord};
+
+    fn ns_udp(addr: &str) -> NameServer {
+        NameServer::udp(addr.parse().unwrap())
+    }
+
+    fn example_name() -> Name {
+        Name::from_ascii("www.example.com.").unwrap()
+    }
+
+    fn a_record(owner: &Name, ip: Ipv4Addr, ttl: u32) -> Record {
+        Record::new(owner.clone(), DnsClass::In, ttl, Rdata::A(ip))
+    }
+
+    fn cname_record(owner: &Name, target: &str, ttl: u32) -> Record {
+        Record::new(
+            owner.clone(),
+            DnsClass::In,
+            ttl,
+            Rdata::Cname(Name::from_ascii(target).unwrap()),
+        )
+    }
+
+    fn soa_record(zone: &str) -> Record {
+        Record::new(
+            Name::from_ascii(zone).unwrap(),
+            DnsClass::In,
+            300,
+            Rdata::Soa(SoaRecord {
+                mname: Name::from_ascii("ns1.example.com.").unwrap(),
+                rname: Name::from_ascii("hostmaster.example.com.").unwrap(),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 120,
+            }),
+        )
+    }
+
+    fn build_matching_response(
+        query_packet: &[u8],
+        rcode: Rcode,
+        tc: bool,
+        answers: Vec<Record>,
+        authorities: Vec<Record>,
+        edns: Option<OptRecord>,
+    ) -> Vec<u8> {
+        let query = decode_message(query_packet, WireMode::Unicast).unwrap();
+        let mut header = query.header;
+        header.qr = true;
+        header.ra = true;
+        header.tc = tc;
+        header.rcode = rcode;
+        let msg = Message {
+            header,
+            questions: query.questions,
+            answers,
+            authorities,
+            additionals: Vec::new(),
+            edns,
+        };
+        encode_message(&msg, WireMode::Unicast).unwrap()
+    }
+
+    fn expect_send(action: ExchangeAction) -> (NameServer, QueryTransport, Vec<u8>, Instant) {
+        match action {
+            ExchangeAction::SendQuery {
+                server,
+                transport,
+                packet,
+                deadline,
+            } => (server, transport, packet, deadline),
+            ExchangeAction::Complete(other) => {
+                panic!("expected ExchangeAction::SendQuery, got Complete({other:?})")
+            }
+        }
+    }
+
+    fn expect_complete(action: ExchangeAction) -> Result<ExchangeResponse, ExchangeError> {
+        match action {
+            ExchangeAction::Complete(result) => result,
+            ExchangeAction::SendQuery {
+                server, transport, ..
+            } => panic!(
+                "expected ExchangeAction::Complete, got SendQuery({}, {:?})",
+                server.addr, transport
+            ),
+        }
+    }
+
+    #[test]
+    fn randomize_name_case_preserves_wire_validity_and_non_alpha_bytes() {
+        let original = Name::from_ascii("api-1.example-99.com.").unwrap();
+        let mut rng_a = SeededDnsRng::new(0x1234_5678_9ABC_DEF0);
+        let mut rng_b = SeededDnsRng::new(0x1234_5678_9ABC_DEF0);
+
+        let randomized_a = randomize_name_case(&original, &mut rng_a);
+        let randomized_b = randomize_name_case(&original, &mut rng_b);
+
+        // Deterministic for identical seed.
+        assert!(randomized_a.eq_exact_case(&randomized_b));
+        // Case-insensitively equal, exact-case differs (mixed case applied).
+        assert!(randomized_a.eq_ignore_ascii_case(&original));
+        assert!(!randomized_a.eq_exact_case(&original));
+        // Digits and hyphens remain untouched.
+        assert!(randomized_a.to_fqdn().contains("-1."));
+        assert!(randomized_a.to_fqdn().contains("-99."));
+
+        // Root and purely numeric labels produce no change and do not panic.
+        let root = Name::root();
+        assert!(randomize_name_case(&root, &mut rng_a).is_root());
+        let numeric = Name::from_ascii("1.0.0.127.").unwrap();
+        assert!(randomize_name_case(&numeric, &mut rng_a).eq_exact_case(&numeric));
+
+        // Maximum-length multi-label domain (> 64 alpha letters) uses multiple 64-bit words.
+        let long_name = Name::from_ascii(&format!(
+            "{}.{}.{}.{}.",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        ))
+        .unwrap();
+        let long_rand = randomize_name_case(&long_name, &mut rng_a);
+        assert!(long_rand.eq_ignore_ascii_case(&long_name));
+        assert!(!long_rand.eq_exact_case(&long_name));
+    }
+
+    #[test]
+    fn udp_happy_path_sets_edns0_0x20_trust_ad_dnssec_ok_and_records_rtt() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(1);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.trust_ad = true;
+        cfg.dnssec_ok = true;
+        cfg.edns_udp_payload_size = 256; // Clamped up to 512 per RFC 6891 §6.2.3.
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            Some(t0 + Duration::from_secs(10)),
+        );
+
+        let (server, transport, packet, deadline) =
+            expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(server, s1);
+        assert_eq!(transport, QueryTransport::Udp);
+        assert_eq!(deadline, t0 + Duration::from_secs(5));
+
+        let query = decode_message(&packet, WireMode::Unicast).unwrap();
+        assert!(!query.header.qr);
+        assert!(query.header.rd);
+        assert!(query.header.ad);
+        let opt = query.edns.as_ref().expect("OPT record must be present");
+        assert_eq!(opt.udp_payload_size, 512);
+        assert!(opt.dnssec_ok);
+        assert!(!query.questions[0].qname.eq_exact_case(&example_name()));
+
+        let reply = build_matching_response(
+            &packet,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                300,
+            )],
+            Vec::new(),
+            Some(OptRecord::new(1232)),
+        );
+
+        let t1 = t0 + Duration::from_millis(25);
+        let done = machine
+            .handle_event(
+                ExchangeEvent::Response {
+                    from: s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &reply,
+                    now: t1,
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .expect("expected completion");
+        let resp = expect_complete(done).unwrap();
+
+        assert!(machine.is_complete());
+        assert_eq!(resp.server, s1);
+        assert_eq!(resp.rtt, Duration::from_millis(25));
+        assert!(!resp.used_tcp);
+        assert!(resp.edns0_used);
+        assert_eq!(resp.message.answers.len(), 1);
+        assert_eq!(
+            tracker.health(&s1).unwrap().srtt,
+            Some(Duration::from_millis(25))
+        );
+    }
+
+    #[test]
+    fn use_vc_and_tcp_server_start_directly_on_tcp() {
+        //= references/rfc/rfc7766.txt#section-5
+        //= type=test
+        //# Stub resolvers and recursive
+        //# resolvers MAY elect to send either TCP or UDP queries depending on
+        //# local operational reasons.  TCP MAY be used before sending any UDP
+        //# queries.
+        //= references/rfc/rfc7766.txt#section-5
+        //= type=test
+        //# o  Stub resolver implementations (e.g., an operating system's DNS
+        //#    resolution library) MUST support TCP since to do otherwise would
+        //#    limit the interoperability between their own clients and upstream
+        //#    servers.
+        let t0 = Instant::now();
+        let s_udp = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(2);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.use_vc = true;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s_udp.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, transport, packet, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(transport, QueryTransport::Tcp);
+
+        let reply = build_matching_response(
+            &packet,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(1, 2, 3, 4), 60)],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s_udp.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &reply,
+                        now: t0 + Duration::from_millis(12),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp.used_tcp);
+
+        // Explicit NameServerProtocol::Tcp also starts on TCP with use_vc=false.
+        let s_tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap());
+        let mut tcp_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s_tcp],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, transport2, _, _) = expect_send(tcp_machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(transport2, QueryTransport::Tcp);
+    }
+
+    #[test]
+    fn udp_truncation_falls_back_to_tcp_with_fresh_txid_and_bounded_deadline() {
+        //= references/rfc/rfc1035.txt#section-4.2.1
+        //= type=test
+        //# Messages carried by UDP are restricted to 512 bytes (not counting the IP
+        //# or UDP headers).  Longer messages are truncated and the TC bit is set in
+        //# the header.
+        //= references/rfc/rfc7766.txt#section-4
+        //= type=test
+        //# When the client receives
+        //# such a response, it takes the TC flag as an indication that it should
+        //# retry over TCP instead.
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(3);
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            Some(t0 + Duration::from_secs(3)),
+        );
+
+        let (_, transport1, pkt1, deadline1) =
+            expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(transport1, QueryTransport::Udp);
+        assert_eq!(deadline1, t0 + Duration::from_secs(3));
+        let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
+
+        let tc_reply = build_matching_response(
+            &pkt1,
+            Rcode::NoError,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Some(OptRecord::new(1232)),
+        );
+
+        let t1 = t0 + Duration::from_millis(20);
+        let (server2, transport2, pkt2, deadline2) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &tc_reply,
+                        now: t1,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(server2, s1);
+        assert_eq!(transport2, QueryTransport::Tcp);
+        assert_eq!(deadline2, deadline1);
+
+        let q2 = decode_message(&pkt2, WireMode::Unicast).unwrap();
+        assert_ne!(
+            q2.header.id, q1.header.id,
+            "TCP fallback must use a fresh TXID"
+        );
+
+        // A late UDP response matching the first TXID is ignored while waiting on TCP.
+        let late_udp = build_matching_response(
+            &pkt1,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 1), 60)],
+            Vec::new(),
+            None,
+        );
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &late_udp,
+                        now: t1 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        let tcp_reply = build_matching_response(
+            &pkt2,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                300,
+            )],
+            Vec::new(),
+            Some(OptRecord::new(1232)),
+        );
+        let t2 = t1 + Duration::from_millis(35);
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &tcp_reply,
+                        now: t2,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert!(resp.used_tcp);
+        assert!(resp.edns0_used);
+        assert_eq!(resp.rtt, Duration::from_millis(35));
+    }
+
+    #[test]
+    fn tcp_response_with_tc_set_never_loops_and_fails_over_to_next_server() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let s2 = ns_udp("8.8.8.8:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(4);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let udp_tc =
+            build_matching_response(&pkt1, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let (_, transport2, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &udp_tc,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(transport2, QueryTransport::Tcp);
+
+        // Broken server returns TC=1 over TCP too -> must NOT loop; fails over to s2.
+        let tcp_tc =
+            build_matching_response(&pkt2, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let (server3, transport3, pkt3, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &tcp_tc,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(server3, s2);
+        assert_eq!(transport3, QueryTransport::Udp);
+        assert!(tracker.is_backed_off(&s1, t0 + Duration::from_millis(20)));
+
+        // If s2 also returns TC=1 over TCP, exchange terminates with TruncatedTcpResponse.
+        let s2_udp_tc =
+            build_matching_response(&pkt3, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let (_, _, pkt4, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &s2_udp_tc,
+                        now: t0 + Duration::from_millis(30),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        let s2_tcp_tc =
+            build_matching_response(&pkt4, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &s2_tcp_tc,
+                        now: t0 + Duration::from_millis(40),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server: s2.addr,
+                last_failure: ServerFailureKind::TruncatedTcpResponse,
+            }
+        );
+    }
+
+    #[test]
+    fn edns0_formerr_badvers_notimp_fallback_and_persisted_cooldown_expiry() {
+        //= references/rfc/rfc6891.txt#section-7
+        //= type=test
+        //# Extended agents MUST be prepared for handling interactions with
+        //# unextended clients in the face of new protocol elements and fall back
+        //# gracefully to unextended DNS when needed.
+        for trigger_rcode in [Rcode::FormErr, Rcode::BadVers, Rcode::NotImp] {
+            let t0 = Instant::now();
+            let s1 = ns_udp("9.9.9.9:53");
+            let mut tracker = ServerTracker::new();
+            let mut rng = SeededDnsRng::new(10);
+
+            let mut machine = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![s1.clone()],
+                ExchangeConfig::default(),
+                None,
+            );
+
+            let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+            let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
+            assert!(q1.edns.is_some());
+
+            let edns_for_reply = if trigger_rcode == Rcode::BadVers {
+                Some(OptRecord::new(1232).with_extended_rcode(1))
+            } else {
+                None
+            };
+            let reject_pkt = build_matching_response(
+                &pkt1,
+                trigger_rcode,
+                false,
+                Vec::new(),
+                Vec::new(),
+                edns_for_reply,
+            );
+
+            let t1 = t0 + Duration::from_millis(10);
+            let (server2, transport2, pkt2, _) = expect_send(
+                machine
+                    .handle_event(
+                        ExchangeEvent::Response {
+                            from: s1.addr,
+                            transport: QueryTransportKind::Udp,
+                            packet: &reject_pkt,
+                            now: t1,
+                        },
+                        &mut tracker,
+                        &mut rng,
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(server2, s1);
+            assert_eq!(transport2, QueryTransport::Udp);
+            assert!(!tracker.edns0_allowed(&s1, t1));
+            assert!(!tracker.is_backed_off(&s1, t1));
+
+            let q2 = decode_message(&pkt2, WireMode::Unicast).unwrap();
+            assert_ne!(q2.header.id, q1.header.id);
+            assert!(q2.edns.is_none(), "fallback query must omit OPT record");
+
+            let ok_pkt = build_matching_response(
+                &pkt2,
+                Rcode::NoError,
+                false,
+                vec![a_record(
+                    &example_name(),
+                    Ipv4Addr::new(198, 51, 100, 7),
+                    120,
+                )],
+                Vec::new(),
+                None,
+            );
+            let resp = expect_complete(
+                machine
+                    .handle_event(
+                        ExchangeEvent::Response {
+                            from: s1.addr,
+                            transport: QueryTransportKind::Udp,
+                            packet: &ok_pkt,
+                            now: t1 + Duration::from_millis(15),
+                        },
+                        &mut tracker,
+                        &mut rng,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!resp.edns0_used);
+
+            // Second exchange during cooldown immediately omits EDNS0.
+            let mut m2 = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![s1.clone()],
+                ExchangeConfig::default(),
+                None,
+            );
+            let (_, _, pkt3, _) =
+                expect_send(m2.start(&mut tracker, &mut rng, t1 + Duration::from_secs(60)));
+            let q3 = decode_message(&pkt3, WireMode::Unicast).unwrap();
+            assert!(q3.edns.is_none());
+
+            // Third exchange after cooldown expires re-enables EDNS0 probing.
+            let mut m3 = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![s1.clone()],
+                ExchangeConfig::default(),
+                None,
+            );
+            let (_, _, pkt4, _) =
+                expect_send(m3.start(&mut tracker, &mut rng, t1 + DEFAULT_EDNS0_DISABLE_DURATION));
+            let q4 = decode_message(&pkt4, WireMode::Unicast).unwrap();
+            assert!(q4.edns.is_some());
+        }
+    }
+
+    #[test]
+    fn edns0_fallback_does_not_loop_if_non_edns_retry_also_returns_formerr() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(11);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let formerr1 =
+            build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let (_, _, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr1,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+
+        let formerr2 =
+            build_matching_response(&pkt2, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr2,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server: s1.addr,
+                last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
+            }
+        );
+        assert!(tracker.is_backed_off(&s1, t0 + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn udp_silently_ignores_all_spoofed_mismatched_and_malformed_packets() {
+        //= references/rfc/rfc5452.txt#section-9.1
+        //= type=test
+        //# A resolver implementation MUST match responses to all of the
+        //# following attributes of the query:
+        //#
+        //# o  Source address against query destination address
+        //#
+        //# o  Destination address against query source address
+        //#
+        //# o  Destination port against query source port
+        //#
+        //# o  Query ID
+        //#
+        //# o  Query name
+        //#
+        //# o  Query class and type
+        //#
+        //# before applying DNS trustworthiness rules (see Section 5.4.1 of
+        //# [RFC2181]).
+        //#
+        //# A mismatch and the response MUST be considered invalid.
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(20);
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            None,
+        );
+
+        let (_, _, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let query = decode_message(&pkt, WireMode::Unicast).unwrap();
+        let genuine_reply = build_matching_response(
+            &pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                60,
+            )],
+            Vec::new(),
+            None,
+        );
+
+        let t_spoof = t0 + Duration::from_millis(5);
+
+        // 1. Wrong source IP.
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "8.8.8.8:53".parse().unwrap(),
+                        transport: QueryTransportKind::Udp,
+                        packet: &genuine_reply,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 2. Wrong source port.
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "1.1.1.1:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Udp,
+                        packet: &genuine_reply,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 3. Wrong TXID.
+        let mut bad_id = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_id.header.id = query.header.id.wrapping_add(1);
+        let bad_id_pkt = encode_message(&bad_id, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_id_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 4. QR=0 (query echoed back).
+        let mut qr0 = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        qr0.header.qr = false;
+        let qr0_pkt = encode_message(&qr0, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &qr0_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 5. Wrong Opcode.
+        let mut bad_opcode = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_opcode.header.opcode = Opcode::Status;
+        let bad_opcode_pkt = encode_message(&bad_opcode, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_opcode_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 6. Wrong QDCOUNT (0 questions).
+        let mut bad_qd = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_qd.questions.clear();
+        let bad_qd_pkt = encode_message(&bad_qd, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_qd_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 7. Wrong QNAME.
+        let mut bad_qname = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_qname.questions[0].qname = Name::from_ascii("evil.example.com.").unwrap();
+        let bad_qname_pkt = encode_message(&bad_qname, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_qname_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 8. Wrong 0x20 case (lowercased QNAME fails QnameCaseMismatch).
+        let mut bad_case = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        let lowered = bad_case.questions[0].qname.to_lowercase();
+        assert!(!lowered.eq_exact_case(&query.questions[0].qname));
+        bad_case.questions[0].qname = lowered;
+        let bad_case_pkt = encode_message(&bad_case, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_case_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 9. Wrong QTYPE.
+        let mut bad_qtype = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_qtype.questions[0].qtype = RecordType::Aaaa;
+        let bad_qtype_pkt = encode_message(&bad_qtype, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_qtype_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 10. Wrong QCLASS.
+        let mut bad_qclass = decode_message(&genuine_reply, WireMode::Unicast).unwrap();
+        bad_qclass.questions[0].qclass = DnsClass::Ch;
+        let bad_qclass_pkt = encode_message(&bad_qclass, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &bad_qclass_pkt,
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // 11. Truncated garbage wire payload.
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &[0xDE, 0xAD, 0xBE, 0xEF],
+                        now: t_spoof,
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // Server was never penalized for ignored spoofed packets.
+        assert!(!tracker.is_backed_off(&s1, t_spoof));
+
+        // 12. Genuine response finally arrives and succeeds.
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &genuine_reply,
+                        now: t0 + Duration::from_millis(18),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.rtt, Duration::from_millis(18));
+    }
+
+    #[test]
+    fn stream_transport_malformed_or_mismatched_reply_fails_attempt_and_advances() {
+        let t0 = Instant::now();
+        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
+        let s2 = NameServer::dot("8.8.8.8:853".parse().unwrap(), "dns.google".to_owned());
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(30);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+
+        let (server1, transport1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(server1, s1);
+        assert_eq!(transport1, QueryTransport::Tcp);
+
+        // Corrupt bytes over TCP immediately fail s1 and advance to s2 (DoT).
+        let (server2, transport2, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &[0x01, 0x02],
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(server2, s2);
+        assert_eq!(
+            transport2,
+            QueryTransport::DoT {
+                tls_server_name: "dns.google".to_owned()
+            }
+        );
+        assert!(tracker.is_backed_off(&s1, t0 + Duration::from_millis(10)));
+
+        // Mismatched TXID over DoT immediately fails s2 and completes with error.
+        let mut bad_reply = decode_message(
+            &build_matching_response(&pkt2, Rcode::NoError, false, Vec::new(), Vec::new(), None),
+            WireMode::Unicast,
+        )
+        .unwrap();
+        bad_reply.header.id = bad_reply.header.id.wrapping_add(7);
+        let bad_reply_pkt = encode_message(&bad_reply, WireMode::Unicast).unwrap();
+
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::DoT,
+                        packet: &bad_reply_pkt,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server,
+                last_failure: ServerFailureKind::MismatchedResponse(ResponseMismatch::IdMismatch { .. }),
+            } if last_server == s2.addr
+        ));
+        assert!(tracker.is_backed_off(&s2, t0 + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn failover_across_servers_and_attempt_rounds_on_servfail_refused_timeout_and_transport_error()
+    {
+        //= references/rfc/rfc1035.txt#section-4.2.1
+        //= type=test
+        //# - The client should try other servers and server addresses
+        //#   before repeating a query to a specific address of a server.
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let s2 = ns_udp("8.8.8.8:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(40);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 2;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+
+        // Round 0, Server 1 -> SERVFAIL.
+        let (srv, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(srv, s1);
+        let servfail =
+            build_matching_response(&pkt1, Rcode::ServFail, false, Vec::new(), Vec::new(), None);
+        let (srv, _, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &servfail,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+
+        // Round 0, Server 2 -> REFUSED.
+        assert_eq!(srv, s2);
+        let refused =
+            build_matching_response(&pkt2, Rcode::Refused, false, Vec::new(), Vec::new(), None);
+        let (srv, _, _, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &refused,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+
+        // Round 1, Server 1 -> Timeout.
+        assert_eq!(srv, s1);
+        let (srv, _, pkt4, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Timeout {
+                        now: t0 + Duration::from_secs(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+
+        // Round 1, Server 2 -> TransportError from wrong server is ignored; genuine succeeds.
+        assert_eq!(srv, s2);
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        error: ExchangeTransportError::Io {
+                            message: "stale".to_owned(),
+                        },
+                        now: t0 + Duration::from_secs(5) + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        let ok = build_matching_response(
+            &pkt4,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                300,
+            )],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &ok,
+                        now: t0 + Duration::from_secs(5) + Duration::from_millis(30),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s2);
+        assert!(
+            !tracker.is_backed_off(&s2, t0 + Duration::from_secs(5) + Duration::from_millis(30))
+        );
+        assert!(
+            tracker.is_backed_off(&s1, t0 + Duration::from_secs(5) + Duration::from_millis(30))
+        );
+    }
+
+    #[test]
+    fn attempts_zero_clamps_to_one_and_all_timeouts_return_timed_out() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(41);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 0;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            None,
+        );
+
+        let (srv, _, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(srv, s1);
+
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Timeout {
+                        now: t0 + Duration::from_secs(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, ExchangeError::TimedOut);
+    }
+
+    #[test]
+    fn transport_error_completes_with_all_servers_failed_when_exhausted() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(42);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            None,
+        );
+        let _ = expect_send(machine.start(&mut tracker, &mut rng, t0));
+
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        error: ExchangeTransportError::Connect {
+                            message: "network unreachable".to_owned(),
+                        },
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server: s1.addr,
+                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
+                    message: "network unreachable".to_owned(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn overall_deadline_clamps_send_deadlines_and_expires_immediately() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let s2 = ns_udp("8.8.8.8:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(50);
+
+        // Already-expired deadline completes immediately on start.
+        let mut expired = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            Some(t0),
+        );
+        assert_eq!(
+            expect_complete(expired.start(&mut tracker, &mut rng, t0)),
+            Err(ExchangeError::TimedOut)
+        );
+        assert!(expired.is_complete());
+
+        // Active exchange clamps SendQuery.deadline to overall deadline.
+        let overall = t0 + Duration::from_secs(2);
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2],
+            ExchangeConfig::default(),
+            Some(overall),
+        );
+        let (_, _, _, deadline1) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(deadline1, overall);
+
+        // Timeout at overall deadline completes with TimedOut without starting s2.
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Timeout { now: overall },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, ExchangeError::TimedOut);
+    }
+
+    #[test]
+    fn untrusted_negative_continues_to_second_server_for_positive_override() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("10.0.0.1:53").with_trust_negative_responses(false);
+        let s2 = ns_udp("8.8.8.8:53").with_trust_negative_responses(true);
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(60);
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            ExchangeConfig::default(),
+            None,
+        );
+
+        let (srv1, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(srv1, s1);
+
+        // s1 returns untrusted NXDOMAIN -> records RTT/success, continues to s2.
+        let nx = build_matching_response(
+            &pkt1,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let (srv2, _, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &nx,
+                        now: t0 + Duration::from_millis(8),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(srv2, s2);
+        assert_eq!(
+            tracker.health(&s1).unwrap().srtt,
+            Some(Duration::from_millis(8))
+        );
+
+        // s2 returns positive A answer -> overrides s1's untrusted negative.
+        let positive = build_matching_response(
+            &pkt2,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(203, 0, 113, 9),
+                300,
+            )],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &positive,
+                        now: t0 + Duration::from_millis(25),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s2);
+        assert_eq!(resp.message.rcode(), Rcode::NoError);
+        assert_eq!(resp.message.answers.len(), 1);
+    }
+
+    #[test]
+    fn untrusted_negative_returns_first_saved_negative_when_remaining_servers_fail_or_are_untrusted()
+     {
+        let t0 = Instant::now();
+        let s1 = ns_udp("10.0.0.1:53").with_trust_negative_responses(false);
+        let s2 = ns_udp("10.0.0.2:53").with_trust_negative_responses(false);
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(61);
+
+        // Case 1: s1 returns untrusted NODATA, s2 fails with SERVFAIL -> return s1's NODATA.
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+        let mut m1 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let nodata_s1 = build_matching_response(
+            &pkt1,
+            Rcode::NoError,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let (srv2, _, pkt2, _) = expect_send(
+            m1.handle_event(
+                ExchangeEvent::Response {
+                    from: s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &nodata_s1,
+                    now: t0 + Duration::from_millis(5),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        assert_eq!(srv2, s2);
+
+        let servfail_s2 =
+            build_matching_response(&pkt2, Rcode::ServFail, false, Vec::new(), Vec::new(), None);
+        let resp1 = expect_complete(
+            m1.handle_event(
+                ExchangeEvent::Response {
+                    from: s2.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &servfail_s2,
+                    now: t0 + Duration::from_millis(12),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp1.server, s1);
+        assert!(!resp1.server.trust_negative_responses);
+        assert_eq!(resp1.message.rcode(), Rcode::NoError);
+        assert!(resp1.message.answers.is_empty());
+
+        // Case 2: Both s1 and s2 return untrusted negatives with attempts=2 ->
+        // returns s1's first saved negative without re-querying already-answered servers.
+        let mut tracker2 = ServerTracker::new();
+        let mut cfg2 = ExchangeConfig::default();
+        cfg2.options.attempts = 2;
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg2,
+            None,
+        );
+        let (_, _, pkt_a, _) = expect_send(m2.start(&mut tracker2, &mut rng, t0));
+        let nx_s1 =
+            build_matching_response(&pkt_a, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
+        let (srv_b, _, pkt_b, _) = expect_send(
+            m2.handle_event(
+                ExchangeEvent::Response {
+                    from: s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &nx_s1,
+                    now: t0 + Duration::from_millis(6),
+                },
+                &mut tracker2,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        assert_eq!(srv_b, s2);
+        let nodata_s2 =
+            build_matching_response(&pkt_b, Rcode::NoError, false, Vec::new(), Vec::new(), None);
+        let resp2 = expect_complete(
+            m2.handle_event(
+                ExchangeEvent::Response {
+                    from: s2.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &nodata_s2,
+                    now: t0 + Duration::from_millis(14),
+                },
+                &mut tracker2,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp2.server, s1);
+        assert_eq!(resp2.message.rcode(), Rcode::NxDomain);
+        assert!(!resp2.server.trust_negative_responses);
+    }
+
+    #[test]
+    fn trusted_negative_and_untrusted_cname_complete_immediately() {
+        let t0 = Instant::now();
+        let trusted_s1 = ns_udp("1.1.1.1:53").with_trust_negative_responses(true);
+        let s2 = ns_udp("8.8.8.8:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(62);
+
+        // Trusted NXDOMAIN short-circuits immediately without querying s2.
+        let mut m1 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![trusted_s1.clone(), s2.clone()],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let nx =
+            build_matching_response(&pkt1, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
+        let resp1 = expect_complete(
+            m1.handle_event(
+                ExchangeEvent::Response {
+                    from: trusted_s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &nx,
+                    now: t0 + Duration::from_millis(9),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp1.server, trusted_s1);
+        assert_eq!(resp1.message.rcode(), Rcode::NxDomain);
+
+        // Untrusted server returning a CNAME for qname is positive (not NODATA) and completes immediately.
+        let untrusted_s1 = ns_udp("10.0.0.1:53").with_trust_negative_responses(false);
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![untrusted_s1.clone(), s2],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, _, pkt2, _) = expect_send(m2.start(&mut tracker, &mut rng, t0));
+        let cname_reply = build_matching_response(
+            &pkt2,
+            Rcode::NoError,
+            false,
+            vec![cname_record(&example_name(), "cdn.example.net.", 120)],
+            Vec::new(),
+            None,
+        );
+        let resp2 = expect_complete(
+            m2.handle_event(
+                ExchangeEvent::Response {
+                    from: untrusted_s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &cname_reply,
+                    now: t0 + Duration::from_millis(11),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp2.server, untrusted_s1);
+        assert_eq!(resp2.message.answers.len(), 1);
+    }
+
+    #[test]
+    fn emits_dot_doh_doq_and_mdns_transport_actions() {
+        let t0 = Instant::now();
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(70);
+
+        let servers = vec![
+            NameServer::dot("1.1.1.1:853".parse().unwrap(), "one.one.one.one".to_owned()),
+            NameServer::doh(
+                "1.1.1.1:443".parse().unwrap(),
+                "https://cloudflare-dns.com/dns-query".to_owned(),
+            ),
+            NameServer::doq("9.9.9.9:853".parse().unwrap(), "dns.quad9.net".to_owned()),
+        ];
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::Aaaa,
+            DnsClass::In,
+            servers.clone(),
+            cfg,
+            None,
+        );
+
+        let (_, t1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(
+            t1,
+            QueryTransport::DoT {
+                tls_server_name: "one.one.one.one".to_owned()
+            }
+        );
+
+        let (_, t2, _, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: servers[0].addr,
+                        transport: QueryTransportKind::DoT,
+                        error: ExchangeTransportError::Unsupported,
+                        now: t0 + Duration::from_millis(1),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            t2,
+            QueryTransport::DoH {
+                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned()
+            }
+        );
+
+        let (_, t3, pkt3, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: servers[1].addr,
+                        transport: QueryTransportKind::DoH,
+                        error: ExchangeTransportError::Unsupported,
+                        now: t0 + Duration::from_millis(2),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            t3,
+            QueryTransport::DoQ {
+                tls_server_name: "dns.quad9.net".to_owned()
+            }
+        );
+
+        let doq_reply =
+            build_matching_response(&pkt3, Rcode::NoError, false, Vec::new(), Vec::new(), None);
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: servers[2].addr,
+                        transport: QueryTransportKind::DoQ,
+                        packet: &doq_reply,
+                        now: t0 + Duration::from_millis(15),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!resp.used_tcp);
+        assert_eq!(resp.server, servers[2]);
+
+        // Multicast wire mode emits QueryTransport::Mdns for UDP server endpoints.
+        let mdns_cfg = ExchangeConfig {
+            wire_mode: WireMode::Multicast,
+            ..Default::default()
+        };
+        let mut mdns_machine = ExchangeMachine::new(
+            Name::from_ascii("printer.local.").unwrap(),
+            RecordType::A,
+            DnsClass::In,
+            vec![ns_udp("224.0.0.251:5353")],
+            mdns_cfg,
+            None,
+        );
+        let (_, t_mdns, _, _) = expect_send(mdns_machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(t_mdns, QueryTransport::Mdns);
+    }
+
+    #[test]
+    fn empty_servers_and_post_completion_events_never_panic() {
+        let t0 = Instant::now();
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(80);
+
+        let mut empty = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            Vec::new(),
+            ExchangeConfig::default(),
+            None,
+        );
+        assert_eq!(
+            expect_complete(empty.start(&mut tracker, &mut rng, t0)),
+            Err(ExchangeError::NoNameServers)
+        );
+        assert!(empty.is_complete());
+
+        // Events delivered after completion are cleanly ignored.
+        assert!(
+            empty
+                .handle_event(
+                    ExchangeEvent::Timeout {
+                        now: t0 + Duration::from_secs(1),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        assert!(
+            empty
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "1.1.1.1:53".parse().unwrap(),
+                        transport: QueryTransportKind::Udp,
+                        packet: &[0u8; 12],
+                        now: t0 + Duration::from_secs(1),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        assert!(
+            empty
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: "1.1.1.1:53".parse().unwrap(),
+                        transport: QueryTransportKind::Udp,
+                        error: ExchangeTransportError::UnexpectedEof,
+                        now: t0 + Duration::from_secs(1),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rotate_option_distributes_initial_server_across_exchanges() {
+        let t0 = Instant::now();
+        let servers = vec![
+            ns_udp("1.1.1.1:53"),
+            ns_udp("8.8.8.8:53"),
+            ns_udp("9.9.9.9:53"),
+        ];
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(90);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.rotate = true;
+
+        let mut first_servers = Vec::new();
+        for _ in 0..4 {
+            let mut m = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                servers.clone(),
+                cfg.clone(),
+                None,
+            );
+            let (server, _, _, _) = expect_send(m.start(&mut tracker, &mut rng, t0));
+            first_servers.push(server.addr);
+        }
+
+        assert_eq!(
+            first_servers,
+            vec![
+                servers[0].addr,
+                servers[1].addr,
+                servers[2].addr,
+                servers[0].addr,
+            ]
+        );
+    }
+
+    #[test]
+    fn compound_edns0_fallback_then_tc_tcp_fallback_preserves_no_edns0_and_fresh_txids() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(100);
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            Some(t0 + Duration::from_secs(4)),
+        );
+
+        // 1. Initial UDP + EDNS0 -> FORMERR.
+        let (_, tr1, pkt1, d1) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(tr1, QueryTransport::Udp);
+        let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
+        assert!(q1.edns.is_some());
+
+        let formerr =
+            build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let (_, tr2, pkt2, d2) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        // 2. Non-EDNS0 UDP -> TC=1.
+        assert_eq!(tr2, QueryTransport::Udp);
+        assert_eq!(d2, d1);
+        let q2 = decode_message(&pkt2, WireMode::Unicast).unwrap();
+        assert!(q2.edns.is_none());
+        assert_ne!(q2.header.id, q1.header.id);
+
+        let truncated =
+            build_matching_response(&pkt2, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let (_, tr3, pkt3, d3) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &truncated,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        // 3. Non-EDNS0 TCP -> positive answer.
+        assert_eq!(tr3, QueryTransport::Tcp);
+        assert_eq!(d3, d1);
+        let q3 = decode_message(&pkt3, WireMode::Unicast).unwrap();
+        assert!(q3.edns.is_none());
+        assert_ne!(q3.header.id, q2.header.id);
+        assert_ne!(q3.header.id, q1.header.id);
+
+        let answer = build_matching_response(
+            &pkt3,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                300,
+            )],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        packet: &answer,
+                        now: t0 + Duration::from_millis(45),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp.used_tcp);
+        assert!(!resp.edns0_used);
+        assert_eq!(resp.rtt, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn disabled_0x20_and_disabled_edns0_and_tcp_framing_error_failover() {
+        let t0 = Instant::now();
+        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
+        let s2 = ns_udp("8.8.8.8:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(101);
+
+        let mut cfg = ExchangeConfig {
+            use_0x20: false,
+            ..Default::default()
+        };
+        cfg.options.edns0 = false;
+        cfg.options.attempts = 1;
+
+        let mixed = Name::from_ascii("Api.Example.COM.").unwrap();
+        let mut machine = ExchangeMachine::new(
+            mixed.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, tr1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(tr1, QueryTransport::Tcp);
+        let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
+        assert!(q1.edns.is_none());
+        assert!(q1.questions[0].qname.eq_exact_case(&mixed));
+
+        // TCP framing error advances to s2.
+        let (srv2, _, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: s1.addr,
+                        transport: QueryTransportKind::Tcp,
+                        error: ExchangeTransportError::Framing {
+                            message: "zero-length TCP DNS frame".to_owned(),
+                        },
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(srv2, s2);
+
+        // With edns0=false, FORMERR fails immediately without retrying s2.
+        let formerr =
+            build_matching_response(&pkt2, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server: s2.addr,
+                last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
+            }
+        );
+    }
+
+    #[test]
+    fn untrusted_negative_skips_answered_server_on_retry_round_and_detects_mismatched_rr_nodata() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("10.0.0.1:53").with_trust_negative_responses(false);
+        let s2 = ns_udp("8.8.8.8:53").with_trust_negative_responses(true);
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(102);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 2;
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        // s1 returns NOERROR containing only an unrelated-owner A record -> treated as NODATA.
+        let unrelated = Record::new(
+            Name::from_ascii("other.example.com.").unwrap(),
+            DnsClass::In,
+            60,
+            Rdata::A(Ipv4Addr::new(192, 0, 2, 99)),
+        );
+        let nodata_unrelated = build_matching_response(
+            &pkt1,
+            Rcode::NoError,
+            false,
+            vec![unrelated],
+            Vec::new(),
+            None,
+        );
+        let (srv2_r0, _, _, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &nodata_unrelated,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(srv2_r0, s2);
+
+        // s2 times out in Round 0 -> Round 1 skips already-answered s1 and retries s2 directly.
+        let (srv2_r1, _, pkt_r1, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Timeout {
+                        now: t0 + Duration::from_secs(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(srv2_r1, s2);
+
+        let positive = build_matching_response(
+            &pkt_r1,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                300,
+            )],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &positive,
+                        now: t0 + Duration::from_secs(5) + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s2);
+    }
+
+    #[test]
+    fn response_and_transport_error_at_overall_deadline_return_timed_out() {
+        let t0 = Instant::now();
+        let overall = t0 + Duration::from_secs(1);
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(103);
+
+        let mut m1 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            Some(overall),
+        );
+        let (_, _, pkt, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let ok = build_matching_response(
+            &pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(1, 1, 1, 1), 60)],
+            Vec::new(),
+            None,
+        );
+        let err1 = expect_complete(
+            m1.handle_event(
+                ExchangeEvent::Response {
+                    from: s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    packet: &ok,
+                    now: overall,
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err1, ExchangeError::TimedOut);
+
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            ExchangeConfig::default(),
+            Some(overall),
+        );
+        let _ = expect_send(m2.start(&mut tracker, &mut rng, t0));
+        let err2 = expect_complete(
+            m2.handle_event(
+                ExchangeEvent::TransportError {
+                    server: s1.addr,
+                    transport: QueryTransportKind::Udp,
+                    error: ExchangeTransportError::UnexpectedEof,
+                    now: overall,
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err2, ExchangeError::TimedOut);
+    }
+
+    #[test]
+    fn disabled_0x20_accepts_case_folded_qname_echo_while_rejecting_different_qname() {
+        let t0 = Instant::now();
+        let s1 = ns_udp("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(104);
+
+        let mixed = Name::from_ascii("Api.Example.COM.").unwrap();
+        let cfg = ExchangeConfig {
+            use_0x20: false,
+            ..Default::default()
+        };
+        let mut machine = ExchangeMachine::new(
+            mixed.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            None,
+        );
+
+        let (_, _, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let base_reply = build_matching_response(
+            &pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(&mixed, Ipv4Addr::new(93, 184, 216, 34), 300)],
+            Vec::new(),
+            None,
+        );
+
+        // A genuinely different QNAME is still rejected (ignored over UDP).
+        let mut wrong_qname = decode_message(&base_reply, WireMode::Unicast).unwrap();
+        wrong_qname.questions[0].qname = Name::from_ascii("other.example.com.").unwrap();
+        let wrong_qname_pkt = encode_message(&wrong_qname, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &wrong_qname_pkt,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // Case-folded QNAME with wrong QTYPE must still be rejected under RFC 5452 §9.1.
+        let mut wrong_qtype = decode_message(&base_reply, WireMode::Unicast).unwrap();
+        wrong_qtype.questions[0].qname = Name::from_ascii("api.example.com.").unwrap();
+        wrong_qtype.questions[0].qtype = RecordType::Aaaa;
+        let wrong_qtype_pkt = encode_message(&wrong_qtype, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &wrong_qtype_pkt,
+                        now: t0 + Duration::from_millis(6),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // Case-folded QNAME with wrong QCLASS must still be rejected under RFC 5452 §9.1.
+        let mut wrong_qclass = decode_message(&base_reply, WireMode::Unicast).unwrap();
+        wrong_qclass.questions[0].qname = Name::from_ascii("api.example.com.").unwrap();
+        wrong_qclass.questions[0].qclass = DnsClass::Ch;
+        let wrong_qclass_pkt = encode_message(&wrong_qclass, WireMode::Unicast).unwrap();
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &wrong_qclass_pkt,
+                        now: t0 + Duration::from_millis(7),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+
+        // Case-only difference (`api.example.com.` vs `Api.Example.COM.`) with matching
+        // QTYPE/QCLASS succeeds when use_0x20=false.
+        let mut lower_qname = decode_message(&base_reply, WireMode::Unicast).unwrap();
+        lower_qname.questions[0].qname = Name::from_ascii("api.example.com.").unwrap();
+        let lower_qname_pkt = encode_message(&lower_qname, WireMode::Unicast).unwrap();
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &lower_qname_pkt,
+                        now: t0 + Duration::from_millis(12),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s1);
+        assert_eq!(resp.message.answers.len(), 1);
+    }
+
+    #[test]
+    fn overall_deadline_expiry_preserves_saved_untrusted_negative_fallback() {
+        let t0 = Instant::now();
+        let overall = t0 + Duration::from_secs(2);
+        let s1 = ns_udp("10.0.0.1:53").with_trust_negative_responses(false);
+        let s2 = ns_udp("8.8.8.8:53").with_trust_negative_responses(true);
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(105);
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            ExchangeConfig::default(),
+            Some(overall),
+        );
+
+        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let nx_s1 = build_matching_response(
+            &pkt1,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let (srv2, _, _, deadline2) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &nx_s1,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(srv2, s2);
+        assert_eq!(deadline2, overall);
+
+        // s2 times out right at the overall deadline -> returns saved s1 negative fallback.
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Timeout { now: overall },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s1);
+        assert!(!resp.server.trust_negative_responses);
+        assert_eq!(resp.message.rcode(), Rcode::NxDomain);
+    }
+}

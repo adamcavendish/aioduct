@@ -1,0 +1,73 @@
+# Curated DNS exchange state machine, truncation TCP fallback, EDNS0 fallback,
+# and RFC 5452 source-address query matching requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1035.txt#section-4.2.1"
+quote = '''
+Messages carried by UDP are restricted to 512 bytes (not counting the IP
+or UDP headers).  Longer messages are truncated and the TC bit is set in
+the header.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1035.txt#section-4.2.1"
+level = "SHOULD"
+quote = '''
+- The client should try other servers and server addresses
+  before repeating a query to a specific address of a server.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5452.txt#section-9.1"
+level = "MUST"
+quote = '''
+o  Source address against query destination address
+'''
+
+[[spec]]
+target = "references/rfc/rfc6891.txt#section-6.2.2"
+level = "MAY"
+quote = '''
+If a requestor detects that the remote end does not support EDNS(0),
+it MAY issue queries without an OPT record.  It MAY cache this
+knowledge for a brief time in order to avoid fallback delays in the
+future.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6891.txt#section-7"
+level = "MUST"
+quote = '''
+Extended agents MUST be prepared for handling interactions with
+unextended clients in the face of new protocol elements and fall back
+gracefully to unextended DNS when needed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7766.txt#section-4"
+quote = '''
+When the client receives
+such a response, it takes the TC flag as an indication that it should
+retry over TCP instead.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7766.txt#section-5"
+level = "MUST"
+quote = '''
+o  Stub resolver implementations (e.g., an operating system's DNS
+   resolution library) MUST support TCP since to do otherwise would
+   limit the interoperability between their own clients and upstream
+   servers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7766.txt#section-5"
+level = "MAY"
+quote = '''
+Stub resolvers and recursive
+resolvers MAY elect to send either TCP or UDP queries depending on
+local operational reasons.  TCP MAY be used before sending any UDP
+queries.
+'''

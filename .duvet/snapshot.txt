@@ -14,6 +14,13 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!MUST,implementation,test]: However all programs are required to understand arriving messages that
     TEXT[!MUST,implementation,test]: contain pointers.
 
+  SECTION: [UDP usage](#section-4.2.1)
+    TEXT[implementation,test]: Messages carried by UDP are restricted to 512 bytes (not counting the IP
+    TEXT[implementation,test]: or UDP headers).  Longer messages are truncated and the TC bit is set in
+    TEXT[implementation,test]: the header.
+    TEXT[!SHOULD,implementation,test]:    - The client should try other servers and server addresses
+    TEXT[!SHOULD,implementation,test]:      before repeating a query to a specific address of a server.
+
 SPECIFICATION: references/rfc/rfc2181.txt
   SECTION: [TTLs of RRs in an RRSet](#section-5.2)
     TEXT[!MUST,implementation,test]:    Consequently the use of differing TTLs in an RRSet is hereby
@@ -320,8 +327,19 @@ SPECIFICATION: references/rfc/rfc6891.txt
     TEXT[!MUST,implementation,test]:    When an OPT RR is included within any DNS message, it MUST be the
     TEXT[!MUST,implementation,test]:    only OPT RR in that message.
 
+  SECTION: [Fallback](#section-6.2.2)
+    TEXT[!MAY,implementation,test]:    If a requestor detects that the remote end does not support EDNS(0),
+    TEXT[!MAY,implementation,test]:    it MAY issue queries without an OPT record.  It MAY cache this
+    TEXT[!MAY,implementation,test]:    knowledge for a brief time in order to avoid fallback delays in the
+    TEXT[!MAY,implementation,test]:    future.
+
   SECTION: [Requestor's Payload Size](#section-6.2.3)
     TEXT[!MUST,implementation,test]:    Values lower than 512 MUST be treated as equal to 512.
+
+  SECTION: [Transport Considerations](#section-7)
+    TEXT[!MUST,implementation,test]:    Extended agents MUST be prepared for handling interactions with
+    TEXT[!MUST,implementation,test]:    unextended clients in the face of new protocol elements and fall back
+    TEXT[!MUST,implementation,test]:    gracefully to unextended DNS when needed.
 
 SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [The WWW-Authenticate Response Header Field](#section-3.3)
@@ -377,6 +395,21 @@ SPECIFICATION: references/rfc/rfc7616.txt
     TEXT[implementation,test]:    (see Section 2.3 in [RFC2978]).
 
 SPECIFICATION: references/rfc/rfc7766.txt
+  SECTION: [Discussion](#section-4)
+    TEXT[implementation,test]: When the client receives
+    TEXT[implementation,test]:    such a response, it takes the TC flag as an indication that it should
+    TEXT[implementation,test]:    retry over TCP instead.
+
+  SECTION: [Transport Protocol Selection](#section-5)
+    TEXT[!MUST,implementation,test]:    o  Stub resolver implementations (e.g., an operating system's DNS
+    TEXT[!MUST,implementation,test]:       resolution library) MUST support TCP since to do otherwise would
+    TEXT[!MUST,implementation,test]:       limit the interoperability between their own clients and upstream
+    TEXT[!MUST,implementation,test]:       servers.
+    TEXT[!MAY,implementation,test]: Stub resolvers and recursive
+    TEXT[!MAY,implementation,test]:    resolvers MAY elect to send either TCP or UDP queries depending on
+    TEXT[!MAY,implementation,test]:    local operational reasons.  TCP MAY be used before sending any UDP
+    TEXT[!MAY,implementation,test]:    queries.
+
   SECTION: [TCP Message Length Field](#section-8)
     TEXT[!SHOULD,implementation,test]:    DNS clients and servers SHOULD pass the two-octet length field, and
     TEXT[!SHOULD,implementation,test]:    the message described by that length field, to the TCP layer at the
