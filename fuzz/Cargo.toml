@@ -113,3 +113,38 @@ path = "fuzz_targets/parse_content_range.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_http_date"
+path = "fuzz_targets/parse_http_date.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_retry_after"
+path = "fuzz_targets/parse_retry_after.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_cache_control"
+path = "fuzz_targets/parse_cache_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_message_framing"
+path = "fuzz_targets/parse_message_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_dns_system_conf"
+path = "fuzz_targets/parse_dns_system_conf.rs"
+test = false
+doc = false
+bench = false

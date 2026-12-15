@@ -9,6 +9,9 @@ use http::header::{
 use http::{HeaderMap, Method, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 mod headers;
 mod policy;
 mod store;

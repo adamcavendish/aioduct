@@ -1,6 +1,9 @@
 //! Cross-platform OS DNS configuration parsers, native loaders, and lazy
 //! async-safe reloading.
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 pub(crate) mod macos_resolver;
 pub(crate) mod nsswitch;
 pub(crate) mod resolv_conf;

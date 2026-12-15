@@ -368,6 +368,110 @@ where
     }
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use http::{HeaderMap, Method, StatusCode, Version};
+
+    use super::BodyLengthValidator;
+    use crate::AioductError;
+
+    pub fn connection_close(version: Version, headers: &HeaderMap) -> bool {
+        super::connection_close(version, headers)
+    }
+
+    pub fn parse_content_length(
+        headers: &HeaderMap,
+        context: &str,
+    ) -> Result<Option<u64>, AioductError> {
+        super::parse_content_length(headers, context)
+    }
+
+    pub fn normalize_content_length(
+        headers: &mut HeaderMap,
+        context: &str,
+    ) -> Result<Option<u64>, AioductError> {
+        super::normalize_content_length(headers, context)
+    }
+
+    pub fn known_h1_content_length(headers: &HeaderMap) -> Option<u64> {
+        super::known_h1_content_length(headers)
+    }
+
+    pub fn response_content_length(headers: &HeaderMap) -> Option<u64> {
+        super::response_content_length(headers)
+    }
+
+    pub fn validate_response_content_length(
+        request_method: &Method,
+        status: StatusCode,
+        headers: &mut HeaderMap,
+        context: &str,
+    ) -> Result<Option<u64>, AioductError> {
+        super::validate_response_content_length(request_method, status, headers, context)
+    }
+
+    pub fn check_body_length_validator(
+        expected: Option<u64>,
+        chunks: &[usize],
+    ) -> Result<(), String> {
+        let mut validator = BodyLengthValidator::from_expected(expected);
+        let mut total: u64 = 0;
+        for &chunk in chunks {
+            let record_res = validator.record(chunk, "fuzz");
+            let Some(next_total) = u64::try_from(chunk).ok().and_then(|c| total.checked_add(c))
+            else {
+                if record_res.is_ok() {
+                    return Err("validator missed u64 overflow".to_owned());
+                }
+                return Ok(());
+            };
+            total = next_total;
+            if let Some(exp) = expected
+                && total > exp
+            {
+                if record_res.is_ok() {
+                    return Err(format!(
+                        "validator accepted {total} bytes exceeding expected {exp}"
+                    ));
+                }
+                return Ok(());
+            }
+            if record_res.is_err() {
+                return Err(format!("validator rejected valid chunk: {record_res:?}"));
+            }
+            let hint = validator.size_hint(http_body::SizeHint::new());
+            if let Some(exp) = expected
+                && hint.exact() != Some(exp - total)
+            {
+                return Err("validator size_hint mismatch".to_owned());
+            }
+        }
+        let finish_res = validator.finish("fuzz");
+        match expected {
+            Some(exp) if total != exp => {
+                if finish_res.is_ok() {
+                    return Err(format!(
+                        "validator finished cleanly at {total} != expected {exp}"
+                    ));
+                }
+            }
+            _ => {
+                if finish_res.is_err() {
+                    return Err(format!("validator rejected exact finish: {finish_res:?}"));
+                }
+            }
+        }
+        if !validator.is_end_stream(false) {
+            return Err("validator not end_stream after finish".to_owned());
+        }
+        if validator.finish("fuzz").is_err() {
+            return Err("validator second finish was not idempotent".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,5 @@
+lookup bind file yp
+domain corp.example.
+nameserver 127.0.0.53 ; systemd-resolved stub
+nameserver 1.1.1.1 # cloudflare
+options ndots:0 timeout:99 attempts:99

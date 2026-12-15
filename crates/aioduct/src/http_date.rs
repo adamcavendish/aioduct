@@ -332,6 +332,73 @@ pub(crate) fn parse_strict_http_date_at(s: &str, now_secs: i64) -> Option<Parsed
     assemble_http_date(year, month, day, hour, min, sec)
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::time::SystemTime;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use http::HeaderValue;
+
+    use super::ParsedHttpDate;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ParsedDate {
+        pub unix_secs: i64,
+        pub year: i64,
+        pub month: u8,
+        pub day: u8,
+        pub hour: u8,
+        pub min: u8,
+        pub sec: u8,
+    }
+
+    impl From<ParsedHttpDate> for ParsedDate {
+        fn from(value: ParsedHttpDate) -> Self {
+            Self {
+                unix_secs: value.unix_secs,
+                year: value.year,
+                month: value.month,
+                day: value.day,
+                hour: value.hour,
+                min: value.min,
+                sec: value.sec,
+            }
+        }
+    }
+
+    pub fn parse_http_date(input: &str) -> Option<SystemTime> {
+        super::parse_http_date(input)
+    }
+
+    pub fn parse_strict_http_date_at(input: &str, now_secs: i64) -> Option<ParsedDate> {
+        super::parse_strict_http_date_at(input, now_secs).map(ParsedDate::from)
+    }
+
+    pub fn assemble_http_date(
+        year: i64,
+        month: u8,
+        day: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
+    ) -> Option<ParsedDate> {
+        super::assemble_http_date(year, month, day, hour, min, sec).map(ParsedDate::from)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn format_imf_fixdate(date: ParsedDate) -> Option<HeaderValue> {
+        let parsed = super::assemble_http_date(
+            date.year, date.month, date.day, date.hour, date.min, date.sec,
+        )?;
+        parsed.format_imf_fixdate()
+    }
+
+    pub fn system_time_to_unix_secs_and_nanos(time: SystemTime) -> (i64, u32) {
+        super::system_time_to_unix_secs_and_nanos(time)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
