@@ -56,8 +56,11 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `build()` validates the final refresh intervals and
     /// bind settings. Building the client starts no discovery work.
     ///
-    /// **Endpoint selection is not yet available.** Requests that need it return
-    /// [`Unsupported`](crate::AioductError::Unsupported) before pool checkout.
+    /// Direct native HTTP/1.1 and HTTP/2 requests choose an eligible address
+    /// with the fewest outstanding requests. Ties rotate among peers. The
+    /// first request starts discovery, and client clones share the results.
+    /// Custom resolvers must implement [`Resolve::resolve_endpoints`](crate::Resolve::resolve_endpoints).
+    /// Managed requests skip Alt-Svc upgrades and reject required HTTP/3.
     /// IP literals use ordinary routing. A direct request with `force_addr`
     /// stays pinned until a cross-origin redirect clears the override.
     /// Proxy routes to named origins and Unix sockets are unsupported.
@@ -124,11 +127,15 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     /// Allow up to `max` reusable HTTP/2 connections on a route, including the first.
     ///
+    /// With [client-side load balancing](Self::client_side_load_balancing),
+    /// this limit applies to each discovered address. The physical connection
+    /// cap remains shared across the route.
+    ///
     /// The default is one. For long-lived responses such as SSE, use
     /// `.pool_http2_expand_to(4)` to open another connection only when all
     /// existing connections have exhausted their local exchange budgets.
     /// Waiting for peer stream credit alone does not trigger expansion.
-    /// The physical connection cap still applies. A final value of zero makes
+    /// A final value of zero makes
     /// `build()` return
     /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
     pub fn pool_http2_expand_to(mut self, max: usize) -> Self {

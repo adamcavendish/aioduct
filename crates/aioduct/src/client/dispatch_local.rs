@@ -6,13 +6,12 @@ use http::{Request, Uri};
 use http_body::Body as _;
 
 use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
+use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_machine::{
-    AdaptiveProxyPlan, DirectConnectAction, DirectConnectComplete, DirectConnectEvent,
-    DirectConnectMachine, DirectDialTarget, DirectOriginProtocol, DispatchMode, DispatchRouteInput,
-    DispatchRoutePlan, FreshSendDecision, PooledSendContext, PooledSendDecision, ProxyPlan,
-    capture_fresh_replay_head, classify_fresh_send_result, classify_pooled_send_result,
-    configure_tcp_socket, finalize_direct_connection, observe_connection_acquired,
-    observe_pool_lookup_result, observe_pool_lookup_start, select_direct_protocol,
+    AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, FreshSendDecision,
+    PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
+    classify_fresh_send_result, classify_pooled_send_result, observe_connection_acquired,
+    observe_pool_lookup_result, observe_pool_lookup_start,
 };
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::replay::StaleReplayBudget;
@@ -24,10 +23,10 @@ use super::{
 use crate::body::{RequestBodyLocal, observe_request_body_local};
 use crate::error::AioductError;
 use crate::observer::{
-    AcquisitionPhases, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
+    ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, EstablishmentReceiver,
     LocalAttemptObserver, Observer, PhaseSkipReason,
 };
-use crate::pool::{Candidate, PooledConnection, ProtocolHint, TcpAdmission};
+use crate::pool::{PooledConnection, ProtocolHint, TcpAdmission};
 use crate::response::Response;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use crate::timeout::{FirstByte, UploadProgress};
@@ -202,10 +201,11 @@ where
                 mode: DispatchMode::Local,
             },
         )?;
-        let is_https = plan.is_https();
+
         let DispatchRoutePlan {
             mut recovery,
             destination,
+            balanced,
             h2c_probe_key,
             proxy_plan,
             mut pool_key,
@@ -217,34 +217,45 @@ where
         let authority = destination.authority();
 
         self.h1_returns.flush::<R>();
-        observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
-        let pooled_connection = can_use_pooled_connection
-            .then(|| self.core.pool.checkout(&pool_key))
-            .flatten();
-        observe_pool_lookup_result(
-            can_use_pooled_connection,
-            pooled_connection.is_some(),
-            attempt_observer,
-        );
+        let direct = DirectRoute {
+            uri: original_uri,
+            destination: &destination,
+            probe_key: h2c_probe_key.as_deref(),
+            observer: attempt_observer.as_ref(),
+        };
+        let pooled_connection = if balanced {
+            None
+        } else {
+            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
+            let pooled_connection = can_use_pooled_connection
+                .then(|| self.core.pool.checkout(&pool_key))
+                .flatten();
+            observe_pool_lookup_result(
+                can_use_pooled_connection,
+                pooled_connection.is_some(),
+                attempt_observer,
+            );
+            pooled_connection
+        };
 
         let admit_tcp = self.core.pool.h1_wait_enabled(&pool_key) || pool_key.allows_tcp_h2();
-        let mut preselected_dial = None;
-        let pooled_connection = if admit_tcp && pooled_connection.is_none() {
-            let mut deadline = timeouts.start_connection_for(recovery);
+        let mut connection_deadline = timeouts.start_connection_for(recovery);
+        let mut admitted_dial = None;
+        let mut pooled_connection = if !balanced && admit_tcp && pooled_connection.is_none() {
             match self
                 .core
                 .pool
                 .acquire_tcp::<R, _>(
                     &pool_key,
                     can_use_pooled_connection,
-                    &mut deadline,
+                    &mut connection_deadline,
                     attempt_observer.as_ref(),
                 )
                 .await?
             {
                 TcpAdmission::Reuse(connection) => Some(connection),
                 TcpAdmission::Dial(dials, active) => {
-                    preselected_dial = Some((deadline, (dials, *active)));
+                    admitted_dial = Some((dials, *active));
                     None
                 }
             }
@@ -252,7 +263,30 @@ where
             pooled_connection
         };
 
-        if let Some(mut conn) = pooled_connection {
+        let mut fresh_after_pooled_recovery = false;
+        // Keep discovery active until the sender has been published or consumed.
+        let mut _activity;
+        let balanced_fresh = loop {
+            let mut conn = if balanced {
+                let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
+                let (activity, connection) = self
+                    .balanced_tcp(&direct, &pool_key, reuse, connection_deadline, |deadline| {
+                        self.discover(original_uri, deadline)
+                    })
+                    .await?;
+                _activity = activity;
+                match connection {
+                    BalancedConnection::Fresh(connected, active) => {
+                        break Some((connected, active));
+                    }
+                    BalancedConnection::Reuse(conn) => conn,
+                }
+            } else if let Some(conn) = pooled_connection.take() {
+                conn
+            } else {
+                break None;
+            };
+
             self.core.pool.record_checkout_hit();
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
@@ -329,328 +363,138 @@ where
                         .await?;
                 }
             }
-        }
-
-        let (mut connection_deadline, admitted_dial) = match preselected_dial {
-            Some((deadline, dial)) => (deadline, Some(dial)),
-            None => (timeouts.start_connection_for(recovery), None),
-        };
-        let (mut dials, mut active_reservation) = match admitted_dial {
-            Some(dial) => dial,
-            None if admit_tcp => {
-                self.core
-                    .pool
-                    .acquire_fresh_dial::<R, _>(
-                        &pool_key,
-                        &mut connection_deadline,
-                        attempt_observer.as_ref(),
-                    )
-                    .await?
+            connection_deadline = timeouts.start_connection_for(recovery);
+            fresh_after_pooled_recovery = true;
+            if !balanced {
+                break None;
             }
-            None => self.core.pool.reserve_tcp(&pool_key)?,
         };
-        connection_deadline.check()?;
 
-        self.core.pool.record_checkout_miss();
+        let mut active_reservation;
+        let (mut pooled, pending_h1_probe) = if let Some((connected, active)) = balanced_fresh {
+            self.core.pool.record_checkout_miss();
+            active_reservation = *active;
+            connected
+        } else {
+            let (mut dials, active) = match admitted_dial {
+                Some(dial) => dial,
+                None if admit_tcp => {
+                    self.core
+                        .pool
+                        .acquire_fresh_dial::<R, _>(
+                            &pool_key,
+                            &mut connection_deadline,
+                            attempt_observer.as_ref(),
+                        )
+                        .await?
+                }
+                None => self.core.pool.reserve_tcp(&pool_key)?,
+            };
+            active_reservation = active;
+            connection_deadline.check()?;
 
-        let (mut pooled, pending_h1_probe) = if let Some(proxy_plan) = proxy_plan.as_ref() {
-            match proxy_plan {
-                ProxyPlan::AdaptiveH2c(adaptive) => {
-                    let AdaptiveProxyPlan {
-                        h2_plan,
-                        h1_plan,
-                        probe_key,
-                    } = adaptive.as_ref();
-                    let (conn, token) = self
-                        .connect_via_proxy_plan_adaptive_h2c_local(
-                            &dials,
+            self.core.pool.record_checkout_miss();
+
+            if let Some(proxy_plan) = proxy_plan.as_ref() {
+                match proxy_plan {
+                    ProxyPlan::AdaptiveH2c(adaptive) => {
+                        let AdaptiveProxyPlan {
                             h2_plan,
                             h1_plan,
-                            force_addr,
                             probe_key,
-                            attempt_observer.as_ref(),
-                            connection_deadline,
-                        )
-                        .await?;
-                    (conn, token.map(Box::new))
+                        } = adaptive.as_ref();
+                        let (conn, token) = self
+                            .connect_via_proxy_plan_adaptive_h2c_local(
+                                &dials,
+                                h2_plan,
+                                h1_plan,
+                                force_addr,
+                                probe_key,
+                                attempt_observer.as_ref(),
+                                connection_deadline,
+                            )
+                            .await?;
+                        (conn, token.map(Box::new))
+                    }
+                    ProxyPlan::Standard(plan) => {
+                        let conn = self
+                            .connect_via_proxy_plan_local(
+                                &dials,
+                                plan,
+                                force_addr,
+                                H2PeerSettingsRequirement::NotRequired,
+                                attempt_observer.as_ref(),
+                                connection_deadline,
+                            )
+                            .await?;
+                        (conn, None)
+                    }
                 }
-                ProxyPlan::Standard(plan) => {
-                    let conn = self
-                        .connect_via_proxy_plan_local(
-                            &dials,
-                            plan,
-                            force_addr,
-                            H2PeerSettingsRequirement::NotRequired,
-                            attempt_observer.as_ref(),
-                            connection_deadline,
-                        )
-                        .await?;
-                    (conn, None)
-                }
-            }
-        } else {
-            let host = authority.host();
-            let port = destination.effective_port();
-
-            let mut connection_observation = self.begin_connection_observation();
-            let establishment = connection_observation
-                .as_ref()
-                .and_then(|owner| owner.establishment_scope());
-            let addrs = if let Some(addr) = force_addr {
-                if let Some(observer) = attempt_observer.as_ref() {
-                    observer.acquisition_skipped(
-                        ConnectionAcquisitionPhase::Dns,
-                        PhaseSkipReason::BypassedByConfiguration,
-                    );
-                }
-                vec![addr]
             } else {
-                if let Some(observation) = connection_observation.as_ref() {
-                    observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::Dns);
-                }
-                let mut dns_acquisition = attempt_observer.as_ref().and_then(|observer| {
-                    observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
-                });
-                let resolved = connection_deadline
-                    .run::<R, _, _>(self.core.resolve_all_authority_on::<R>(
-                        host,
-                        port,
-                        connection_deadline.acquisition_deadline().end,
-                    ))
-                    .await;
-                if let Some(acquisition) = &mut dns_acquisition {
-                    acquisition.result(&resolved);
-                }
-                let addrs = match resolved {
-                    Ok(addrs) => addrs,
-                    Err(error) => {
-                        if let Some(observation) = connection_observation.as_ref() {
-                            observation.establishment_failed(&error);
-                        }
-                        return Err(error);
+                let host = authority.host();
+                let port = destination.effective_port();
+
+                let connection_observation = self.begin_connection_observation();
+                let establishment = connection_observation
+                    .as_ref()
+                    .and_then(|owner| owner.establishment_scope());
+                let addrs = if let Some(addr) = force_addr {
+                    if let Some(observer) = attempt_observer.as_ref() {
+                        observer.acquisition_skipped(
+                            ConnectionAcquisitionPhase::Dns,
+                            PhaseSkipReason::BypassedByConfiguration,
+                        );
                     }
+                    vec![addr]
+                } else {
+                    if let Some(observation) = connection_observation.as_ref() {
+                        observation
+                            .emit_establishment_phase_started(ConnectionEstablishmentPhase::Dns);
+                    }
+                    let mut dns_acquisition = attempt_observer.as_ref().and_then(|observer| {
+                        observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
+                    });
+                    let resolved = connection_deadline
+                        .run::<R, _, _>(self.core.resolve_all_authority_on::<R>(
+                            host,
+                            port,
+                            connection_deadline.acquisition_deadline().end,
+                        ))
+                        .await;
+                    if let Some(acquisition) = &mut dns_acquisition {
+                        acquisition.result(&resolved);
+                    }
+                    let addrs = match resolved {
+                        Ok(addrs) => addrs,
+                        Err(error) => {
+                            if let Some(observation) = connection_observation.as_ref() {
+                                observation.establishment_failed(&error);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if let Some(observation) = connection_observation.as_ref() {
+                        observation
+                            .emit_establishment_phase_completed(ConnectionEstablishmentPhase::Dns);
+                    }
+                    addrs
                 };
-                if let Some(observation) = connection_observation.as_ref() {
-                    observation
-                        .emit_establishment_phase_completed(ConnectionEstablishmentPhase::Dns);
-                }
-                addrs
-            };
 
-            if let Err(error) = connection_deadline.check() {
-                if let Some(establishment) = &establishment {
-                    establishment.failed(&error);
+                let result = self
+                    .ordinary_tcp(
+                        &direct,
+                        &mut dials,
+                        &mut active_reservation,
+                        connection_deadline,
+                        &addrs,
+                        connection_observation,
+                    )
+                    .await;
+                if let Some(establishment) = establishment {
+                    establishment.result(&result);
                 }
-                return Err(error);
+                result?
             }
-            let effective_hint = select_direct_protocol(
-                &self.core,
-                &mut dials,
-                &addrs,
-                &mut active_reservation,
-                h2c_probe_key.as_deref(),
-            );
-            let mut tcp_acquisition = attempt_observer.as_ref().and_then(|observer| {
-                observer.acquisition_scope(ConnectionAcquisitionPhase::TcpConnect)
-            });
-            let mut tls_acquisition = AcquisitionPhases::new(attempt_observer.as_ref());
-            let mut fallback_establishment = None;
-            let connect_fut = async {
-                let mut machine = DirectConnectMachine::new(
-                    &self.core,
-                    &addrs,
-                    host,
-                    is_https,
-                    effective_hint,
-                    h2c_probe_key.as_deref(),
-                );
-                let mut event = DirectConnectEvent::Start;
-                let mut current_stream = None;
-                let mut current_candidate: Option<Candidate<PooledConnection<RequestBodyLocal>>> =
-                    None;
-                let mut current_observation = connection_observation.take();
-
-                loop {
-                    match machine.step(event) {
-                        DirectConnectAction::DialTcp(DirectDialTarget::Initial(addrs)) => {
-                            if let Some(observation) = current_observation.as_ref() {
-                                observation.emit_establishment_phase_started(
-                                    ConnectionEstablishmentPhase::TcpConnect,
-                                );
-                            }
-                            let dial = self
-                                .dial_candidates(
-                                    &dials,
-                                    addrs,
-                                    Some(original_uri),
-                                    current_observation.as_ref(),
-                                )
-                                .await;
-                            event = match dial {
-                                Ok(((tcp_stream, candidate), addr)) => {
-                                    if let Some(observation) = current_observation.as_ref() {
-                                        observation.emit_establishment_phase_completed(
-                                            ConnectionEstablishmentPhase::TcpConnect,
-                                        );
-                                    }
-                                    if let Some(acquisition) = &mut tcp_acquisition {
-                                        acquisition.complete();
-                                    }
-                                    match configure_tcp_socket(&self.core, &tcp_stream, addr) {
-                                        Ok(()) => {
-                                            current_stream = Some(tcp_stream);
-                                            current_candidate = Some(candidate);
-                                            DirectConnectEvent::Dialed(Ok(addr))
-                                        }
-                                        Err(error) => DirectConnectEvent::Dialed(Err(error)),
-                                    }
-                                }
-                                Err(error) => DirectConnectEvent::Dialed(Err(error)),
-                            };
-                        }
-                        DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(addr)) => {
-                            let fallback_observation = self.begin_connection_observation();
-                            fallback_establishment = fallback_observation
-                                .as_ref()
-                                .and_then(|owner| owner.establishment_scope());
-                            tls_acquisition.start(ConnectionAcquisitionPhase::TcpConnect);
-                            current_candidate = None;
-                            current_stream = None;
-                            let dial = self
-                                .dial_candidates(
-                                    &dials.h1_redial(),
-                                    &[addr],
-                                    Some(original_uri),
-                                    fallback_observation.as_ref(),
-                                )
-                                .await;
-                            event = match dial {
-                                Ok(((stream2, fallback), _)) => {
-                                    tls_acquisition.complete();
-                                    match configure_tcp_socket(&self.core, &stream2, addr) {
-                                        Ok(()) => {
-                                            current_stream = Some(stream2);
-                                            current_candidate = Some(fallback);
-                                            current_observation = fallback_observation;
-                                            DirectConnectEvent::Dialed(Ok(addr))
-                                        }
-                                        Err(error) => DirectConnectEvent::Dialed(Err(error)),
-                                    }
-                                }
-                                Err(error) => DirectConnectEvent::Dialed(Err(error)),
-                            };
-                        }
-                        DirectConnectAction::EstablishProtocol {
-                            protocol,
-                            remote_addr,
-                        } => {
-                            let (Some(tcp_stream), Some(candidate)) =
-                                (current_stream.take(), current_candidate.as_ref())
-                            else {
-                                return Err(AioductError::Other(
-                                    "direct TCP stream or candidate unexpectedly missing".into(),
-                                ));
-                            };
-                            let group = candidate.group();
-                            let observation = current_observation.take();
-                            let established = match protocol {
-                                DirectOriginProtocol::Tls {
-                                    server_name,
-                                    protocol_hint,
-                                } => {
-                                    tls_acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
-                                    self.connect_tls_local_with_hint_observed_with_owner(
-                                        tcp_stream,
-                                        server_name,
-                                        protocol_hint,
-                                        observation,
-                                        group,
-                                        |_, _| tls_acquisition.complete(),
-                                    )
-                                    .await
-                                }
-                                DirectOriginProtocol::Http1 { commit_h1 } => {
-                                    if commit_h1 {
-                                        candidate.commit_h1();
-                                    }
-                                    self.connect_h1_local_with_observation(
-                                        tcp_stream,
-                                        observation,
-                                        group,
-                                    )
-                                    .await
-                                }
-                                DirectOriginProtocol::Http2 { settings } => {
-                                    self.handshake_h2_local(
-                                        tcp_stream,
-                                        observation,
-                                        settings,
-                                        group,
-                                    )
-                                    .await
-                                }
-                            }
-                            .map_err(|error| error.with_remote_addr(remote_addr));
-                            event = match established {
-                                Ok(mut conn) => {
-                                    match machine
-                                        .step(DirectConnectEvent::ProtocolEstablished(Ok(())))
-                                    {
-                                        DirectConnectAction::Finish(Ok(
-                                            DirectConnectComplete {
-                                                remote_addr,
-                                                pending_h1_probe,
-                                            },
-                                        )) => {
-                                            let Some(candidate) = current_candidate.take() else {
-                                                return Err(AioductError::Other(
-                                                    "direct candidate unexpectedly missing at completion"
-                                                        .into(),
-                                                ));
-                                            };
-                                            finalize_direct_connection(
-                                                &mut conn,
-                                                candidate,
-                                                remote_addr,
-                                            );
-                                            return Ok::<_, AioductError>((conn, pending_h1_probe));
-                                        }
-                                        DirectConnectAction::Finish(Err(error)) => {
-                                            return Err(error);
-                                        }
-                                        _ => {
-                                            return Err(AioductError::Other(
-                                                "unexpected direct connect action after protocol establish"
-                                                    .into(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(error) => DirectConnectEvent::ProtocolEstablished(Err(error)),
-                            };
-                        }
-                        DirectConnectAction::Finish(Err(error)) => return Err(error),
-                        DirectConnectAction::Finish(Ok(_)) => {
-                            return Err(AioductError::Other(
-                                "direct connect finished without protocol establishment".into(),
-                            ));
-                        }
-                    }
-                }
-            };
-
-            let result = connection_deadline.run::<R, _, _>(connect_fut).await;
-            tls_acquisition.finish(result.as_ref().err());
-            if let Some(establishment) = &fallback_establishment {
-                establishment.result(&result);
-            }
-            if let Some(acquisition) = &mut tcp_acquisition {
-                acquisition.result(&result);
-            }
-            if let Some(establishment) = &establishment {
-                establishment.result(&result);
-            }
-            result?
         };
 
         self.core

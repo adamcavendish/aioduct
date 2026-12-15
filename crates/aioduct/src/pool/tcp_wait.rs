@@ -44,7 +44,6 @@ pub(crate) enum TcpReuse<'a> {
     Fresh,
     Exact,
     Http1Fallback(&'a PoolKey),
-    #[allow(dead_code, reason = "selected by endpoint-aware TCP dispatch")]
     Balanced {
         family: AddressFamily,
         reuse: bool,

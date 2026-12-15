@@ -1992,15 +1992,16 @@ impl<T> Completion<T> {
                 match disposed {
                     Disposed::Unconfirmed => {
                         record.io = IoDisposal::Unconfirmed;
+                        let capacity = record.capacity.clone();
                         if mem::take(&mut record.reclaiming) {
                             // This slot stays charged indefinitely. It can no
                             // longer satisfy a waiter for a future dial.
-                            let capacity = record.capacity.clone();
                             if let Some(usage) = state.counts.get_mut(&capacity) {
                                 usage.reclaiming -= 1;
                             }
-                            state.wake_for_spare(capacity, &mut effects);
+                            state.wake_for_spare(capacity.clone(), &mut effects);
                         }
+                        effects.extend_notify(state.dial_capacity.remove(&capacity));
                     }
                     Disposed::Setup => record.setup_owned = false,
                     Disposed::Io => {

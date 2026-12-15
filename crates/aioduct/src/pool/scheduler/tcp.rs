@@ -458,7 +458,6 @@ pub(crate) struct DialCandidates<T> {
 
 impl<T> DialCandidates<T> {
     /// A displaced waiter can have a different destination at claim time.
-    #[allow(dead_code, reason = "consumed by endpoint-aware TCP dispatch")]
     pub(crate) fn member_address(&self) -> Option<SocketAddr> {
         self.member.map(|member| member.address)
     }
@@ -584,6 +583,10 @@ impl<T> Candidate<T> {
                 .commit_h1(self.completion.id, &mut effects);
             effects.run();
         }
+    }
+
+    pub(crate) fn physical_id(&self) -> PhysicalId {
+        self.completion.id
     }
 
     pub(crate) fn group(&self) -> TaskGroup {

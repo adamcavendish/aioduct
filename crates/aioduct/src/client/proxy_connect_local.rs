@@ -14,7 +14,7 @@ use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::observer::{
     AcquisitionPhases, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
-    LocalAttemptObserver, LocalConnectionObservationOwner, Observer,
+    EstablishmentReceiver, LocalAttemptObserver, LocalConnectionObservationOwner, Observer,
 };
 use crate::pool::{Candidate, DialCandidates, PooledConnection};
 use crate::proxy::ProxyEstablishmentPlan;

@@ -72,6 +72,7 @@ pub(super) struct DispatchRoutePlan {
     pub(super) version_fallback: bool,
     pub(super) destination: ProxyDestination,
     pub(super) is_proxied: bool,
+    pub(super) balanced: bool,
     pub(super) effective_protocol: ProtocolHint,
     pub(super) h2c_probe_key: Option<Box<H2cProbeKey>>,
     pub(super) proxy_plan: Option<ProxyPlan>,
@@ -127,7 +128,7 @@ impl DispatchRoutePlan {
             protocol.for_request_version(request_version)?,
             None,
         )?;
-        core.check_load_balancing_route(&proxy_dispatch_route, force_addr)?;
+        let balanced = core.balanced_route(&proxy_dispatch_route, force_addr)?;
 
         let destination = proxy_dispatch_route.destination();
         let scheme = destination.scheme();
@@ -186,6 +187,17 @@ impl DispatchRoutePlan {
             (probe_key, None)
         };
 
+        // An explicit H3 request must never escape to the ordinary QUIC pool.
+        // Automatic Alt-Svc upgrades are optional and stay on TCP for now.
+        let requires_h3 = effective_protocol == ProtocolHint::Http3;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let requires_h3 =
+            requires_h3 || (is_https && effective_protocol == ProtocolHint::Auto && core.prefer_h3);
+        if balanced && requires_h3 {
+            return Err(AioductError::Unsupported(
+                "HTTP/3 does not support client-side load balancing".into(),
+            ));
+        }
         if effective_protocol == ProtocolHint::Http3 {
             validate_http3_support(core, mode, is_proxied, is_https)?;
         }
@@ -215,6 +227,7 @@ impl DispatchRoutePlan {
             version_fallback,
             destination,
             is_proxied,
+            balanced,
             effective_protocol,
             h2c_probe_key,
             proxy_plan,
@@ -225,6 +238,7 @@ impl DispatchRoutePlan {
         })
     }
 
+    #[cfg(any(test, feature = "rustls"))]
     #[inline]
     pub(super) fn is_https(&self) -> bool {
         self.destination.scheme() == &Scheme::HTTPS
@@ -353,8 +367,12 @@ pub(super) fn select_direct_protocol<B>(
     active_reservation: &mut ActiveReservation<B>,
     h2c_probe_key: Option<&H2cProbeKey>,
 ) -> ProtocolHint {
+    let generation = dials.member_generation();
     dials.direct_protocol(addrs, active_reservation, |peer| {
-        h2c_probe_key.is_none_or(|route| core.h2c_probe_cache.can_follow_h1(route, peer))
+        h2c_probe_key.is_none_or(|route| {
+            core.h2c_probe_cache
+                .can_follow_h1(&route.endpoint(peer).for_generation(generation))
+        })
     })
 }
 
@@ -365,11 +383,11 @@ pub(super) fn finalize_direct_connection<B>(
     conn: &mut PooledConnection<B>,
     candidate: Candidate<PooledConnection<B>>,
     remote_addr: SocketAddr,
-) {
+) -> bool {
     if conn.remote_addr.is_none() {
         conn.remote_addr = Some(remote_addr);
     }
-    candidate.attach(conn);
+    candidate.attach(conn)
 }
 
 /// Capture a replayable request head before sending on a fresh HTTP/2 connection
@@ -467,6 +485,7 @@ pub(super) struct DirectConnectMachine<'a, B> {
     effective_protocol: ProtocolHint,
     h2c_probe_key: Option<&'a H2cProbeKey>,
     phase: DirectPhase,
+    member_generation: Option<u64>,
 }
 
 impl<'a, B> DirectConnectMachine<'a, B> {
@@ -486,7 +505,13 @@ impl<'a, B> DirectConnectMachine<'a, B> {
             effective_protocol,
             h2c_probe_key,
             phase: DirectPhase::Init,
+            member_generation: None,
         }
+    }
+
+    /// Only the TCP winner identifies the generation whose capability we learned.
+    pub(super) fn set_member_generation(&mut self, generation: Option<u64>) {
+        self.member_generation = generation;
     }
 
     pub(super) fn step(&mut self, event: DirectConnectEvent) -> DirectConnectAction<'a> {
@@ -585,11 +610,11 @@ impl<'a, B> DirectConnectMachine<'a, B> {
                     "adaptive h2c probe is missing its route identity".into(),
                 )));
             };
-            return match self
-                .core
-                .h2c_probe_cache
-                .begin_endpoint_probe(probe_key.endpoint(addr))
-            {
+            return match self.core.h2c_probe_cache.begin_endpoint_probe(
+                probe_key
+                    .endpoint(addr)
+                    .for_generation(self.member_generation),
+            ) {
                 H2cProbeAction::UseH1 => {
                     self.phase = DirectPhase::Establishing {
                         addr,

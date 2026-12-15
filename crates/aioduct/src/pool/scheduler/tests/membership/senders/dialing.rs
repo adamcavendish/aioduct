@@ -260,6 +260,34 @@ async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval()
 }
 
 #[tokio::test]
+async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting() {
+    let pool = pool(1, 1, 1);
+    let key = key();
+    pool.publish_tcp_members(&key.origin, &[member(1, 1)]);
+    let (mut dials, mut active) = cold(&pool, &key).await;
+    let result = dials
+        .race::<TokioRuntime, (), _>(
+            &mut active,
+            deadline(),
+            None::<&ConnectionObservationOwner>,
+            |observation| {
+                observe(observation);
+                pool.publish_tcp_members(&key.origin, &[]);
+            },
+            |_, _| async { panic!("withdrawn candidate reached the connector") },
+            |_, _, _| panic!("withdrawal is not a dial failure"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, BalancedDial::Reroute));
+    assert_eq!(pool.snapshot().connections, 0);
+    let replacement = member(1, 2);
+    pool.publish_tcp_members(&key.origin, &[replacement]);
+    let (next, _) = cold(&pool, &key).await;
+    assert_eq!(next.member_generation(), Some(replacement.generation));
+}
+
+#[tokio::test]
 async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_candidate() {
     let pool = pool(2, 1, 2);
     let key = key();

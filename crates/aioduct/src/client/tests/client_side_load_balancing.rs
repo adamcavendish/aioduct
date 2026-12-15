@@ -3,7 +3,7 @@
 #[cfg(any(feature = "tokio", feature = "compio"))]
 use std::time::Duration;
 
-#[cfg(feature = "compio")]
+#[cfg(any(feature = "compio", feature = "blocking"))]
 use aioduct_test_server::h1::H1Server;
 
 #[cfg(any(feature = "tokio", feature = "compio"))]
@@ -78,6 +78,7 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
     ));
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 fn check_route_error(error: AioductError, expected: &str) {
     assert!(
         matches!(error.inner().unwrap_or(&error), AioductError::Unsupported(msg)
@@ -121,10 +122,10 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
         "http://INFER.test:8080/three",
         "http://jobs.test/four",
     ] {
-        let error = cloned.get(url).unwrap().send().await.unwrap_err();
-        check_route_error(error, "client-side load balancing");
+        let response = cloned.get(url).unwrap().send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "hello aioduct");
     }
-    assert_eq!(counter.requests(), 1);
+    assert_eq!(counter.requests(), 4);
     let forced = client
         .get("five")
         .unwrap()
@@ -140,14 +141,17 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
         .await
         .unwrap();
     assert_eq!(literal.status(), 200);
-    assert_eq!(counter.requests(), 3);
+    assert_eq!(counter.requests(), 6);
 }
 
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_load_balancing_checks_the_forward_upstream_even_when_preserving_host() {
+    let (addr, counter) =
+        aioduct_test_server::h1::h1_server_with(aioduct_test_server::h1::echo_headers).await;
     let client = crate::TokioClient::builder()
         .client_side_load_balancing(Default::default())
+        .resolve("jobs.test", addr)
         .build()
         .unwrap();
     let request = http::Request::builder()
@@ -155,14 +159,15 @@ async fn tokio_load_balancing_checks_the_forward_upstream_even_when_preserving_h
         .header(http::header::HOST, "127.0.0.1")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .unwrap();
-    let error = client
+    let response = client
         .forward(request)
         .upstream("http://jobs.test")
         .preserve_host()
         .send()
         .await
-        .unwrap_err();
-    check_route_error(error, "client-side load balancing");
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), "host=127.0.0.1\npath=/jobs");
+    assert_eq!(counter.requests(), 1);
 }
 
 #[cfg(feature = "tokio")]
@@ -176,18 +181,20 @@ async fn tokio_load_balancing_checks_the_redirect_target_after_an_ip_literal() {
             .unwrap())
     })
     .await;
+    let (next, target) = aioduct_test_server::h1::h1_server().await;
     let client = crate::TokioClient::builder()
         .client_side_load_balancing(Default::default())
-        .resolve("jobs.test", addr)
+        .resolve("jobs.test", next)
         .build()
         .unwrap();
-    let error = client
+    let response = client
         .get(&format!("http://{addr}/"))
         .unwrap()
         .send()
         .await
-        .unwrap_err();
-    check_route_error(error, "client-side load balancing");
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(target.requests(), 1);
     assert_eq!(counter.requests(), 1);
 }
 
@@ -210,6 +217,7 @@ async fn tokio_load_balancing_keeps_force_addr_only_for_same_origin_redirects() 
     })
     .await;
     let client = crate::TokioClient::builder()
+        .resolver(|_: crate::ResolveRequest| async { panic!("ordinary DNS must not run") })
         .client_side_load_balancing(Default::default())
         .build()
         .unwrap();
@@ -222,7 +230,7 @@ async fn tokio_load_balancing_keeps_force_addr_only_for_same_origin_redirects() 
             .send()
             .await
             .unwrap_err();
-        check_route_error(error, "client-side load balancing");
+        check_route_error(error, "complete endpoint sets");
         assert_eq!(counter.requests() - before, expected_requests, "{path}");
     }
 }
@@ -242,6 +250,7 @@ async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
     .await;
     let cache = crate::HttpCache::new();
     let client = crate::TokioClient::builder()
+        .resolver(|_: crate::ResolveRequest| async { panic!("ordinary DNS must not run") })
         .client_side_load_balancing(Default::default())
         .cache(cache.clone())
         .build()
@@ -257,7 +266,7 @@ async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
     assert_eq!(response.text().await.unwrap(), "cached");
     assert!(!cache.is_empty());
     let error = client.get(url).unwrap().send().await.unwrap_err();
-    check_route_error(error, "client-side load balancing");
+    check_route_error(error, "complete endpoint sets");
     assert_eq!(counter.requests(), 1);
 }
 
@@ -306,11 +315,52 @@ fn tokio_load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
             None,
         )
         .unwrap();
-        client
-            .core
-            .check_load_balancing_route(&route, None)
-            .unwrap();
+        assert!(!client.core.balanced_route(&route, None).unwrap());
     }
+}
+
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[tokio::test]
+async fn tokio_managed_https_skips_alt_svc_and_rejects_required_h3() {
+    use aioduct_test_server::tls::tls_h2_server_with;
+    use http_body_util::Full;
+
+    let (addr, cert, peer) = tls_h2_server_with(|_| async {
+        Ok(http::Response::builder()
+            .header("alt-svc", "h3=\":443\"")
+            .body(Full::new(bytes::Bytes::from_static(b"origin")))
+            .unwrap())
+    })
+    .await;
+    let builder = || {
+        crate::TokioClient::builder()
+            .client_side_load_balancing(Default::default())
+            .resolve("localhost", addr)
+            .tls(crate::tls::RustlsConnector::with_extra_roots(&[
+                crate::Certificate::from_der(cert.to_vec()),
+            ]))
+            .timeout(Duration::from_secs(2))
+    };
+    let client = builder().alt_svc_h3(true).unwrap().build().unwrap();
+    let url = "https://localhost/";
+    for _ in 0..2 {
+        let response = client.get(url).unwrap().send().await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        assert_eq!(response.text().await.unwrap(), "origin");
+    }
+    let error = client
+        .get(url)
+        .unwrap()
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    check_route_error(error, "HTTP/3");
+    let preferred = builder().http3(true).unwrap().build().unwrap();
+    let error = preferred.get(url).unwrap().send().await.unwrap_err();
+    check_route_error(error, "HTTP/3");
+    assert_eq!(peer.connections(), 1);
+    assert_eq!(peer.requests(), 2);
 }
 
 #[cfg(feature = "smol")]
@@ -346,6 +396,7 @@ fn compio_build_local_honors_load_balancing_and_bind_family() {
         Err(AioductError::IncompatibleAddressFamily)
     ));
     let client = builder()
+        .resolve("infer.test", "127.0.0.1:1234".parse().unwrap())
         .address_family(AddressFamily::PreferIpv4)
         .build()
         .unwrap();
@@ -354,7 +405,13 @@ fn compio_build_local_honors_load_balancing_and_bind_family() {
         .unwrap()
         .block_on(copy.get("http://infer.test/path").unwrap().send())
         .unwrap_err();
-    check_route_error(error, "client-side load balancing");
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            AioductError::NoAvailableEndpoints { .. }
+        ),
+        "{error:?}"
+    );
 }
 
 #[cfg(feature = "compio")]
@@ -404,14 +461,17 @@ fn blocking_clones_honor_load_balancing() {
         client: crate::blocking::BlockingClient<C, R>,
     ) {
         let copy = client.clone();
-        let error = copy.get("http://infer.test/").unwrap().send().unwrap_err();
-        check_route_error(error, "client-side load balancing");
+        let response = copy.get("http://infer.test/").unwrap().send().unwrap();
+        assert_eq!(response.status(), 200);
     }
+
+    let peer = H1Server::spawn(aioduct_test_server::h1::hello);
 
     #[cfg(feature = "tokio")]
     check(
         crate::BlockingTokioClient::new(
             crate::TokioClient::builder()
+                .resolve("infer.test", peer.addr)
                 .client_side_load_balancing(Default::default())
                 .build()
                 .unwrap(),
@@ -423,6 +483,7 @@ fn blocking_clones_honor_load_balancing() {
     check(
         crate::BlockingSmolClient::new(
             crate::SmolClient::builder()
+                .resolve("infer.test", peer.addr)
                 .client_side_load_balancing(Default::default())
                 .build()
                 .unwrap(),
@@ -434,10 +495,103 @@ fn blocking_clones_honor_load_balancing() {
     check(
         crate::BlockingCompioClient::new(
             crate::CompioClient::builder()
+                .resolve("infer.test", peer.addr)
                 .client_side_load_balancing(Default::default())
                 .build()
                 .unwrap(),
         )
         .unwrap(),
     );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_body() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::body::RequestBodySend;
+    use crate::endpoint_discovery::membership::Member;
+    use crate::pool::{PoolOrigin, TcpPublisher};
+    use crate::{
+        ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
+        Observer, RequestInfo,
+    };
+
+    // Publish synchronously in the last poll of the dial or handshake. This
+    // isolates the window between readiness and the scheduler's final claim.
+    #[derive(Clone)]
+    struct Replace {
+        after_handshake: bool,
+        publisher: Arc<Mutex<Option<TcpPublisher<RequestBodySend>>>>,
+        replacement: Member,
+    }
+
+    impl Observer for Replace {
+        type Context = ();
+        type Observation = NoopRequestObservation;
+        type ConnectionObservation = Self;
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+            (Interest::EMPTY, NoopRequestObservation)
+        }
+
+        fn begin_connection(&self) -> (Interest, Self) {
+            (Interest::CONNECTION_ESTABLISHMENT, self.clone())
+        }
+    }
+
+    impl ConnectionObservation for Replace {
+        fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+            let after_handshake = match event {
+                ConnectionObservationEvent::ConnectAttemptSucceeded { .. } => false,
+                ConnectionObservationEvent::Established { .. } => true,
+                _ => return,
+            };
+            if self.after_handshake == after_handshake {
+                let publisher = self.publisher.lock().unwrap().take();
+                if let Some(publisher) = publisher {
+                    publisher
+                        .publish(std::iter::once((&self.replacement, None)))
+                        .run();
+                }
+            }
+        }
+    }
+
+    for after_handshake in [false, true] {
+        let (a, first) = aioduct_test_server::h1::h1_server().await;
+        let (b, second) = aioduct_test_server::h1::h1_server().await;
+        let publisher = Arc::new(Mutex::new(None));
+        let client = crate::TokioClient::builder()
+            .client_side_load_balancing(Default::default())
+            .resolve("jobs.test", a)
+            .pool_max_connections_per_key(1)
+            .pool_connection_wait_timeout(Duration::ZERO)
+            .timeout(Duration::from_secs(3))
+            .observer(Replace {
+                after_handshake,
+                publisher: publisher.clone(),
+                replacement: Member {
+                    address: b,
+                    generation: 2,
+                    sources: Default::default(),
+                },
+            })
+            .build()
+            .unwrap();
+        let origin = PoolOrigin::new(http::uri::Scheme::HTTP, &"jobs.test".parse().unwrap());
+        *publisher.lock().unwrap() = Some(client.core.pool.tcp_publisher(&origin));
+        let response = client
+            .post("http://jobs.test/")
+            .unwrap()
+            .body("one")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.remote_addr(), Some(b));
+        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+        assert!(publisher.lock().unwrap().is_none());
+        assert_eq!(first.requests(), 0);
+        assert_eq!((second.connections(), second.requests()), (1, 1));
+    }
 }

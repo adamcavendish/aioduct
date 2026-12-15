@@ -119,10 +119,10 @@ Client-side load balancing chooses an eligible address for each request.
 Both use the original URL, so the application can keep using the service name.
 
 **Client-side load balancing is off by default.** Leave the option unset for
-ordinary requests. Native clients currently validate and store the policy.
-They do not start background DNS refresh or balance requests yet. A request
-that needs endpoint selection returns `AioductError::Unsupported` before
-pool checkout.
+ordinary connection selection. Enable it on a native client when a service
+name resolves to multiple backends and requests should reach more than one
+of them, even when an HTTP/2 connection already has spare capacity. It works
+with direct HTTP/1.1 and HTTP/2, including TLS and adaptive h2c.
 
 Set the policy once for the client. Use `ClientSideLoadBalancingConfig::default()`
 for the defaults or customize the same value before passing it to the builder.
@@ -142,8 +142,16 @@ For example, to limit stale use to one minute, pass
 `ClientSideLoadBalancingConfig::default().max_stale(Duration::from_secs(60))`
 with `std::time::Duration` in scope. Calling `client_side_load_balancing` again
 replaces the entire configuration. `build()` validates the final
-intervals and reject incompatible `local_address` and `address_family`
-settings. Clones and blocking wrappers share the policy.
+intervals and rejects incompatible `local_address` and `address_family`
+settings. The first eligible request starts discovery. Clones and blocking
+wrappers share the policy and results. Built-in native resolvers support
+discovery. A custom resolver must implement [`resolve_endpoints`](#endpoint-discovery-for-native-resolvers).
+
+The pool selects an eligible address with the fewest outstanding requests,
+rotating among ties. For example, while one backend streams an SSE response,
+short requests can use a less busy backend. See [pool limits and endpoint
+selection](connection_pool.md#endpoint-selection) for idle retention and
+HTTP/2 expansion.
 
 The policy covers every HTTP(S) origin addressed by name. Each request uses
 the scheme, case-insensitive host and effective port of its actual destination
@@ -158,6 +166,10 @@ override, including on retries of the new target. A proxy route to a named
 origin returns `Unsupported` even with `force_addr`. Unix sockets and
 WASI HTTP reject the option at build time.
 
+Managed requests skip automatic Alt-Svc upgrades. Explicit HTTP/3 and
+automatic HTTPS requests with `http3(true)` return `Unsupported` before
+discovery. Managed connections are excluded from cross-origin coalescing.
+
 A cache hit needs no endpoint selection. With this option enabled,
 `stale-if-error` never hides an `Unsupported` error when revalidating a
 named origin. Transient network failures retain normal cache behavior.
@@ -170,8 +182,7 @@ named origin. Transient network failures retain normal cache behavior.
 
 ### Shared refresh lifecycle
 
-The native discovery driver is internal. HTTP dispatch still returns
-`Unsupported` where endpoint selection is required. The driver keeps one
+The native discovery driver keeps one
 membership table per client and origin, shared by client clones. Callers
 without an eligible address join one lookup and retain their own deadlines.
 The first useful family can wake them while the other family is pending.
@@ -191,8 +202,8 @@ The driver publishes each confirmed view to the native TCP pool, even
 when no caller is waiting. Removing an address stops new claims while
 in-flight exchanges finish. The pool rechecks the address generation
 and the family's stale cutoff when a caller claims a connection or stream.
-If the selected address has aged out, the pool tries the first eligible
-address in discovery order. A queued caller keeps its place and deadline.
+If the selected address has aged out, the pool selects another eligible
+address by load. A queued caller keeps its place and deadline.
 A redial bound to one address stops waiting for capacity when that address
 expires. Reconfirming a retained address restores eligibility for the same
 generation.

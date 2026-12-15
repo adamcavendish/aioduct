@@ -142,7 +142,10 @@ fn window_peer() -> WindowPeer {
     }
 }
 
-fn alternating_peer() -> (
+fn negotiation_peer(
+    queued: oneshot::Receiver<()>,
+    second_protocol: &'static [u8],
+) -> (
     SocketAddr,
     crate::tls::RustlsConnector,
     aioduct_test_server::ConnectionCounter,
@@ -170,7 +173,12 @@ fn alternating_peer() -> (
                 send.send((listener.local_addr().unwrap(), tls, counter.clone()))
                     .unwrap();
                 let serve = async {
-                    for protocol in [b"h2".as_slice(), b"http/1.1"] {
+                    // The first poll of a request can reach the response wait on
+                    // a fast loopback peer. Hold ALPN until both followers queue.
+                    if queued.await.is_err() {
+                        return;
+                    }
+                    for protocol in [b"h2".as_slice(), second_protocol] {
                         config.alpn_protocols = vec![protocol.to_vec()];
                         let (socket, _) = listener.accept().await.unwrap();
                         counter.inc_connections();
@@ -238,19 +246,20 @@ enum TunnelDisposition {
 
 macro_rules! mixed {
     ($publish:ident, $invalidate:ident, $upload:ident, $sse:ident, $tunnel:ident,
-     $rt:ident, $module:ident, $client:ident, $build:ident, $get:ident, $post:ident, $request:ident) => {
+     $rt:ident, $client:ident) => {
         #[test]
         fn $publish() {
-            use crate::runtime::{$rt, $module::TcpConnector};
-            let (addr, tls, count, stop, peer) = super::fifo::tls_peer(true);
+            use crate::runtime::$rt;
+            let (release, queued) = oneshot::channel();
+            let (addr, tls, count, stop, peer) = negotiation_peer(queued, b"h2");
             $rt::block_on(async {
-                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(tls)
+                let client = crate::$client::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr])
                     .pool_max_connections_per_key(2).pool_max_idle_connections_per_key(0)
                     .pool_max_in_flight_requests_per_connection(3)
-                    .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
+                    .pool_connection_wait_timeout(Duration::from_secs(3)).build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
-                let get = || client.$get(&url).unwrap().send();
+                let get = || client.get(&url).unwrap().send();
                 let physical = client.core.pool.inner.lock().unwrap().physical.clone();
                 let mut a = Box::pin(get());
                 assert!(poll(&mut a).is_pending());
@@ -259,7 +268,8 @@ macro_rules! mixed {
                 let mut c = Box::pin(get());
                 assert!(poll(&mut b).is_pending());
                 assert!(poll(&mut c).is_pending());
-                assert_eq!(physical.0.lock().unwrap().waiters.len(), 2);
+                assert_eq!(physical.0.lock().unwrap().waiters.len(), 2, "both followers must be queued before ALPN");
+                release.send(()).unwrap();
                 let first = a.await.unwrap();
                 // Two independent reservations on the same physical ID before
                 // either B or C polls again. A younger arrival cannot steal one.
@@ -267,7 +277,7 @@ macro_rules! mixed {
                     let state = physical.0.lock().unwrap();
                     let id = *state.physical.keys().next().unwrap();
                     assert!(state.waiters.values().all(|w| matches!(&w.assignment, Some(Assignment::Stream(owner, _)) if *owner == id)));
-                    assert_eq!(state.waiters.len(), 2);
+                    assert_eq!(state.waiters.len(), 2, "both stream offers must survive publication");
                 }
                 let mut d = Box::pin(get());
                 assert!(poll(&mut d).is_pending());
@@ -288,21 +298,24 @@ macro_rules! mixed {
 
         #[test]
         fn $invalidate() {
-            use crate::runtime::{$rt, $module::TcpConnector};
-            let (addr, tls, count, stop, peer) = alternating_peer();
+            use crate::runtime::$rt;
+            let (release, queued) = oneshot::channel();
+            let (addr, tls, count, stop, peer) = negotiation_peer(queued, b"http/1.1");
             $rt::block_on(async {
-                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(tls)
+                let client = crate::$client::builder().tls(tls)
                     .resolve_to_addrs("localhost", &[addr]).pool_max_connections_per_key(1)
                     .pool_max_in_flight_requests_per_connection(2)
-                    .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
+                    .pool_connection_wait_timeout(Duration::from_secs(3)).build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
-                let get = || client.$get(&url).unwrap().send();
+                let get = || client.get(&url).unwrap().send();
                 let physical = client.core.pool.inner.lock().unwrap().physical.clone();
                 let mut a = Box::pin(get());
                 assert!(poll(&mut a).is_pending());
                 let mut b = Box::pin(get());
                 let mut c = Box::pin(get());
                 assert!(poll(&mut b).is_pending() && poll(&mut c).is_pending());
+                assert_eq!(physical.0.lock().unwrap().waiters.len(), 2, "both followers must be queued before ALPN");
+                release.send(()).unwrap();
                 let first = a.await.unwrap();
                 let (key, before) = {
                     let state = physical.0.lock().unwrap();
@@ -334,15 +347,15 @@ macro_rules! mixed {
 
         #[test]
         fn $sse() {
-            use crate::runtime::{$rt, $module::TcpConnector};
+            use crate::runtime::$rt;
             let peer = window_peer();
             $rt::block_on(async {
-                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
+                let client = crate::$client::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
                     .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(3)
-                    .pool_connection_wait_timeout(Duration::from_secs(2)).$build().unwrap();
+                    .pool_connection_wait_timeout(Duration::from_secs(2)).build().unwrap();
                 let url = |path: &str| format!("https://localhost:{}/{path}", peer.addr.port());
-                let start = async |path: &str| client.$get(&url(path)).unwrap().send().await;
+                let start = async |path: &str| client.get(&url(path)).unwrap().send().await;
                 let mut events = start("events").await.unwrap().into_sse_stream();
                 assert!(matches!(events.next().await, Some(Ok(crate::sse::SseEvent::Message(m))) if m.data == "ready"));
                 let physical = client.core.pool.inner.lock().unwrap().physical.clone();
@@ -360,7 +373,7 @@ macro_rules! mixed {
                         assert!(start("free").await.unwrap().bytes().await.unwrap().is_empty());
                     }
                 }
-                let error = client.$get(&url("full")).unwrap().connect_timeout(Duration::from_millis(40)).send().await.unwrap_err();
+                let error = client.get(&url("full")).unwrap().connect_timeout(Duration::from_millis(40)).send().await.unwrap_err();
                 assert!(error.is_connect() && error.is_timeout(), "{error:?}");
                 assert_eq!(peer.counter.requests(), 4);
                 peer.resume.send(()).unwrap();
@@ -375,32 +388,32 @@ macro_rules! mixed {
 
         #[test]
         fn $tunnel() {
-            use crate::runtime::{$rt, $module::TcpConnector};
+            use crate::runtime::$rt;
             use TunnelDisposition::*;
             for disposition in [DropEventsFirst, DropTunnelFirst, ConvertUnclaimed] {
                 let peer = window_peer();
                 $rt::block_on(async {
                     let work = async {
-                        let client = crate::client::$client::<$rt, TcpConnector>::builder()
+                        let client = crate::$client::builder()
                             .tls(peer.tls)
                             .resolve_to_addrs("localhost", &[peer.addr])
                             .pool_max_connections_per_key(1)
                             .pool_max_idle_connections_per_key(0)
                             .pool_max_in_flight_requests_per_connection(2)
                             .pool_connection_wait_timeout(Duration::from_secs(2))
-                            .$build().unwrap();
+                            .build().unwrap();
                         let url = format!("https://localhost:{}", peer.addr.port());
-                        let mut events = client.$get(&format!("{url}/events")).unwrap()
+                        let mut events = client.get(&format!("{url}/events")).unwrap()
                             .send().await.unwrap().into_sse_stream();
                         assert!(matches!(events.next().await, Some(Ok(crate::sse::SseEvent::Message(m))) if m.data == "ready"));
-                        let response = client.$request(http::Method::CONNECT, &url).unwrap()
+                        let response = client.request(http::Method::CONNECT, &url).unwrap()
                             .send().await.unwrap();
                         assert_eq!(response.version(), http::Version::HTTP_2);
                         let extensions = response.extensions().clone();
                         assert!(extensions.get::<::hyper::upgrade::OnUpgrade>().is_none());
                         let physical = client.core.pool.inner.lock().unwrap().physical.clone();
                         let assert_slots_held = || {
-                            let mut waiting = Box::pin(client.$get(&url).unwrap().send());
+                            let mut waiting = Box::pin(client.get(&url).unwrap().send());
                             assert!(poll(&mut waiting).is_pending());
                             assert_eq!(physical.0.lock().unwrap().waiters.len(), 1);
                         };
@@ -442,20 +455,20 @@ macro_rules! mixed {
 
         #[test]
         fn $upload() {
-            use crate::runtime::{$rt, $module::TcpConnector};
+            use crate::runtime::$rt;
             let peer = window_peer();
             $rt::block_on(async {
-                let client = crate::client::$client::<$rt, TcpConnector>::builder().tls(peer.tls)
+                let client = crate::$client::builder().tls(peer.tls)
                     .resolve_to_addrs("localhost", &[peer.addr])
                     .pool_max_connections_per_key(1).pool_max_in_flight_requests_per_connection(1)
-                    .pool_connection_wait_timeout(Duration::from_secs(3)).$build().unwrap();
+                    .pool_connection_wait_timeout(Duration::from_secs(3)).build().unwrap();
                 let url = format!("https://localhost:{}/", peer.addr.port());
-                let get = || client.$get(&url).unwrap().send();
+                let get = || client.get(&url).unwrap().send();
                 // Establish the connection and process the peer's initial SETTINGS.
                 assert_eq!(get().await.unwrap().version(), http::Version::HTTP_2);
                 let (dispose, disposed) = oneshot::channel();
                 let body = Upload { data: Some(Bytes::from(vec![0x42; UPLOAD])), disposed: Some(dispose) };
-                let response = client.$post(&url).unwrap().body_stream(http_body_util::BodyExt::boxed_unsync(body)).send().await.unwrap();
+                let response = client.post(&url).unwrap().body_stream(http_body_util::BodyExt::boxed_unsync(body)).send().await.unwrap();
                 crate::timeout::race_deadline(disposed, $rt::sleep(Duration::from_secs(3))).await.unwrap().unwrap();
                 assert!(response.bytes().await.unwrap().is_empty());
                 let mut b = Box::pin(get());
@@ -481,12 +494,7 @@ mixed!(
     tokio_mixed_sse_cancel,
     tokio_mixed_tunnel_and_sse,
     TokioRuntime,
-    tokio_rt,
-    HttpEngineSend,
-    build,
-    get,
-    post,
-    request
+    TokioClient
 );
 #[cfg(feature = "smol")]
 mixed!(
@@ -496,12 +504,7 @@ mixed!(
     smol_mixed_sse_cancel,
     smol_mixed_tunnel_and_sse,
     SmolRuntime,
-    smol_rt,
-    HttpEngineSend,
-    build,
-    get,
-    post,
-    request
+    SmolClient
 );
 #[cfg(feature = "compio")]
 mixed!(
@@ -511,12 +514,7 @@ mixed!(
     compio_mixed_sse_cancel,
     compio_mixed_tunnel_and_sse,
     CompioRuntime,
-    compio_rt,
-    HttpEngineLocal,
-    build,
-    get,
-    post,
-    request
+    CompioClient
 );
 
 #[cfg(feature = "tokio")]

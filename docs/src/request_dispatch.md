@@ -37,6 +37,22 @@ In particular:
   protocol information needed by HTTP/2 extended CONNECT. Arbitrary user
   extensions are not cloned.
 
+## Direct TCP endpoint selection
+
+When [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+applies, discovery precedes pool admission. With no reusable alternative,
+eligible TCP candidates can race. With a warm alternative, the client first
+tries the selected cold address alone. A retryable connection failure or
+250 ms of stalled TCP connection establishment can return the request to a
+still-eligible warm connection. The 250 ms threshold ends when TCP connects.
+DNS, pool admission, dialing, TLS, protocol setup and re-selection after
+withdrawal share the original connection deadline.
+
+Forwarding uses the upstream URI for discovery, pool ownership and TLS server
+identity, including with `preserve_host()`. A forwarded one-shot upload still
+selects an endpoint when it requires a fresh connection. If an adaptive h2c
+probe fails, HTTP/1.1 fallback redials the same address and generation.
+
 ## One-Shot Bodies and Pooling
 
 A one-shot body may start on a ready pooled HTTP/1.1 or HTTP/2 connection.

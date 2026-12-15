@@ -82,12 +82,11 @@ The error chain ends at `EndpointDiscovery`. Direct calls to
 distinguishes a confirmed empty answer, expired stale addresses, failed
 readiness checks, isolation and an address-family mismatch.
 
-[Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-does not start discovery. Requests requiring endpoint selection currently
-return `Unsupported`, which the default classifier does not retry. A resolver
-that cannot support discovery also returns `Unsupported`. For a managed
-origin this error prevents a cached response from masking the failure
-through `stale-if-error`.
+With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing),
+address selection and TCP fallback happen before submission and consume no
+HTTP retry attempts. A later retry follows the usual method, body and budget
+rules. A resolver without endpoint discovery returns `Unsupported`. The
+default classifier stops there and `stale-if-error` cannot hide that error.
 
 ## Custom Classifier
 
