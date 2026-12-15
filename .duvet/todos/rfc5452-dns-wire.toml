@@ -5,10 +5,11 @@ target = "references/rfc/rfc5452.txt#section-9.1"
 feature = "dns-transport-five-tuple-matching"
 reason = '''
 validate_response_matches_query enforces wire-level matching on Query ID, QR,
-Opcode, QDCOUNT, QNAME (with 0x20 case preservation), QTYPE, and QCLASS, while
-UDP/TCP transport 5-tuple matching (source address, destination address, and
-destination port against the outbound query socket) belongs to the DNS exchange
-transport layer and is not yet enforced here.
+Opcode, QDCOUNT, QNAME (with 0x20 case preservation), QTYPE, and QCLASS, and
+dns::machine::exchange::ExchangeMachine enforces upstream source address/port
+and transport matching against the queried server, while local UDP socket
+destination address and ephemeral source port binding/verification belongs to
+the transport driver.
 '''
 quote = '''
 A resolver implementation MUST match responses to all of the
