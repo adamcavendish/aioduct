@@ -1,62 +1,36 @@
-use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use std::pin::Pin;
 
 use aioduct::HttpEngineSend;
 use aioduct::address_family::AddressFamily;
-use aioduct::runtime::Resolve;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct::{Resolve, ResolvePlan, ResolveRequest};
 
 /// A resolver that always returns a fixed mixed IPv6/IPv4 address list,
 /// regardless of host, so address-family filtering can be tested directly.
 struct MixedResolver;
 
 impl Resolve for MixedResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(async move { Ok(format!("[::1]:{port}").parse().unwrap()) })
-    }
-
-    fn resolve_all(
-        &self,
-        _host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        Box::pin(async move {
-            Ok(vec![
-                format!("[::1]:{port}").parse().unwrap(),
-                format!("10.0.0.1:{port}").parse().unwrap(),
-                format!("[::2]:{port}").parse().unwrap(),
-                format!("10.0.0.2:{port}").parse().unwrap(),
-            ])
-        })
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let port = request.port;
+        ResolvePlan::ready(Ok(vec![
+            format!("[::1]:{port}").parse().unwrap(),
+            format!("10.0.0.1:{port}").parse().unwrap(),
+            format!("[::2]:{port}").parse().unwrap(),
+            format!("10.0.0.2:{port}").parse().unwrap(),
+        ]))
     }
 }
 
 struct FailingResolver;
 
 impl Resolve for FailingResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let host = host.to_owned();
-        Box::pin(async move { Err(io::Error::other(format!("unexpected resolve for {host}"))) })
-    }
-
-    fn resolve_all(
-        &self,
-        host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let host = host.to_owned();
-        Box::pin(async move { Err(io::Error::other(format!("unexpected resolve for {host}"))) })
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::ready(Err(io::Error::other(format!(
+            "unexpected resolve for {}",
+            request.host
+        ))
+        .into()))
     }
 }
 
@@ -169,20 +143,8 @@ async fn address_family_only_with_no_match_errors() {
     // via a resolver that returns only IPv6 and require IPv4.
     struct V6Only;
     impl Resolve for V6Only {
-        fn resolve(
-            &self,
-            _host: &str,
-            port: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            Box::pin(async move { Ok(format!("[::1]:{port}").parse().unwrap()) })
-        }
-
-        fn resolve_all(
-            &self,
-            _host: &str,
-            port: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-            Box::pin(async move { Ok(vec![format!("[::1]:{port}").parse().unwrap()]) })
+        fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+            ResolvePlan::ready(Ok(vec![format!("[::1]:{}", request.port).parse().unwrap()]))
         }
     }
 

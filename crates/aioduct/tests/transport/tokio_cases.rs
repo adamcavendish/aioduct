@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -175,13 +174,7 @@ async fn test_happy_eyeballs_single_addr() {
     });
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .resolver(move |_host: &str, _port: u16| {
-            let addr = addr;
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                >
-        })
+        .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
         .build()
         .unwrap();
 
@@ -271,28 +264,8 @@ async fn test_happy_eyeballs_multi_addrs_integration() {
     }
 
     impl aioduct::Resolve for MultiResolver {
-        fn resolve(
-            &self,
-            _host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>> + Send>,
-        > {
-            let addr = self.addrs[0];
-            Box::pin(async move { Ok(addr) })
-        }
-
-        fn resolve_all(
-            &self,
-            _host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send,
-            >,
-        > {
-            let addrs = self.addrs.clone();
-            Box::pin(async move { Ok(addrs) })
+        fn resolve(&self, _request: aioduct::ResolveRequest) -> aioduct::ResolvePlan {
+            aioduct::ResolvePlan::ready(Ok(self.addrs.clone()))
         }
     }
 
@@ -494,28 +467,8 @@ async fn happy_eyeballs_works_with_local_address() {
     }
 
     impl aioduct::Resolve for MultiResolver {
-        fn resolve(
-            &self,
-            _host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>> + Send>,
-        > {
-            let addr = self.addrs[0];
-            Box::pin(async move { Ok(addr) })
-        }
-
-        fn resolve_all(
-            &self,
-            _host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send,
-            >,
-        > {
-            let addrs = self.addrs.clone();
-            Box::pin(async move { Ok(addrs) })
+        fn resolve(&self, _request: aioduct::ResolveRequest) -> aioduct::ResolvePlan {
+            aioduct::ResolvePlan::ready(Ok(self.addrs.clone()))
         }
     }
 

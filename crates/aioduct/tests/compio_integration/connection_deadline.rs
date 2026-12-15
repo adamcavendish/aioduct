@@ -1,13 +1,12 @@
-use std::future::{Future, pending};
+use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aioduct::runtime::ConnectorLocal;
 use aioduct::runtime::compio_rt::CompioTcpStream;
-use aioduct::{AioductError, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{AioductError, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest};
 
 use super::{CompioRuntime, Duration, HttpEngineLocal, TcpConnector};
 
@@ -62,12 +61,8 @@ impl aioduct::ConnectionObservation for DeadlineProxyObserver {
 }
 
 impl Resolve for PendingResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(pending())
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::from_future(pending())
     }
 }
 

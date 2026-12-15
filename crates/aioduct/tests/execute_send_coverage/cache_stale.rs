@@ -1,6 +1,6 @@
 use super::{
     Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
-    SocketAddr, TcpConnector, TokioRuntime, h1_server_with,
+    TcpConnector, TokioRuntime, h1_server_with,
 };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -214,12 +214,9 @@ async fn stale_if_error_serves_stale_on_connection_failure() {
     let client2 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(2))
-        .resolver(move |_host: &str, _port: u16| {
+        .resolver(move |_request: aioduct::ResolveRequest| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], dead_port));
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                >
+            async move { Ok(vec![addr]) }
         })
         .build()
         .unwrap();

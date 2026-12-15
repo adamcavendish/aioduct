@@ -1,7 +1,6 @@
 #![cfg(feature = "tokio")]
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -305,12 +304,7 @@ async fn configured_retry_preserves_stale_if_error_for_transport_failure() {
     let cache = aioduct::HttpCache::new();
     let populate_client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
-        .resolver(move |_host: &str, _port: u16| {
-            Box::pin(async move { Ok(origin_addr) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                >
-        })
+        .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![origin_addr]) })
         .build()
         .unwrap();
     let url = format!(
@@ -335,13 +329,10 @@ async fn configured_retry_preserves_stale_if_error_for_transport_failure() {
     let resolver_calls = resolutions.clone();
     let retry_client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
-        .resolver(move |_host: &str, _port: u16| {
+        .resolver(move |_request: aioduct::ResolveRequest| {
             let attempt = resolver_calls.fetch_add(1, Ordering::SeqCst);
             let addr = if attempt == 0 { retry_addr } else { dead_addr };
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                >
+            async move { Ok(vec![addr]) }
         })
         .build()
         .unwrap();
@@ -636,12 +627,9 @@ async fn test_cache_stale_if_error_serves_stale_on_connection_error() {
     };
     let client2 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
-        .resolver(move |_host: &str, _port: u16| {
+        .resolver(move |_request: aioduct::ResolveRequest| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], dead_port));
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                >
+            async move { Ok(vec![addr]) }
         })
         .build()
         .unwrap();

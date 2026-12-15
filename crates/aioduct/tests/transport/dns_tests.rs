@@ -1,13 +1,11 @@
-use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aioduct::{
-    AddressFamily, FallbackResolver, HttpClient, RequestBuilderExt, Resolve, ResponseExt,
-    RuntimeCompletion, StaticResolver, SystemResolver,
+    AddressFamily, FallbackResolver, HttpClient, RequestBuilderExt, Resolve, ResolveRequest,
+    ResponseExt, RuntimeCompletion, StaticResolver, SystemResolver,
 };
 use aioduct_test_server::h1::{H1Server, hello};
 
@@ -30,11 +28,10 @@ async fn fetch_localhost(client: impl HttpClient) {
 fn counting_resolver(addr: SocketAddr) -> (impl Resolve, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    let resolver =
-        move |_: &str, _: u16| -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            observed.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async move { Ok(addr) })
-        };
+    let resolver = move |_: ResolveRequest| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        async move { Ok(vec![addr]) }
+    };
     (resolver, calls)
 }
 
@@ -213,6 +210,44 @@ macro_rules! send_dns_contract {
                         assert_eq!(first.text().await.unwrap(), "forced");
                         let next = client.get(&url).unwrap().send().await.unwrap();
                         assert_eq!(next.text().await.unwrap(), "hello aioduct");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn custom_resolver_receives_resolve_request_metadata() {
+                    $runtime::block_on(async {
+                        let server = H1Server::spawn(hello);
+                        let addr = server.addr;
+                        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let captured = seen.clone();
+                        let client = $client::builder()
+                            .address_family(AddressFamily::PreferIpv4)
+                            .connect_timeout(Duration::from_secs(5))
+                            .resolver(move |request: aioduct::ResolveRequest| {
+                                *captured.lock().unwrap() = Some((
+                                    request.host,
+                                    request.port,
+                                    request.address_family,
+                                    request.deadline.is_some(),
+                                ));
+                                async move { Ok(vec![addr]) }
+                            })
+                            .build()
+                            .unwrap();
+                        let url = format!("http://metadata.test:{}/", addr.port());
+                        let response = client.get(&url).unwrap().send().await.unwrap();
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        assert_eq!(
+                            seen.lock().unwrap().as_ref(),
+                            Some(&(
+                                "metadata.test".to_owned(),
+                                addr.port(),
+                                AddressFamily::PreferIpv4,
+                                true,
+                            ))
+                        );
                     })
                     .unwrap();
                 }
@@ -416,6 +451,44 @@ mod contract {
                     assert_eq!(first.text().await.unwrap(), "forced");
                     let next = client.get_local(&url).unwrap().send().await.unwrap();
                     assert_eq!(next.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn custom_resolver_receives_resolve_request_metadata() {
+                CompioRuntime::block_on(async {
+                    let server = H1Server::spawn(hello);
+                    let addr = server.addr;
+                    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let captured = seen.clone();
+                    let client = CompioClient::builder()
+                        .address_family(AddressFamily::PreferIpv4)
+                        .connect_timeout(Duration::from_secs(5))
+                        .resolver(move |request: aioduct::ResolveRequest| {
+                            *captured.lock().unwrap() = Some((
+                                request.host,
+                                request.port,
+                                request.address_family,
+                                request.deadline.is_some(),
+                            ));
+                            async move { Ok(vec![addr]) }
+                        })
+                        .build_local()
+                        .unwrap();
+                    let url = format!("http://metadata.test:{}/", addr.port());
+                    let response = client.get_local(&url).unwrap().send().await.unwrap();
+                    assert_eq!(response.status(), http::StatusCode::OK);
+                    assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                    assert_eq!(
+                        seen.lock().unwrap().as_ref(),
+                        Some(&(
+                            "metadata.test".to_owned(),
+                            addr.port(),
+                            AddressFamily::PreferIpv4,
+                            true,
+                        ))
+                    );
                 })
                 .unwrap();
             }

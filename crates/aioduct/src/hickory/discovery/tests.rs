@@ -15,7 +15,10 @@ use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 use super::*;
 use crate::endpoint_discovery::membership::{Membership, Publication};
-use crate::{EndpointSelection, FallbackResolver, HickoryResolver, Resolve, StaticResolver};
+use crate::{
+    EndpointPlan, EndpointSelection, FallbackResolver, HickoryResolver, Resolve, ResolveRequest,
+    StaticResolver,
+};
 
 struct DnsFixture {
     socket: UdpSocket,
@@ -154,8 +157,9 @@ fn endpoint_query(host: &str) -> EndpointQuery {
 }
 
 fn poll_answers(
-    mut answers: EndpointAnswers,
+    plan: EndpointPlan,
 ) -> mpsc::UnboundedReceiver<Result<EndpointAnswer, AioductError>> {
+    let mut answers = plan.drive::<crate::runtime::TokioRuntime>();
     let (send, recv) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(item) = answers.next().await {
@@ -251,13 +255,18 @@ async fn only_endpoint_resolution_rejects_sequential_strategies() {
         let dns = DnsFixture::new(strategy, true).await;
         let mut answers = dns
             .resolver
-            .resolve_endpoints(endpoint_query("service.test."));
+            .resolve_endpoints(endpoint_query("service.test."))
+            .drive::<crate::runtime::TokioRuntime>();
         assert!(matches!(answers.next().now_or_never(),
             Some(Some(Err(AioductError::Unsupported(message))))
                 if message.contains(&format!("{strategy:?}")) && message.contains("Ipv6AndIpv4")));
         assert!(answers.next().await.is_none());
 
-        let ordinary = tokio::spawn(dns.resolver.resolve_all("ordinary.test.", 8443));
+        let ordinary = tokio::spawn(
+            dns.resolver
+                .resolve(ResolveRequest::new("ordinary.test.", 8443))
+                .drive::<crate::runtime::TokioRuntime>(),
+        );
         let request = dns.receive("ordinary.test.").await;
         assert_eq!(request.0.queries[0].query_type(), ty);
         let expected = SocketAddr::new(address.ip_addr().unwrap(), 8443);
@@ -655,7 +664,11 @@ async fn endpoint_resolution_matches_ordinary_lookup_with_duplicate_search_suffi
         options.ip_strategy = LookupIpStrategy::Ipv4Only;
     })
     .await;
-    let ordinary = tokio::spawn(dns.resolver.resolve_all("infer", 8443));
+    let ordinary = tokio::spawn(
+        dns.resolver
+            .resolve(ResolveRequest::new("infer", 8443))
+            .drive::<crate::runtime::TokioRuntime>(),
+    );
     let first = dns.receive("infer.b.test.").await;
     dns.answer(first, ResponseCode::NoError, true).await;
     let ordinary = ordinary.await.unwrap().unwrap();
@@ -734,6 +747,7 @@ async fn endpoint_resolution_rejects_invalid_names_and_incompatible_families() {
     let error = dns
         .resolver
         .resolve_endpoints(query)
+        .drive::<crate::runtime::TokioRuntime>()
         .next()
         .await
         .unwrap()
@@ -746,6 +760,7 @@ async fn endpoint_resolution_rejects_invalid_names_and_incompatible_families() {
     let error = dns
         .resolver
         .resolve_endpoints(query)
+        .drive::<crate::runtime::TokioRuntime>()
         .next()
         .await
         .unwrap()

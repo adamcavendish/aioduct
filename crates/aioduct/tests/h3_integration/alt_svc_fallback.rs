@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::pending;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use http_body_util::{BodyExt as _, Full};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{HttpEngineSend, Resolve};
+use aioduct::{HttpEngineSend, Resolve, ResolvePlan, ResolveRequest};
 
 struct H3AttemptResolver {
     h3_port: u16,
@@ -21,16 +21,12 @@ struct H3AttemptResolver {
 }
 
 impl Resolve for H3AttemptResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<SocketAddr>> + Send>> {
-        assert_eq!(host, "localhost");
-        if port == self.h3_port {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        assert_eq!(request.host, "localhost");
+        if request.port == self.h3_port {
             self.attempts.fetch_add(1, Ordering::SeqCst);
         }
-        Box::pin(async move { Ok(SocketAddr::from(([127, 0, 0, 1], port))) })
+        ResolvePlan::ready(Ok(vec![SocketAddr::from(([127, 0, 0, 1], request.port))]))
     }
 }
 
@@ -81,19 +77,20 @@ fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
 
 #[tokio::test]
 async fn equivalent_default_ports_share_an_alt_svc_origin() {
-    use futures_util::future::BoxFuture;
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
     let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
-        .resolver(
-            move |_: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
-                let addr = if port == quic.port() { quic } else { tcp };
-                Box::pin(async move { Ok(addr) })
-            },
-        )
+        .resolver(move |request: ResolveRequest| async move {
+            let addr = if request.port == quic.port() {
+                quic
+            } else {
+                tcp
+            };
+            Ok(vec![addr])
+        })
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -375,9 +372,6 @@ async fn capped_alt_svc_connect_falls_back_to_the_existing_tcp_connection() {
 
 #[tokio::test]
 async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertisement() {
-    use futures_util::future::BoxFuture;
-    use std::future::{pending, ready};
-
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
     let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -387,20 +381,21 @@ async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertise
     let client = alt_svc_builder()
         .connect_timeout(Duration::from_secs(3))
         .retry(aioduct::RetryConfig::default().max_retries(0))
-        .resolver(
-            move |host: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
-                assert_eq!(host, "localhost");
-                if port == 443 {
-                    return Box::pin(ready(Ok(tcp)));
+        .resolver(move |request: ResolveRequest| {
+            assert_eq!(request.host, "localhost");
+            let attempt = (request.port != 443).then(|| {
+                assert_eq!(request.port, quic.port());
+                calls.fetch_add(1, Ordering::SeqCst)
+            });
+            async move {
+                match attempt {
+                    None => Ok(vec![tcp]),
+                    Some(0) => pending().await,
+                    Some(1) => Ok(vec![silent_addr]),
+                    Some(_) => Ok(vec![quic]),
                 }
-                assert_eq!(port, quic.port());
-                match calls.fetch_add(1, Ordering::SeqCst) {
-                    0 => Box::pin(pending()),
-                    1 => Box::pin(ready(Ok(silent_addr))),
-                    _ => Box::pin(ready(Ok(quic))),
-                }
-            },
-        )
+            }
+        })
         .build()
         .unwrap();
     let url = "https://localhost/alternate";
@@ -1142,8 +1137,6 @@ async fn explicit_h3_preserves_the_advertised_quic_error() {
 
 #[tokio::test]
 async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_requests() {
-    use futures_util::future::BoxFuture;
-
     let (origin, _, tcp) =
         aioduct_test_server::tls::tls_server_with(&[b"h2", b"http/1.1"], |_| async {
             Ok::<_, Infallible>(
@@ -1158,13 +1151,14 @@ async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_re
     let resolve_count = lookups.clone();
     let client = alt_svc_builder()
         .pool_max_connections_per_key(1)
-        .resolver(
-            move |host: &str, port: u16| -> BoxFuture<'static, std::io::Result<SocketAddr>> {
-                assert_eq!((host, port), ("alternate.test", 443));
-                resolve_count.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Err(std::io::Error::other("test DNS failure")) })
-            },
-        )
+        .resolver(move |request: ResolveRequest| {
+            assert_eq!(
+                (request.host.as_str(), request.port),
+                ("alternate.test", 443)
+            );
+            resolve_count.fetch_add(1, Ordering::SeqCst);
+            async { Err(std::io::Error::other("test DNS failure").into()) }
+        })
         .build()
         .unwrap();
     let url = format!("https://{origin}/");

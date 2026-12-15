@@ -1,7 +1,5 @@
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,9 +12,9 @@ use crate::pool::{TcpAdmission, TcpReuse};
 #[cfg(feature = "tokio")]
 use crate::runtime::TokioRuntime;
 use crate::{
-    AddressFamily, EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome,
-    EndpointQuery, EndpointScope, EndpointSelection, PoolLimitKind, ProxyConfig, ProxySettings,
-    Resolve,
+    AddressFamily, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery,
+    EndpointScope, EndpointSelection, PoolLimitKind, ProxyConfig, ProxySettings, Resolve,
+    ResolvePlan, ResolveRequest,
 };
 
 struct Lookup {
@@ -32,18 +30,14 @@ fn script() -> (Script, channel::Receiver<Lookup>) {
 }
 
 impl Resolve for Script {
-    fn resolve(
-        &self,
-        _: &str,
-        _: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+    fn resolve(&self, _: ResolveRequest) -> ResolvePlan {
         panic!("ordinary resolution must not run")
     }
 
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         let (answers, rx) = channel::unbounded();
         self.0.try_send(Lookup { query, answers }).unwrap();
-        Box::pin(rx)
+        EndpointPlan::from_stream(rx)
     }
 }
 
@@ -68,7 +62,7 @@ fn positive(n: u8) -> EndpointAnswer {
     }
 }
 
-fn addresses<B>(activity: &Activity<B>) -> Vec<SocketAddr> {
+fn addresses<B, S: AnswerStream>(activity: &Activity<B, S>) -> Vec<SocketAddr> {
     activity.with_members(|members| members.map(|m| m.address).collect())
 }
 
@@ -99,23 +93,22 @@ async fn dial<R: RuntimeCompletion, B: 'static>(
         .await
 }
 
-fn registered<B>(core: &HttpEngineCore<B>, uri: &Uri) -> Arc<Origin<B>> {
+fn registered<B, S: AnswerStream>(
+    core: &HttpEngineCore<B>,
+    discovery: &Discovery<B, S>,
+    uri: &Uri,
+) -> Arc<Origin<B, S>> {
     let key = PoolOrigin::new(uri.scheme().unwrap().clone(), uri.authority().unwrap());
-    core.client_side_load_balancing
-        .as_ref()
-        .unwrap()
-        .origin(&key, core)
-        .unwrap()
+    discovery.origin(&key, core).unwrap()
 }
 
-fn origin<B>(core: &HttpEngineCore<B>) -> Arc<Origin<B>> {
-    let discovery = core.client_side_load_balancing.as_ref().unwrap();
+fn origin<B, S: AnswerStream>(discovery: &Discovery<B, S>) -> Arc<Origin<B, S>> {
     let origins = discovery.origins.lock();
     assert_eq!(origins.len(), 1);
     origins.values().next().unwrap().clone()
 }
 
-async fn paused<R: RuntimeCompletion>(origin: &Origin<impl Sized>) {
+async fn paused<R: RuntimeCompletion, B, S: AnswerStream>(origin: &Origin<B, S>) {
     while !origin.state.lock().drivers.is_empty() {
         R::sleep(Duration::from_millis(1)).await;
     }
@@ -123,7 +116,7 @@ async fn paused<R: RuntimeCompletion>(origin: &Origin<impl Sized>) {
 
 // Publish with explicit monotonic time between lookups. The executor may take
 // arbitrarily long between returning and releasing a guard.
-fn expire<B>(origin: &Origin<B>, families: EndpointFamilies) {
+fn expire<B, S: AnswerStream>(origin: &Origin<B, S>, families: EndpointFamilies) {
     let mut state = origin.state.lock();
     assert!(state.lookup.is_none());
     let past = Instant::now() - Duration::from_secs(2);
@@ -204,7 +197,7 @@ mod contract {
                             assert!(matches!(cold.await, Err(AioductError::NoAvailableEndpoints {
                                 reason: NoEndpointsReason::MaxStaleExceeded
                             })));
-                            let origin = origin(&client.core);
+                            let origin = origin(client.discovery.as_deref().unwrap());
                             let a = origin.state.lock().table.members()[0];
                             assert!(matches!(dial::<$runtime, _>(&client.core, a).await,
                                 Err(AioductError::NoAvailableEndpoints {
@@ -265,7 +258,7 @@ mod contract {
                             let refresh = calls.recv().await.unwrap();
                             refresh.answers.try_send(Err(AioductError::Timeout)).unwrap();
                             drop(refresh);
-                            let origin = origin(&client.core);
+                            let origin = origin(client.discovery.as_deref().unwrap());
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
@@ -311,7 +304,13 @@ mod contract {
                             // Still waiting for AAAA. Warm callers never join this lookup.
                             let warm = client.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
                             assert_eq!(addresses(&warm), [address(1)]);
-                            assert_eq!(origin(&client.core).state.lock().active, 1);
+                            assert_eq!(
+                                origin(client.discovery.as_deref().unwrap())
+                                    .state
+                                    .lock()
+                                    .active,
+                                1
+                            );
                             assert!(calls.is_empty());
                             drop(client);
                             assert!(!lookup.answers.is_closed());
@@ -403,7 +402,7 @@ mod contract {
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             let _active = cold.await.unwrap().unwrap();
-                            let origin = origin(&client.core);
+                            let origin = origin(client.discovery.as_deref().unwrap());
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
@@ -431,7 +430,11 @@ mod contract {
                             let client = $client::builder().resolver(resolver).pool_max_waiters(1)
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
-                            let origin = registered(&client.core, &uri);
+                            let origin = registered(
+                                &client.core,
+                                client.discovery.as_deref().unwrap(),
+                                &uri,
+                            );
                             let past = Instant::now() - Duration::from_secs(2);
                             let id = {
                                 let mut state = origin.state.lock();
@@ -445,8 +448,11 @@ mod contract {
                             };
                             // Hold back the new driver until the old stream closes.
                             let driver = Mutex::new(None);
-                            let mut first = Box::pin(client.core.discover::<$runtime>(
-                                &uri, Default::default(), |d| *driver.lock() = Some(d),
+                            let mut first = Box::pin(client.core.discover::<$runtime, _>(
+                                client.discovery.as_deref(),
+                                &uri,
+                                Default::default(),
+                                |d| *driver.lock() = Some(d),
                             ));
                             let mut second = Box::pin(client.discover(&uri, Default::default()));
                             assert!(first.as_mut().now_or_never().is_none());
@@ -483,8 +489,11 @@ mod contract {
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
                             let driver = Mutex::new(None);
-                            let mut first = Box::pin(client.core.discover::<$runtime>(
-                                &uri, Default::default(), |d| *driver.lock() = Some(d),
+                            let mut first = Box::pin(client.core.discover::<$runtime, _>(
+                                client.discovery.as_deref(),
+                                &uri,
+                                Default::default(),
+                                |d| *driver.lock() = Some(d),
                             ));
                             let mut parked = Box::pin(client.discover(&uri, until(Duration::from_secs(2))));
                             assert!(first.as_mut().now_or_never().is_none());
@@ -497,7 +506,10 @@ mod contract {
                             drop(lookup);
                             assert!(task.as_mut().now_or_never().is_none());
                             assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);
-                            expire(&origin(&client.core), EndpointFamilies::Both);
+                            expire(
+                                &origin(client.discovery.as_deref().unwrap()),
+                                EndpointFamilies::Both,
+                            );
                             // A new caller leads the refresh before the parked one resumes.
                             let mut next = Box::pin(client.discover(&uri, Default::default()));
                             assert!(next.as_mut().now_or_never().is_none());
@@ -588,8 +600,8 @@ mod contract {
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             drop(cold.await.unwrap());
-                            let origin = origin(&client.core);
-                            paused::<$runtime>(&origin).await;
+                            let origin = origin(client.discovery.as_deref().unwrap());
+                            paused::<$runtime, _, _>(&origin).await;
                             expire(&origin, EndpointFamilies::Ipv4);
                             assert!(calls.is_empty());
                             let warm = client.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
@@ -645,7 +657,11 @@ mod contract {
                         let client = $blocking::new($client::builder().resolver(resolver)
                             .client_side_load_balancing(Default::default()).$build().unwrap()).unwrap();
                         let uri = uri();
-                        let origin = registered(&client.inner().core, &uri);
+                        let origin = registered(
+                            &client.inner().core,
+                            client.inner().discovery.as_deref().unwrap(),
+                            &uri,
+                        );
                         let past = Instant::now() - Duration::from_secs(10);
                         let mut empty = positive(1);
                         empty.outcome = EndpointOutcome::NoData;
@@ -671,7 +687,7 @@ mod contract {
                         let client = $blocking::new($client::builder().resolver(resolver)
                             .client_side_load_balancing(config).$build().unwrap()).unwrap();
                         let uri = uri();
-                        let core = &client.inner().core;
+                        let discovery = client.inner().discovery.as_deref().unwrap();
                         client.drive_for_test(async {
                             let mut cold = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
@@ -679,9 +695,9 @@ mod contract {
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             drop(cold.await.unwrap());
-                            paused::<$runtime>(&origin(core)).await;
+                            paused::<$runtime, _, _>(&origin(discovery)).await;
                         });
-                        expire(&origin(core), EndpointFamilies::Both);
+                        expire(&origin(discovery), EndpointFamilies::Both);
                         client.drive_for_test(async {
                             let mut first = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
                             let mut second = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
@@ -740,7 +756,14 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
         })
     ));
     assert!(lookup.answers.is_closed());
-    assert!(origin(&client.core).state.lock().table.members().is_empty());
+    assert!(
+        origin(client.discovery.as_deref().unwrap())
+            .state
+            .lock()
+            .table
+            .members()
+            .is_empty()
+    );
 }
 
 #[cfg(feature = "tokio")]
@@ -789,8 +812,8 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
             reason: NoEndpointsReason::ConfirmedEmpty
         })
     ));
-    let origin = origin(&client.core);
-    paused::<TokioRuntime>(&origin).await;
+    let origin = origin(client.discovery.as_deref().unwrap());
+    paused::<TokioRuntime, _, _>(&origin).await;
     origin.state.lock().schedule.last_start = None;
     let mut refresh = Box::pin(client.discover(&uri, DispatchDeadline::default()));
     assert!(refresh.as_mut().now_or_never().is_none());
@@ -807,7 +830,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
             reason: NoEndpointsReason::ConfirmedEmpty
         })
     ));
-    paused::<TokioRuntime>(&origin).await;
+    paused::<TokioRuntime, _, _>(&origin).await;
     assert!(origin.state.lock().table.confirmed_empty());
 }
 
@@ -817,21 +840,17 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     struct Immediate(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Resolve for Immediate {
-        fn resolve(
-            &self,
-            _: &str,
-            _: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+        fn resolve(&self, _: ResolveRequest) -> ResolvePlan {
             panic!("unexpected ordinary lookup")
         }
 
-        fn resolve_endpoints(&self, _: EndpointQuery) -> EndpointAnswers {
+        fn resolve_endpoints(&self, _: EndpointQuery) -> EndpointPlan {
             if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
-                return Box::pin(futures_util::stream::pending());
+                return EndpointPlan::from_stream(futures_util::stream::pending());
             }
             let mut answer = positive(1);
             answer.valid_until = Some(Instant::now());
-            Box::pin(futures_util::stream::iter([Ok(answer)]))
+            EndpointPlan::from_stream(futures_util::stream::iter([Ok(answer)]))
         }
     }
 
@@ -845,7 +864,8 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
         .unwrap();
     let uri = uri();
     let driver = Mutex::new(None);
-    let mut first = Box::pin(client.core.discover::<TokioRuntime>(
+    let mut first = Box::pin(client.core.discover::<TokioRuntime, _>(
+        client.discovery.as_deref(),
         &uri,
         DispatchDeadline::default(),
         |task| *driver.lock() = Some(task),

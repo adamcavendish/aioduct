@@ -122,7 +122,7 @@ use crate::pool::ConnectionPool;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
-use crate::runtime::Resolve;
+use crate::runtime::{EndpointAnswers, LocalEndpointAnswers, Resolve};
 
 const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 
@@ -164,7 +164,7 @@ pub struct HttpEngineCore<B> {
     pub(crate) cookie_jar: Option<CookieJar>,
     pub(crate) proxy: Option<ProxySettings>,
     pub(crate) proxy_chain: Option<ProxyChain>,
-    client_side_load_balancing: Option<Arc<discovery::Discovery<B>>>,
+    client_side_load_balancing: bool,
     pub(crate) resolver: Option<Arc<dyn Resolve>>,
     pub(crate) auto_tune: Option<crate::auto_tune::AutoTuneConfig>,
     pub(crate) http2: Option<Http2Config>,
@@ -221,7 +221,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
             cookie_jar: self.cookie_jar.clone(),
             proxy: self.proxy.clone(),
             proxy_chain: self.proxy_chain.clone(),
-            client_side_load_balancing: self.client_side_load_balancing.clone(),
+            client_side_load_balancing: self.client_side_load_balancing,
             resolver: self.resolver.clone(),
             auto_tune: self.auto_tune,
             http2: self.http2.clone(),
@@ -253,6 +253,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
 /// Wraps [`HttpEngineCore`] with a `Send`-capable connector and optional tower layer.
 pub struct HttpEngineSend<R, C, O = crate::observer::NoopObserver> {
     pub(crate) core: HttpEngineCore<RequestBodySend>,
+    discovery: Option<Arc<discovery::Discovery<RequestBodySend, EndpointAnswers>>>,
     h1_returns: connection_lifecycle::SendH1Returns,
     pub(crate) connector: C,
     pub(crate) observer: Arc<O>,
@@ -265,6 +266,7 @@ impl<R, C: Clone, O> Clone for HttpEngineSend<R, C, O> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
+            discovery: self.discovery.clone(),
             h1_returns: self.h1_returns.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),
@@ -286,6 +288,7 @@ impl<R, C, O> std::fmt::Debug for HttpEngineSend<R, C, O> {
 /// Wraps [`HttpEngineCore`] with a `!Send`-capable connector.
 pub struct HttpEngineLocal<R, C, O = crate::observer::NoopObserver> {
     pub(crate) core: HttpEngineCore<RequestBodyLocal>,
+    discovery: Option<Arc<discovery::Discovery<RequestBodyLocal, LocalEndpointAnswers>>>,
     h1_returns: connection_lifecycle::LocalH1Returns,
     pub(crate) connector: C,
     pub(crate) observer: std::rc::Rc<O>,
@@ -298,6 +301,7 @@ impl<R, C: Clone, O> Clone for HttpEngineLocal<R, C, O> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
+            discovery: self.discovery.clone(),
             h1_returns: self.h1_returns.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),

@@ -3,7 +3,7 @@ use crate::common::{
     TcpListener, TokioRuntime, h1_server,
 };
 #[cfg(feature = "rustls")]
-use crate::common::{Future, io, socks5_proxy, tls_connect_proxy};
+use crate::common::{io, socks5_proxy, tls_connect_proxy};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_socks5_proxy() {
@@ -715,10 +715,9 @@ async fn socks5h_https_does_not_resolve_origin_locally() {
         .tls(connector)
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
         .connection_coalescing(true)
-        .resolver(move |_host: &str, _port: u16| {
+        .resolver(move |_request: aioduct::ResolveRequest| {
             calls.fetch_add(1, AtomicOrdering::SeqCst);
-            Box::pin(async { Err(io::Error::other("origin DNS must remain remote")) })
-                as std::pin::Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send + 'static>>
+            async { Err(io::Error::other("origin DNS must remain remote").into()) }
         })
         .timeout(Duration::from_secs(5))
         .build()

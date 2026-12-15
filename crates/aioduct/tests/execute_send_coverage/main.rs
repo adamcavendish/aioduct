@@ -7,7 +7,6 @@
 //! - client/dispatch_send.rs (stale retry, pool hit, H2 multiplex)
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;

@@ -1,6 +1,9 @@
 #![cfg(all(test, feature = "tokio"))]
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
     use crate::client::HttpEngineSend;
     use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 
@@ -16,17 +19,9 @@ mod tests {
 
     /// Build an engine WITH a resolver.
     fn engine_with_resolver() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-        use std::future::Future;
-        use std::io;
-        use std::net::SocketAddr;
-        use std::pin::Pin;
-
-        let resolver =
-            move |_host: &str,
-                  _port: u16|
-                  -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                Box::pin(async { Ok("10.0.0.1:80".parse().unwrap()) })
-            };
+        let resolver = move |_request: crate::ResolveRequest| async {
+            Ok(vec!["10.0.0.1:80".parse().unwrap()])
+        };
         HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .resolver(resolver)
             .build()
@@ -38,7 +33,10 @@ mod tests {
         // When the host is already an IP address, no resolver is needed
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "127.0.0.1:8080".parse().unwrap();
-        let result = engine.core.resolve_authority(&authority, 80).await;
+        let result = engine
+            .core
+            .resolve_authority::<TokioRuntime>(&authority, 80)
+            .await;
         assert!(result.is_ok());
         let addr = result.unwrap();
         assert_eq!(
@@ -52,7 +50,10 @@ mod tests {
         // Authority without explicit port should use the provided default_port
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "192.168.1.1".parse().unwrap();
-        let result = engine.core.resolve_authority(&authority, 443).await;
+        let result = engine
+            .core
+            .resolve_authority::<TokioRuntime>(&authority, 443)
+            .await;
         assert!(result.is_ok());
         let addr = result.unwrap();
         assert_eq!(
@@ -66,7 +67,10 @@ mod tests {
         // When no resolver is configured and host is not an IP literal, should error
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "example.com:80".parse().unwrap();
-        let result = engine.core.resolve_authority(&authority, 80).await;
+        let result = engine
+            .core
+            .resolve_authority::<TokioRuntime>(&authority, 80)
+            .await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         let msg = err.to_string();
@@ -85,7 +89,7 @@ mod tests {
         let engine = engine_no_resolver();
         let result = engine
             .core
-            .resolve_all_authority_raw("hostname.test", 443)
+            .resolve_all_authority_raw::<TokioRuntime>("hostname.test", 443)
             .await;
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -97,7 +101,10 @@ mod tests {
     async fn resolve_authority_with_resolver_resolves_hostname() {
         let engine = engine_with_resolver();
         let authority: http::uri::Authority = "example.com:80".parse().unwrap();
-        let result = engine.core.resolve_authority(&authority, 80).await;
+        let result = engine
+            .core
+            .resolve_authority::<TokioRuntime>(&authority, 80)
+            .await;
         assert!(result.is_ok());
         let addr = result.unwrap();
         assert_eq!(addr, "10.0.0.1:80".parse::<std::net::SocketAddr>().unwrap());
@@ -108,7 +115,7 @@ mod tests {
         let engine = engine_no_resolver();
         let result = engine
             .core
-            .resolve_all_authority_raw("10.20.30.40", 9090)
+            .resolve_all_authority_raw::<TokioRuntime>("10.20.30.40", 9090)
             .await;
         assert!(result.is_ok());
         let addrs = result.unwrap();
@@ -122,7 +129,10 @@ mod tests {
     #[tokio::test]
     async fn resolve_all_authority_raw_with_bare_ipv6_literal() {
         let engine = engine_no_resolver();
-        let result = engine.core.resolve_all_authority_raw("::1", 9090).await;
+        let result = engine
+            .core
+            .resolve_all_authority_raw::<TokioRuntime>("::1", 9090)
+            .await;
         assert!(result.is_ok());
         let addrs = result.unwrap();
         assert_eq!(addrs.len(), 1);
@@ -137,10 +147,64 @@ mod tests {
         let engine = engine_no_resolver();
         // IPv6 literal in authority uses brackets
         let authority: http::uri::Authority = "[::1]:8080".parse().unwrap();
-        let result = engine.core.resolve_authority(&authority, 80).await;
+        let result = engine
+            .core
+            .resolve_authority::<TokioRuntime>(&authority, 80)
+            .await;
         assert!(result.is_ok());
         let addr = result.unwrap();
         assert_eq!(addr, "[::1]:8080".parse::<std::net::SocketAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolve_preserves_connect_timeout_and_io_timeout_errors() {
+        for make_error in [
+            || crate::AioductError::ConnectTimeout,
+            || {
+                crate::AioductError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS resolution failed: query timed out",
+                ))
+            },
+            || crate::AioductError::Timeout.with_url("https://timeout.test/".parse().unwrap()),
+        ] {
+            let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+                .resolver(move |_request: crate::ResolveRequest| {
+                    let err = make_error();
+                    async move { Err(err) }
+                })
+                .build()
+                .unwrap();
+            let err = engine
+                .core
+                .resolve_all_authority_raw::<TokioRuntime>("timeout.test", 443)
+                .await
+                .unwrap_err();
+            assert!(
+                err.is_timeout(),
+                "expected timeout classification, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_all_authority_on_propagates_deadline_to_request() {
+        let seen = Arc::new(Mutex::new(None));
+        let captured = seen.clone();
+        let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            .resolver(move |request: crate::ResolveRequest| {
+                *captured.lock().unwrap() = request.deadline;
+                async { Ok(vec!["127.0.0.1:443".parse().unwrap()]) }
+            })
+            .build()
+            .unwrap();
+        let expected = Instant::now() + Duration::from_secs(5);
+        engine
+            .core
+            .resolve_all_authority_on::<TokioRuntime>("deadline.test", 443, Some(expected))
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(expected));
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]

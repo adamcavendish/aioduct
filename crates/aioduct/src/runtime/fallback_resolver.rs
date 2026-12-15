@@ -1,23 +1,25 @@
 use std::future::Future;
 use std::io;
 use std::mem;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Instant;
 use std::vec::IntoIter;
 
 use futures_core::Stream;
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use pin_project_lite::pin_project;
 
 use super::{
-    EndpointAnswer, EndpointAnswers, EndpointFamilies, EndpointOutcome, EndpointQuery,
-    EndpointScope, EndpointSelection, Resolve,
+    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery, EndpointScope,
+    EndpointSelection, Resolve, ResolvePlan, ResolveRequest,
     endpoint_resolution::{
-        Clock, MonotonicClock, ResolutionBranch,
+        Clock, ResolutionBranch,
         evidence::{FamilyCoverage, ScopeEvidence, has_address, project_answer},
+        poll_until,
     },
+    resolve_plan::EndpointStream,
 };
 use crate::{AddressFamily, AioductError};
 
@@ -42,19 +44,22 @@ use crate::{AddressFamily, AioductError};
 /// # #[cfg(feature = "hickory-dns")]
 /// # fn discover() -> Result<(), aioduct::AioductError> {
 /// use std::time::{Duration, Instant};
+/// use aioduct::runtime::TokioRuntime;
 /// use aioduct::{
 ///     AddressFamily, EndpointQuery, EndpointSelection, FallbackResolver,
 ///     HickoryResolver, Resolve, SystemResolver,
 /// };
 ///
 /// let resolver = FallbackResolver::new(HickoryResolver::new()?, SystemResolver);
-/// let answers = resolver.resolve_endpoints(EndpointQuery {
-///     host: "service.example".into(),
-///     port: 443,
-///     address_family: AddressFamily::Any,
-///     selection: EndpointSelection::Initial,
-///     deadline: Some(Instant::now() + Duration::from_secs(2)),
-/// });
+/// let answers = resolver
+///     .resolve_endpoints(EndpointQuery {
+///         host: "service.example".into(),
+///         port: 443,
+///         address_family: AddressFamily::Any,
+///         selection: EndpointSelection::Initial,
+///         deadline: Some(Instant::now() + Duration::from_secs(2)),
+///     })
+///     .drive::<TokioRuntime>();
 /// # Ok(())
 /// # }
 /// ```
@@ -74,133 +79,162 @@ impl FallbackResolver {
 }
 
 impl Resolve for FallbackResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let host = host.to_owned();
-        let primary = self.primary.clone();
-        let fallback = self.fallback.clone();
-        Box::pin(async move {
-            match primary.resolve_all(&host, port).await {
-                Ok(addrs) if !addrs.is_empty() => Ok(addrs[0]),
-                _ => match fallback.resolve_all(&host, port).await {
-                    Ok(addrs) => addrs.into_iter().next().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            format!("no addresses resolved for {host}:{port}"),
-                        )
-                    }),
-                    Err(e) => Err(e),
-                },
-            }
-        })
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::fallback(self.primary.clone(), self.fallback.clone(), request)
     }
 
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let host = host.to_owned();
-        let primary = self.primary.clone();
-        let fallback = self.fallback.clone();
-        Box::pin(async move {
-            match primary.resolve_all(&host, port).await {
-                Ok(addrs) if !addrs.is_empty() => Ok(addrs),
-                _ => fallback.resolve_all(&host, port).await,
-            }
-        })
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        self.resolve_with_clock(query, MonotonicClock)
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+        EndpointPlan::fallback(self.primary.clone(), self.fallback.clone(), query)
     }
 }
 
 impl FallbackResolver {
-    pub(super) fn resolve_with_clock(
+    #[cfg(test)]
+    pub(super) fn resolve_with_clock<Cl: Clock>(
         &self,
         query: EndpointQuery,
-        clock: impl Clock,
-    ) -> EndpointAnswers {
-        let primary = self.primary.clone();
-        let fallback = self.fallback.clone();
-        let deadline = query.deadline;
-        let lazy = stream::once(async move {
-            let source = if query
-                .selection
-                .scope()
-                .is_some_and(|scope| scope.view.starts_with_fallback())
-            {
-                CurrentSource::AdoptedFallback
+        clock: Cl,
+    ) -> EndpointStream<Cl> {
+        EndpointStream::new(self.resolve_endpoints(query).kind, clock)
+    }
+}
+
+pin_project! {
+    #[project = FallbackStreamProj]
+    pub(super) enum FallbackStream<Cl: Clock> {
+        Lazy {
+            primary: Option<Arc<dyn Resolve>>,
+            fallback: Option<Arc<dyn Resolve>>,
+            query: Option<EndpointQuery>,
+            clock: Cl,
+        },
+        Active {
+            #[pin]
+            select: SelectAnswers<Cl>,
+        },
+    }
+}
+
+impl<Cl: Clock> FallbackStream<Cl> {
+    pub(super) fn new(
+        primary: Arc<dyn Resolve>,
+        fallback: Arc<dyn Resolve>,
+        query: EndpointQuery,
+        clock: Cl,
+    ) -> Self {
+        Self::Lazy {
+            primary: Some(primary),
+            fallback: Some(fallback),
+            query: Some(query),
+            clock,
+        }
+    }
+}
+
+impl<Cl: Clock> Stream for FallbackStream<Cl> {
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let FallbackStreamProj::Lazy {
+            primary,
+            fallback,
+            query,
+            clock,
+        } = self.as_mut().project()
+        {
+            let (Some(primary), Some(fallback), Some(query)) =
+                (primary.take(), fallback.take(), query.take())
+            else {
+                return Poll::Ready(None);
+            };
+            let select = build_select(primary, fallback, query, *clock);
+            self.set(Self::Active { select });
+        }
+        match self.project() {
+            FallbackStreamProj::Active { select } => select.poll_next(cx),
+            FallbackStreamProj::Lazy { .. } => Poll::Ready(None),
+        }
+    }
+}
+
+fn build_select<Cl: Clock>(
+    primary: Arc<dyn Resolve>,
+    fallback: Arc<dyn Resolve>,
+    query: EndpointQuery,
+    clock: Cl,
+) -> SelectAnswers<Cl> {
+    let deadline = query.deadline;
+    let source = if query
+        .selection
+        .scope()
+        .is_some_and(|scope| scope.view.starts_with_fallback())
+    {
+        CurrentSource::AdoptedFallback
+    } else {
+        CurrentSource::Primary
+    };
+    let pinned = query.selection.is_pinned();
+    let requested = EndpointFamilies::from_policy(query.address_family);
+    // A source's coverage may be wider or narrower than the service
+    // policy. A partial refresh changes neither of them.
+    let policy = query
+        .selection
+        .scope()
+        .and_then(|scope| scope.view.service_families())
+        .unwrap_or(requested);
+    let expected_primary_refresh = match &query.selection {
+        EndpointSelection::Refresh(scope) if source == CurrentSource::Primary => {
+            let expected = if requested == EndpointFamilies::Both {
+                scope.families
             } else {
-                CurrentSource::Primary
+                requested
             };
-            let pinned = query.selection.is_pinned();
-            let requested = EndpointFamilies::from_policy(query.address_family);
-            // A source's coverage may be wider or narrower than the service
-            // policy. A partial refresh changes neither of them.
-            let policy = query
-                .selection
-                .scope()
-                .and_then(|scope| scope.view.service_families())
-                .unwrap_or(requested);
-            let expected_primary_refresh = match &query.selection {
-                EndpointSelection::Refresh(scope) if source == CurrentSource::Primary => {
-                    let expected = if requested == EndpointFamilies::Both {
-                        scope.families
-                    } else {
-                        requested
-                    };
-                    Some((scope.clone(), expected))
-                }
-                _ => None,
-            };
-            let (current_branch, other_branch, current, other) = match source {
-                CurrentSource::AdoptedFallback => (
-                    ResolutionBranch::Fallback,
-                    ResolutionBranch::Primary,
-                    fallback,
-                    primary,
-                ),
-                CurrentSource::Primary => (
-                    ResolutionBranch::Primary,
-                    ResolutionBranch::Fallback,
-                    primary,
-                    fallback,
-                ),
-            };
-            let candidate_probe =
-                (!pinned).then(|| branch_answers(other, query.clone(), other_branch, policy));
-            let current_probe = branch_answers(current, query, current_branch, policy);
-            // Only delay starting the backup. Both branches keep the same deadline.
-            let delay = if source == CurrentSource::AdoptedFallback || pinned {
-                None
-            } else {
-                deadline.map(|end| {
-                    let now = clock.now();
-                    clock.until(now + end.saturating_duration_since(now) / 2)
-                })
-            };
-            SelectAnswers {
-                current_probe: Some(current_probe),
-                current_stream: None,
-                candidate_probe,
-                replacement: None,
-                delay,
-                source,
-                expected_primary_refresh,
-                primary_covered: FamilyCoverage::default(),
-                primary_conclusive: false,
-                initial_negative: None,
-                error: None,
-                delivered: false,
-                racing: source == CurrentSource::AdoptedFallback,
-            }
-        });
-        clock.limit(deadline, lazy.flatten())
+            Some((scope.clone(), expected))
+        }
+        _ => None,
+    };
+    let (current_branch, other_branch, current, other) = match source {
+        CurrentSource::AdoptedFallback => (
+            ResolutionBranch::Fallback,
+            ResolutionBranch::Primary,
+            fallback,
+            primary,
+        ),
+        CurrentSource::Primary => (
+            ResolutionBranch::Primary,
+            ResolutionBranch::Fallback,
+            primary,
+            fallback,
+        ),
+    };
+    let candidate_probe =
+        (!pinned).then(|| BranchProbe::new(other, query.clone(), other_branch, policy, clock));
+    let current_probe = BranchProbe::new(current, query, current_branch, policy, clock);
+    // Only delay starting the backup. Both branches keep the same deadline.
+    let delay_end = if source == CurrentSource::AdoptedFallback || pinned {
+        None
+    } else {
+        deadline.map(|end| {
+            let now = clock.now();
+            now + end.saturating_duration_since(now) / 2
+        })
+    };
+    SelectAnswers {
+        clock,
+        current_probe: Some(current_probe),
+        current_stream: None,
+        candidate_probe,
+        replacement: None,
+        delay_end,
+        delay: None,
+        source,
+        expected_primary_refresh,
+        primary_covered: FamilyCoverage::default(),
+        primary_conclusive: false,
+        initial_negative: None,
+        error: None,
+        delivered: false,
+        racing: source == CurrentSource::AdoptedFallback,
     }
 }
 
@@ -218,10 +252,209 @@ enum BranchRole {
     ReplacementOnly,
 }
 
-enum BranchOutcome {
-    Selected(EndpointAnswers),
+struct SelectedBranch<Cl: Clock> {
+    first: Option<EndpointAnswer>,
+    rest: BranchAnswers<EndpointStream<Cl>>,
+    branch: ResolutionBranch,
+    policy: EndpointFamilies,
+}
+
+enum SelectedStream<Cl: Clock> {
+    Iter(IntoIter<EndpointAnswer>),
+    Branch(Box<SelectedBranch<Cl>>),
+}
+
+impl<Cl: Clock> Stream for SelectedStream<Cl> {
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match &mut *self {
+            Self::Iter(iter) => Poll::Ready(iter.next().map(Ok)),
+            Self::Branch(selected) => {
+                let item = if let Some(answer) = selected.first.take() {
+                    Poll::Ready(Some(Ok(answer)))
+                } else {
+                    Pin::new(&mut selected.rest).poll_next(cx)
+                };
+                item.map(|opt| {
+                    opt.map(|res| {
+                        res.map(|mut answer| {
+                            answer
+                                .scope
+                                .view
+                                .prepend_branch(selected.branch, selected.policy);
+                            answer
+                        })
+                    })
+                })
+            }
+        }
+    }
+}
+
+enum BranchOutcome<Cl: Clock> {
+    Selected(SelectedStream<Cl>),
     CompleteNegative(Vec<EndpointAnswer>),
     Failed(Option<AioductError>),
+}
+
+enum BranchProbe<Cl: Clock> {
+    Pending {
+        resolver: Arc<dyn Resolve>,
+        query: EndpointQuery,
+        branch: ResolutionBranch,
+        policy: EndpointFamilies,
+        clock: Cl,
+    },
+    Polling {
+        answers: BranchAnswers<EndpointStream<Cl>>,
+        branch: ResolutionBranch,
+        policy: EndpointFamilies,
+    },
+    Done,
+}
+
+impl<Cl: Clock> BranchProbe<Cl> {
+    fn new(
+        resolver: Arc<dyn Resolve>,
+        query: EndpointQuery,
+        branch: ResolutionBranch,
+        policy: EndpointFamilies,
+        clock: Cl,
+    ) -> Self {
+        Self::Pending {
+            resolver,
+            query,
+            branch,
+            policy,
+            clock,
+        }
+    }
+}
+
+impl<Cl: Clock> Future for BranchProbe<Cl> {
+    type Output = BranchOutcome<Cl>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if matches!(*self, Self::Pending { .. }) {
+            let Self::Pending {
+                resolver,
+                mut query,
+                branch,
+                policy,
+                clock,
+            } = mem::replace(&mut *self, Self::Done)
+            else {
+                return Poll::Ready(BranchOutcome::Failed(None));
+            };
+            let role = match &mut query.selection {
+                EndpointSelection::Initial => BranchRole::Initial,
+                EndpointSelection::Refresh(scope) => {
+                    if scope.view.remove_branch(branch) {
+                        BranchRole::Refresh
+                    } else {
+                        BranchRole::ReplacementOnly
+                    }
+                }
+                EndpointSelection::Pinned(scope) => {
+                    if !scope.view.remove_branch(branch) {
+                        return Poll::Ready(BranchOutcome::Failed(None));
+                    }
+                    BranchRole::Pinned
+                }
+            };
+            // A partial refresh narrows the lookup of the current source only.
+            // Every layer of a nested resolver checks a replacement against the
+            // service's full coverage, even when that layer is on the current path.
+            let requested = EndpointFamilies::from_policy(query.address_family);
+            if role == BranchRole::ReplacementOnly {
+                if policy != requested {
+                    query.address_family = match policy {
+                        EndpointFamilies::Both => AddressFamily::Any,
+                        EndpointFamilies::Ipv4 => AddressFamily::Ipv4Only,
+                        EndpointFamilies::Ipv6 => AddressFamily::Ipv6Only,
+                    };
+                }
+                query.selection = EndpointSelection::Initial;
+            }
+            let mut scopes = Vec::new();
+            let current = query.selection.scope().map(|scope| {
+                scopes.push(ScopeEvidence::new(scope.clone()));
+                0
+            });
+            let answers = BranchAnswers {
+                role,
+                requested,
+                policy,
+                current,
+                scopes,
+                ready: IntoIter::default(),
+                source: Some(EndpointStream::new(
+                    resolver.resolve_endpoints(query).kind,
+                    clock,
+                )),
+            };
+            *self = Self::Polling {
+                answers,
+                branch,
+                policy,
+            };
+        }
+
+        let Self::Polling { answers, .. } = &mut *self else {
+            return Poll::Ready(BranchOutcome::Failed(None));
+        };
+
+        let next = ready!(Pin::new(answers).poll_next(cx));
+        let Self::Polling {
+            mut answers,
+            branch,
+            policy,
+        } = mem::replace(&mut *self, Self::Done)
+        else {
+            return Poll::Ready(BranchOutcome::Failed(None));
+        };
+
+        let mut error = None;
+        if let Some(result) = next {
+            match result {
+                Ok(answer) => {
+                    return Poll::Ready(BranchOutcome::Selected(SelectedStream::Branch(Box::new(
+                        SelectedBranch {
+                            first: Some(answer),
+                            rest: answers,
+                            branch,
+                            policy,
+                        },
+                    ))));
+                }
+                Err(failure) => error = Some(failure),
+            }
+        }
+        if answers.role == BranchRole::Initial
+            && let Some(negative) = answers
+                .scopes
+                .iter_mut()
+                .find(|scope| scope.confirms_empty(policy))
+        {
+            for answer in &mut negative.pending {
+                answer.scope.view.prepend_branch(branch, policy);
+            }
+            return Poll::Ready(BranchOutcome::CompleteNegative(mem::take(
+                &mut negative.pending,
+            )));
+        }
+        let scoped_error = answers
+            .scopes
+            .into_iter()
+            .flat_map(|scope| scope.pending)
+            .rev()
+            .find_map(|answer| match answer.outcome {
+                EndpointOutcome::Failed(error) => Some(error),
+                _ => None,
+            });
+        Poll::Ready(BranchOutcome::Failed(scoped_error.or(error)))
+    }
 }
 
 pin_project! {
@@ -229,15 +462,17 @@ pin_project! {
     // the other family or a replacement is still pending. Only a conclusive
     // primary answer cancels the backup. A refresh of an adopted fallback keeps
     // driving the primary.
-    struct SelectAnswers<C, B, D> {
+    pub(super) struct SelectAnswers<Cl: Clock> {
+        clock: Cl,
         #[pin]
-        current_probe: Option<C>,
-        current_stream: Option<EndpointAnswers>,
+        current_probe: Option<BranchProbe<Cl>>,
+        current_stream: Option<SelectedStream<Cl>>,
         #[pin]
-        candidate_probe: Option<B>,
-        replacement: Option<EndpointAnswers>,
+        candidate_probe: Option<BranchProbe<Cl>>,
+        replacement: Option<SelectedStream<Cl>>,
+        delay_end: Option<Instant>,
         #[pin]
-        delay: Option<D>,
+        delay: Option<Cl::Sleep>,
         source: CurrentSource,
         expected_primary_refresh: Option<(EndpointScope, EndpointFamilies)>,
         primary_covered: FamilyCoverage,
@@ -249,12 +484,7 @@ pin_project! {
     }
 }
 
-impl<C, B, D> Stream for SelectAnswers<C, B, D>
-where
-    C: Future<Output = BranchOutcome>,
-    B: Future<Output = BranchOutcome>,
-    D: Future,
-{
+impl<Cl: Clock> Stream for SelectAnswers<Cl> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -265,7 +495,7 @@ where
             this.current_probe.set(None);
             match outcome {
                 BranchOutcome::Selected(stream) => {
-                    // On an initial lookup, branch_answers only selects the
+                    // On an initial lookup, BranchProbe only selects the
                     // primary once a positive eligible address has arrived.
                     *this.primary_conclusive = *this.source == CurrentSource::Primary
                         && this.expected_primary_refresh.is_none();
@@ -319,20 +549,22 @@ where
         {
             this.candidate_probe.set(None);
             *this.replacement = None;
+            *this.delay_end = None;
             this.delay.set(None);
         }
 
         let current_done = this.current_probe.is_none() && this.current_stream.is_none();
-        if !*this.racing
-            && (current_done
-                || this
-                    .delay
-                    .as_mut()
-                    .as_pin_mut()
-                    .is_some_and(|delay| delay.poll(cx).is_ready()))
-        {
-            *this.racing = true;
-            this.delay.set(None);
+        if !*this.racing {
+            if current_done {
+                *this.racing = true;
+                *this.delay_end = None;
+                this.delay.set(None);
+            } else if let Some(delay_end) = *this.delay_end
+                && poll_until(*this.clock, delay_end, this.delay.as_mut(), cx).is_ready()
+            {
+                *this.racing = true;
+                *this.delay_end = None;
+            }
         }
 
         if *this.racing
@@ -374,7 +606,7 @@ where
         if !*this.delivered
             && let Some(answers) = this.initial_negative.take()
         {
-            let mut stream: EndpointAnswers = Box::pin(stream::iter(answers.into_iter().map(Ok)));
+            let mut stream = SelectedStream::Iter(answers.into_iter());
             let item = stream.poll_next_unpin(cx);
             *this.current_stream = Some(stream);
             *this.delivered = true;
@@ -397,102 +629,19 @@ where
     }
 }
 
-async fn branch_answers(
-    resolver: Arc<dyn Resolve>,
-    mut query: EndpointQuery,
-    branch: ResolutionBranch,
-    policy: EndpointFamilies,
-) -> BranchOutcome {
-    let role = match &mut query.selection {
-        EndpointSelection::Initial => BranchRole::Initial,
-        EndpointSelection::Refresh(scope) => {
-            if scope.view.remove_branch(branch) {
-                BranchRole::Refresh
-            } else {
-                BranchRole::ReplacementOnly
-            }
-        }
-        EndpointSelection::Pinned(scope) => {
-            if !scope.view.remove_branch(branch) {
-                return BranchOutcome::Failed(None);
-            }
-            BranchRole::Pinned
-        }
-    };
-    // A partial refresh narrows the lookup of the current source only.
-    // Every layer of a nested resolver checks a replacement against the
-    // service's full coverage, even when that layer is on the current path.
-    let requested = EndpointFamilies::from_policy(query.address_family);
-    if role == BranchRole::ReplacementOnly {
-        if policy != requested {
-            query.address_family = match policy {
-                EndpointFamilies::Both => AddressFamily::Any,
-                EndpointFamilies::Ipv4 => AddressFamily::Ipv4Only,
-                EndpointFamilies::Ipv6 => AddressFamily::Ipv6Only,
-            };
-        }
-        query.selection = EndpointSelection::Initial;
-    }
-    let mut scopes = Vec::new();
-    let current = query.selection.scope().map(|scope| {
-        scopes.push(ScopeEvidence::new(scope.clone()));
-        0
-    });
-    let mut answers = BranchAnswers {
-        role,
-        requested,
-        policy,
-        current,
-        scopes,
-        ready: IntoIter::default(),
-        source: Some(resolver.resolve_endpoints(query)),
-    };
-    let mut error = None;
-    if let Some(result) = answers.next().await {
-        match result {
-            Ok(answer) => {
-                let selected = stream::iter([Ok(answer)]).chain(answers);
-                return BranchOutcome::Selected(with_branch(selected, branch, policy));
-            }
-            Err(failure) => error = Some(failure),
-        }
-    }
-    if role == BranchRole::Initial
-        && let Some(negative) = answers
-            .scopes
-            .iter_mut()
-            .find(|scope| scope.confirms_empty(policy))
-    {
-        for answer in &mut negative.pending {
-            answer.scope.view.prepend_branch(branch, policy);
-        }
-        return BranchOutcome::CompleteNegative(mem::take(&mut negative.pending));
-    }
-    let scoped_error = answers
-        .scopes
-        .into_iter()
-        .flat_map(|scope| scope.pending)
-        .rev()
-        .find_map(|answer| match answer.outcome {
-            EndpointOutcome::Failed(error) => Some(error),
-            _ => None,
-        });
-    BranchOutcome::Failed(scoped_error.or(error))
-}
-
 // Keep one selection state across the first delivery and all subsequent
 // polls. In particular, nested resolvers can offer a later replacement.
-struct BranchAnswers {
+struct BranchAnswers<S> {
     role: BranchRole,
     requested: EndpointFamilies,
     policy: EndpointFamilies,
     current: Option<usize>,
     scopes: Vec<ScopeEvidence>,
     ready: IntoIter<EndpointAnswer>,
-    source: Option<EndpointAnswers>,
+    source: Option<S>,
 }
 
-impl BranchAnswers {
+impl<S> BranchAnswers<S> {
     fn observe(&mut self, answer: EndpointAnswer) -> Option<EndpointAnswer> {
         let current = self
             .current
@@ -537,7 +686,10 @@ impl BranchAnswers {
     }
 }
 
-impl Stream for BranchAnswers {
+impl<S> Stream for BranchAnswers<S>
+where
+    S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin,
+{
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -559,47 +711,28 @@ impl Stream for BranchAnswers {
     }
 }
 
-fn with_branch(
-    answers: impl Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static,
-    branch: ResolutionBranch,
-    policy: EndpointFamilies,
-) -> EndpointAnswers {
-    Box::pin(answers.map(move |result| {
-        result.map(|mut answer| {
-            answer.scope.view.prepend_branch(branch, policy);
-            answer
-        })
-    }))
-}
-
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
-    use std::future::Future;
     use std::io;
     use std::net::SocketAddr;
-    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::FallbackResolver;
-    use crate::runtime::Resolve;
+    use crate::runtime::{Resolve, ResolvePlan, ResolveRequest, TokioRuntime};
+    use crate::{AddressFamily, AioductError};
 
     fn mock_resolver(addrs: Vec<SocketAddr>, should_err: bool) -> impl Resolve {
-        move |_host: &str,
-              _port: u16|
-              -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+        move |_req: ResolveRequest| {
             let addrs = addrs.clone();
-            Box::pin(async move {
+            async move {
                 if should_err {
-                    Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "mock error",
-                    ))
+                    Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "mock error").into())
                 } else {
-                    addrs
-                        .first()
-                        .copied()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "empty"))
+                    Ok(addrs)
                 }
-            })
+            }
         }
     }
 
@@ -610,8 +743,12 @@ mod tests {
         let fallback = mock_resolver(vec![], true);
 
         let resolver = FallbackResolver::new(primary, fallback);
-        let result = resolver.resolve("example.com", 8080).await.unwrap();
-        assert_eq!(result, addr);
+        let result = resolver
+            .resolve(ResolveRequest::new("example.com", 8080))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
@@ -621,8 +758,12 @@ mod tests {
         let fallback = mock_resolver(vec![addr], false);
 
         let resolver = FallbackResolver::new(primary, fallback);
-        let result = resolver.resolve("example.com", 9090).await.unwrap();
-        assert_eq!(result, addr);
+        let result = resolver
+            .resolve(ResolveRequest::new("example.com", 9090))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
@@ -632,8 +773,31 @@ mod tests {
         let fallback = mock_resolver(vec![addr], false);
 
         let resolver = FallbackResolver::new(primary, fallback);
-        let result = resolver.resolve("empty.com", 9090).await.unwrap();
-        assert_eq!(result, addr);
+        let result = resolver
+            .resolve(ResolveRequest::new("empty.com", 9090))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_family_mismatch_calls_fallback() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let resolver = FallbackResolver::new(
+            mock_resolver(vec![v6], false),
+            mock_resolver(vec![v4], false),
+        );
+        let result = resolver
+            .resolve(
+                ResolveRequest::new("family.example", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![v4]);
     }
 
     #[tokio::test]
@@ -642,8 +806,14 @@ mod tests {
         let fallback = mock_resolver(vec![], true);
 
         let resolver = FallbackResolver::new(primary, fallback);
-        let err = resolver.resolve("fail.com", 80).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        let err = resolver
+            .resolve(ResolveRequest::new("fail.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::AddrNotAvailable)
+        );
         assert!(err.to_string().contains("mock error"));
     }
 
@@ -655,30 +825,20 @@ mod tests {
             mock_resolver(vec![addr], false),
         );
         let outer = FallbackResolver::new(mock_resolver(vec![], true), inner);
-        let result = outer.resolve("chained.com", 7070).await.unwrap();
-        assert_eq!(result, addr);
+        let result = outer
+            .resolve(ResolveRequest::new("chained.com", 7070))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr]);
     }
 
     #[tokio::test]
-    async fn fallback_resolver_resolve_returns_first_from_primary() {
-        // A primary that returns multiple addresses via resolve_all
+    async fn fallback_resolver_returns_all_addresses_from_primary() {
         struct MultiAddrResolver(Vec<SocketAddr>);
         impl Resolve for MultiAddrResolver {
-            fn resolve(
-                &self,
-                _host: &str,
-                _port: u16,
-            ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-                Box::pin(async { Err(io::Error::other("resolve not used")) })
-            }
-
-            fn resolve_all(
-                &self,
-                _host: &str,
-                _port: u16,
-            ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-                let addrs = self.0.clone();
-                Box::pin(async move { Ok(addrs) })
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Ok(self.0.clone()))
             }
         }
 
@@ -689,7 +849,75 @@ mod tests {
         let fallback = mock_resolver(vec![], true);
 
         let resolver = FallbackResolver::new(primary, fallback);
-        let result = resolver.resolve("multi.com", 80).await.unwrap();
-        assert_eq!(result, addr1);
+        let result = resolver
+            .resolve(ResolveRequest::new("multi.com", 80))
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![addr1, addr2, addr3]);
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_expired_deadline_skips_fallback() {
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let calls = fallback_calls.clone();
+        let primary = |_req: ResolveRequest| async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Err(io::Error::other("late failure").into())
+        };
+        let fallback = move |_req: ResolveRequest| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async move { Ok(vec!["10.0.0.9:80".parse().unwrap()]) }
+        };
+
+        let resolver = FallbackResolver::new(primary, fallback);
+        let err = resolver
+            .resolve(
+                ResolveRequest::new("timeout.example", 80)
+                    .with_deadline(Some(Instant::now() + Duration::from_millis(10))),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AioductError::Timeout));
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_applies_address_family_to_fallback_and_nested_branches() {
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.20]:443".parse().unwrap();
+        let canonical_mapped: SocketAddr = "192.0.2.20:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::20]:443".parse().unwrap();
+
+        let resolver = FallbackResolver::new(
+            mock_resolver(vec![], true),
+            mock_resolver(vec![v6, mapped], false),
+        );
+        let addrs = resolver
+            .resolve(
+                ResolveRequest::new("fallback-family.example", 443)
+                    .with_address_family(AddressFamily::Ipv4Only),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(addrs, vec![canonical_mapped]);
+
+        // Nested FallbackResolver: inner fallback returns IPv4-only under Ipv6Only,
+        // so execution continues to the outer fallback.
+        let nested = FallbackResolver::new(
+            FallbackResolver::new(mock_resolver(vec![], true), mock_resolver(vec![v4], false)),
+            mock_resolver(vec![v4, v6], false),
+        );
+        let addrs = nested
+            .resolve(
+                ResolveRequest::new("nested-family.example", 443)
+                    .with_address_family(AddressFamily::Ipv6Only),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(addrs, vec![v6]);
     }
 }

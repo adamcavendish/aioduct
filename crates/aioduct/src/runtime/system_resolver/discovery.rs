@@ -4,20 +4,22 @@
 mod pool;
 
 use std::future::Future;
-use std::io;
 use std::mem;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
-use event_listener::Event;
-use futures_util::stream;
+use event_listener::{Event, EventListener};
+use futures_core::Stream;
+use pin_project_lite::pin_project;
 use scoped_tls::scoped_thread_local;
 
-use super::{EndpointAnswers, EndpointQuery, Resolve, lookup_all};
-use crate::runtime::endpoint_resolution::system_list_answers;
+use super::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, lookup_all};
+use crate::AioductError;
+use crate::runtime::EndpointAnswer;
+use crate::runtime::endpoint_resolution::{Clock, system_list_answers};
+use crate::runtime::resolve_plan::EndpointStream;
 use pool::Pool;
 
 static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| Arc::new(Pool::default()));
@@ -28,7 +30,7 @@ static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| Arc::new(Pool::default()));
 scoped_thread_local!(static CLIENT: Arc<Client>);
 
 #[derive(Default)]
-struct Client {
+pub(in crate::runtime) struct Client {
     closed: AtomicBool,
     shutdown: Event,
 }
@@ -59,47 +61,111 @@ impl Drop for ClientResolver {
 }
 
 impl Resolve for ClientResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        self.inner.resolve(host, port)
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::delegate(self.inner.clone(), request)
     }
 
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        self.inner.resolve_all(host, port)
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-        let client = self.client.clone();
-        let shutdown = client.shutdown.listen();
-        let answers = CLIENT.set(&client, || self.inner.resolve_endpoints(query));
-        let mut active = Some((client, answers, shutdown));
-        Box::pin(stream::poll_fn(move |cx| {
-            let Some((client, answers, shutdown)) = active.as_mut() else {
-                return Poll::Ready(None);
-            };
-            if Pin::new(shutdown).poll(cx).is_pending() {
-                let next = CLIENT.set(client, || answers.as_mut().poll_next(cx));
-                // The last owner can go away during the inner poll.
-                if !client.is_closed() && !matches!(next, Poll::Ready(None)) {
-                    return next;
-                }
-            }
-            // Release the client state and any waiting registration even if
-            // the caller keeps the stream. An active OS call retains its slot.
-            active = None;
-            Poll::Ready(None)
-        }))
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+        EndpointPlan::client_scoped(self.client.clone(), self.inner.clone(), query)
     }
 }
 
-pub(in crate::runtime) fn discover(mut query: EndpointQuery) -> EndpointAnswers {
+pin_project! {
+    struct ClientScopedActive<Cl: Clock> {
+        client: Arc<Client>,
+        answers: EndpointStream<Cl>,
+        #[pin]
+        shutdown: EventListener,
+    }
+}
+
+pin_project! {
+    #[project = ClientScopedStreamProj]
+    pub(in crate::runtime) enum ClientScopedStream<Cl: Clock> {
+        Lazy {
+            client: Arc<Client>,
+            inner: Option<Arc<dyn Resolve>>,
+            query: Option<EndpointQuery>,
+            clock: Cl,
+        },
+        Active {
+            #[pin]
+            active: ClientScopedActive<Cl>,
+        },
+        Done,
+    }
+}
+
+impl<Cl: Clock> ClientScopedStream<Cl> {
+    pub(in crate::runtime) fn new(
+        client: Arc<Client>,
+        inner: Arc<dyn Resolve>,
+        query: EndpointQuery,
+        clock: Cl,
+    ) -> Self {
+        Self::Lazy {
+            client,
+            inner: Some(inner),
+            query: Some(query),
+            clock,
+        }
+    }
+}
+
+impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
+    type Item = Result<EndpointAnswer, AioductError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let ClientScopedStreamProj::Lazy {
+            client,
+            inner,
+            query,
+            clock,
+        } = self.as_mut().project()
+        {
+            // Register the shutdown listener before checking `is_closed` so a
+            // concurrent drop of the last `ClientResolver` cannot miss wake-up.
+            let shutdown = client.shutdown.listen();
+            if client.is_closed() {
+                self.set(Self::Done);
+                return Poll::Ready(None);
+            }
+            let (Some(inner), Some(query)) = (inner.take(), query.take()) else {
+                self.set(Self::Done);
+                return Poll::Ready(None);
+            };
+            let client = client.clone();
+            let answers = CLIENT.set(&client, || {
+                EndpointStream::new(inner.resolve_endpoints(query).kind, *clock)
+            });
+            self.set(Self::Active {
+                active: ClientScopedActive {
+                    client,
+                    answers,
+                    shutdown,
+                },
+            });
+        }
+
+        if let ClientScopedStreamProj::Active { active } = self.as_mut().project() {
+            let active = active.project();
+            if !active.client.is_closed() && active.shutdown.poll(cx).is_pending() {
+                let next = CLIENT.set(active.client, || Pin::new(active.answers).poll_next(cx));
+                // The last owner can go away during the inner poll.
+                if !active.client.is_closed() && !matches!(next, Poll::Ready(None)) {
+                    return next;
+                }
+            }
+        }
+
+        // Release the client state and any waiting registration even if
+        // the caller keeps the stream. An active OS call retains its slot.
+        self.set(Self::Done);
+        Poll::Ready(None)
+    }
+}
+
+pub(in crate::runtime) fn discover(mut query: EndpointQuery) -> EndpointPlan {
     let client = CLIENT.is_set().then(|| CLIENT.with(Arc::clone));
     let host = mem::take(&mut query.host);
     let port = query.port;

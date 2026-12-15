@@ -1,12 +1,15 @@
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::task::{Context, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream};
 use smol::{block_on, channel};
 
 use super::*;
+use crate::runtime::EndpointPlanStream;
+use crate::runtime::resolve_plan::TestRuntime;
 use crate::{
     AddressFamily, AioductError, EndpointOutcome, EndpointSelection, FallbackResolver,
     StaticResolver, SystemResolver,
@@ -53,10 +56,13 @@ fn query() -> EndpointQuery {
     }
 }
 
-async fn stall(resolver: &dyn Resolve, query: EndpointQuery) -> (EndpointAnswers, Release) {
+async fn stall(
+    resolver: &dyn Resolve,
+    query: EndpointQuery,
+) -> (EndpointPlanStream<TestRuntime>, Release) {
     let (gate, started) = channel::unbounded();
     let answers = GATE.set(&gate, || {
-        let mut answers = resolver.resolve_endpoints(query);
+        let mut answers = resolver.resolve_endpoints(query).drive::<TestRuntime>();
         assert!(answers.next().now_or_never().is_none());
         answers
     });
@@ -65,15 +71,15 @@ async fn stall(resolver: &dyn Resolve, query: EndpointQuery) -> (EndpointAnswers
 }
 
 struct Pending {
-    answers: EndpointAnswers,
+    answers: EndpointPlanStream<TestRuntime>,
     wakes: mpsc::Receiver<()>,
 }
 
 impl Pending {
-    fn poll(mut answers: EndpointAnswers) -> Self {
+    fn poll(mut answers: EndpointPlanStream<TestRuntime>) -> Self {
         let (waker, wakes) = wake_signal();
         let mut cx = Context::from_waker(&waker);
-        assert!(answers.as_mut().poll_next(&mut cx).is_pending());
+        assert!(Pin::new(&mut answers).poll_next(&mut cx).is_pending());
         Self { answers, wakes }
     }
 
@@ -94,7 +100,9 @@ async fn stall_pair(resolver: &dyn Resolve) -> Closing {
     let (running, release) = stall(resolver, query()).await;
     let running = Pending::poll(running);
     let (gate, started) = channel::unbounded();
-    let queued = GATE.set(&gate, || Pending::poll(resolver.resolve_endpoints(query())));
+    let queued = GATE.set(&gate, || {
+        Pending::poll(resolver.resolve_endpoints(query()).drive::<TestRuntime>())
+    });
     drop(gate);
     assert!(!started.is_closed() && started.is_empty());
     Closing {
@@ -116,13 +124,13 @@ fn check_closed(mut closing: Closing) {
     closing.release.send(()).unwrap();
 }
 
-fn assert_address(mut answers: EndpointAnswers) {
+fn assert_address(mut answers: EndpointPlanStream<TestRuntime>) {
     let answer = block_on(answers.next()).unwrap().unwrap();
     assert!(matches!(answer.outcome, EndpointOutcome::Addresses(addrs)
         if !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())));
 }
 
-fn assert_waits_for_original(mut retry: EndpointAnswers) {
+fn assert_waits_for_original(mut retry: EndpointPlanStream<TestRuntime>) {
     assert!(matches!(
         block_on(retry.next()),
         Some(Err(AioductError::Timeout))
@@ -138,7 +146,7 @@ fn short_query() -> EndpointQuery {
 }
 
 #[test]
-fn client_budget_preserves_ordinary_single_and_multi_address_lookups() {
+fn client_budget_preserves_ordinary_address_lookups() {
     let host = "service.test";
     let addresses = vec![
         "127.0.0.1:8443".parse().unwrap(),
@@ -147,17 +155,25 @@ fn client_budget_preserves_ordinary_single_and_multi_address_lookups() {
     let mut overrides = StaticResolver::new(None);
     overrides.add(host.into(), addresses.clone());
     let resolver = for_client(Arc::new(overrides));
-    assert_eq!(block_on(resolver.resolve(host, 443)).unwrap(), addresses[0]);
     assert_eq!(
-        block_on(resolver.resolve_all(host, 443)).unwrap(),
+        block_on(
+            resolver
+                .resolve(ResolveRequest::new(host, 443))
+                .drive::<TestRuntime>()
+        )
+        .unwrap(),
         addresses
     );
-    assert_eq!(
-        block_on(resolver.resolve_all("absent.test", 443))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::AddrNotAvailable
-    );
+    let err = block_on(
+        resolver
+            .resolve(ResolveRequest::new("absent.test", 443))
+            .drive::<TestRuntime>(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        AioductError::Io(ref io) if io.kind() == std::io::ErrorKind::AddrNotAvailable
+    ));
 }
 
 #[test]
@@ -170,8 +186,8 @@ fn exhausted_streams_release_client_state_on_completion_and_shutdown() {
         client: Arc::default(),
     };
     let client = Arc::downgrade(&resolver.client);
-    let mut completed = resolver.resolve_endpoints(query());
-    let mut closed = resolver.resolve_endpoints(query());
+    let mut completed = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
+    let mut closed = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
 
     block_on(completed.next()).unwrap().unwrap();
     assert!(block_on(completed.next()).is_none());
@@ -179,6 +195,44 @@ fn exhausted_streams_release_client_state_on_completion_and_shutdown() {
     assert!(block_on(closed.next()).is_none());
     assert!(client.upgrade().is_none());
     drop((completed, closed));
+}
+
+#[test]
+fn dropping_client_resolver_before_driving_or_polling_skips_inner_lookup() {
+    struct CountingEndpoints(Arc<AtomicUsize>);
+
+    impl Resolve for CountingEndpoints {
+        fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            SystemResolver.resolve(request)
+        }
+
+        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            SystemResolver.resolve_endpoints(query)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver = for_client(Arc::new(CountingEndpoints(calls.clone())));
+    let plan = resolver.resolve_endpoints(query());
+    let driven_before_drop = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
+    let expired_resolve = resolver.resolve(
+        ResolveRequest::new("localhost", 443)
+            .with_deadline(Some(Instant::now() - Duration::from_millis(1))),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(resolver);
+
+    let mut answers_before = plan.drive::<TestRuntime>();
+    assert!(block_on(answers_before.next()).is_none());
+    let mut answers_after = driven_before_drop;
+    assert!(block_on(answers_after.next()).is_none());
+    assert!(matches!(
+        block_on(expired_resolve.drive::<TestRuntime>()),
+        Err(AioductError::Timeout)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -196,12 +250,16 @@ fn the_deadline_does_not_release_the_physical_lookup() {
         let mut retry = short_query();
         retry.address_family = AddressFamily::Ipv4Only;
         let (gate, started) = channel::unbounded();
-        let answers = GATE.set(&gate, || resolver.resolve_endpoints(retry));
+        let answers = GATE.set(&gate, || {
+            let mut answers = resolver.resolve_endpoints(retry).drive::<TestRuntime>();
+            assert!(answers.next().now_or_never().is_none());
+            answers
+        });
         drop(gate);
         assert_waits_for_original(answers);
         assert!(started.is_closed() && started.is_empty());
     }
-    let mut fresh = resolver.resolve_endpoints(query());
+    let mut fresh = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     assert!(fresh.next().now_or_never().is_none());
     release.send(()).unwrap();
     assert_address(fresh);
@@ -217,7 +275,7 @@ fn nested_static_and_fallback_branches_use_the_same_client_budget() {
     drop(answers);
 
     // Only the lazy system branch can capture this thread's gate.
-    let retry = resolver.resolve_endpoints(query());
+    let retry = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     let (gate, started) = channel::unbounded();
     let retry = thread::spawn(move || GATE.set(&gate, || Pending::poll(retry)))
         .join()
@@ -225,8 +283,12 @@ fn nested_static_and_fallback_branches_use_the_same_client_budget() {
     assert!(!started.is_closed() && started.is_empty());
     let mut fixed = query();
     fixed.host = "fixed.test".into();
-    assert_address(resolver.resolve_endpoints(fixed));
-    assert_address(SystemResolver.resolve_endpoints(query()));
+    assert_address(resolver.resolve_endpoints(fixed).drive::<TestRuntime>());
+    assert_address(
+        SystemResolver
+            .resolve_endpoints(query())
+            .drive::<TestRuntime>(),
+    );
     assert!(retry.wakes.try_recv().is_err());
     assert!(started.is_empty());
     release.send(()).unwrap();
@@ -242,18 +304,16 @@ fn closing_during_poll_discards_the_ready_answer() {
     struct CloseOnAnswer(channel::Receiver<Arc<dyn Resolve>>);
 
     impl Resolve for CloseOnAnswer {
-        fn resolve(
-            &self,
-            host: &str,
-            port: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-            SystemResolver.resolve(host, port)
+        fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+            SystemResolver.resolve(request)
         }
 
-        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
-            let mut answers = SystemResolver.resolve_endpoints(query);
+        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+            let mut answers = SystemResolver
+                .resolve_endpoints(query)
+                .drive::<TestRuntime>();
             let owner = self.0.clone();
-            Box::pin(stream::once(async move {
+            EndpointPlan::from_stream(stream::once(async move {
                 let answer = answers.next().await.unwrap().unwrap();
                 // Close after the worker replied but before poll_next returns.
                 drop(owner.try_recv().unwrap());
@@ -264,7 +324,7 @@ fn closing_during_poll_discards_the_ready_answer() {
 
     let (send, owner) = channel::bounded(1);
     let resolver = for_client(Arc::new(CloseOnAnswer(owner)));
-    let mut answers = resolver.resolve_endpoints(query());
+    let mut answers = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
     send.try_send(resolver).unwrap();
     assert!(block_on(answers.next()).is_none());
 }
@@ -273,10 +333,16 @@ fn closing_during_poll_discards_the_ready_answer() {
 fn an_expired_or_unpolled_query_never_reaches_a_worker() {
     let (gate, started) = channel::unbounded();
     GATE.set(&gate, || {
-        drop(SystemResolver.resolve_endpoints(query()));
+        drop(
+            SystemResolver
+                .resolve_endpoints(query())
+                .drive::<TestRuntime>(),
+        );
         let mut expired = query();
         expired.deadline = Some(Instant::now());
-        let mut answers = SystemResolver.resolve_endpoints(expired);
+        let mut answers = SystemResolver
+            .resolve_endpoints(expired)
+            .drive::<TestRuntime>();
         assert!(matches!(
             block_on(answers.next()),
             Some(Err(AioductError::Timeout))
@@ -290,24 +356,25 @@ fn an_expired_or_unpolled_query_never_reaches_a_worker() {
 struct WarmSystem(Gate);
 
 impl Resolve for WarmSystem {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        SystemResolver.resolve(host, port)
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        SystemResolver.resolve(request)
     }
 
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         if query.selection == EndpointSelection::Initial {
             let mut initial = StaticResolver::new(None);
             initial.add(query.host.clone(), vec!["127.0.0.1:443".parse().unwrap()]);
-            return Box::pin(initial.resolve_endpoints(query).map(|item| {
-                item.map(|mut answer| {
-                    answer.valid_until = Some(Instant::now());
-                    answer
-                })
-            }));
+            return EndpointPlan::from_stream(
+                initial
+                    .resolve_endpoints(query)
+                    .drive::<TestRuntime>()
+                    .map(|item| {
+                        item.map(|mut answer| {
+                            answer.valid_until = Some(Instant::now());
+                            answer
+                        })
+                    }),
+            );
         }
         GATE.set(&self.0, || SystemResolver.resolve_endpoints(query))
     }
@@ -383,10 +450,18 @@ mod contract {
                         drop(first);
                         let shared = clone.core.resolver.as_ref().unwrap();
                         let independent = second.core.resolver.as_ref().unwrap();
-                        assert_waits_for_original(shared.resolve_endpoints(short_query()));
-                        assert_address(independent.resolve_endpoints(query()));
+                        assert_waits_for_original(
+                            shared
+                                .resolve_endpoints(short_query())
+                                .drive::<TestRuntime>(),
+                        );
+                        assert_address(
+                            independent
+                                .resolve_endpoints(query())
+                                .drive::<TestRuntime>(),
+                        );
                         release.send(()).unwrap();
-                        assert_address(shared.resolve_endpoints(query()));
+                        assert_address(shared.resolve_endpoints(query()).drive::<TestRuntime>());
                     }
                 }
 

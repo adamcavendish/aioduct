@@ -300,33 +300,13 @@ async fn connection_coalescing_reuses_h2_tls_connection() {
     }
 
     impl aioduct::Resolve for CoalescingResolver {
-        fn resolve(
-            &self,
-            host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>> + Send>,
-        > {
-            let addresses = self.addresses(host);
-            Box::pin(async move { Ok(addresses[0]) })
-        }
-
-        fn resolve_all(
-            &self,
-            host: &str,
-            _port: u16,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send,
-            >,
-        > {
-            match host {
+        fn resolve(&self, request: aioduct::ResolveRequest) -> aioduct::ResolvePlan {
+            match request.host.as_str() {
                 "coalesce-a.local" => self.first_calls.fetch_add(1, Ordering::SeqCst),
                 "coalesce-b.local" => self.second_calls.fetch_add(1, Ordering::SeqCst),
                 other => panic!("unexpected lookup for {other}"),
             };
-            let addresses = self.addresses(host);
-            Box::pin(async move { Ok(addresses) })
+            aioduct::ResolvePlan::ready(Ok(self.addresses(&request.host)))
         }
     }
 

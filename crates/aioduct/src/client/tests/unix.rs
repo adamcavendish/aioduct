@@ -97,8 +97,7 @@ async fn smol_unix_dial_inside_tokio_releases_the_only_connection_slot() {
 async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};
     use crate::tls::{Certificate, RustlsConnector};
-    use futures_util::future::BoxFuture;
-    use std::{io, net::SocketAddr, sync::Arc};
+    use std::sync::Arc;
 
     let (quic, cert, counter) = aioduct_test_server::h3::h3_server().await;
     let dns = Arc::new(AtomicUsize::new(0));
@@ -108,12 +107,10 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
             .tls(RustlsConnector::with_extra_roots(&[Certificate::from_der(
                 cert.to_vec(),
             )]))
-            .resolver(
-                move |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    lookups.fetch_add(1, Ordering::Relaxed);
-                    Box::pin(async move { Ok(([127, 0, 0, 1], port).into()) })
-                },
-            )
+            .resolver(move |request: crate::ResolveRequest| {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                async move { Ok(vec![([127, 0, 0, 1], request.port).into()]) }
+            })
             .alt_svc_h3(true)
             .unwrap()
             .timeout(Duration::from_secs(3))

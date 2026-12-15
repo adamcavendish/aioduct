@@ -1,14 +1,15 @@
 use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aioduct::runtime::ConnectorSend;
 use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime, TcpConnector};
-use aioduct::{AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve};
+use aioduct::{
+    AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
+};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
@@ -25,12 +26,8 @@ fn assert_connect_timeout(error: &aioduct::AioductError) {
 struct PendingResolver;
 
 impl Resolve for PendingResolver {
-    fn resolve(
-        &self,
-        _host: &str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(pending())
+    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+        ResolvePlan::from_future(pending())
     }
 }
 

@@ -1,9 +1,10 @@
 use std::io;
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use crate::error::AioductError;
 use crate::proxy::{ProxyEndpoint, ProxyEstablishmentPlan, ProxyScheme};
-use crate::runtime::SocketConfig;
+use crate::runtime::{RuntimeCompletion, SocketConfig};
 use crate::socks4::{socks4_handshake_async, socks4a_handshake_async};
 use crate::socks5::socks5_handshake_async;
 
@@ -26,26 +27,32 @@ pub(super) struct ProxyConnectCandidates {
 }
 
 impl ProxyConnectCandidates {
-    pub(super) async fn resolve<B: 'static>(
+    pub(super) async fn resolve<R: RuntimeCompletion, B: 'static>(
         core: &HttpEngineCore<B>,
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
+        deadline: Option<Instant>,
     ) -> Result<Self, AioductError> {
         plan.validate_force_addr(force_addr)?;
-        let first_proxy_addrs = resolve_endpoint(core, plan.first().endpoint()).await?;
+        let first_proxy = plan.first().endpoint();
+        let first_proxy_addrs = core
+            .resolve_all_authority_on::<R>(first_proxy.host(), first_proxy.port(), deadline)
+            .await?;
         let (first_target, first_target_force_addr) = match plan.second() {
             Some(hop) => (hop.endpoint(), None),
             None => (plan.origin(), force_addr),
         };
-        let first_target_addrs = resolve_target(
+        let first_target_addrs = resolve_target::<R, _>(
             core,
             plan.first().scheme(),
             first_target,
             first_target_force_addr,
+            deadline,
         )
         .await?;
         let second_target_addrs = if let Some(second) = plan.second() {
-            resolve_target(core, second.scheme(), plan.origin(), force_addr).await?
+            resolve_target::<R, _>(core, second.scheme(), plan.origin(), force_addr, deadline)
+                .await?
         } else {
             vec![None]
         };
@@ -102,21 +109,12 @@ where
     }
 }
 
-async fn resolve_endpoint<B: 'static>(
-    core: &HttpEngineCore<B>,
-    endpoint: &ProxyEndpoint,
-) -> Result<Vec<SocketAddr>, AioductError> {
-    let addrs = core
-        .resolve_all_authority_raw(endpoint.host(), endpoint.port())
-        .await?;
-    Ok(addrs)
-}
-
-async fn resolve_target<B: 'static>(
+async fn resolve_target<R: RuntimeCompletion, B: 'static>(
     core: &HttpEngineCore<B>,
     scheme: &ProxyScheme,
     target: &ProxyEndpoint,
     force_addr: Option<SocketAddr>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<Option<SocketAddr>>, AioductError> {
     if let Some(addr) = force_addr {
         if matches!(scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a) && !addr.is_ipv4() {
@@ -131,7 +129,9 @@ async fn resolve_target<B: 'static>(
         return Ok(vec![None]);
     }
 
-    let addrs = resolve_endpoint(core, target).await?;
+    let addrs = core
+        .resolve_all_authority_on::<R>(target.host(), target.port(), deadline)
+        .await?;
     let candidates = addrs
         .into_iter()
         .filter_map(|addr| match scheme {

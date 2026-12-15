@@ -16,7 +16,6 @@ use http::{Method, StatusCode, Uri, Version};
 use http_body::Body;
 use http_body_util::{BodyExt, Full};
 
-use super::super::discovery::Discovery;
 use super::super::execute_machine::{
     ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, PreparedBody,
 };
@@ -28,7 +27,6 @@ use super::super::{
 use crate::address_family::AddressFamily;
 use crate::body::{RequestBody, RequestBodySend};
 use crate::cache::{CacheLookup, HttpCache};
-use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
 use crate::decompress::AcceptEncoding;
 use crate::digest_auth::DigestAuth;
@@ -116,7 +114,7 @@ fn empty_core() -> HttpEngineCore<()> {
         cookie_jar: None,
         proxy: None,
         proxy_chain: None,
-        client_side_load_balancing: None,
+        client_side_load_balancing: false,
         resolver: None,
         auto_tune: None,
         http2: None,
@@ -241,9 +239,7 @@ fn execute_machine_fresh_cache_hit_short_circuits_without_dispatch() {
 fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
     let mut core = empty_core();
     core.redirect_policy = RedirectPolicy::limited(2);
-    core.client_side_load_balancing = Some(Arc::new(Discovery::new(
-        ClientSideLoadBalancingConfig::default(),
-    )));
+    core.client_side_load_balancing = true;
     let observer = RecordingObserver::default();
 
     let pinned: SocketAddr = "127.0.0.1:8080".parse().unwrap();

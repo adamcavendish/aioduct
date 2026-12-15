@@ -72,26 +72,14 @@ struct DialAddresses {
 }
 
 impl crate::Resolve for DialAddresses {
-    fn resolve(
-        &self,
-        _: &str,
-        _: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        Box::pin(std::future::ready(Ok(self.fresh)))
-    }
-
-    fn resolve_all(
-        &self,
-        _: &str,
-        _: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+    fn resolve(&self, _: crate::ResolveRequest) -> crate::ResolvePlan {
         let addrs = self
             .first
             .lock()
             .unwrap()
             .take()
             .unwrap_or_else(|| vec![self.fresh]);
-        Box::pin(std::future::ready(Ok(addrs)))
+        crate::ResolvePlan::ready(Ok(addrs))
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{
     BodyExt, Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Response,
-    SocketAddr, TcpConnector, start_server_tokio, start_server_with_tokio,
+    TcpConnector, start_server_tokio, start_server_with_tokio,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -284,13 +284,10 @@ fn local_configured_retry_recovers_from_connection_error() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .resolver(move |_host: &str, _port: u16| {
+            .resolver(move |_request: aioduct::ResolveRequest| {
                 let attempt = resolver_calls.fetch_add(1, Ordering::SeqCst);
                 let addr = if attempt == 0 { dead_addr } else { live_addr };
-                Box::pin(async move { Ok(addr) })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send>,
-                    >
+                async move { Ok(vec![addr]) }
             })
             .observer(recorder.clone())
             .retry(

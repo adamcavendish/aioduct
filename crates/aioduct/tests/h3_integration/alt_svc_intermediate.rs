@@ -1,5 +1,3 @@
-use std::io;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt::TcpConnector};
@@ -7,7 +5,6 @@ use aioduct::tls::{Certificate, RustlsConnector};
 use aioduct::{HttpCache, HttpEngineBuilder, HttpEngineSend, RetryConfig};
 use aioduct_test_server::{ConnectionCounter, h3::h3_server_streaming, tls::tls_server_with};
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use http::header::{
     ALT_SVC, AUTHORIZATION, CACHE_CONTROL, ETAG, IF_NONE_MATCH, LOCATION, WWW_AUTHENTICATE,
 };
@@ -140,11 +137,9 @@ impl Peers {
     fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
         HttpEngineSend::<R, C>::builder()
             .tls(RustlsConnector::with_extra_roots(&self.roots))
-            .resolver(
-                |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    Box::pin(async move { Ok(([127, 0, 0, 1], port).into()) })
-                },
-            )
+            .resolver(|request: aioduct::ResolveRequest| async move {
+                Ok(vec![([127, 0, 0, 1], request.port).into()])
+            })
             .alt_svc_h3(true)
             .unwrap()
             .timeout(Duration::from_secs(5))
@@ -457,11 +452,9 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
             .tls(RustlsConnector::with_extra_roots(&roots))
             .alt_svc_h3(true)
             .unwrap()
-            .resolver(
-                |_: &str, port| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                    Box::pin(async move { Ok(([127, 0, 0, 1], port).into()) })
-                },
-            )
+            .resolver(|request: aioduct::ResolveRequest| async move {
+                Ok(vec![([127, 0, 0, 1], request.port).into()])
+            })
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();

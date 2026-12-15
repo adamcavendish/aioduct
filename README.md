@@ -504,8 +504,11 @@ pub trait ConnectorLocal: 'static {
 
 /// Pluggable DNS resolution.
 pub trait Resolve: Send + Sync + 'static {
-    fn resolve(&self, host: &str, port: u16)
-        -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>;
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan;
+
+    fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointPlan {
+        EndpointPlan::unsupported()
+    }
 }
 ```
 

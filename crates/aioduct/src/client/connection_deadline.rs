@@ -215,11 +215,18 @@ impl ConnectionDeadline {
         // The timer wakes a pending caller. Check the absolute deadline before
         // each poll as well: a late poll can otherwise launch another address.
         let future = std::pin::pin!(future);
-        self.acquisition_deadline()
+        let result = self
+            .acquisition_deadline()
             .before_dispatch(async {
                 crate::timeout::connect_timeout::<R, _, _>(future, self.remaining()?).await
             })
-            .await?
+            .await?;
+        // If an inner operation with the same monotonic deadline returned a
+        // generic Timeout just as this budget elapsed, preserve the phase error.
+        if matches!(result, Err(AioductError::Timeout)) {
+            self.acquisition_deadline().check()?;
+        }
+        result
     }
 
     /// Run a single proxy establishment step under the shared connection budget,

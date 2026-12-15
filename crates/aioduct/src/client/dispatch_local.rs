@@ -408,7 +408,11 @@ where
                     observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
                 });
                 let resolved = connection_deadline
-                    .run::<R, _, _>(self.core.resolve_all_authority_raw(host, port))
+                    .run::<R, _, _>(self.core.resolve_all_authority_on::<R>(
+                        host,
+                        port,
+                        connection_deadline.acquisition_deadline().end,
+                    ))
                     .await;
                 if let Some(acquisition) = &mut dns_acquisition {
                     acquisition.result(&resolved);

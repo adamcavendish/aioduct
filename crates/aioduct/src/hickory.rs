@@ -3,7 +3,6 @@ mod discovery;
 use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use hickory_resolver::{
@@ -12,7 +11,7 @@ use hickory_resolver::{
     net::runtime::TokioRuntimeProvider,
 };
 
-use crate::runtime::{EndpointAnswers, EndpointQuery, Resolve};
+use crate::runtime::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest};
 
 /// DNS resolver backed by Hickory DNS (formerly Trust-DNS).
 ///
@@ -100,7 +99,7 @@ fn socket_addrs_from_ips(
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            "no addresses found",
+            "DNS resolution failed: no addresses found",
         ));
     }
     Ok(addrs)
@@ -109,37 +108,32 @@ fn socket_addrs_from_ips(
 // No Default impl — use HickoryResolver::new() which returns Result.
 
 impl Resolve for HickoryResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<SocketAddr>> + Send>> {
-        let fut = self.resolve_all(host, port);
-        Box::pin(async move {
-            let addrs = fut.await?;
-            addrs.into_iter().next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses resolved")
-            })
-        })
-    }
-
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
         let resolver = self.resolver.clone();
-        let host = host.to_owned();
-        Box::pin(async move {
+        let host = request.host;
+        let port = request.port;
+        let family = request.address_family;
+        let deadline = request.deadline;
+        ResolvePlan::from_future(async move {
             let lookup = resolver
                 .lookup_ip(host.as_str())
                 .await
                 .map_err(|e| io::Error::other(format!("DNS resolution failed: {e}")))?;
-            socket_addrs_from_ips(lookup.iter(), port)
+            let addrs = socket_addrs_from_ips(lookup.iter(), port)?;
+            let filtered = family.apply(addrs);
+            if filtered.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "DNS resolution failed: no addresses matched the requested address family",
+                )
+                .into());
+            }
+            Ok(filtered)
         })
+        .with_deadline(deadline)
     }
 
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         self.discovery.resolve(self.resolver.clone(), query)
     }
 }
@@ -230,16 +224,24 @@ mod tests {
     #[tokio::test]
     async fn hickory_resolve_localhost() {
         let resolver = HickoryResolver::new().unwrap();
-        let addr = resolver.resolve("localhost", 80).await;
-        assert!(addr.is_ok(), "resolve localhost failed: {addr:?}");
-        assert_eq!(addr.unwrap().port(), 80);
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 80))
+            .drive::<crate::runtime::TokioRuntime>()
+            .await;
+        assert!(addrs.is_ok(), "resolve localhost failed: {addrs:?}");
+        let addrs = addrs.unwrap();
+        assert!(!addrs.is_empty());
+        assert_eq!(addrs[0].port(), 80);
     }
 
     #[tokio::test]
     async fn hickory_resolve_all_localhost() {
         let resolver = HickoryResolver::new().unwrap();
-        let addrs = resolver.resolve_all("localhost", 8080).await;
-        assert!(addrs.is_ok(), "resolve_all localhost failed: {addrs:?}");
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 8080))
+            .drive::<crate::runtime::TokioRuntime>()
+            .await;
+        assert!(addrs.is_ok(), "resolve localhost failed: {addrs:?}");
         let addrs = addrs.unwrap();
         assert!(!addrs.is_empty());
         for addr in &addrs {
@@ -257,16 +259,11 @@ mod tests {
     async fn hickory_resolve_nonexistent_host_errors() {
         let resolver = HickoryResolver::new().unwrap();
         let result = resolver
-            .resolve("this.host.definitely.does.not.exist.invalid", 80)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn hickory_resolve_all_nonexistent_host_errors() {
-        let resolver = HickoryResolver::new().unwrap();
-        let result = resolver
-            .resolve_all("this.host.definitely.does.not.exist.invalid", 80)
+            .resolve(ResolveRequest::new(
+                "this.host.definitely.does.not.exist.invalid",
+                80,
+            ))
+            .drive::<crate::runtime::TokioRuntime>()
             .await;
         assert!(result.is_err());
     }
@@ -274,8 +271,12 @@ mod tests {
     #[tokio::test]
     async fn hickory_resolve_preserves_port() {
         let resolver = HickoryResolver::new().unwrap();
-        let addr = resolver.resolve("localhost", 12345).await.unwrap();
-        assert_eq!(addr.port(), 12345);
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 12345))
+            .drive::<crate::runtime::TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(addrs[0].port(), 12345);
     }
 
     #[tokio::test]
@@ -283,7 +284,10 @@ mod tests {
         let resolver =
             HickoryResolver::from_config(ResolverConfig::default(), ResolverOpts::default())
                 .unwrap();
-        let addr = resolver.resolve("localhost", 80).await;
-        assert!(addr.is_ok());
+        let addrs = resolver
+            .resolve(ResolveRequest::new("localhost", 80))
+            .drive::<crate::runtime::TokioRuntime>()
+            .await;
+        assert!(addrs.is_ok());
     }
 }

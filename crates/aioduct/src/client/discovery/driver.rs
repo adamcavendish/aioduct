@@ -7,35 +7,38 @@ use std::time::{Duration, Instant};
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Shared};
 use futures_util::{FutureExt, StreamExt};
 
-use super::{Batch, Origin, Outcome, PoolOrigin, State, check_direct, discovery_route};
+use super::{
+    AnswerStream, Batch, Origin, Outcome, PoolOrigin, State, check_direct, discovery_route,
+};
 use crate::endpoint_discovery::membership::{NextRefresh, Publication, RoundId};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::executor::{Session, yield_once};
 use crate::timeout::race_deadline;
 use crate::{
-    AddressFamily, AioductError, EndpointAnswers, EndpointDiscoveryErrorKind, EndpointFamilies,
-    EndpointQuery, EndpointSelection, NoEndpointsReason,
+    AddressFamily, AioductError, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointQuery,
+    EndpointSelection, NoEndpointsReason,
 };
 
 // The logical lookup belongs to the origin. Request and connection clocks
 // bound individual waits, never the shared resolver or its other callers.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct Driver<B> {
-    origin: Arc<Origin<B>>,
+pub(super) struct Driver<B, S: AnswerStream> {
+    origin: Arc<Origin<B, S>>,
     session: Session,
     stopped: bool,
 }
 
-// The shared work retains the engine's actual body type. A local pool
-// never crosses executors. Send clients can drive a lookup from any session.
-pub(super) struct Lookup<B> {
+// The shared work retains the engine's actual body type and endpoint stream.
+// A local pool never crosses executors. Send clients can drive a lookup from
+// any session.
+pub(super) struct Lookup<B, S: AnswerStream> {
     end: Instant,
-    work: Shared<Resolution<B>>,
+    work: Shared<Resolution<B, S>>,
     cancel: AbortHandle,
 }
 
-impl<B> Clone for Lookup<B> {
+impl<B, S: AnswerStream> Clone for Lookup<B, S> {
     fn clone(&self) -> Self {
         Self {
             end: self.end,
@@ -45,16 +48,20 @@ impl<B> Clone for Lookup<B> {
     }
 }
 
-struct Resolution<B> {
-    origin: Weak<Origin<B>>,
+struct Resolution<B, S: AnswerStream> {
+    origin: Weak<Origin<B, S>>,
     id: RoundId,
     end: Instant,
     start: Option<(EndpointFamilies, EndpointSelection, AbortRegistration)>,
-    answers: Option<Abortable<EndpointAnswers>>,
+    answers: Option<Abortable<S>>,
 }
 
-impl<B> Lookup<B> {
-    fn start(origin: &Arc<Origin<B>>, state: &mut State<B>, families: EndpointFamilies) -> Self {
+impl<B, S: AnswerStream> Lookup<B, S> {
+    fn start(
+        origin: &Arc<Origin<B, S>>,
+        state: &mut State<B, S>,
+        families: EndpointFamilies,
+    ) -> Self {
         let start = Instant::now();
         let end = start + LOOKUP_TIMEOUT;
         state.schedule.last_start = Some(start);
@@ -90,7 +97,7 @@ impl<B> Lookup<B> {
     }
 }
 
-impl<B> Future for Resolution<B> {
+impl<B, S: AnswerStream> Future for Resolution<B, S> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -144,8 +151,8 @@ impl<B> Future for Resolution<B> {
     }
 }
 
-impl<B> Driver<B> {
-    pub(super) fn new(origin: Arc<Origin<B>>, session: Session) -> Self {
+impl<B, S: AnswerStream> Driver<B, S> {
+    pub(super) fn new(origin: Arc<Origin<B, S>>, session: Session) -> Self {
         Self {
             origin,
             session,
@@ -208,13 +215,13 @@ impl<B> Driver<B> {
     }
 }
 
-impl<B> Origin<B> {
+impl<B, S: AnswerStream> Origin<B, S> {
     fn resolve(
         &self,
         families: EndpointFamilies,
         selection: EndpointSelection,
         end: Instant,
-    ) -> Result<EndpointAnswers, AioductError> {
+    ) -> Result<S, AioductError> {
         // Recheck the requesting URI at launch. Paths on the same origin can
         // have different proxy rules. A proxy chain never passes admission.
         let uri = {
@@ -240,7 +247,7 @@ impl<B> Origin<B> {
             .resolver
             .upgrade()
             .ok_or_else(|| io::Error::other("resolver closed"))?;
-        Ok(resolver.resolve_endpoints(EndpointQuery {
+        Ok((self.drive)(resolver.resolve_endpoints(EndpointQuery {
             host: destination.authority().host().to_ascii_lowercase(),
             port: destination.effective_port(),
             address_family: match families {
@@ -250,7 +257,7 @@ impl<B> Origin<B> {
             },
             selection,
             deadline: Some(end),
-        }))
+        })))
     }
 
     pub(super) fn finish(&self, id: RoundId, error: Option<AioductError>) {
@@ -314,10 +321,10 @@ impl Batch {
     }
 }
 
-impl<B> State<B> {
+impl<B, S: AnswerStream> State<B, S> {
     // A runtime can discard a task at any poll. Release its stream and
     // notify waiters outside the lock if no other session can drive it.
-    fn unregister(&mut self, session: Session) -> (Option<Batch>, Option<Lookup<B>>) {
+    fn unregister(&mut self, session: Session) -> (Option<Batch>, Option<Lookup<B, S>>) {
         self.drivers.retain(|driver| *driver != session);
         if self.drivers.is_empty() {
             self.uri = None;
@@ -328,7 +335,7 @@ impl<B> State<B> {
     }
 }
 
-impl<B> Drop for Driver<B> {
+impl<B, S: AnswerStream> Drop for Driver<B, S> {
     fn drop(&mut self) {
         if !self.stopped {
             let pending = self.origin.state.lock().unregister(self.session);

@@ -59,7 +59,7 @@ fn empty_core() -> HttpEngineCore<()> {
         cookie_jar: None,
         proxy: None,
         proxy_chain: None,
-        client_side_load_balancing: None,
+        client_side_load_balancing: false,
         resolver: None,
         auto_tune: None,
         http2: None,

@@ -4,13 +4,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::lookup_all;
-use crate::{AioductError, RuntimeCompletion};
+use crate::{AioductError, ResolveRequest, RuntimeCompletion};
 
 #[test]
 fn empty_system_address_list_is_an_error() {
     let empty: &[SocketAddr] = &[];
     let error = lookup_all(empty).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    assert!(AioductError::Io(error).is_dns());
 }
 
 #[test]
@@ -30,9 +31,14 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
     }
 
     let resolver = CustomRuntime::default_resolver().unwrap();
-    let address = CustomRuntime::block_on(resolver.resolve("localhost", 8080))
-        .unwrap()
-        .unwrap();
-    assert!(address.ip().is_loopback());
-    assert_eq!(address.port(), 8080);
+    let addresses = CustomRuntime::block_on(
+        resolver
+            .resolve(ResolveRequest::new("localhost", 8080))
+            .drive::<CustomRuntime>(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!addresses.is_empty());
+    assert!(addresses[0].ip().is_loopback());
+    assert_eq!(addresses[0].port(), 8080);
 }

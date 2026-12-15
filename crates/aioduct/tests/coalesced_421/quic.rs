@@ -1,8 +1,10 @@
+use std::io;
+
 use super::{
-    A, Arc, B, BoxFuture, Bytes, Duration, HttpEngineSend, Peer, SocketAddr, StatusCode,
-    TcpConnector, TokioRuntime, Trace, Version, assert_alias_occupancy, cancel_after_submission,
-    get, h2_peer, io, one_shot, pause_b_dns_after, recovery, refund_while_signing, reply, retry,
-    tls, verify_tls_policy, zero_wait_alias,
+    A, Arc, B, Bytes, Duration, HttpEngineSend, Peer, StatusCode, TcpConnector, TokioRuntime,
+    Trace, Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer, one_shot,
+    pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls, verify_tls_policy,
+    zero_wait_alias,
 };
 use bytes::Buf;
 
@@ -271,14 +273,12 @@ async fn queued_h3_alias_requires_the_same_advertised_service() {
     let addr = peer.addr;
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                if host == "edge-b.pool.test" {
-                    lookups.fetch_add(1, Ordering::Relaxed);
-                }
-                Box::pin(async move { Ok(addr) })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            if request.host == "edge-b.pool.test" {
+                lookups.fetch_add(1, Ordering::Relaxed);
+            }
+            async move { Ok(vec![addr]) }
+        })
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -416,19 +416,17 @@ async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
             tcp.root.clone(),
             quic.root.clone(),
         ]))
-        .resolver(
-            move |host: &str, port: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let addr = match host {
-                    "edge.pool.test" => {
-                        assert_eq!(port, 443);
-                        quic_addr
-                    }
-                    A | B => tcp_addr,
-                    other => panic!("unexpected host {other}"),
-                };
-                Box::pin(async move { Ok(addr) })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let addr = match request.host.as_str() {
+                "edge.pool.test" => {
+                    assert_eq!(request.port, 443);
+                    quic_addr
+                }
+                A | B => tcp_addr,
+                other => panic!("unexpected host {other}"),
+            };
+            async move { Ok(vec![addr]) }
+        })
         .alt_svc_h3(true)
         .unwrap()
         .retry(retry().max_retries(1))
@@ -606,18 +604,16 @@ async fn failed_alias_dns_falls_back_to_the_tcp_origin_with_one_service_lookup()
         .tls(tls)
         .alt_svc_h3(true)
         .unwrap()
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let result = if host != "edge.pool.test" {
-                    Ok(tcp_addr)
-                } else if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(quic_addr)
-                } else {
-                    Err(io::ErrorKind::NotFound.into())
-                };
-                Box::pin(async move { result })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let result = if request.host != "edge.pool.test" {
+                Ok(vec![tcp_addr])
+            } else if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(vec![quic_addr])
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound).into())
+            };
+            async move { result }
+        })
         .build()
         .unwrap();
     for origin in [A, B] {
@@ -667,21 +663,19 @@ async fn queued_service_dns(alias_published_first: bool, dns: QueuedServiceDns) 
         ]))
         .alt_svc_h3(true)
         .unwrap()
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let service = host == "edge.pool.test";
-                let alternate = service || host == "new.pool.test";
-                let delayed_error = service && calls.fetch_add(1, Ordering::Relaxed) == 2;
-                let mut gate = gate.clone();
-                Box::pin(async move {
-                    if delayed_error {
-                        gate.wait_for(|open| *open).await.unwrap();
-                        return Err(io::ErrorKind::NotFound.into());
-                    }
-                    Ok(if alternate { quic_addr } else { tcp_addr })
-                })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let service = request.host == "edge.pool.test";
+            let alternate = service || request.host == "new.pool.test";
+            let delayed_error = service && calls.fetch_add(1, Ordering::Relaxed) == 2;
+            let mut gate = gate.clone();
+            async move {
+                if delayed_error {
+                    gate.wait_for(|open| *open).await.unwrap();
+                    return Err(io::Error::from(io::ErrorKind::NotFound).into());
+                }
+                Ok(vec![if alternate { quic_addr } else { tcp_addr }])
+            }
+        })
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
@@ -790,12 +784,10 @@ async fn different_udp_destinations_at_the_same_ip_open_separate_connections() {
     let client = a
         .builder::<TokioRuntime, TcpConnector>()
         .tls(tls)
-        .resolver(
-            move |host: &str, _: u16| -> BoxFuture<'static, io::Result<SocketAddr>> {
-                let addr = if host == A { a_addr } else { b_addr };
-                Box::pin(async move { Ok(addr) })
-            },
-        )
+        .resolver(move |request: aioduct::ResolveRequest| {
+            let addr = if request.host == A { a_addr } else { b_addr };
+            async move { Ok(vec![addr]) }
+        })
         .build()
         .unwrap();
     assert_eq!(get(&a, &client, A, "/warm").await, StatusCode::OK);

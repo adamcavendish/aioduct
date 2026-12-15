@@ -9,6 +9,7 @@ use std::time::Instant;
 use aioduct_test_server::ConnectionCounter;
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;
+#[cfg(feature = "tokio")]
 use futures_util::FutureExt;
 #[cfg(any(feature = "tokio", feature = "compio"))]
 use http::Version;
@@ -326,13 +327,13 @@ macro_rules! test_routes {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let dns = calls.clone();
                 let client = crate::$client::<$rt, TcpConnector>::builder()
-                    .resolver(move |_: &str, _: u16| {
+                    .resolver(move |_: crate::ResolveRequest| {
                         let addr = if dns.fetch_add(1, Ordering::SeqCst) == 0 {
                             first
                         } else {
                             second
                         };
-                        ready(Ok(addr)).boxed()
+                        ready(Ok(vec![addr]))
                     })
                     .pool_max_connections_per_key(3)
                     .timeout(Duration::from_secs(5))
@@ -1195,13 +1196,13 @@ async fn tokio_adaptive_h2c_h1_redial_rejects_queued_and_new_requests_at_capacit
 #[cfg(all(feature = "tokio", feature = "rustls"))]
 fn resolve_first_then(a: SocketAddr, b: SocketAddr) -> impl crate::runtime::Resolve {
     let calls = AtomicUsize::new(0);
-    move |_: &str, _: u16| {
+    move |_: crate::ResolveRequest| {
         let addr = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
             a
         } else {
             b
         };
-        ready(Ok(addr)).boxed()
+        ready(Ok(vec![addr]))
     }
 }
 
@@ -1481,14 +1482,14 @@ impl CoalescingServer {
             .tls(RustlsConnector::with_extra_roots(std::slice::from_ref(
                 &self.cert,
             )))
-            .resolver(move |host: &str, _: u16| {
-                lookups.lock().unwrap().push(host.to_owned());
-                let result = if host == "unreachable.test" {
-                    Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
+            .resolver(move |request: crate::ResolveRequest| {
+                lookups.lock().unwrap().push(request.host.clone());
+                let result = if request.host == "unreachable.test" {
+                    Err(io::Error::from(io::ErrorKind::AddrNotAvailable).into())
                 } else {
-                    Ok(addr)
+                    Ok(vec![addr])
                 };
-                ready(result).boxed()
+                ready(result)
             })
             .connection_coalescing(true)
             .timeout(Duration::from_secs(5))

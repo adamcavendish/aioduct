@@ -7,15 +7,9 @@ async fn failing_client() -> (aioduct::TokioClient, Arc<AtomicU32>) {
     let calls = Arc::new(AtomicU32::new(0));
     let resolutions = calls.clone();
     let client = aioduct::TokioClient::builder()
-        .resolver(move |_: &str, _: u16| {
+        .resolver(move |_: aioduct::ResolveRequest| {
             resolutions.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(addr) })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>>
-                            + Send,
-                    >,
-                >
+            async move { Ok(vec![addr]) }
         })
         .build()
         .unwrap();

@@ -12,10 +12,10 @@ use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
 
 use super::executor::Session;
-use super::system_resolver::discover;
+use super::system_resolver::{discover, finalize_resolved_addrs};
 use super::{
-    BlockingRuntime, ConnectorLocal, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion,
-    RuntimeLocal, TransportLifetime,
+    BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
+    ResolveRequest, RuntimeCompletion, RuntimeLocal, TransportLifetime,
 };
 
 type CompioPollFd = compio_runtime::fd::PollFd<compio_net::SocketWithState>;
@@ -450,44 +450,23 @@ where
 pub struct DefaultResolver;
 
 impl Resolve for DefaultResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
-        let addresses = self.resolve_all(host, port);
-        Box::pin(async move {
-            addresses.await?.into_iter().next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses found")
-            })
-        })
-    }
-
-    fn resolve_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-        let addr = format!("{host}:{port}");
-        Box::pin(async move {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let addr = format!("{}:{}", request.host, request.port);
+        let family = request.address_family;
+        let deadline = request.deadline;
+        ResolvePlan::from_future(async move {
             let addrs = compio_runtime::spawn_blocking(move || {
                 use std::net::ToSocketAddrs;
                 addr.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>())
             })
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
-            let addrs = addrs?;
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "no addresses found",
-                ));
-            }
-            Ok(addrs)
+            Ok(finalize_resolved_addrs(addrs?, family)?)
         })
+        .with_deadline(deadline)
     }
 
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointAnswers {
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         discover(query)
     }
 }
@@ -684,27 +663,35 @@ mod tests {
         });
     }
 
-    // ── DefaultResolver resolve_all error ─────────────────────────────
+    // ── DefaultResolver invalid host & localhost ──────────────────────
 
     #[test]
-    fn default_resolver_resolve_all_invalid_host_errors() {
-        use crate::runtime::Resolve;
+    fn default_resolver_invalid_host_errors() {
+        use crate::runtime::{Resolve, ResolveRequest};
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let resolver = DefaultResolver;
             let result = resolver
-                .resolve_all("this.host.does.not.exist.invalid", 80)
+                .resolve(ResolveRequest::new("this.host.does.not.exist.invalid", 80))
+                .drive::<CompioRuntime>()
                 .await;
             assert!(result.is_err());
         });
     }
 
     #[test]
-    fn default_resolver_resolve_single() {
-        use crate::runtime::Resolve;
+    fn default_resolver_resolves_localhost() {
+        use crate::runtime::{Resolve, ResolveRequest};
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let resolver = DefaultResolver;
-            let addr = resolver.resolve("localhost", 80).await.unwrap();
-            assert_eq!(addr.port(), 80);
+            let addrs = resolver
+                .resolve(ResolveRequest::new("localhost", 80))
+                .drive::<CompioRuntime>()
+                .await
+                .unwrap();
+            assert!(!addrs.is_empty());
+            for addr in &addrs {
+                assert_eq!(addr.port(), 80);
+            }
         });
     }
 
@@ -750,33 +737,6 @@ mod tests {
         let val = 42u32;
         let io = CompioIo::new(val);
         assert_eq!(*io.inner(), 42u32);
-    }
-
-    // ── DefaultResolver resolve_all ────────────────────────────────────
-
-    #[test]
-    fn default_resolver_resolve_all_multiple() {
-        use crate::runtime::Resolve;
-        compio_runtime::Runtime::new().unwrap().block_on(async {
-            let resolver = DefaultResolver;
-            let addrs = resolver.resolve_all("localhost", 80).await.unwrap();
-            assert!(!addrs.is_empty());
-            for addr in &addrs {
-                assert_eq!(addr.port(), 80);
-            }
-        });
-    }
-
-    #[test]
-    fn default_resolver_invalid_host_errors() {
-        use crate::runtime::Resolve;
-        compio_runtime::Runtime::new().unwrap().block_on(async {
-            let resolver = DefaultResolver;
-            let result = resolver
-                .resolve("this.host.does.not.exist.invalid", 80)
-                .await;
-            assert!(result.is_err());
-        });
     }
 
     // ── CompioSleep new() constructor ──────────────────────────────────

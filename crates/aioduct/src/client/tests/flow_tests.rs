@@ -1016,17 +1016,7 @@ async fn hsts_include_subdomains_end_to_end() {
         .add_root_certificates(&[cert])
         .danger_accept_invalid_hostnames(true)
         .timeout(std::time::Duration::from_secs(5))
-        .resolver({
-            move |_host: &str, _port: u16| {
-                Box::pin(async move { Ok(addr) })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<Output = std::io::Result<std::net::SocketAddr>>
-                                + Send,
-                        >,
-                    >
-            }
-        })
+        .resolver(move |_request: crate::ResolveRequest| async move { Ok(vec![addr]) })
         .build()
         .unwrap();
 
