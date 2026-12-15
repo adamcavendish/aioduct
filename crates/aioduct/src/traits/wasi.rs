@@ -36,6 +36,17 @@ where
     inner: crate::wasi_p2::WasiRequestBuilder<'static, O>,
 }
 
+impl<O> std::fmt::Debug for OwnedWasiRequestBuilder<O>
+where
+    O: crate::observer::Observer,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedWasiRequestBuilder")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
 impl<O> HttpClient for WasiClient<O>
 where
     O: crate::observer::Observer,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aioduct::HttpEngine;
-use aioduct::body::RequestBodySend;
+use aioduct::body::StreamingBody;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::TokioExec;
@@ -63,7 +63,7 @@ async fn start_h1_forwarder(
                                         });
                                     }
                                 }
-                                let response: http::Response<RequestBodySend> =
+                                let response: http::Response<StreamingBody> =
                                     match forward.send().await {
                                         Ok(response) => response
                                             .into_http_response()
@@ -108,7 +108,7 @@ async fn start_h2_forwarder(
                             let client = client.clone();
                             let upstream = upstream.clone();
                             async move {
-                                let response: http::Response<RequestBodySend> =
+                                let response: http::Response<StreamingBody> =
                                     match client.forward(request).upstream(upstream).send().await {
                                         Ok(response) => response
                                             .into_http_response()

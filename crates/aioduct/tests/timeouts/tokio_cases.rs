@@ -263,7 +263,7 @@ async fn timeout_during_body_upload() {
         .map(|_| Ok(hyper::body::Frame::data(chunk.clone())))
         .collect();
     let stream = futures_util::stream::iter(chunks);
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::StreamBody::new(stream).boxed_unsync();
 
     let result = client
@@ -886,7 +886,7 @@ async fn upload_timeout_no_response_received() {
         .map(|_| Ok(hyper::body::Frame::data(chunk.clone())))
         .collect();
     let stream = futures_util::stream::iter(chunks);
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::StreamBody::new(stream).boxed_unsync();
 
     let result = client

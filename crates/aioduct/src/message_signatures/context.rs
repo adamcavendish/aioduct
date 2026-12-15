@@ -10,7 +10,6 @@ use super::{MessageSignatureComponent, MessageSignatureError};
 use crate::error::AioductError;
 use crate::structured_fields;
 
-#[allow(dead_code)]
 pub(crate) enum MessageSignatureContext<'a> {
     Request {
         method: &'a Method,
@@ -62,12 +61,10 @@ impl<'a> MessageSignatureContext<'a> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn response(status: StatusCode, headers: &'a HeaderMap) -> Self {
         Self::response_with_trailers(status, headers, None)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn response_with_trailers(
         status: StatusCode,
         headers: &'a HeaderMap,
@@ -80,7 +77,6 @@ impl<'a> MessageSignatureContext<'a> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn request_response(
         method: &'a Method,
         target_uri: &'a Uri,
@@ -101,7 +97,6 @@ impl<'a> MessageSignatureContext<'a> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn from_request_response_contexts(
         request: MessageSignatureRequestContext<'a>,
         response: MessageSignatureResponseContext<'a>,

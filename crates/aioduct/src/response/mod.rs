@@ -521,29 +521,75 @@ impl<B> Response<B> {
 
 // ── Body consumption methods available for all body types ───────────────────
 
-impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
-    pub(crate) async fn into_drained_body(self) -> Result<Response, AioductError> {
-        let (parts, body) = self.inner.into_parts();
-        body.collect().await?;
-        let empty = http_body_util::Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
-        Ok(Response {
-            inner: http::Response::from_parts(parts, ResponseBody::from_boxed(empty)),
+struct ResponseMeta {
+    url: Uri,
+    remote_addr: Option<SocketAddr>,
+    tls_info: Option<Arc<crate::tls::TlsInfo>>,
+    fragment: Option<String>,
+    pending_upgrade: Option<Box<crate::upgrade::PendingUpgrade>>,
+}
+
+impl ResponseMeta {
+    fn into_response<B>(self, parts: http::response::Parts, body: B) -> Response<B> {
+        Response {
+            inner: http::Response::from_parts(parts, body),
             url: self.url,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info,
             fragment: self.fragment,
             pending_upgrade: self.pending_upgrade,
-        })
+        }
+    }
+}
+
+impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
+    fn into_meta_parts(self) -> (http::response::Parts, B, ResponseMeta) {
+        let (parts, body) = self.inner.into_parts();
+        let meta = ResponseMeta {
+            url: self.url,
+            remote_addr: self.remote_addr,
+            tls_info: self.tls_info,
+            fragment: self.fragment,
+            pending_upgrade: self.pending_upgrade,
+        };
+        (parts, body, meta)
     }
 
-    pub(crate) async fn into_buffered_with_limit(
+    pub(crate) async fn into_drained_body(self) -> Result<Response, AioductError> {
+        let (parts, body, meta) = self.into_meta_parts();
+        body.collect().await?;
+        let empty = http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        Ok(meta.into_response(parts, ResponseBody::from_boxed(empty)))
+    }
+
+    pub(crate) async fn into_drained_body_local(
+        self,
+    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
+        let (parts, body, meta) = self.into_meta_parts();
+        body.collect().await?;
+        let empty = http_body_util::Empty::<Bytes>::new().map_err(|never| match never {});
+        Ok(meta.into_response(
+            parts,
+            ResponseBody::<LocalMode>::with_local_owner(Box::pin(empty), None),
+        ))
+    }
+
+    async fn collect_buffered_with_limit(
         self,
         max_bytes: usize,
         operation: &str,
-    ) -> Result<(Response, Bytes), AioductError> {
-        let (parts, body) = self.inner.into_parts();
+    ) -> Result<
+        (
+            http::response::Parts,
+            Bytes,
+            Option<HeaderMap>,
+            ResponseMeta,
+        ),
+        AioductError,
+    > {
+        let (parts, body, meta) = self.into_meta_parts();
         let mut body = std::pin::pin!(body);
         let mut buf = BytesMut::new();
         let mut trailers: Option<HeaderMap> = None;
@@ -577,24 +623,39 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
                     return Err(error);
                 }
                 None => {
-                    let body_bytes = buf.freeze();
-                    let buffered_body =
-                        BufferedBody::new(body_bytes.clone(), trailers).boxed_unsync();
-                    let response = Response {
-                        inner: http::Response::from_parts(
-                            parts,
-                            ResponseBody::from_boxed(buffered_body),
-                        ),
-                        url: self.url,
-                        remote_addr: self.remote_addr,
-                        tls_info: self.tls_info,
-                        fragment: self.fragment,
-                        pending_upgrade: self.pending_upgrade,
-                    };
-                    return Ok((response, body_bytes));
+                    return Ok((parts, buf.freeze(), trailers, meta));
                 }
             }
         }
+    }
+
+    pub(crate) async fn into_buffered_with_limit(
+        self,
+        max_bytes: usize,
+        operation: &str,
+    ) -> Result<(Response, Bytes), AioductError> {
+        let (parts, body_bytes, trailers, meta) = self
+            .collect_buffered_with_limit(max_bytes, operation)
+            .await?;
+        let buffered_body = BufferedBody::new(body_bytes.clone(), trailers).boxed_unsync();
+        let response = meta.into_response(parts, ResponseBody::from_boxed(buffered_body));
+        Ok((response, body_bytes))
+    }
+
+    pub(crate) async fn into_buffered_with_limit_local(
+        self,
+        max_bytes: usize,
+        operation: &str,
+    ) -> Result<(Response<ResponseBody<LocalMode>>, Bytes), AioductError> {
+        let (parts, body_bytes, trailers, meta) = self
+            .collect_buffered_with_limit(max_bytes, operation)
+            .await?;
+        let buffered_body = BufferedBody::new(body_bytes.clone(), trailers);
+        let response = meta.into_response(
+            parts,
+            ResponseBody::<LocalMode>::with_local_owner(Box::pin(buffered_body), None),
+        );
+        Ok((response, body_bytes))
     }
 
     /// Consume the response body and return it as bytes.

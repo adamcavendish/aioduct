@@ -39,8 +39,8 @@ impl Clone for TowerConnectorLocalSlot {
     }
 }
 
-impl<C: ConnectorLocal + Clone, R: RuntimeLocal> Service<ConnectInfo>
-    for ConnectorService<C, R, LocalMode>
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> Service<ConnectInfo>
+    for ConnectorService<R, C, LocalMode>
 {
     type Response = C::Stream;
     type Error = io::Error;
@@ -127,10 +127,10 @@ pub(crate) fn apply_layer_local<R: RuntimeLocal, C, L>(
 ) -> LayeredConnectorLocal<C>
 where
     C: ConnectorLocal + Clone,
-    L: tower_layer::Layer<ConnectorService<C, R, LocalMode>>,
+    L: tower_layer::Layer<ConnectorService<R, C, LocalMode>>,
     L::Service: Service<ConnectInfo, Response = C::Stream, Error = io::Error> + Clone + 'static,
 {
-    let base = ConnectorService::<C, R, LocalMode>::new(connector);
+    let base = ConnectorService::<R, C, LocalMode>::new(connector);
     let layered = layer.layer(base);
     LayeredConnectorLocal::new(layered)
 }
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_poll_ready() {
-        let mut conn = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
+        let mut conn = ConnectorService::<CompioRuntime, _, LocalMode>::new(TcpConnector);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let result = Service::poll_ready(&mut conn, &mut cx);
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_clone() {
-        let conn = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
+        let conn = ConnectorService::<CompioRuntime, _, LocalMode>::new(TcpConnector);
         let cloned = conn.clone();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn connector_service_local_default() {
-        let conn = ConnectorService::<TcpConnector, CompioRuntime, LocalMode>::default();
+        let conn = ConnectorService::<CompioRuntime, TcpConnector, LocalMode>::default();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut conn = conn;
@@ -254,7 +254,7 @@ mod tests {
                 std::pin::pin!(receipt.disposed()).poll(&mut cx),
                 Poll::Ready(Ok(()))
             ));
-            let mut base = ConnectorService::<_, CompioRuntime, LocalMode>::new(TcpConnector);
+            let mut base = ConnectorService::<CompioRuntime, _, LocalMode>::new(TcpConnector);
             let late = retained.take().unwrap();
             assert!(
                 matches!(base.call(late).await, Err(e) if e.kind() == io::ErrorKind::Interrupted)

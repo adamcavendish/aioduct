@@ -61,6 +61,19 @@ pub struct ExactOriginPolicy {
     pub(crate) rejection_observer: Option<RejectionObserver>,
 }
 
+impl std::fmt::Debug for ExactOriginPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExactOriginPolicy")
+            .field("origin_uri", &self.origin_uri)
+            .field("forbid_sensitive_headers", &self.forbid_sensitive_headers)
+            .field("injected_header_count", &self.injected_headers.len())
+            .field("header_limit", &self.header_limit)
+            .field("body_limit", &self.body_limit)
+            .field("has_deadline", &self.deadline.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ExactOriginPolicy {
     /// Create a policy for one allowed origin, for example `https://api.local:8443`.
     pub fn new(origin: &str) -> Result<Self, crate::AioductError> {

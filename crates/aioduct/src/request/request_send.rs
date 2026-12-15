@@ -406,11 +406,7 @@ where
                                 .map_or(0, crate::observer::RequestAttemptCounter::current);
                             observer.response_disposition(
                                 attempt,
-                                crate::observer::ResponseInfo {
-                                    status: resp.status(),
-                                    version: Some(resp.response.version()),
-                                    source: crate::observer::ResponseSource::Transport,
-                                },
+                                resp.info(),
                                 crate::observer::ResponseDisposition::Retry,
                             );
                             observer.retry_scheduled(

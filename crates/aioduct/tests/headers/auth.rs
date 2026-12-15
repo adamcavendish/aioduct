@@ -310,10 +310,9 @@ async fn digest_auth_does_not_retry_a_one_shot_body_as_empty() {
         .digest_auth("testuser", "testpass")
         .build()
         .unwrap();
-    let body: aioduct::body::RequestBodySend =
-        Full::new(Bytes::from_static(b"one-shot digest body"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+    let body: aioduct::body::StreamingBody = Full::new(Bytes::from_static(b"one-shot digest body"))
+        .map_err(|never| match never {})
+        .boxed_unsync();
     let response = client
         .post(&format!("http://{addr}/upload"))
         .unwrap()

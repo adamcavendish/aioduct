@@ -36,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_validator_mismatch()`).
 
 ### Changed
+- **Breaking** Rename `body::RequestBodySend` to `body::StreamingBody` and
+  narrow the unused `body::RequestBodyLocal` and `HttpEngineCore` internal
+  types to `pub(crate)`; align `ConnectorService<R, C, M = SendMode>` generic
+  parameter order with the rest of the unified API, update
+  `ForwardBuilder<..., LocalMode>::on_response` to receive
+  `&mut Response<ResponseBody<LocalMode>>`, re-export `ChunkDownloadResult`,
+  `TransportLifetime`, `ConnectInfo`, and `ConnectorService` at the crate root,
+  and implement `Debug` on the remaining unified builders and host wrappers.
 - **Breaking** Associate an `ExecutionMode` with `RuntimeCompletion` via
   `type Mode: ExecutionMode` (`SendMode` on `TokioRuntime` and `SmolRuntime`;
   `LocalMode` on `CompioRuntime`), tighten `RuntimePoll` to require
@@ -48,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ForwardBuilderSend`/`ForwardBuilderLocal` into
   `ForwardBuilder<'a, R, C, B, O = NoopObserver, M = SendMode>`, and
   `connector::ConnectorServiceSend`/`ConnectorServiceLocal` into
-  `connector::ConnectorService<C, R, M = SendMode>`. Unify
+  `connector::ConnectorService<R, C, M = SendMode>`. Unify
   `HttpEngine::chunk_download()`, `HttpEngine::forward()`, and
   `ForwardBuilder::response_message_signature_async()` across `SendMode` and
   `LocalMode`, removing `chunk_download_local()`, `forward_local()`, and
@@ -181,8 +189,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that can be named through the connector's associated `Stream` type.
 - **Breaking** Tower connector layers forward a single-use `ConnectInfo` and
   inspect its `uri()` and `addr()` accessors. Explicit base-service type names
-  take the runtime as their second type parameter. Cancellation may return
-  while an already-started dial is still cleaning up.
+  take the runtime as their first type parameter (`ConnectorService<R, C, M>`).
+  Cancellation may return while an already-started dial is still cleaning up.
 - Native HTTP/1 and HTTP/2 over TCP support opt-in FIFO acquisition with
   `pool_connection_wait_timeout` and `pool_max_waiters`.
   Waiters can claim an H1 sender, a reserved H2 exchange or a dial slot.
@@ -331,6 +339,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
+- Allow custom `RuntimeLocal` / `LocalMode` engines to establish HTTPS origin
+  and HTTPS proxy connections with `rustls` without requiring the `compio`
+  feature, and guard native-only modules, re-exports, and
+  `AioductError::{TlsPemBundle, WasiHost}` variants/accessors cleanly against
+  `wasm32` and non-Tokio `__bench` feature combinations.
+- Preserve nested response-body observation owners when a
+  `ForwardBuilder::on_response` hook replaces the forwarded response with an
+  already-observed `Response` (across both `SendMode` and `LocalMode`),
+  preventing debug `set_owner` panics and premature `ConsumerAbandoned` finish
+  events.
+- Preserve `ResponseSource` (for example `Cache` vs `Transport`) on
+  `SendMode` retry `ResponseDisposition::Retry` observer events to match
+  `LocalMode`, and expose `BlockingResponse::json()` generically for all
+  `ResponseExt` implementations.
 - Attribute trusted NXDOMAIN and NODATA responses to the selected Hickory
   service when the CNAME chain reaches the negative answer's target and
   the SOA covers that target. Unverified negatives remain failures.

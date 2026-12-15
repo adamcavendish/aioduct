@@ -27,6 +27,12 @@ pub struct BlockingClient<C: HttpClient, R: BlockingRuntime> {
     _runtime: PhantomData<R>,
 }
 
+impl<C: HttpClient, R: BlockingRuntime> std::fmt::Debug for BlockingClient<C, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingClient").finish_non_exhaustive()
+    }
+}
+
 impl<C: HttpClient, R: BlockingRuntime> Clone for BlockingClient<C, R> {
     fn clone(&self) -> Self {
         Self {
@@ -133,6 +139,13 @@ pub struct BlockingRequestBuilder<C: HttpClient, R: BlockingRuntime> {
     _runtime: PhantomData<R>,
 }
 
+impl<C: HttpClient, R: BlockingRuntime> std::fmt::Debug for BlockingRequestBuilder<C, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingRequestBuilder")
+            .finish_non_exhaustive()
+    }
+}
+
 impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
     /// Add a typed header to the request.
     pub fn header(
@@ -224,7 +237,6 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<AR, AC, O, M, R> BlockingRequestBuilder<crate::client::HttpEngine<AR, AC, O, M>, R>
 where
     AR: 'static,
@@ -313,6 +325,12 @@ impl<Resp: ResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
     pub fn text(self) -> Result<String, AioductError> {
         R::block_on_session(&self.session, self.inner.text())?
     }
+
+    /// Consume the response body and deserialize it as JSON.
+    #[cfg(feature = "json")]
+    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
+        R::block_on_session(&self.session, self.inner.json())?
+    }
 }
 
 impl<Resp: SseResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
@@ -368,7 +386,6 @@ impl<Resp: ResponseExt, R: BlockingRuntime> std::fmt::Debug for BlockingResponse
 /// Additional methods available when the inner response is [`Response`](crate::Response)
 /// (`Response<ResponseBody<M>>`, covering both [`SendMode`](crate::SendMode) and
 /// [`LocalMode`](crate::LocalMode)).
-#[cfg(not(target_arch = "wasm32"))]
 impl<M: crate::mode::ExecutionMode, R: BlockingRuntime>
     BlockingResponse<crate::Response<crate::ResponseBody<M>>, R>
 {
@@ -405,12 +422,6 @@ impl<M: crate::mode::ExecutionMode, R: BlockingRuntime>
     /// Returns a mutable reference to the response extensions.
     pub fn extensions_mut(&mut self) -> &mut http::Extensions {
         self.inner.extensions_mut()
-    }
-
-    /// Consume the response body and deserialize it as JSON.
-    #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
-        R::block_on_session(&self.session, self.inner.json())?
     }
 }
 
@@ -997,6 +1008,82 @@ mod tests {
         let info: Info = resp.json().unwrap();
         assert_eq!(info.name, "aioduct");
         assert_eq!(info.version, 1);
+
+        assert!(format!("{client:?}").contains("BlockingClient"));
+        let req = client.get(&format!("http://{addr}/")).unwrap();
+        assert!(format!("{req:?}").contains("BlockingRequestBuilder"));
+    }
+
+    #[cfg(all(feature = "tokio", feature = "json"))]
+    #[test]
+    fn blocking_response_json_works_for_generic_response_ext() {
+        struct CustomResponse {
+            status: StatusCode,
+            headers: HeaderMap,
+            payload: Bytes,
+        }
+
+        struct EmptyByteStream;
+
+        impl crate::ByteStreamExt for EmptyByteStream {
+            type Next<'a> = std::future::Ready<Option<Result<Bytes, AioductError>>>;
+            fn next(&mut self) -> Self::Next<'_> {
+                std::future::ready(None)
+            }
+        }
+
+        impl ResponseExt for CustomResponse {
+            type ByteStream = EmptyByteStream;
+            fn status(&self) -> StatusCode {
+                self.status
+            }
+            fn headers(&self) -> &HeaderMap {
+                &self.headers
+            }
+            async fn bytes(self) -> Result<Bytes, AioductError> {
+                Ok(self.payload)
+            }
+            async fn text(self) -> Result<String, AioductError> {
+                String::from_utf8(self.payload.to_vec())
+                    .map_err(|e| AioductError::Other(Box::new(e)))
+            }
+            async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
+                serde_json::from_slice(&self.payload).map_err(|e| AioductError::Other(Box::new(e)))
+            }
+            fn into_bytes_stream(self) -> Self::ByteStream {
+                EmptyByteStream
+            }
+        }
+
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct Payload {
+            ok: bool,
+        }
+
+        let session = <crate::runtime::TokioRuntime as BlockingRuntime>::new_session().unwrap();
+        let ok_resp: BlockingResponse<CustomResponse, crate::runtime::TokioRuntime> =
+            BlockingResponse {
+                inner: CustomResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    payload: Bytes::from_static(br#"{"ok":true}"#),
+                },
+                session: session.clone(),
+                _runtime: PhantomData,
+            };
+        assert_eq!(ok_resp.json::<Payload>().unwrap(), Payload { ok: true });
+
+        let bad_resp: BlockingResponse<CustomResponse, crate::runtime::TokioRuntime> =
+            BlockingResponse {
+                inner: CustomResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    payload: Bytes::from_static(b"not-json"),
+                },
+                session,
+                _runtime: PhantomData,
+            };
+        assert!(bad_resp.json::<Payload>().is_err());
     }
 
     #[cfg(feature = "compio")]

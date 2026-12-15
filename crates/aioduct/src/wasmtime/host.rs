@@ -24,6 +24,14 @@ pub struct WasiHttpHost {
     policy: ExactOriginPolicy,
 }
 
+impl std::fmt::Debug for WasiHttpHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiHttpHost")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WasiHttpHost {
     /// Create a new host hook builder.
     pub fn builder() -> WasiHttpHostBuilder {
@@ -185,6 +193,15 @@ impl WasiHttpHooks for WasiHttpHost {
 pub struct WasiHttpHostBuilder {
     transport: Option<TransportConfig>,
     policy: Option<ExactOriginPolicy>,
+}
+
+impl std::fmt::Debug for WasiHttpHostBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiHttpHostBuilder")
+            .field("has_transport", &self.transport.is_some())
+            .field("policy", &self.policy)
+            .finish()
+    }
 }
 
 impl WasiHttpHostBuilder {

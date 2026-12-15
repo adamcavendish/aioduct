@@ -107,7 +107,7 @@ pub mod problem;
 // ── Native-only modules (require OS networking) ──────────────────────────────
 
 /// Blocking (synchronous) HTTP client wrapper.
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
 pub mod blocking;
 /// Parallel range-request file downloader.
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,7 +124,7 @@ pub mod forward;
 #[cfg(not(target_arch = "wasm32"))]
 mod happy_eyeballs;
 /// Hickory DNS resolver integration.
-#[cfg(feature = "hickory-dns")]
+#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
 pub mod hickory;
 /// Execution mode markers distinguishing `Send` and `!Send` carriers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -164,12 +164,12 @@ pub mod wasi_p2;
 #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
 pub mod wasmtime;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 mod alt_svc;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 (QUIC) transport configuration.
 pub mod http3;
 
@@ -188,12 +188,8 @@ pub use digest_fields::{
 };
 pub use error::{AioductError, EndpointDiscoveryErrorKind, NoEndpointsReason, PoolLimitKind};
 pub use forwarded::ForwardedElement;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub use h3_transport::H3UdpSocketFactory;
 pub use hsts::HstsStore;
 pub use http2::Http2Config;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub use http3::Http3Config;
 pub use link::Link;
 pub use message_signatures::{
     AcceptSignature, AcceptSignatureEntry, AcceptSignatureFulfillment, AcceptSignatureParams,
@@ -238,14 +234,20 @@ pub use problem::ProblemDetails;
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BodyNext, BodyStream};
 #[cfg(not(target_arch = "wasm32"))]
-pub use chunk_download::{ChunkDownload, Probe, Validator};
+pub use chunk_download::{ChunkDownload, ChunkDownloadResult, Probe, Validator};
 #[cfg(not(target_arch = "wasm32"))]
-pub use client::{HttpEngine, HttpEngineBuilder, HttpEngineCore};
+pub use client::{HttpEngine, HttpEngineBuilder};
+#[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
+pub use connector::{ConnectInfo, ConnectorService};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilder;
-#[cfg(feature = "hickory-dns")]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+pub use h3_transport::H3UdpSocketFactory;
+#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
 pub use hickory::HickoryResolver;
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+pub use http3::Http3Config;
 #[cfg(not(target_arch = "wasm32"))]
 pub use mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 #[cfg(not(target_arch = "wasm32"))]
@@ -253,7 +255,10 @@ pub use request::RequestBuilder;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use response::{Response, ResponseBody};
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    not(target_arch = "wasm32")
+))]
 pub use runtime::SystemResolver;
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{
@@ -261,7 +266,7 @@ pub use runtime::{
     EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointPlanStream, EndpointQuery,
     EndpointScope, EndpointSelection, EndpointView, FallbackResolver, Resolve, ResolvePlan,
     ResolvePlanFuture, ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
-    StaticResolver,
+    StaticResolver, TransportLifetime,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse::{SseNext, SseStream};
@@ -274,30 +279,30 @@ pub use traits::OwnedWasiRequestBuilder;
 pub use upgrade::{RawUpgraded, Upgraded};
 
 /// Convenience alias for [`HttpEngine`] using the Tokio runtime in [`SendMode`].
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 pub type TokioClient<O = NoopObserver> =
     HttpEngine<runtime::tokio_rt::TokioRuntime, runtime::tokio_rt::TcpConnector, O, SendMode>;
 
 /// Alias for [`TokioClient`].
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
 pub type TokioEngine<O = NoopObserver> = TokioClient<O>;
 
 /// Convenience alias for [`HttpEngine`] using the smol runtime in [`SendMode`].
-#[cfg(feature = "smol")]
+#[cfg(all(feature = "smol", not(target_arch = "wasm32")))]
 pub type SmolClient<O = NoopObserver> =
     HttpEngine<runtime::smol_rt::SmolRuntime, runtime::smol_rt::TcpConnector, O, SendMode>;
 
 /// Alias for [`SmolClient`].
-#[cfg(feature = "smol")]
+#[cfg(all(feature = "smol", not(target_arch = "wasm32")))]
 pub type SmolEngine<O = NoopObserver> = SmolClient<O>;
 
 /// Convenience alias for [`HttpEngine`] using the compio runtime in [`LocalMode`].
-#[cfg(feature = "compio")]
+#[cfg(all(feature = "compio", not(target_arch = "wasm32")))]
 pub type CompioClient<O = NoopObserver> =
     HttpEngine<runtime::compio_rt::CompioRuntime, runtime::compio_rt::TcpConnector, O, LocalMode>;
 
 /// Alias for [`CompioClient`].
-#[cfg(feature = "compio")]
+#[cfg(all(feature = "compio", not(target_arch = "wasm32")))]
 pub type CompioEngine<O = NoopObserver> = CompioClient<O>;
 
 /// Convenience alias for the WASI Preview 2 HTTP client.
@@ -305,17 +310,17 @@ pub type CompioEngine<O = NoopObserver> = CompioClient<O>;
 pub type WasiClient<O = NoopObserver> = wasi_p2::WasiClient<O>;
 
 /// Blocking client backed by the tokio runtime.
-#[cfg(all(feature = "blocking", feature = "tokio"))]
+#[cfg(all(feature = "blocking", feature = "tokio", not(target_arch = "wasm32")))]
 pub type BlockingTokioClient<O = NoopObserver> =
     blocking::BlockingClient<TokioClient<O>, runtime::tokio_rt::TokioRuntime>;
 
 /// Blocking client backed by the smol runtime.
-#[cfg(all(feature = "blocking", feature = "smol"))]
+#[cfg(all(feature = "blocking", feature = "smol", not(target_arch = "wasm32")))]
 pub type BlockingSmolClient<O = NoopObserver> =
     blocking::BlockingClient<SmolClient<O>, runtime::smol_rt::SmolRuntime>;
 
 /// Blocking client backed by the compio runtime.
-#[cfg(all(feature = "blocking", feature = "compio"))]
+#[cfg(all(feature = "blocking", feature = "compio", not(target_arch = "wasm32")))]
 pub type BlockingCompioClient<O = NoopObserver> =
     blocking::BlockingClient<CompioClient<O>, runtime::compio_rt::CompioRuntime>;
 
@@ -323,27 +328,28 @@ pub type BlockingCompioClient<O = NoopObserver> =
 pub use tls::TlsInfo;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tls::TlsVersion;
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub use tls::{Certificate, Identity, TlsPemBundleError};
 
 pub use http::{HeaderMap, Method, StatusCode, Uri, Version};
 #[cfg(not(target_arch = "wasm32"))]
 pub use hyper::ext::Protocol;
 
-#[cfg(feature = "__bench")]
+#[cfg(all(feature = "__bench", feature = "tokio", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 pub mod __bench {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use crate::body::RequestBodySend;
-    use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
-    use crate::runtime::TokioRuntime;
     use http::uri::{Authority, Scheme};
 
-    pub struct BenchPool(ConnectionPool<RequestBodySend>);
-    pub struct BenchConn(PooledConnection<RequestBodySend>);
+    use crate::body::StreamingBody;
+    use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
+    use crate::runtime::TokioRuntime;
+
+    pub struct BenchPool(ConnectionPool<StreamingBody>);
+    pub struct BenchConn(PooledConnection<StreamingBody>);
     pub struct BenchKey(PoolKey);
 
     pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
@@ -426,9 +432,9 @@ pub mod __bench {
     }
 
     pub fn wrap_read_timeout_body(
-        body: crate::body::RequestBodySend,
+        body: crate::body::StreamingBody,
         duration: Duration,
-    ) -> crate::body::RequestBodySend {
+    ) -> crate::body::StreamingBody {
         use http_body_util::BodyExt;
         crate::timeout::ReadTimeoutBody::<_, TokioRuntime>::new(body, duration)
             .map_err(|e| e)
@@ -436,14 +442,14 @@ pub mod __bench {
     }
 
     pub fn wrap_bandwidth_body(
-        body: crate::body::RequestBodySend,
+        body: crate::body::StreamingBody,
         limiter: crate::bandwidth::BandwidthLimiter,
-    ) -> crate::body::RequestBodySend {
+    ) -> crate::body::StreamingBody {
         use http_body_util::BodyExt;
         crate::bandwidth::BandwidthBody::<_, TokioRuntime>::new(body, limiter).boxed_unsync()
     }
 
-    pub fn make_full_body(total_size: usize) -> crate::body::RequestBodySend {
+    pub fn make_full_body(total_size: usize) -> crate::body::StreamingBody {
         use http_body_util::BodyExt;
         http_body_util::Full::new(bytes::Bytes::from(vec![b'X'; total_size]))
             .map_err(|never| match never {})

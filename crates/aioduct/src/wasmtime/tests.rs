@@ -255,3 +255,40 @@ mod hooks;
 mod limits;
 mod policy;
 mod transport;
+
+#[test]
+fn debug_formats_wasmtime_host_policy_and_transports_without_leaking_secrets() {
+    let policy = ExactOriginPolicy::new("https://api.example.test:8443")
+        .expect("policy should parse")
+        .inject_header(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer wasmtime-secret"),
+        );
+    let policy_dbg = format!("{policy:?}");
+    assert!(policy_dbg.contains("ExactOriginPolicy"), "{policy_dbg}");
+    assert!(
+        policy_dbg.contains("injected_header_count: 1"),
+        "{policy_dbg}"
+    );
+    assert!(!policy_dbg.contains("wasmtime-secret"), "{policy_dbg}");
+
+    let builder = WasiHttpHost::builder().policy(policy);
+    let builder_dbg = format!("{builder:?}");
+    assert!(builder_dbg.contains("WasiHttpHostBuilder"), "{builder_dbg}");
+    assert!(!builder_dbg.contains("wasmtime-secret"), "{builder_dbg}");
+
+    let host = builder
+        .transport(PendingResponseTransport)
+        .build()
+        .expect("host should build");
+    let host_dbg = format!("{host:?}");
+    assert!(host_dbg.contains("WasiHttpHost"), "{host_dbg}");
+    assert!(!host_dbg.contains("wasmtime-secret"), "{host_dbg}");
+
+    #[cfg(feature = "compio")]
+    {
+        let compio_transport =
+            CompioHostTransport::new().expect("compio host transport should start");
+        assert!(format!("{compio_transport:?}").contains("CompioHostTransport"));
+    }
+}

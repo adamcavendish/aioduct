@@ -56,7 +56,6 @@ where
     Ok(stream)
 }
 
-#[cfg(feature = "compio")]
 pub(super) async fn connect_local<S>(
     connector: &RustlsConnector,
     host: &str,
@@ -212,7 +211,7 @@ mod tests {
         assert_ech_proxy_rejection(error);
     }
 
-    #[cfg(all(feature = "rustls-aws-lc-rs", feature = "compio"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[test]
     fn local_proxy_tls_rejects_origin_ech_before_transport_io() {
         use futures_util::FutureExt as _;

@@ -172,6 +172,14 @@ pub struct CompioHostTransport {
 }
 
 #[cfg(feature = "compio")]
+impl std::fmt::Debug for CompioHostTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompioHostTransport")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "compio")]
 impl CompioHostTransport {
     /// Start a host transport worker from a factory that creates the compio
     /// transport builder on the worker thread.

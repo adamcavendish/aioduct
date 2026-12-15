@@ -287,8 +287,7 @@ where
         .await
     }
 
-    #[cfg(all(feature = "rustls", feature = "compio"))]
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rustls", feature = "compio"))]
     pub(crate) async fn connect_tls_local<S>(
         &self,
         tcp_stream: S,
@@ -301,8 +300,7 @@ where
             .await
     }
 
-    #[cfg(all(feature = "rustls", feature = "compio"))]
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "rustls", feature = "compio"))]
     pub(crate) async fn connect_tls_local_with_hint<S>(
         &self,
         tcp_stream: S,
@@ -316,7 +314,7 @@ where
             .await
     }
 
-    #[cfg(all(feature = "rustls", feature = "compio"))]
+    #[cfg(all(test, feature = "rustls", feature = "compio"))]
     pub(crate) async fn connect_tls_local_with_hint_observed<S, F>(
         &self,
         tcp_stream: S,
@@ -339,7 +337,7 @@ where
         .await
     }
 
-    #[cfg(all(feature = "rustls", feature = "compio"))]
+    #[cfg(feature = "rustls")]
     pub(crate) async fn connect_tls_local_with_hint_observed_with_owner<S, F>(
         &self,
         tcp_stream: S,
@@ -364,10 +362,10 @@ where
             });
         }
 
-        use crate::tls::TlsConnectLocal;
-        use std::time::Instant;
+        #[cfg(feature = "tracing")]
+        tracing::trace!(host = host, "tls.handshake.start");
 
-        let tls_start = Instant::now();
+        let tls_start = std::time::Instant::now();
 
         let mut tls_connector = self
             .core
@@ -391,19 +389,22 @@ where
             ProtocolHint::Auto | ProtocolHint::Http3 | ProtocolHint::AdaptiveH2c => {}
         }
 
-        let tls_stream = <crate::tls::RustlsConnector as TlsConnectLocal<S>>::connect_local(
-            &tls_connector,
-            host,
-            tcp_stream,
-        )
-        .await
-        .map_err(|e| {
-            let error = AioductError::Tls(Box::new(e));
-            if let Some(observation) = observation.as_ref() {
-                observation.establishment_failed(&error);
-            }
-            error
-        })?;
+        let tls_stream =
+            <crate::tls::RustlsConnector as crate::tls::TlsConnectLocal<S>>::connect_local(
+                &tls_connector,
+                host,
+                tcp_stream,
+            )
+            .await
+            .map_err(|e| {
+                #[cfg(feature = "tracing")]
+                tracing::trace!(host = host, error = %e, "tls.handshake.error");
+                let error = AioductError::Tls(Box::new(e));
+                if let Some(observation) = observation.as_ref() {
+                    observation.establishment_failed(&error);
+                }
+                error
+            })?;
 
         let tls_duration = tls_start.elapsed();
         on_tls_complete(&tls_stream, tls_duration);
@@ -420,6 +421,13 @@ where
                     }
                     error
                 })?;
+
+        #[cfg(feature = "tracing")]
+        tracing::trace!(
+            host = host,
+            alpn = ?alpn,
+            "tls.handshake.done",
+        );
         let tls_info = std::sync::Arc::new(tls_stream.tls_info());
 
         if matches!(protocol_hint, ProtocolHint::Http2 | ProtocolHint::H2c)
@@ -470,71 +478,6 @@ where
                 Ok(pooled)
             }
         }
-    }
-
-    #[cfg(all(feature = "rustls", not(feature = "compio")))]
-    #[allow(dead_code)]
-    pub(crate) async fn connect_tls_local_with_hint<S>(
-        &self,
-        _tcp_stream: S,
-        _host: &str,
-        _protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    {
-        self.connect_tls_local_with_hint_observed_with_owner(
-            _tcp_stream,
-            _host,
-            _protocol_hint,
-            self.begin_connection_observation(),
-            Default::default(),
-            |_, _| {},
-        )
-        .await
-    }
-
-    #[cfg(all(feature = "rustls", not(feature = "compio")))]
-    pub(crate) async fn connect_tls_local_with_hint_observed_with_owner<S, F>(
-        &self,
-        _tcp_stream: S,
-        _host: &str,
-        _protocol_hint: ProtocolHint,
-        observation: Option<LocalConnectionObservationOwner>,
-        _group: crate::runtime::task_group::TaskGroup,
-        _on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-        F: FnOnce(&(), std::time::Duration),
-    {
-        let error = AioductError::Tls("TLS with !Send streams requires the compio feature".into());
-        if let Some(observation) = observation.as_ref() {
-            observation.establishment_failed(&error);
-        }
-        Err(error)
-    }
-
-    #[cfg(not(feature = "rustls"))]
-    #[allow(dead_code)]
-    pub(crate) async fn connect_tls_local_with_hint<S>(
-        &self,
-        _tcp_stream: S,
-        _host: &str,
-        _protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError>
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    {
-        self.connect_tls_local_with_hint_observed_with_owner(
-            _tcp_stream,
-            _host,
-            _protocol_hint,
-            self.begin_connection_observation(),
-            Default::default(),
-            |_, _| {},
-        )
-        .await
     }
 
     #[cfg(not(feature = "rustls"))]

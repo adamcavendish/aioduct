@@ -45,8 +45,8 @@ wasmtime = [
 # Internal: lets companion crates type-check against portable/native types while
 # still requiring end users of aioduct itself to select an actual runtime.
 __internal-no-runtime = []
-# Internal: expose pool internals for benchmarking (not part of public API)
-__bench = []
+# Internal: expose pool internals for benchmarking (not part of public API; implies tokio)
+__bench = ["tokio", "hyper/server"]
 # Internal: expose private parsers for standalone fuzz targets (not part of public API)
 __fuzz = []
 

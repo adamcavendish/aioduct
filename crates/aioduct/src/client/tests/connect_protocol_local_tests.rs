@@ -4,12 +4,12 @@ mod compio_tests {
     use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioIo, CompioRuntime, TcpConnector};
 
-    /// Helper: build an HttpEngineLocal with default settings (http2_prior_knowledge = false).
+    /// Helper: build a `LocalMode` `HttpEngine` with default settings.
     fn make_local_engine() -> HttpEngineLocal<CompioRuntime, TcpConnector> {
         HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
     }
 
-    /// Helper: build an HttpEngineLocal with h2c enabled.
+    /// Helper: build a `LocalMode` `HttpEngine` for HTTP/2 tests.
     fn make_h2_local_engine() -> HttpEngineLocal<CompioRuntime, TcpConnector> {
         HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .build()

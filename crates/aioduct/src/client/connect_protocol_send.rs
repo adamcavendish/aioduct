@@ -296,8 +296,7 @@ where
             .await
     }
 
-    #[cfg(feature = "rustls")]
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "rustls", feature = "tokio"))]
     pub(crate) async fn connect_tls_with_hint<S>(
         &self,
         tcp_stream: S,
@@ -311,7 +310,7 @@ where
             .await
     }
 
-    #[cfg(feature = "rustls")]
+    #[cfg(all(test, feature = "rustls", feature = "tokio"))]
     pub(crate) async fn connect_tls_with_hint_observed<S, F>(
         &self,
         tcp_stream: S,
@@ -492,28 +491,6 @@ where
                 Ok(pooled)
             }
         }
-    }
-
-    #[cfg(not(feature = "rustls"))]
-    #[allow(dead_code)]
-    pub(crate) async fn connect_tls_with_hint<S>(
-        &self,
-        _tcp_stream: S,
-        _host: &str,
-        _protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
-    {
-        self.connect_tls_with_hint_observed_with_owner(
-            _tcp_stream,
-            _host,
-            _protocol_hint,
-            self.begin_connection_observation(),
-            Default::default(),
-            |_, _| {},
-        )
-        .await
     }
 
     #[cfg(not(feature = "rustls"))]

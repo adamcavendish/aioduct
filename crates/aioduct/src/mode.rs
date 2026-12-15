@@ -25,7 +25,17 @@ pub struct SendMode;
 ///
 /// ```compile_fail,E0277
 /// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::BodyNext<'static, aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
 /// assert_send::<aioduct::SseStream<aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::SseNext<'static, aioduct::LocalMode>>();
 /// ```
 ///
 /// ```compile_fail,E0277
@@ -730,7 +740,11 @@ pub(crate) mod sealed {
         #[cfg(feature = "tower")]
         type TowerConnectorSlot = crate::connector::TowerConnectorLocalSlot;
         type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts)>;
-        type ForwardResponseHook = Box<dyn FnOnce(&mut crate::response::Response)>;
+        type ForwardResponseHook = Box<
+            dyn FnOnce(
+                &mut crate::response::Response<crate::response::ResponseBody<super::LocalMode>>,
+            ),
+        >;
 
         type ResponseBodyInner = LocalResponseInner;
         type BodyOwner = LocalBodyOwner;
@@ -977,9 +991,10 @@ mod tests {
     use crate::upgrade::{RawUpgraded, Upgraded};
 
     fn assert_send<T: Send>() {}
-    #[cfg(feature = "tower")]
+    #[cfg(any(feature = "tower", feature = "tokio"))]
     fn assert_sync<T: Sync>() {}
     fn assert_unpin<T: Unpin>() {}
+    fn assert_debug<T: std::fmt::Debug>() {}
     fn assert_send_val<T: Send>(_: &T) {}
 
     #[test]
@@ -1002,6 +1017,15 @@ mod tests {
         assert_unpin::<SseNext<'static>>();
         assert_unpin::<Upgraded>();
         assert_unpin::<RawUpgraded>();
+
+        assert_debug::<ResponseBody>();
+        assert_debug::<Response>();
+        assert_debug::<BodyStream>();
+        assert_debug::<BodyNext<'static>>();
+        assert_debug::<SseStream>();
+        assert_debug::<SseNext<'static>>();
+        assert_debug::<Upgraded>();
+        assert_debug::<RawUpgraded>();
 
         let check_upgrade_future = |resp: Response| {
             let fut = resp.upgrade();
@@ -1037,6 +1061,52 @@ mod tests {
         }
 
         assert_send::<crate::TokioClient>();
+        assert_sync::<crate::TokioClient>();
+        assert_debug::<crate::TokioClient>();
+        assert_debug::<
+            crate::RequestBuilder<
+                'static,
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        assert_debug::<
+            crate::OwnedRequestBuilder<
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        assert_debug::<
+            crate::ChunkDownload<
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        assert_debug::<
+            crate::ForwardBuilder<
+                'static,
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+                http_body_util::Empty<bytes::Bytes>,
+            >,
+        >();
+        #[cfg(feature = "tower")]
+        assert_debug::<
+            crate::ConnectorService<
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        #[cfg(feature = "blocking")]
+        {
+            assert_debug::<crate::BlockingTokioClient>();
+            assert_debug::<
+                crate::blocking::BlockingRequestBuilder<
+                    crate::TokioClient,
+                    crate::runtime::tokio_rt::TokioRuntime,
+                >,
+            >();
+        }
         assert_send::<
             crate::RequestBuilder<
                 'static,
@@ -1068,14 +1138,14 @@ mod tests {
         {
             assert_send::<
                 crate::connector::ConnectorService<
-                    crate::runtime::tokio_rt::TcpConnector,
                     crate::runtime::tokio_rt::TokioRuntime,
+                    crate::runtime::tokio_rt::TcpConnector,
                 >,
             >();
             assert_sync::<
                 crate::connector::ConnectorService<
-                    crate::runtime::tokio_rt::TcpConnector,
                     crate::runtime::tokio_rt::TokioRuntime,
+                    crate::runtime::tokio_rt::TcpConnector,
                 >,
             >();
         }
@@ -1084,9 +1154,9 @@ mod tests {
         let _ = new_inferred();
         let fut = client.get("http://example.com").unwrap().send();
         assert_send_val(&fut);
-        let owned_fut = crate::RequestBuilderExt::send(
-            crate::HttpClient::get(&client, "http://example.com").unwrap(),
-        );
+        let owned_req = crate::HttpClient::get(&client, "http://example.com").unwrap();
+        assert!(format!("{owned_req:?}").contains("OwnedRequestBuilder"));
+        let owned_fut = crate::RequestBuilderExt::send(owned_req);
         assert_send_val(&owned_fut);
         let resolve_fut = client.resolve_all("127.0.0.1", 80);
         assert_send_val(&resolve_fut);
@@ -1183,9 +1253,11 @@ mod tests {
             .on_request(move |_parts| {
                 hook_rc1.set(hook_rc1.get() + 1);
             })
-            .on_response(move |_resp| {
-                hook_rc2.set(hook_rc2.get() + 1);
-            })
+            .on_response(
+                move |_resp: &mut crate::Response<crate::ResponseBody<LocalMode>>| {
+                    hook_rc2.set(hook_rc2.get() + 1);
+                },
+            )
             .send();
 
         let _dl_fut = client.chunk_download("http://example.com").download();
@@ -1209,18 +1281,18 @@ mod tests {
 
         #[derive(Clone)]
         struct LocalCountService {
-            inner: ConnectorService<TcpConnector, CompioRuntime, LocalMode>,
+            inner: ConnectorService<CompioRuntime, TcpConnector, LocalMode>,
             calls: Rc<Cell<usize>>,
         }
 
-        impl tower_layer::Layer<ConnectorService<TcpConnector, CompioRuntime, LocalMode>>
+        impl tower_layer::Layer<ConnectorService<CompioRuntime, TcpConnector, LocalMode>>
             for LocalCountLayer
         {
             type Service = LocalCountService;
 
             fn layer(
                 &self,
-                inner: ConnectorService<TcpConnector, CompioRuntime, LocalMode>,
+                inner: ConnectorService<CompioRuntime, TcpConnector, LocalMode>,
             ) -> Self::Service {
                 LocalCountService {
                     inner,
@@ -1232,8 +1304,7 @@ mod tests {
         impl tower_service::Service<ConnectInfo> for LocalCountService {
             type Response = <TcpConnector as crate::ConnectorLocal>::Stream;
             type Error = std::io::Error;
-            type Future =
-                <ConnectorService<TcpConnector, CompioRuntime, LocalMode> as tower_service::Service<ConnectInfo>>::Future;
+            type Future = <ConnectorService<CompioRuntime, TcpConnector, LocalMode> as tower_service::Service<ConnectInfo>>::Future;
 
             fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
                 tower_service::Service::poll_ready(&mut self.inner, cx)

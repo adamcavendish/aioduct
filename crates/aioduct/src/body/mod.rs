@@ -1,8 +1,8 @@
 //! HTTP request and response body types.
 //!
-//! This module provides the boxed body type aliases used throughout the
-//! dispatch pipeline, the [`RequestBody`] enum (buffered vs streaming), and
-//! (on native targets) the `BodyStream` async byte-stream iterator.
+//! This module provides the [`StreamingBody`](crate::body::StreamingBody) boxed body alias, the
+//! [`RequestBody`] enum (buffered vs streaming), and (on native targets) the
+//! `BodyStream` async byte-stream iterator.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -102,7 +102,6 @@ impl SendObservationHandle {
             .contains(crate::observer::Interest::SSE_LIFECYCLE)
             .then(|| self.observer.clone())
     }
-    #[allow(dead_code)]
     pub(crate) fn new(observer: Arc<dyn SendBodyObserver>) -> Self {
         Self {
             observer,
@@ -152,11 +151,17 @@ impl Drop for SendObservationHandle {
 
 // ── Boxed body type aliases ──────────────────────────────────────────────────
 
-/// Boxed request body (always `Send`).
+/// Boxed streaming request body (`Send`, `!Sync`).
 ///
-/// Used as the body type for `http::Request<RequestBodySend>` throughout the
-/// dispatch pipeline. Based on `UnsyncBoxBody` from `http-body-util`.
-pub type RequestBodySend = http_body_util::combinators::UnsyncBoxBody<Bytes, AioductError>;
+/// Wraps any `http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static`
+/// via [`http_body_util::BodyExt::boxed_unsync`] for use with
+/// [`Part::stream`](crate::Part::stream) and (on native targets)
+/// `RequestBody::Streaming` and `RequestBuilder::body_stream`.
+pub type StreamingBody = http_body_util::combinators::UnsyncBoxBody<Bytes, AioductError>;
+
+/// Internal alias for the `Send` boxed body used across the dispatch and pool
+/// pipeline.
+pub(crate) type RequestBodySend = StreamingBody;
 
 #[cfg(not(target_arch = "wasm32"))]
 pin_project_lite::pin_project! {
@@ -252,7 +257,7 @@ pub(crate) fn observe_request_body_send(
 /// (e.g. compio futures). The body is created, polled, and dropped on the
 /// same thread — no cross-thread migration occurs.
 #[cfg(not(target_arch = "wasm32"))]
-pub type RequestBodyLocal =
+pub(crate) type RequestBodyLocal =
     Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -406,11 +411,10 @@ impl LocalBodyObserver for SendBodyObserverAdapter {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
+#[cfg(all(test, feature = "compio", not(target_arch = "wasm32")))]
 struct NoopLocalBodyObserver;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, feature = "compio", not(target_arch = "wasm32")))]
 impl LocalBodyObserver for NoopLocalBodyObserver {
     fn on_body_end(&self, _end: LocalBodyEnd) {}
 }
@@ -456,7 +460,6 @@ impl LocalObservationHandle {
             awaiting_handoff,
         }
     }
-    #[allow(dead_code)]
     pub(crate) fn new(observer: Rc<dyn LocalBodyObserver>) -> Self {
         Self {
             observer,
@@ -493,8 +496,7 @@ impl LocalObservationHandle {
         self.terminal.set(true);
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "compio"))]
     pub(crate) fn new_for_test() -> Self {
         Self::new(Rc::new(NoopLocalBodyObserver))
     }
@@ -515,7 +517,7 @@ pub enum RequestBody {
     Buffered(Bytes),
     /// Streaming body from a boxed hyper body.
     #[cfg(not(target_arch = "wasm32"))]
-    Streaming(RequestBodySend),
+    Streaming(StreamingBody),
 }
 
 impl std::fmt::Debug for RequestBody {
@@ -604,8 +606,8 @@ impl From<&'static [u8]> for RequestBody {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl From<RequestBodySend> for RequestBody {
-    fn from(body: RequestBodySend) -> Self {
+impl From<StreamingBody> for RequestBody {
+    fn from(body: StreamingBody) -> Self {
         RequestBody::Streaming(body)
     }
 }

@@ -600,7 +600,7 @@ async fn multipart_custom_boundary_and_subtype() {
 #[tokio::test]
 async fn stream_part() {
     let stream_data = "part1 part2";
-    let stream_body: aioduct::body::RequestBodySend =
+    let stream_body: aioduct::body::StreamingBody =
         http_body_util::Full::new(Bytes::from(stream_data))
             .map_err(|never| match never {})
             .boxed_unsync();

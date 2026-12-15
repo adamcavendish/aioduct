@@ -18,13 +18,13 @@ pub(crate) use connector_send::{TowerConnectorSendSlot, apply_layer_send};
 /// Uses [`SendMode`] by default (for `tokio`/`smol` with [`ConnectorSend`](crate::ConnectorSend))
 /// and [`LocalMode`](crate::LocalMode) for completion-based runtimes (`compio`
 /// with [`ConnectorLocal`](crate::ConnectorLocal)).
-pub struct ConnectorService<C, R, M: ExecutionMode = SendMode> {
+pub struct ConnectorService<R, C, M: ExecutionMode = SendMode> {
     connector: C,
     runtime: PhantomData<fn() -> R>,
     _mode: PhantomData<M::ObserverHandle<()>>,
 }
 
-impl<C, R, M: ExecutionMode> ConnectorService<C, R, M> {
+impl<R, C, M: ExecutionMode> ConnectorService<R, C, M> {
     /// Create a new connector service wrapping the given connector.
     pub fn new(connector: C) -> Self {
         Self {
@@ -35,15 +35,21 @@ impl<C, R, M: ExecutionMode> ConnectorService<C, R, M> {
     }
 }
 
-impl<C: Default, R, M: ExecutionMode> Default for ConnectorService<C, R, M> {
+impl<R, C: Default, M: ExecutionMode> Default for ConnectorService<R, C, M> {
     fn default() -> Self {
         Self::new(C::default())
     }
 }
 
-impl<C: Clone, R, M: ExecutionMode> Clone for ConnectorService<C, R, M> {
+impl<R, C: Clone, M: ExecutionMode> Clone for ConnectorService<R, C, M> {
     fn clone(&self) -> Self {
         Self::new(self.connector.clone())
+    }
+}
+
+impl<R, C, M: ExecutionMode> std::fmt::Debug for ConnectorService<R, C, M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorService").finish_non_exhaustive()
     }
 }
 

@@ -15,7 +15,7 @@ enum Upload {
     Complete,
 }
 
-fn body(upload: Upload) -> aioduct::body::RequestBodySend {
+fn body(upload: Upload) -> aioduct::body::StreamingBody {
     let chunk = Bytes::from(vec![1; 64 * 1024]);
     let mut polls = 0;
     let stream = futures_util::stream::poll_fn(move |_| {

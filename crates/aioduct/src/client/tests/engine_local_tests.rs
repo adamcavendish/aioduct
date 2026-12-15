@@ -287,7 +287,7 @@ mod tests {
         assert!(client.core.tls.is_some());
     }
 
-    // ── build_local() resolver path coverage ─────────────────────────────
+    // ── LocalMode build() resolver path coverage ─────────────────────────
 
     #[test]
     fn build_local_static_resolver_setup() {

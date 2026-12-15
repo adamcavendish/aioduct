@@ -21,8 +21,9 @@ use crate::proxy::ProxyEstablishmentPlan;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
-#[cfg(not(all(feature = "rustls", feature = "compio")))]
-const LOCAL_TLS_MISSING_ERROR: &str = "HTTPS origins and proxies require rustls + compio features";
+#[cfg(not(feature = "rustls"))]
+const LOCAL_TLS_MISSING_ERROR: &str =
+    "HTTPS origins and proxies require the `rustls` TLS backend feature";
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineLocal<R, C, O>
 where
@@ -85,9 +86,9 @@ where
         attempt_observer: Option<&LocalAttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<RequestBodyLocal>, Option<H2cProbeToken>), AioductError> {
-        #[cfg(all(feature = "rustls", feature = "compio"))]
+        #[cfg(feature = "rustls")]
         let tls_missing_error = None;
-        #[cfg(not(all(feature = "rustls", feature = "compio")))]
+        #[cfg(not(feature = "rustls"))]
         let tls_missing_error = Some(LOCAL_TLS_MISSING_ERROR);
 
         let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error);
@@ -180,7 +181,7 @@ where
                         )));
                         continue;
                     };
-                    #[cfg(all(feature = "rustls", feature = "compio"))]
+                    #[cfg(feature = "rustls")]
                     {
                         let Some(connector) = self.core.tls.as_deref() else {
                             event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
@@ -219,7 +220,7 @@ where
                             }
                         };
                     }
-                    #[cfg(not(all(feature = "rustls", feature = "compio")))]
+                    #[cfg(not(feature = "rustls"))]
                     {
                         let _ = (server_name, stream);
                         event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
@@ -399,7 +400,7 @@ where
                 protocol_hint,
             } => {
                 acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
-                #[cfg(all(feature = "rustls", feature = "compio"))]
+                #[cfg(feature = "rustls")]
                 {
                     self.connect_tls_local_with_hint_observed_with_owner(
                         stream,
@@ -411,7 +412,7 @@ where
                     )
                     .await
                 }
-                #[cfg(not(all(feature = "rustls", feature = "compio")))]
+                #[cfg(not(feature = "rustls"))]
                 {
                     let _ = (
                         group,

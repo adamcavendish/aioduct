@@ -17,7 +17,7 @@ fn test_compio_streaming_body_request() {
 
         // Create a streaming body (non-buffered) -- this exercises the
         // RequestBody::Streaming branch at execute_local.rs line 58
-        let stream_body: aioduct::body::RequestBodySend =
+        let stream_body: aioduct::body::StreamingBody =
             http_body_util::Full::new(Bytes::from("streaming-payload"))
                 .map_err(|never| match never {})
                 .boxed_unsync();
@@ -62,7 +62,7 @@ fn test_compio_streaming_body_not_replayable_on_redirect() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::new();
 
-        let stream_body: aioduct::body::RequestBodySend =
+        let stream_body: aioduct::body::StreamingBody =
             http_body_util::Full::new(Bytes::from("stream-data"))
                 .map_err(|never| match never {})
                 .boxed_unsync();

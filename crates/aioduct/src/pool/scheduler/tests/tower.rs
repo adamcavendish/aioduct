@@ -57,7 +57,7 @@ async fn timeout_before_base_revokes_a_ticket_retained_by_middleware() {
     completion.tasks_disposed().await;
     assert_eq!(charged(&pool), 0);
     let late = retained.lock().unwrap().take().unwrap();
-    let mut base = ConnectorService::<_, TokioRuntime>::new(TcpConnector);
+    let mut base = ConnectorService::<TokioRuntime, _>::new(TcpConnector);
     assert_eq!(
         base.call(late).await.err().unwrap().kind(),
         io::ErrorKind::Interrupted
