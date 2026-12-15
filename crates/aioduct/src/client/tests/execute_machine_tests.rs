@@ -388,6 +388,83 @@ fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
 }
 
 #[test]
+fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
+    let mut core = empty_core();
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/freshen-machine".parse().unwrap();
+    let mut stored_headers = HeaderMap::new();
+    stored_headers.insert(CACHE_CONTROL, "max-age=0, must-revalidate".parse().unwrap());
+    stored_headers.insert(ETAG, "\"v1\"".parse().unwrap());
+    stored_headers.insert("x-version", "1".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &stored_headers,
+        &Bytes::from_static(b"cached-payload"),
+        &HeaderMap::new(),
+    );
+    core.cache = Some(cache);
+
+    let observer = RecordingObserver::default();
+    let mut machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/freshen-machine"),
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start, &observer),
+        ExecuteAction::Dispatch(_)
+    ));
+
+    let not_modified = make_response(
+        StatusCode::NOT_MODIFIED,
+        &[
+            ("etag", "\"v1\""),
+            ("cache-control", "max-age=3600"),
+            ("x-version", "2"),
+            ("x-added", "fresh"),
+        ],
+        b"",
+    );
+    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.response.status(), StatusCode::OK);
+            assert_eq!(pending.response.headers()["x-version"], "2");
+            assert_eq!(pending.response.headers()["x-added"], "fresh");
+        }
+        other => panic!(
+            "expected CacheRevalidated finish, got {}",
+            action_name(&other)
+        ),
+    }
+
+    // A subsequent request must hit the freshened entry directly without dispatching.
+    let mut next_machine = ExecuteMachine::new(
+        &core,
+        base_input(Method::GET, "http://example.com/freshen-machine"),
+        ExecuteMode::Send {
+            observer_extension: None,
+        },
+    );
+    match next_machine.step(ExecuteEvent::Start, &observer) {
+        ExecuteAction::Finish(Ok(pending)) => {
+            assert_eq!(pending.source, ResponseSource::CacheHit);
+            assert_eq!(pending.response.status(), StatusCode::OK);
+            assert_eq!(pending.response.headers()["x-version"], "2");
+            assert_eq!(pending.response.headers()["x-added"], "fresh");
+        }
+        other => panic!(
+            "expected fresh CacheHit after 304, got {}",
+            action_name(&other)
+        ),
+    }
+}
+
+#[test]
 fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
     let mut core = empty_core();
     let cache = HttpCache::new();

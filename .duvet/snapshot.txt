@@ -87,11 +87,37 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    to be 2147483648 (2^31) or the greatest positive integer it can
     TEXT[!MUST,implementation,test]:    conveniently represent.
 
+  SECTION: [Storing Header and Trailer Fields](#section-3.1)
+    TEXT[!MUST,implementation,test]: Header fields that are specific to the proxy that a cache uses
+    TEXT[!MUST,implementation,test]:       when forwarding a request MUST NOT be stored, unless the cache
+    TEXT[!MUST,implementation,test]:       incorporates the identity of the proxy into the cache key.
+    TEXT[!MUST,implementation,test]:       Effectively, this is limited to Proxy-Authenticate (Section 11.7.1
+    TEXT[!MUST,implementation,test]:       of [HTTP]), Proxy-Authentication-Info (Section 11.7.3 of [HTTP]),
+    TEXT[!MUST,implementation,test]:       and Proxy-Authorization (Section 11.7.2 of [HTTP]).
+
+  SECTION: [Updating Stored Header Fields](#section-3.2)
+    TEXT[!MUST,implementation,test]:    When doing so, the cache MUST add each header field in the provided
+    TEXT[!MUST,implementation,test]:    response to the stored response, replacing field values that are
+    TEXT[!MUST,implementation,test]:    already present, with the following exceptions:
+
   SECTION: [Serving Stale Responses](#section-4.2.4)
     TEXT[!MUST,implementation,test]:    A cache MUST NOT generate a stale response if it is prohibited by an
     TEXT[!MUST,implementation,test]:    explicit in-protocol directive (e.g., by a no-cache response
     TEXT[!MUST,implementation,test]:    directive, a must-revalidate response directive, or an applicable
     TEXT[!MUST,implementation,test]:    s-maxage or proxy-revalidate response directive; see Section 5.2.2).
+
+  SECTION: [Freshening Stored Responses upon Validation](#section-4.3.4)
+    TEXT[!MUST,implementation,test]: If the new response contains one or more "strong validators" (see
+    TEXT[!MUST,implementation,test]:       Section 8.8.1 of [HTTP]), then each of those strong validators
+    TEXT[!MUST,implementation,test]:       identifies a selected representation for update.  All the stored
+    TEXT[!MUST,implementation,test]:       responses in the initial set with one of those same strong
+    TEXT[!MUST,implementation,test]:       validators are identified for update.  If none of the initial set
+    TEXT[!MUST,implementation,test]:       contains at least one of the same strong validators, then the
+    TEXT[!MUST,implementation,test]:       cache MUST NOT use the new response to update any stored
+    TEXT[!MUST,implementation,test]:       responses.
+    TEXT[!MUST,implementation,test]:    For each stored response identified, the cache MUST update its header
+    TEXT[!MUST,implementation,test]:    fields with the header fields provided in the 304 (Not Modified)
+    TEXT[!MUST,implementation,test]:    response, as per Section 3.2.
 
   SECTION: [no-cache](#section-5.2.2.4)
     TEXT[!MUST,implementation,test]:    The no-cache response directive, in its unqualified form (without an
