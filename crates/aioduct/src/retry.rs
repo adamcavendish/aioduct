@@ -424,6 +424,22 @@ impl RetryBudget {
     }
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::time::{Duration, SystemTime};
+
+    use http::HeaderMap;
+
+    pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+        super::parse_retry_after(headers)
+    }
+
+    pub fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+        super::parse_retry_after_at(headers, now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

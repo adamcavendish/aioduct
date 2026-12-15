@@ -1,0 +1,64 @@
+pub mod alt_svc {
+    pub use crate::alt_svc::fuzz_harness::{
+        MAX_ALTERNATIVES, ParsedAltSvcEntry, parse_alt_svc, parse_alt_svc_headers, parse_authority,
+    };
+}
+
+pub mod cache_control {
+    pub use crate::cache::fuzz_harness::{
+        CacheDirectives, cache_timing, can_store_request, is_response_cacheable,
+        parse_cache_control, sanitize_stored_headers, validators_match_for_freshen,
+    };
+}
+
+pub mod content_range {
+    pub use crate::content_range::fuzz_harness::{from_response, is_multipart_byteranges, parse};
+}
+
+pub mod digest_auth {
+    pub use crate::digest_auth::fuzz_harness::{
+        StructuredChallengeSpec, StructuredDigestInput, check_raw_digest_auth,
+        check_structured_digest_auth,
+    };
+}
+
+pub mod digest_fields {
+    pub use crate::digest_fields::fuzz_harness::{
+        check_byte_sequence_member, check_dictionary_roundtrip, compute_sha256, encode_base64,
+        has_content_digest, verify_sha256_content_digest,
+    };
+}
+
+pub mod dns_system_conf {
+    pub use crate::dns::system_conf::fuzz_harness::{
+        StructuredSystemConfInput, check_raw_all, check_structured,
+    };
+}
+
+pub mod dns_wire {
+    pub use crate::dns::wire::fuzz_harness::{
+        StructuredWireInput, check_name_from_ascii, check_raw_packet, check_structured_roundtrip,
+        check_tcp_framing,
+    };
+}
+
+pub mod http_date {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::http_date::fuzz_harness::format_imf_fixdate;
+    pub use crate::http_date::fuzz_harness::{
+        ParsedDate, assemble_http_date, parse_http_date, parse_strict_http_date_at,
+        system_time_to_unix_secs_and_nanos,
+    };
+}
+
+pub mod message_framing {
+    pub use crate::message_framing::fuzz_harness::{
+        check_body_length_validator, connection_close, known_h1_content_length,
+        normalize_content_length, parse_content_length, response_content_length,
+        validate_response_content_length,
+    };
+}
+
+pub mod retry_after {
+    pub use crate::retry::fuzz_harness::{parse_retry_after, parse_retry_after_at};
+}

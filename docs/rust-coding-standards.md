@@ -93,9 +93,16 @@ See [Google's Rust function input and output guidance](https://google.github.io/
   plus consuming setters, or `#[non_exhaustive]`, so adding a field does not
   force a breaking release.
 - **Start private, widen only for a documented use case.** Progress from
-  private to `pub(crate)` to `pub`. Test and benchmark escape hatches live
-  behind reserved `__internal-*` / `__bench` features, never public
-  constructors.
+  private to `pub(crate)` to `pub`. Test, fuzz, and benchmark escape hatches
+  live behind reserved `__internal-*` / `__fuzz` / `__bench` features, never
+  public constructors.
+- **Keep `lib.rs` as a thin crate root.** Limit `crates/aioduct/src/lib.rs` to
+  crate attributes, `compile_error!` guards, `mod` declarations, public
+  re-exports, and convenience type aliases—no inline function bodies or harness
+  implementations. Place `#[doc(hidden)]` adapters (`__bench`, `__fuzz`) in
+  dedicated files and keep each parser's `#[cfg(feature = "__fuzz")]` harness
+  inside its owning subsystem (`fuzz_harness`) so internal items do not widen
+  visibility just for fuzzing.
 - **Keep docs, comments, and test names in English.** Update `docs/src/*.md` on
   user-visible behavior changes and add a row to `docs/src/feature_flags.md`
   for every new feature.

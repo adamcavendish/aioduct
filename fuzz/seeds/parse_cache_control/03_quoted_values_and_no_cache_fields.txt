@@ -1,0 +1,1 @@
+no-cache="Set-Cookie, Authorization", max-age="120", x-ext="a, \"no-store\", b"

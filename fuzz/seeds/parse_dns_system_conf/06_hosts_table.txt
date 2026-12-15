@@ -1,0 +1,7 @@
+# /etc/hosts with IPv4, IPv6 zone, aliases, and comments
+127.0.0.1	localhost localhost.localdomain # loopback
+::1		LOCALHOST. ip6-localhost
+fe80::1%en0	link-peer.local
+10.0.0.1	web.example.com web
+10.0.0.2	WEB.EXAMPLE.COM.
+not-an-ip	ignored.example

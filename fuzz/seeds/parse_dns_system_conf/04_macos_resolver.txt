@@ -1,0 +1,10 @@
+domain internal.corp.example.
+nameserver 10.0.0.10
+nameserver 10.0.0.17.55
+nameserver fe80::1%en0.5353
+nameserver [2001:db8::1]:8600
+port 5353
+search corp.example sub.corp.example
+search_order 100
+timeout 3
+options usevc mdns timeout:9

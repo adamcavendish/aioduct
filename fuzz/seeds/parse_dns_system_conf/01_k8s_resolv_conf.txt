@@ -1,0 +1,6 @@
+# Kubernetes pod resolv.conf
+search default.svc.cluster.local svc.cluster.local cluster.local us-east-1.compute.internal corp.example.net staging.corp.example.net prod.corp.example.net
+nameserver 10.96.0.10
+nameserver fe80::1%eth0
+nameserver [2001:db8::53]:5353
+options ndots:5 timeout:2 attempts:3 rotate edns0 use-vc trust-ad no-aaaa no-reload

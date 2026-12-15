@@ -1,0 +1,1 @@
+corp.local, staging.example.com; prod.example.com   DEV.EXAMPLE.COM.

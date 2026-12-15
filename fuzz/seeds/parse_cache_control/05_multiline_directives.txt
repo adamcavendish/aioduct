@@ -1,0 +1,3 @@
+max-age=60
+private="X-Token"
+proxy-revalidate

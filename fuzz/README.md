@@ -77,6 +77,35 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   verifying `bytes a-b/c`, `bytes a-b/*`, `bytes */c`, `Display` round-trips,
   `206`/`416` status and `multipart/byteranges` rules, `u64` overflow, inverted
   bounds, and invalid range units.
+- `parse_http_date`: fuzzes internal `aioduct::http_date` (RFC 9110 §5.6.7)
+  with raw UTF-8/lossy inputs and structure-aware calendar generators verifying
+  IMF-fixdate, RFC 850 (50-year sliding window), and asctime parity, leap years,
+  leap seconds (`23:59:60`), pre-epoch subsecond flooring, OWS trimming, and
+  canonical `IMF-fixdate` round-trips.
+- `parse_retry_after`: fuzzes internal `aioduct::retry::parse_retry_after`
+  (RFC 9110 §10.2.3) with raw single/multi-line `Retry-After` headers and
+  structure-aware `delay-seconds` and `HTTP-date` generators verifying OWS
+  trimming, `u64` overflow saturation, singleton rejection of duplicate headers,
+  past-date clamping to zero, and subsecond clock subtraction.
+- `parse_cache_control`: fuzzes internal `aioduct::cache` directive parsing
+  (RFC 9111 §§1.2.2, 4.2.4, 5.2) with raw single/multi-line `Cache-Control`
+  headers and structure-aware directive generators verifying single- vs
+  multi-header parity, quoted/escaped values, `s-maxage` overrides,
+  `stale-while-revalidate` / `stale-if-error` suppression under
+  `must-revalidate`/`no-cache`, fail-closed `no-store` on malformed quotes or
+  non-UTF-8 bytes, and hop-by-hop header sanitization.
+- `parse_message_framing`: fuzzes internal `aioduct::message_framing`
+  (RFC 9112 §§6.1, 6.3, 9.3) with raw `Content-Length`, `Transfer-Encoding`, and
+  `Connection` headers and structure-aware generators verifying identical vs
+  conflicting comma-list/multi-header `Content-Length` normalization, TE+CL
+  smuggling closure, HTTP/0.9/1.0/1.1 persistence rules, `CONNECT` 2xx header
+  stripping, `1xx`/`204`/`205` length rules, and `BodyLengthValidator` streams.
+- `parse_dns_system_conf`: fuzzes internal `aioduct::dns` system configuration
+  parsers (`resolv_conf`, `nsswitch`, `macos_resolver`, `windows_parse`,
+  `hosts`, `config`, and `assemble_unix_snapshot`) with raw bytes/UTF-8/UTF-16
+  and structure-aware generators verifying Kubernetes `ndots:5` and long search
+  lists, OpenBSD `lookup`, IPv6 `%zone` and macOS trailing-dot ports, RFC 3879
+  site-local IPv6 filtering, BOM/CRLF handling, and canonical deduplication.
 
 ## Common commands
 
@@ -98,6 +127,11 @@ just fuzz-check parse_digest_auth
 just fuzz-check parse_digest_fields
 just fuzz-check parse_alt_svc
 just fuzz-check parse_content_range
+just fuzz-check parse_http_date
+just fuzz-check parse_retry_after
+just fuzz-check parse_cache_control
+just fuzz-check parse_message_framing
+just fuzz-check parse_dns_system_conf
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -114,6 +148,11 @@ just fuzz-explore parse_digest_auth 30
 just fuzz-explore parse_digest_fields 30
 just fuzz-explore parse_alt_svc 30
 just fuzz-explore parse_content_range 30
+just fuzz-explore parse_http_date 30
+just fuzz-explore parse_retry_after 30
+just fuzz-explore parse_cache_control 30
+just fuzz-explore parse_message_framing 30
+just fuzz-explore parse_dns_system_conf 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

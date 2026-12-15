@@ -1,0 +1,5 @@
+# /etc/nsswitch.conf
+passwd: files
+hosts:  files mdns4_minimal [NOTFOUND = return] \
+        resolve [!UNAVAIL=return] dns myhostname
+hosts:  dns files
