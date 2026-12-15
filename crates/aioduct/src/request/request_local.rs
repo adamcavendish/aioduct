@@ -349,6 +349,13 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
     pub fn multipart(mut self, multipart: crate::multipart::Multipart) -> Self {
+        if let Err(err) = multipart.validate() {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header(err.to_string()),
+            );
+            return self;
+        }
         let ct = multipart.content_type();
         let Ok(value) = HeaderValue::from_str(&ct) else {
             BuilderError::set_once(

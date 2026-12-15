@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use http::{HeaderMap, StatusCode};
 
 use crate::error::AioductError;
-use crate::http_date::parse_http_date;
+use crate::http_date::{parse_strict_http_date_at, system_time_to_unix_secs_and_nanos};
 
 /// Configuration for automatic request retry with exponential backoff.
 ///
@@ -222,12 +222,47 @@ impl RetryConfig {
     }
 
     pub(crate) fn delay_for_attempt(&self, attempt: u32) -> Duration {
-        let millis =
-            self.initial_backoff.as_millis() as f64 * self.backoff_multiplier.powi(attempt as i32);
-        let max_millis = self.max_backoff.as_millis() as f64;
-        let clamped = millis.min(max_millis).max(0.0);
-        let delay = Duration::from_millis(clamped as u64);
-        delay.min(self.max_backoff)
+        if self.initial_backoff.is_zero() || self.max_backoff.is_zero() {
+            return Duration::ZERO;
+        }
+        if attempt == 0 {
+            return self.initial_backoff.min(self.max_backoff);
+        }
+
+        let mult = self.backoff_multiplier;
+        if mult.is_nan() {
+            return self.initial_backoff.min(self.max_backoff);
+        }
+        if mult <= 0.0 {
+            return Duration::ZERO;
+        }
+        if mult.is_infinite() {
+            return self.max_backoff;
+        }
+        if (mult - 1.0).abs() == 0.0 {
+            return self.initial_backoff.min(self.max_backoff);
+        }
+
+        let factor = match i32::try_from(attempt) {
+            Ok(exp) => mult.powi(exp),
+            Err(_) => mult.powf(f64::from(attempt)),
+        };
+        if !factor.is_finite() {
+            return self.max_backoff;
+        }
+
+        let secs = self.initial_backoff.as_secs_f64() * factor;
+        let max_secs = self.max_backoff.as_secs_f64();
+        if !secs.is_finite() || secs >= max_secs {
+            return self.max_backoff;
+        }
+        if secs <= 0.0 {
+            return Duration::ZERO;
+        }
+
+        Duration::try_from_secs_f64(secs)
+            .unwrap_or(self.max_backoff)
+            .min(self.max_backoff)
     }
 }
 
@@ -268,18 +303,44 @@ pub(crate) fn is_idempotent(method: &http::Method) -> bool {
 }
 
 pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(http::header::RETRY_AFTER)?;
-    let s = value.to_str().ok()?;
+    parse_retry_after_at(headers, SystemTime::now())
+}
 
-    if s.trim().bytes().all(|b| b.is_ascii_digit())
-        && let Ok(secs) = s.trim().parse::<u64>()
-    {
+fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let mut values = headers.get_all(http::header::RETRY_AFTER).iter();
+    let value = values.next()?;
+    // RFC 9110 §5.3 / §10.2.3: Retry-After is a singleton field (not a `#`
+    // list rule). Reject ambiguous duplicate Retry-After header lines so the
+    // caller falls back to configured backoff.
+    if values.next().is_some() {
+        return None;
+    }
+
+    let raw = value.to_str().ok()?;
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // RFC 9110 §10.2.3: delay-seconds = 1*DIGIT (non-negative decimal integer).
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed.parse::<u64>().unwrap_or(u64::MAX);
         return Some(Duration::from_secs(secs));
     }
 
-    let target = parse_http_date(s.trim())?;
-    let now = std::time::SystemTime::now();
-    target.duration_since(now).ok()
+    // RFC 9110 §10.2.3 / §5.6.7: HTTP-date. Past dates yield Duration::ZERO.
+    let (now_secs, now_nanos) = system_time_to_unix_secs_and_nanos(now);
+    let parsed = parse_strict_http_date_at(trimmed, now_secs)?;
+    if parsed.unix_secs <= now_secs {
+        return Some(Duration::ZERO);
+    }
+    let delta_secs = parsed.unix_secs.abs_diff(now_secs);
+    let delay = if now_nanos == 0 {
+        Duration::from_secs(delta_secs)
+    } else {
+        Duration::new(delta_secs - 1, 1_000_000_000 - now_nanos)
+    };
+    Some(delay)
 }
 
 /// A token-bucket retry budget that prevents retry storms.
@@ -356,6 +417,7 @@ impl RetryBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_date::parse_http_date;
 
     #[test]
     fn default_config_values() {
@@ -890,5 +952,222 @@ mod tests {
             parse_http_date("Sun Nov  6 08:49:37 1994"),
             parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")
         );
+    }
+
+    #[test]
+    fn parse_retry_after_delay_seconds_strict_and_saturating() {
+        // Valid 1*DIGIT forms including leading zeros, OWS, u64::MAX, and overflow saturation.
+        for (raw, expected) in [
+            ("0", Duration::ZERO),
+            ("000", Duration::ZERO),
+            ("00120", Duration::from_secs(120)),
+            (" \t 42 \t ", Duration::from_secs(42)),
+            ("18446744073709551615", Duration::from_secs(u64::MAX)),
+            // Valid 1*DIGIT exceeding u64::MAX saturates safely.
+            ("18446744073709551616", Duration::from_secs(u64::MAX)),
+            (
+                "999999999999999999999999999999999999",
+                Duration::from_secs(u64::MAX),
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, raw.parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers),
+                Some(expected),
+                "Retry-After: {raw:?}"
+            );
+        }
+
+        // Invalid delay-seconds forms must return None.
+        for bad in [
+            "",
+            " \t ",
+            "+0",
+            "+120",
+            "-1",
+            "-0",
+            "1 0",
+            "1\t0",
+            "120s",
+            "12.5",
+            "0x10",
+            "10, 20",
+            "10;foo=bar",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, bad.parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers),
+                None,
+                "invalid Retry-After {bad:?} must return None"
+            );
+        }
+
+        // Non-ASCII bytes in HeaderValue must return None.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_bytes(b"\xff120").unwrap(),
+        );
+        assert_eq!(parse_retry_after(&non_utf8), None);
+    }
+
+    #[test]
+    fn parse_retry_after_http_date_future_exact_past_and_all_formats() {
+        // Fixed reference time: 2026-12-11T00:00:00.000Z
+        let now_secs = crate::http_date::assemble_http_date(2026, 12, 11, 0, 0, 0)
+            .unwrap()
+            .unix_secs as u64;
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(now_secs);
+
+        // Future IMF-fixdate (with OWS) -> exact delta
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::RETRY_AFTER,
+            " \t Fri, 11 Dec 2026 00:02:00 GMT \t ".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after_at(&h, now),
+            Some(Duration::from_secs(120))
+        );
+
+        // Subsecond `now` produces exact subsecond remaining delay.
+        let now_half = now + Duration::from_millis(250);
+        assert_eq!(
+            parse_retry_after_at(&h, now_half),
+            Some(Duration::new(119, 750_000_000))
+        );
+
+        // Future RFC 850 and asctime formats
+        for future in ["Friday, 11-Dec-26 00:01:30 GMT", "Fri Dec 11 00:01:30 2026"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, future.parse().unwrap());
+            assert_eq!(
+                parse_retry_after_at(&headers, now),
+                Some(Duration::from_secs(90)),
+                "format {future:?}"
+            );
+        }
+
+        // Exact `now` and past dates yield Duration::ZERO (matching Retry-After: 0).
+        for past_or_now in [
+            "Fri, 11 Dec 2026 00:00:00 GMT",
+            "Fri, 11 Dec 2026 00:00:00 GMT",
+            "Thu, 10 Dec 2026 23:59:59 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sat, 01 Jan 0000 00:00:00 GMT",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, past_or_now.parse().unwrap());
+            assert_eq!(
+                parse_retry_after_at(&headers, now),
+                Some(Duration::ZERO),
+                "past/now date {past_or_now:?} must yield Duration::ZERO"
+            );
+        }
+
+        // Invalid calendar/syntax dates still return None.
+        for invalid in [
+            "fri, 11 Dec 2026 00:02:00 GMT",
+            "Fri, 11 Dec 2026 00:02:00 UTC",
+            "Fri, 29 Feb 2026 00:02:00 GMT",
+            "Fri, 31 Apr 2026 00:02:00 GMT",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, invalid.parse().unwrap());
+            assert_eq!(parse_retry_after_at(&headers, now), None);
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_rejects_multiple_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(http::header::RETRY_AFTER, "10".parse().unwrap());
+        headers.append(http::header::RETRY_AFTER, "20".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(http::header::RETRY_AFTER, "5".parse().unwrap());
+        dup_same.append(http::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&dup_same), None);
+    }
+
+    #[test]
+    fn delay_for_attempt_handles_overflow_huge_attempts_duration_max_and_subms() {
+        // Huge attempt counts (> i32::MAX) must saturate at max_backoff, never wrap negative.
+        let cfg = RetryConfig::default();
+        assert_eq!(cfg.delay_for_attempt(1000), cfg.max_backoff);
+        assert_eq!(cfg.delay_for_attempt(i32::MAX as u32), cfg.max_backoff);
+        assert_eq!(
+            cfg.delay_for_attempt((i32::MAX as u32) + 1),
+            cfg.max_backoff
+        );
+        assert_eq!(cfg.delay_for_attempt(u32::MAX), cfg.max_backoff);
+
+        // Zero initial_backoff must stay ZERO even when multiplier^attempt overflows to +inf
+        // (regression for 0.0 * inf = NaN clamping to max_backoff).
+        let zero_init = RetryConfig::default().initial_backoff(Duration::ZERO);
+        assert_eq!(zero_init.delay_for_attempt(0), Duration::ZERO);
+        assert_eq!(zero_init.delay_for_attempt(2000), Duration::ZERO);
+        assert_eq!(zero_init.delay_for_attempt(u32::MAX), Duration::ZERO);
+
+        // Zero max_backoff always yields ZERO.
+        let zero_max = RetryConfig::default().max_backoff(Duration::ZERO);
+        assert_eq!(zero_max.delay_for_attempt(0), Duration::ZERO);
+        assert_eq!(zero_max.delay_for_attempt(u32::MAX), Duration::ZERO);
+
+        // initial_backoff > max_backoff clamps even on attempt 0.
+        let clamped_init = RetryConfig::default()
+            .initial_backoff(Duration::from_secs(60))
+            .max_backoff(Duration::from_secs(5));
+        assert_eq!(clamped_init.delay_for_attempt(0), Duration::from_secs(5));
+
+        // Duration::MAX does not panic or underflow.
+        let max_cfg = RetryConfig::default()
+            .initial_backoff(Duration::MAX)
+            .max_backoff(Duration::MAX);
+        assert_eq!(max_cfg.delay_for_attempt(0), Duration::MAX);
+        assert_eq!(max_cfg.delay_for_attempt(1), Duration::MAX);
+        assert_eq!(max_cfg.delay_for_attempt(u32::MAX), Duration::MAX);
+
+        let grow_to_max = RetryConfig::default()
+            .initial_backoff(Duration::from_secs(1))
+            .max_backoff(Duration::MAX);
+        assert_eq!(grow_to_max.delay_for_attempt(1000), Duration::MAX);
+        assert_eq!(grow_to_max.delay_for_attempt(u32::MAX), Duration::MAX);
+
+        // Sub-millisecond initial_backoff is preserved instead of truncating to zero.
+        let sub_ms = RetryConfig::default()
+            .initial_backoff(Duration::from_micros(500))
+            .max_backoff(Duration::from_secs(1));
+        assert_eq!(sub_ms.delay_for_attempt(0), Duration::from_micros(500));
+        assert_eq!(sub_ms.delay_for_attempt(1), Duration::from_millis(1));
+        assert_eq!(sub_ms.delay_for_attempt(2), Duration::from_millis(2));
+
+        // Fractional multiplier (decaying backoff) handles huge attempt without wrapping.
+        let decay = RetryConfig::default()
+            .initial_backoff(Duration::from_secs(1))
+            .backoff_multiplier(0.5);
+        assert_eq!(decay.delay_for_attempt(1), Duration::from_millis(500));
+        assert_eq!(decay.delay_for_attempt(u32::MAX), Duration::ZERO);
+
+        // Multiplier 0.0 with huge attempt must stay ZERO (not 0^-1 = +inf).
+        let zero_mult = RetryConfig::default().backoff_multiplier(0.0);
+        assert_eq!(zero_mult.delay_for_attempt(0), Duration::from_millis(100));
+        assert_eq!(zero_mult.delay_for_attempt(u32::MAX), Duration::ZERO);
+
+        // Direct field mutation to NaN/negative/infinity must never panic.
+        let mut mutated = RetryConfig {
+            backoff_multiplier: f64::NAN,
+            ..RetryConfig::default()
+        };
+        assert_eq!(mutated.delay_for_attempt(1), Duration::from_millis(100));
+        mutated.backoff_multiplier = -2.0;
+        assert_eq!(mutated.delay_for_attempt(1), Duration::ZERO);
+        mutated.backoff_multiplier = f64::INFINITY;
+        assert_eq!(mutated.delay_for_attempt(1), mutated.max_backoff);
     }
 }

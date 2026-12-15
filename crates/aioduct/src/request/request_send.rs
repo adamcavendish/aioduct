@@ -394,6 +394,13 @@ where
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
     pub fn multipart(mut self, multipart: crate::multipart::Multipart) -> Self {
+        if let Err(err) = multipart.validate() {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header(err.to_string()),
+            );
+            return self;
+        }
         let ct = multipart.content_type();
         // Content-type is constructed from valid parts
         let Ok(value) = HeaderValue::from_str(&ct) else {
