@@ -353,8 +353,8 @@ async fn deflate_malformed_body_returns_error(client: impl HttpClient) {
     assert_malformed_body_errors(client, "deflate").await;
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_decompression_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! decompression_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -447,95 +447,11 @@ macro_rules! send_decompression_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_decompression_contract!(tokio, TokioRuntime, TokioClient);
+    decompression_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_decompression_contract!(smol, SmolRuntime, SmolClient);
+    decompression_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use aioduct::RuntimeCompletion as _;
-
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                identity_passthrough,
-                custom_accept_encoding_preserved,
-                per_request_no_decompression_passthrough,
-            );
-
-            #[test]
-            fn client_no_decompression_passthrough() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let client = aioduct::CompioClient::builder()
-                        .no_decompression()
-                        .build()
-                        .unwrap();
-                    super::super::super::assert_client_no_decompression_passthrough(client).await;
-                })
-                .unwrap();
-            }
-        }
-
-        #[cfg(feature = "gzip")]
-        mod gzip {
-            use aioduct::RuntimeCompletion as _;
-
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                gzip_decompresses_response_and_strips_headers,
-                gzip_advertises_in_accept_encoding,
-                gzip_no_decompression_passthrough,
-                gzip_malformed_body_returns_error,
-                gzip_head_empty_body_succeeds,
-            );
-
-            #[test]
-            fn max_decoded_size_rejects_oversized_body() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let client = aioduct::CompioClient::builder()
-                        .max_decoded_size(Some(1024))
-                        .build()
-                        .unwrap();
-                    super::super::super::assert_gzip_max_decoded_size_rejected(client).await;
-                })
-                .unwrap();
-            }
-        }
-
-        #[cfg(feature = "brotli")]
-        mod brotli {
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                brotli_decompresses_response_and_strips_headers,
-                brotli_advertises_in_accept_encoding,
-                brotli_malformed_body_returns_error,
-            );
-        }
-
-        #[cfg(feature = "zstd")]
-        mod zstd {
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                zstd_decompresses_response_and_strips_headers,
-                zstd_advertises_in_accept_encoding,
-                zstd_malformed_body_returns_error,
-            );
-        }
-
-        #[cfg(feature = "deflate")]
-        mod deflate {
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                deflate_decompresses_response_and_strips_headers,
-                deflate_advertises_in_accept_encoding,
-                deflate_malformed_body_returns_error,
-            );
-        }
-    }
+    decompression_contract!(compio, CompioRuntime, CompioClient);
 }

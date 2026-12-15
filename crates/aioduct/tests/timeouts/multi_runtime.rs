@@ -163,8 +163,8 @@ async fn assert_stalled_body_read_timeout(response: impl ResponseExt) {
     assert_read_timeout(&error);
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_timeout_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! timeout_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -314,149 +314,11 @@ macro_rules! send_timeout_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_timeout_contract!(tokio, TokioRuntime, TokioClient);
+    timeout_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_timeout_contract!(smol, SmolRuntime, SmolClient);
+    timeout_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use std::time::Duration;
-
-            use aioduct::CompioClient as Client;
-            use aioduct::runtime::CompioRuntime;
-            use http::StatusCode;
-
-            use super::super::super::{
-                RawH1Server, RuntimeCompletion, assert_request_timeout,
-                assert_stalled_body_read_timeout, spawn_delayed_server,
-            };
-
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                per_request_timeout_fires_on_slow_server,
-            );
-
-            #[test]
-            fn client_default_timeout_fires_on_slow_server() {
-                CompioRuntime::block_on(async {
-                    let server = spawn_delayed_server(Duration::from_millis(500), "slow");
-                    let client = Client::builder()
-                        .timeout(Duration::from_millis(80))
-                        .build()
-                        .unwrap();
-                    let error = client
-                        .get(&format!("http://{}/", server.addr))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap_err();
-                    assert_request_timeout(&error);
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn per_request_timeout_overrides_client_default() {
-                CompioRuntime::block_on(async {
-                    let server = spawn_delayed_server(Duration::from_millis(120), "delayed");
-                    let client = Client::builder()
-                        .timeout(Duration::from_millis(30))
-                        .build()
-                        .unwrap();
-                    let response = client
-                        .get(&format!("http://{}/", server.addr))
-                        .unwrap()
-                        .timeout(Duration::from_secs(2))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response.text().await.unwrap(), "delayed");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn no_timeout_bypasses_client_default() {
-                CompioRuntime::block_on(async {
-                    let server = spawn_delayed_server(Duration::from_millis(120), "unbounded");
-                    let client = Client::builder()
-                        .timeout(Duration::from_millis(30))
-                        .build()
-                        .unwrap();
-                    let response = client
-                        .get(&format!("http://{}/", server.addr))
-                        .unwrap()
-                        .no_timeout()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response.text().await.unwrap(), "unbounded");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn read_timeout_fires_on_stalled_body() {
-                CompioRuntime::block_on(async {
-                    let server = RawH1Server::spawn_stalled_body();
-                    let client = Client::builder()
-                        .read_timeout(Duration::from_millis(80))
-                        .timeout(Duration::from_secs(2))
-                        .build()
-                        .unwrap();
-                    let response = client.get(&server.url()).unwrap().send().await.unwrap();
-                    assert_stalled_body_read_timeout(response).await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn read_timeout_does_not_apply_to_headers() {
-                CompioRuntime::block_on(async {
-                    let server = spawn_delayed_server(Duration::from_millis(120), "slow headers");
-                    let client = Client::builder()
-                        .read_timeout(Duration::from_millis(40))
-                        .timeout(Duration::from_secs(2))
-                        .build()
-                        .unwrap();
-                    let response = client
-                        .get(&format!("http://{}/", server.addr))
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response.text().await.unwrap(), "slow headers");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn per_request_read_timeout_overrides_client_default() {
-                CompioRuntime::block_on(async {
-                    let server = RawH1Server::spawn_steady_chunked(Duration::from_millis(60));
-                    let client = Client::builder()
-                        .read_timeout(Duration::from_millis(20))
-                        .timeout(Duration::from_secs(2))
-                        .build()
-                        .unwrap();
-                    let response = client
-                        .get(&server.url())
-                        .unwrap()
-                        .read_timeout(Duration::from_millis(500))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response.text().await.unwrap(), "012");
-                })
-                .unwrap();
-            }
-        }
-    }
+    timeout_contract!(compio, CompioRuntime, CompioClient);
 }

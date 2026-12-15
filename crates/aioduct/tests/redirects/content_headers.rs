@@ -315,8 +315,8 @@ async fn assert_post_303_with_redirect_policy_none(client: impl HttpClient) {
     assert_hop_has_all_content_headers(&hops[0], "policy none hop 1");
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_content_header_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! content_header_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -368,52 +368,11 @@ macro_rules! send_content_header_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_content_header_contract!(tokio, TokioRuntime, TokioClient);
+    content_header_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_content_header_contract!(smol, SmolRuntime, SmolClient);
+    content_header_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use super::super::super::{
-                HeaderMap, RedirectPolicy, RuntimeCompletion,
-                assert_post_303_strips_default_content_headers,
-                assert_post_303_with_redirect_policy_none, explicit_content_header_pairs,
-            };
-
-            aioduct_test_support::native_client_cases!(
-                CompioRuntime,
-                CompioClient;
-                post_301_302_303_strips_explicit_content_headers,
-                post_307_308_preserves_content_headers,
-                post_303_then_307_chain_strips_content_headers,
-            );
-
-            #[test]
-            fn post_303_strips_default_content_headers() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let default_headers = HeaderMap::from_iter(explicit_content_header_pairs());
-                    let client = aioduct::CompioClient::builder()
-                        .default_headers(default_headers)
-                        .build()
-                        .unwrap();
-                    assert_post_303_strips_default_content_headers(client).await;
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn post_303_with_redirect_policy_none_has_no_second_hop() {
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let client = aioduct::CompioClient::builder()
-                        .redirect_policy(RedirectPolicy::none())
-                        .build()
-                        .unwrap();
-                    assert_post_303_with_redirect_policy_none(client).await;
-                })
-                .unwrap();
-            }
-        }
-    }
+    content_header_contract!(compio, CompioRuntime, CompioClient);
 }

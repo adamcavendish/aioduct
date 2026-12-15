@@ -71,8 +71,8 @@ fn spawn_keep_alive_peer() -> (String, oneshot::Receiver<()>, std::thread::JoinH
     (url, ack, server)
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_idle_reuse_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! idle_reuse_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -116,47 +116,11 @@ macro_rules! send_idle_reuse_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_idle_reuse_contract!(tokio, TokioRuntime, TokioClient);
+    idle_reuse_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_idle_reuse_contract!(smol, SmolRuntime, SmolClient);
+    idle_reuse_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use super::super::super::{Duration, RuntimeCompletion, spawn_keep_alive_peer};
-
-            #[test]
-            fn idle_ping_allows_reuse() {
-                let (url, ack, server) = spawn_keep_alive_peer();
-                aioduct::runtime::CompioRuntime::block_on(async {
-                    let client = aioduct::CompioClient::builder()
-                        .http2_keep_alive_interval(Duration::from_millis(50))
-                        .http2_keep_alive_while_idle(true)
-                        .http2_keep_alive_timeout(Duration::from_secs(1))
-                        .timeout(Duration::from_secs(2))
-                        .build()
-                        .unwrap();
-                    let get = async || {
-                        let response = client
-                            .get(&url)
-                            .unwrap()
-                            .h2c_prior_knowledge()
-                            .send()
-                            .await
-                            .unwrap();
-                        assert_eq!(response.status(), 200);
-                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
-                    };
-                    get().await;
-                    assert_eq!(client.pool_stats().in_flight_requests, 0);
-                    ack.await.expect("peer did not acknowledge an idle PING");
-                    get().await;
-                    assert_eq!(client.pool_stats().checkout_hits, 1);
-                })
-                .unwrap();
-                server.join().unwrap();
-            }
-        }
-    }
+    idle_reuse_contract!(compio, CompioRuntime, CompioClient);
 }

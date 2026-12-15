@@ -265,8 +265,8 @@ async fn assert_etag_response(
     assert_eq!(response.text().await.unwrap(), expected_body);
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-macro_rules! send_cache_contract {
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+macro_rules! cache_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
@@ -421,158 +421,11 @@ macro_rules! send_cache_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    send_cache_contract!(tokio, TokioRuntime, TokioClient);
+    cache_contract!(tokio, TokioRuntime, TokioClient);
 
     #[cfg(feature = "smol")]
-    send_cache_contract!(smol, SmolRuntime, SmolClient);
+    cache_contract!(smol, SmolRuntime, SmolClient);
 
     #[cfg(feature = "compio")]
-    mod compio {
-        mod core {
-            use aioduct::CompioClient as Client;
-            use aioduct::runtime::CompioRuntime;
-            use http::header::{ACCEPT_LANGUAGE, HeaderValue};
-
-            use super::super::super::{
-                CacheOrigin, HttpCache, RuntimeCompletion, assert_cached_ok_body,
-                assert_etag_response, assert_ok_body,
-            };
-
-            #[test]
-            fn max_age_serves_fresh_hit_from_cache() {
-                CompioRuntime::block_on(async {
-                    let origin = CacheOrigin::spawn_max_age_resource();
-                    let client = Client::builder().cache(HttpCache::new()).build().unwrap();
-                    let url = origin.url("/resource");
-
-                    let first = client.get(&url).unwrap().send().await.unwrap();
-                    assert_ok_body(first, "cached-v0").await;
-
-                    let second = client.get(&url).unwrap().send().await.unwrap();
-                    assert_cached_ok_body(second, "cached-v0").await;
-
-                    origin.assert_single_get_hit("/resource");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn no_store_bypasses_cache() {
-                CompioRuntime::block_on(async {
-                    let origin = CacheOrigin::spawn_no_store_resource();
-                    let client = Client::builder().cache(HttpCache::new()).build().unwrap();
-                    let url = origin.url("/secret");
-
-                    let first = client.get(&url).unwrap().send().await.unwrap();
-                    assert_ok_body(first, "fresh-v0").await;
-
-                    let second = client.get(&url).unwrap().send().await.unwrap();
-                    assert_ok_body(second, "fresh-v1").await;
-
-                    origin.assert_two_origin_hits();
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn etag_revalidation_304_reuses_cached_body() {
-                CompioRuntime::block_on(async {
-                    let origin = CacheOrigin::spawn_etag_revalidation_resource();
-                    let client = Client::builder().cache(HttpCache::new()).build().unwrap();
-                    let url = origin.url("/revalidate");
-
-                    let first = client.get(&url).unwrap().send().await.unwrap();
-                    assert_etag_response(first, "\"v1\"", "revalidated-body", false).await;
-
-                    let second = client.get(&url).unwrap().send().await.unwrap();
-                    assert_etag_response(second, "\"v1\"", "revalidated-body", true).await;
-
-                    // Third GET must hit the freshened cache entry directly (max-age=3600 from 304).
-                    let third = client.get(&url).unwrap().send().await.unwrap();
-                    assert_etag_response(third, "\"v1\"", "revalidated-body", true).await;
-
-                    origin.assert_revalidated_with_if_none_match("\"v1\"");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn vary_header_segregates_cached_entries() {
-                CompioRuntime::block_on(async {
-                    let origin = CacheOrigin::spawn_vary_accept_language_resource();
-                    let client = Client::builder().cache(HttpCache::new()).build().unwrap();
-                    let url = origin.url("/localized");
-
-                    let en_first = client
-                        .get(&url)
-                        .unwrap()
-                        .header(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(en_first, "hit=0;lang=en-US").await;
-
-                    let fr_first = client
-                        .get(&url)
-                        .unwrap()
-                        .header(ACCEPT_LANGUAGE, HeaderValue::from_static("fr-FR"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(fr_first, "hit=1;lang=fr-FR").await;
-
-                    let en_second = client
-                        .get(&url)
-                        .unwrap()
-                        .header(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_cached_ok_body(en_second, "hit=0;lang=en-US").await;
-
-                    let fr_second = client
-                        .get(&url)
-                        .unwrap()
-                        .header(ACCEPT_LANGUAGE, HeaderValue::from_static("fr-FR"))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_cached_ok_body(fr_second, "hit=1;lang=fr-FR").await;
-
-                    origin.assert_vary_requests("en-US", "fr-FR");
-                })
-                .unwrap();
-            }
-
-            #[test]
-            fn unsafe_post_invalidates_cached_get() {
-                CompioRuntime::block_on(async {
-                    let origin = CacheOrigin::spawn_invalidation_resource();
-                    let client = Client::builder().cache(HttpCache::new()).build().unwrap();
-                    let url = origin.url("/item");
-
-                    let first_get = client.get(&url).unwrap().send().await.unwrap();
-                    assert_ok_body(first_get, "get-v0").await;
-
-                    let cached_get = client.get(&url).unwrap().send().await.unwrap();
-                    assert_cached_ok_body(cached_get, "get-v0").await;
-
-                    let post_resp = client
-                        .post(&url)
-                        .unwrap()
-                        .body("mutate")
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_ok_body(post_resp, "mutated").await;
-
-                    let after_post_get = client.get(&url).unwrap().send().await.unwrap();
-                    assert_ok_body(after_post_get, "get-v2").await;
-
-                    origin.assert_post_invalidation_sequence(b"mutate");
-                })
-                .unwrap();
-            }
-        }
-    }
+    cache_contract!(compio, CompioRuntime, CompioClient);
 }
