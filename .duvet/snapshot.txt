@@ -41,6 +41,66 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!SHOULD,implementation,test]:      essential, the resolver should have a global per-request
     TEXT[!SHOULD,implementation,test]:      counter to limit work on a single request.
 
+SPECIFICATION: references/rfc/rfc1928.txt
+  SECTION: [Procedure for TCP-based clients](#section-3)
+    TEXT[implementation,test]:    The VER field is set to X'05' for this version of the protocol.  The
+    TEXT[implementation,test]:    NMETHODS field contains the number of method identifier octets that
+    TEXT[implementation,test]:    appear in the METHODS field.
+    TEXT[implementation,test]:    The server selects from one of the methods given in METHODS, and
+    TEXT[implementation,test]:    sends a METHOD selection message:
+    TEXT[!MUST,implementation,test]:    If the selected METHOD is X'FF', none of the methods listed by the
+    TEXT[!MUST,implementation,test]:    client are acceptable, and the client MUST close the connection.
+    TEXT[implementation,test]:    The values currently defined for METHOD are:
+    TEXT[implementation,test]:           o  X'00' NO AUTHENTICATION REQUIRED
+    TEXT[implementation,test]:           o  X'01' GSSAPI
+    TEXT[implementation,test]:           o  X'02' USERNAME/PASSWORD
+    TEXT[implementation,test]:           o  X'03' to X'7F' IANA ASSIGNED
+    TEXT[implementation,test]:           o  X'80' to X'FE' RESERVED FOR PRIVATE METHODS
+    TEXT[implementation,test]:           o  X'FF' NO ACCEPTABLE METHODS
+
+  SECTION: [Requests](#section-4)
+    TEXT[implementation,test]:           o  VER    protocol version: X'05'
+    TEXT[implementation,test]:           o  CMD
+    TEXT[implementation,test]:              o  CONNECT X'01'
+    TEXT[implementation,test]:              o  BIND X'02'
+    TEXT[implementation,test]:              o  UDP ASSOCIATE X'03'
+    TEXT[implementation,test]:           o  RSV    RESERVED
+    TEXT[implementation,test]:           o  ATYP   address type of following address
+    TEXT[implementation,test]:              o  IP V4 address: X'01'
+    TEXT[implementation,test]:              o  DOMAINNAME: X'03'
+    TEXT[implementation,test]:              o  IP V6 address: X'04'
+    TEXT[implementation,test]:           o  DST.ADDR       desired destination address
+    TEXT[implementation,test]:           o  DST.PORT desired destination port in network octet
+    TEXT[implementation,test]:              order
+
+  SECTION: [Addressing](#section-5)
+    TEXT[implementation,test]:           o  X'01'
+    TEXT[implementation,test]:    the address is a version-4 IP address, with a length of 4 octets
+    TEXT[implementation,test]:           o  X'03'
+    TEXT[implementation,test]:    the address field contains a fully-qualified domain name.  The first
+    TEXT[implementation,test]:    octet of the address field contains the number of octets of name that
+    TEXT[implementation,test]:    follow, there is no terminating NUL octet.
+    TEXT[implementation,test]:           o  X'04'
+    TEXT[implementation,test]:    the address is a version-6 IP address, with a length of 16 octets.
+
+  SECTION: [Replies](#section-6)
+    TEXT[implementation,test]:           o  VER    protocol version: X'05'
+    TEXT[implementation,test]:           o  REP    Reply field:
+    TEXT[implementation,test]:              o  X'00' succeeded
+    TEXT[implementation,test]:              o  X'01' general SOCKS server failure
+    TEXT[implementation,test]:              o  X'02' connection not allowed by ruleset
+    TEXT[implementation,test]:              o  X'03' Network unreachable
+    TEXT[implementation,test]:              o  X'04' Host unreachable
+    TEXT[implementation,test]:              o  X'05' Connection refused
+    TEXT[implementation,test]:              o  X'06' TTL expired
+    TEXT[implementation,test]:              o  X'07' Command not supported
+    TEXT[implementation,test]:              o  X'08' Address type not supported
+    TEXT[implementation,test]:              o  X'09' to X'FF' unassigned
+    TEXT[!MUST,implementation,test]:    Fields marked RESERVED (RSV) must be set to X'00'.
+    TEXT[implementation,test]:    If the reply code (REP value of X'00') indicates a success, and the
+    TEXT[implementation,test]:    request was either a BIND or a CONNECT, the client may now start
+    TEXT[implementation,test]:    passing data.
+
 SPECIFICATION: references/rfc/rfc2181.txt
   SECTION: [TTLs of RRs in an RRSet](#section-5.2)
     TEXT[!MUST,implementation,test]:    Consequently the use of differing TTLs in an RRSet is hereby

@@ -453,7 +453,15 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
         .await;
         warm = Some((response.unwrap(), peer));
     }
-    let budget = Duration::from_millis(250);
+    let budget = if pooled {
+        Duration::from_millis(250)
+    } else {
+        // Cold QUIC + TLS 1.3 handshake + H3 setup runs inside the request
+        // budget when `!pooled`; keep headroom for instrumented (`llvm-cov`)
+        // CI runs while keeping all four sequential cases well under nextest's
+        // slow-timeout budget.
+        Duration::from_millis(600)
+    };
     let mut post = Box::pin(
         client
             .post(&format!("{origin}/upload"))
@@ -462,6 +470,8 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
             .timeout(budget)
             .send(),
     );
+    assert!(futures_util::poll!(&mut post).is_pending());
+    let armed_at = std::time::Instant::now();
     let receive = async {
         let (conn, h3, resolver) = match &mut warm {
             Some((_, (conn, h3, _))) => (conn.clone(), None, h3.accept().await.unwrap().unwrap()),
@@ -493,7 +503,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
             result = &mut post => panic!("recovery finished before signing: {result:?}"),
         }
     }
-    tokio::time::sleep(budget).await;
+    tokio::time::sleep(budget.saturating_sub(armed_at.elapsed()) + Duration::from_millis(25)).await;
     release.send(()).unwrap();
     let error = post.await.unwrap_err();
     assert!(
@@ -537,38 +547,62 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
 #[tokio::test]
 async fn expired_request_still_receives_an_already_complete_h3_response() {
     let work = async {
-        let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+        let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 2);
         let client = TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
             .unwrap()
             .build()
             .unwrap();
-        let budget = Duration::from_millis(200);
-        let url = format!("https://{}/complete", server.local_addr().unwrap());
+        let origin = format!("https://{}", server.local_addr().unwrap());
+        // Warm the QUIC + HTTP/3 connection outside the request timeout so cold
+        // endpoint creation and TLS 1.3 handshake latency (especially under
+        // `llvm-cov` instrumentation) cannot exhaust `budget` before `/complete`
+        // is even served.
+        let (warm, (peer, _control)) = join(
+            client.get(&format!("{origin}/warm")).unwrap().send(),
+            async {
+                let peer = server.accept().await.unwrap().await.unwrap();
+                let mut control = peer.open_uni().await.unwrap();
+                control.write_all(&[0, 4, 0]).await.unwrap();
+                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                assert!(!recv.read_to_end(4096).await.unwrap().is_empty());
+                send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap(); // :status 200
+                send.finish().unwrap();
+                (peer, control)
+            },
+        )
+        .await;
+        assert!(warm.unwrap().bytes().await.unwrap().is_empty());
+
+        let budget = Duration::from_millis(300);
+        let url = format!("{origin}/complete");
         let mut get = Box::pin(client.get(&url).unwrap().timeout(budget).send());
-        let peer = async {
-            let peer = server.accept().await.unwrap().await.unwrap();
-            let mut control = peer.open_uni().await.unwrap();
-            control.write_all(&[0, 4, 0]).await.unwrap();
+        assert!(futures_util::poll!(&mut get).is_pending());
+        let armed_at = std::time::Instant::now();
+        let serve_complete = async {
             let (mut send, mut recv) = peer.accept_bi().await.unwrap();
             assert!(!recv.read_to_end(4096).await.unwrap().is_empty());
-            send.write_all(&[1, 3, 0, 0, 0xd9, 0, 2]).await.unwrap(); // :status 200, DATA(2)
-            send.write_all(b"ok").await.unwrap();
+            // :status 200, DATA(2), "ok"
+            send.write_all(&[1, 3, 0, 0, 0xd9, 0, 2, b'o', b'k'])
+                .await
+                .unwrap();
             send.finish().unwrap();
-            (peer, control, send)
+            send
         };
         // Park the caller after its request has been opened, before its
         // response is delivered. Keep both peers live through the read.
-        let (_peer, _control, send) = tokio::select! { biased;
-            peer = peer => peer,
+        let send = tokio::select! { biased;
+            send = serve_complete => send,
             result = &mut get => panic!("response observed before the peer finished: {result:?}"),
         };
         assert_eq!(send.stopped().await.unwrap(), None);
-        tokio::time::sleep(budget).await;
+        tokio::time::sleep(budget.saturating_sub(armed_at.elapsed()) + Duration::from_millis(25))
+            .await;
         let response = get.await.unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.bytes().await.unwrap(), "ok");
+        assert_eq!(client.pool_stats().checkout_hits, 1);
     };
     within::<TokioRuntime, _>(Box::pin(work)).await;
 }

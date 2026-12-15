@@ -1,0 +1,114 @@
+# Curated RFC 1928 SOCKS Protocol Version 5 client requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-3"
+quote = '''
+The VER field is set to X'05' for this version of the protocol.  The
+NMETHODS field contains the number of method identifier octets that
+appear in the METHODS field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-3"
+quote = '''
+The server selects from one of the methods given in METHODS, and
+sends a METHOD selection message:
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-3"
+level = "MUST"
+quote = '''
+If the selected METHOD is X'FF', none of the methods listed by the
+client are acceptable, and the client MUST close the connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-3"
+quote = '''
+The values currently defined for METHOD are:
+
+       o  X'00' NO AUTHENTICATION REQUIRED
+       o  X'01' GSSAPI
+       o  X'02' USERNAME/PASSWORD
+       o  X'03' to X'7F' IANA ASSIGNED
+       o  X'80' to X'FE' RESERVED FOR PRIVATE METHODS
+       o  X'FF' NO ACCEPTABLE METHODS
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-4"
+quote = '''
+     o  VER    protocol version: X'05'
+     o  CMD
+        o  CONNECT X'01'
+        o  BIND X'02'
+        o  UDP ASSOCIATE X'03'
+     o  RSV    RESERVED
+     o  ATYP   address type of following address
+        o  IP V4 address: X'01'
+        o  DOMAINNAME: X'03'
+        o  IP V6 address: X'04'
+     o  DST.ADDR       desired destination address
+     o  DST.PORT desired destination port in network octet
+        order
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-5"
+quote = '''
+       o  X'01'
+
+the address is a version-4 IP address, with a length of 4 octets
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-5"
+quote = '''
+       o  X'03'
+
+the address field contains a fully-qualified domain name.  The first
+octet of the address field contains the number of octets of name that
+follow, there is no terminating NUL octet.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-5"
+quote = '''
+       o  X'04'
+
+the address is a version-6 IP address, with a length of 16 octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-6"
+quote = '''
+     o  VER    protocol version: X'05'
+     o  REP    Reply field:
+        o  X'00' succeeded
+        o  X'01' general SOCKS server failure
+        o  X'02' connection not allowed by ruleset
+        o  X'03' Network unreachable
+        o  X'04' Host unreachable
+        o  X'05' Connection refused
+        o  X'06' TTL expired
+        o  X'07' Command not supported
+        o  X'08' Address type not supported
+        o  X'09' to X'FF' unassigned
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-6"
+level = "MUST"
+quote = '''
+Fields marked RESERVED (RSV) must be set to X'00'.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1928.txt#section-6"
+quote = '''
+If the reply code (REP value of X'00') indicates a success, and the
+request was either a BIND or a CONNECT, the client may now start
+passing data.
+'''
