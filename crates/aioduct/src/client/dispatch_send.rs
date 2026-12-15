@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::Uri;
+use http_body::Body as _;
 
 use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
 use super::dispatch_machine::{
@@ -488,6 +489,7 @@ where
             let coalesced = self.record_pooled_checkout(&conn, &pool_key, attempt_observer);
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
+            let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&conn, &attempt_observer);
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if conn.is_h3() {
@@ -528,12 +530,16 @@ where
                     {
                         pool_key = owner;
                     }
-                    return Ok(DispatchOutcome::Response(self.finish_response_send(
-                        pool_key,
-                        conn,
-                        resp,
-                        &req_method,
-                    )));
+                    return Ok(DispatchOutcome::Response(
+                        self.finish_response_send(
+                            pool_key,
+                            conn,
+                            resp,
+                            &req_method,
+                            req_body_empty,
+                        )
+                        .await,
+                    ));
                 }
                 PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
                 PooledSendDecision::RecoverH2(h2_recovery) => {
@@ -797,6 +803,7 @@ where
                     self.core.pool.ensure_reaper::<R>();
                 }
                 let req_method = request.method().clone();
+                let req_body_empty = request.body().is_end_stream();
                 observe_connection_acquired(&pooled, &attempt_observer);
                 recovery.guard_h3_opening(&mut request);
                 let result = self
@@ -813,12 +820,16 @@ where
                     Ok(mut resp) => {
                         resp.set_remote_addr(pooled.remote_addr);
                         resp.set_tls_info(pooled.tls_info.clone());
-                        return Ok(DispatchOutcome::Response(self.finish_response_send(
-                            pool_key,
-                            pooled,
-                            resp,
-                            &req_method,
-                        )));
+                        return Ok(DispatchOutcome::Response(
+                            self.finish_response_send(
+                                pool_key,
+                                pooled,
+                                resp,
+                                &req_method,
+                                req_body_empty,
+                            )
+                            .await,
+                        ));
                     }
                     Err(PooledSendError::Recovered { error, request }) => (error, Some(request)),
                     Err(PooledSendError::Failed(error)) => (error, None),
@@ -898,6 +909,7 @@ where
             let coalesced = self.record_pooled_checkout(&conn, &pool_key, attempt_observer);
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
+            let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&conn, &attempt_observer);
             recovery.check()?;
             let result = self
@@ -929,12 +941,16 @@ where
                 &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
-                    return Ok(DispatchOutcome::Response(self.finish_response_send(
-                        pool_key,
-                        conn,
-                        resp,
-                        &req_method,
-                    )));
+                    return Ok(DispatchOutcome::Response(
+                        self.finish_response_send(
+                            pool_key,
+                            conn,
+                            resp,
+                            &req_method,
+                            req_body_empty,
+                        )
+                        .await,
+                    ));
                 }
                 PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
                 PooledSendDecision::RecoverH2(h2_recovery) => {
@@ -1409,6 +1425,7 @@ where
         active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
+        let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, &attempt_observer);
         recovery.check()?;
         let saved_request =
@@ -1430,7 +1447,8 @@ where
             pending_h1_probe,
         )? {
             FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
-                self.finish_response_send(pool_key, pooled, resp, &req_method),
+                self.finish_response_send(pool_key, pooled, resp, &req_method, req_body_empty)
+                    .await,
             )),
             FreshSendDecision::RecoverH2(h2_recovery) => {
                 Ok(DispatchOutcome::RecoverH2(h2_recovery))

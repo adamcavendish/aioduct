@@ -161,15 +161,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
 
     let returns = SendH1Returns::default();
     let deferred = returns.sender::<TokioRuntime>();
-    let resp = exchange.body(resp, move |exchange, complete| {
-        if complete {
-            if exchange.ready_to_finish() {
-                exchange.finish();
-            } else {
-                let _ = deferred.unbounded_send(exchange);
-            }
-        }
-    });
+    let resp = exchange.attach_send_body(resp, Some(deferred), false);
 
     // Consume the response body on an OS thread with NO Tokio runtime context.
     let bytes = std::thread::spawn(move || smol::block_on(resp.bytes()))
@@ -231,11 +223,7 @@ async fn early_h1_body_drop_closes_task_group_without_checkin() {
         after_response: AfterResponse::Reuse(key.clone()),
         connection: pooled,
     };
-    let resp = exchange.body(non_empty_response(b"partial"), move |exchange, complete| {
-        if complete && exchange.ready_to_finish() {
-            exchange.finish();
-        }
-    });
+    let resp = exchange.attach_send_body(non_empty_response(b"partial"), None, true);
 
     drop(resp);
     assert!(group.is_closing());
@@ -282,4 +270,197 @@ async fn local_h1_returns_reuses_single_worker_across_sequential_responses() {
         worker.as_mut().poll(&mut cx).is_ready(),
         "local return worker must exit once LocalH1Returns and all responses drop"
     );
+}
+
+async fn setup_gated_h1_exchange(
+    response_bytes: &'static [u8],
+) -> (
+    Response,
+    H1Return<RequestBodySend>,
+    ConnectionPool<RequestBodySend>,
+    PoolKey,
+    TaskGroup,
+    mpsc::UnboundedSender<Result<http_body::Frame<Bytes>, crate::AioductError>>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server = tokio::spawn(async move {
+        let mut io = server_io;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let _ = io.read(&mut buf).await.unwrap();
+        io.write_all(response_bytes).await.unwrap();
+        io.flush().await.unwrap();
+        while let Ok(n) = io.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("h1 handshake");
+    let group = TaskGroup::default();
+    let tracked = group.track(async move {
+        let _ = conn.await;
+    });
+    let driver = tokio::spawn(async move {
+        if let Some(task) = tracked {
+            task.await;
+        }
+    });
+
+    let (body_tx, body_rx) =
+        mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
+    let request_body: RequestBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request = http::Request::post("/gated")
+        .header(http::header::HOST, "example.com")
+        .header(http::header::TRANSFER_ENCODING, "chunked")
+        .body(request_body)
+        .unwrap();
+
+    let raw = sender.send_request(request).await.unwrap();
+    let resp = Response::new(
+        raw.map(ResponseBodySend::from_incoming),
+        "http://example.com/gated".parse().unwrap(),
+    );
+
+    let pool = ConnectionPool::<RequestBodySend>::new();
+    let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
+    let mut pooled = PooledConnection::new_h1(sender);
+    pooled.task_group = Some(group.clone());
+    let exchange = H1Return {
+        pool: pool.clone(),
+        after_response: AfterResponse::Reuse(key.clone()),
+        connection: pooled,
+    };
+    assert!(
+        !exchange.ready_to_finish(),
+        "gated exchange must remain not-ready until driver readiness is released"
+    );
+
+    (resp, exchange, pool, key, group, body_tx, driver, server)
+}
+
+#[tokio::test]
+async fn send_h1_body_waits_for_driver_ready_before_eof_when_enabled() {
+    use http_body::Body as _;
+
+    let (resp, exchange, pool, key, group, body_tx, driver, server) = setup_gated_h1_exchange(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+    )
+    .await;
+
+    let mut body = exchange.attach_send_body(resp, None, true).into_body();
+    let frame = body.frame().await.unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
+    assert!(
+        !body.is_end_stream(),
+        "body must stay non-EOF while awaiting H1 driver readiness"
+    );
+    assert!(
+        !group.is_closing(),
+        "completed body must disarm CloseOnDrop even while awaiting readiness"
+    );
+    assert!(pool.checkout(&key).is_none());
+
+    let mut eof = Box::pin(body.frame());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        eof.as_mut().poll(&mut cx).is_pending(),
+        "EOF poll must wait until Hyper marks the H1 connection ready"
+    );
+
+    drop(body_tx);
+    assert!(
+        eof.await.is_none(),
+        "EOF poll must yield None once the H1 driver becomes ready"
+    );
+    assert!(
+        body.is_end_stream(),
+        "body must report end-of-stream after readiness checkin completes"
+    );
+    assert!(
+        pool.checkout(&key).is_some(),
+        "H1 connection must already be checked into the pool when EOF returns"
+    );
+
+    drop(pool);
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_h1_chunked_body_waits_for_driver_ready_on_eof_none() {
+    let (resp, exchange, pool, key, _group, body_tx, driver, server) = setup_gated_h1_exchange(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n4\r\ndone\r\n0\r\n\r\n",
+    )
+    .await;
+
+    let mut body = exchange.attach_send_body(resp, None, true).into_body();
+    let frame = body.frame().await.unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
+    assert!(pool.checkout(&key).is_none());
+
+    let mut eof = Box::pin(body.frame());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        eof.as_mut().poll(&mut cx).is_pending(),
+        "chunked EOF None must wait until Hyper marks the H1 connection ready"
+    );
+
+    drop(body_tx);
+    assert!(eof.await.is_none());
+    assert!(
+        pool.checkout(&key).is_some(),
+        "chunked H1 connection must be checked in synchronously before EOF returns"
+    );
+
+    drop(pool);
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
+    let (resp, exchange, pool, key, group, body_tx, driver, server) = setup_gated_h1_exchange(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+    )
+    .await;
+
+    let returns = SendH1Returns::default();
+    let deferred = returns.sender::<TokioRuntime>();
+    let mut body = exchange
+        .attach_send_body(resp, Some(deferred), true)
+        .into_body();
+    let frame = body.frame().await.unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
+
+    // Caller stops after receiving Content-Length bytes without polling for None.
+    drop(body);
+    assert!(
+        !group.is_closing(),
+        "dropping after the final frame must not close the connection"
+    );
+    drop(body_tx);
+
+    let mut checked_in = false;
+    for _ in 0..50 {
+        if pool.checkout(&key).is_some() {
+            checked_in = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        checked_in,
+        "dropping a completed body in AwaitingReady must still check the connection in via deferred worker"
+    );
+
+    drop(returns);
+    drop(pool);
+    driver.abort();
+    server.abort();
 }

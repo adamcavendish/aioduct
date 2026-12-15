@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Uri};
+use http_body::Body as _;
 
 use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
 use super::dispatch_machine::{
@@ -257,6 +258,7 @@ where
             self.core.pool.record_checkout_hit();
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
+            let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&conn, attempt_observer);
             recovery.check()?;
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
@@ -288,12 +290,16 @@ where
                 attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
-                    return Ok(DispatchOutcome::Response(self.finish_response_local(
-                        pool_key,
-                        conn,
-                        resp,
-                        &req_method,
-                    )));
+                    return Ok(DispatchOutcome::Response(
+                        self.finish_response_local(
+                            pool_key,
+                            conn,
+                            resp,
+                            &req_method,
+                            req_body_empty,
+                        )
+                        .await,
+                    ));
                 }
                 PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
                 PooledSendDecision::RecoverH2(h2_recovery) => {
@@ -666,6 +672,7 @@ where
         active_reservation.established(&pooled);
 
         let req_method = request.method().clone();
+        let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, attempt_observer);
         recovery.check()?;
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
@@ -686,7 +693,8 @@ where
             pending_h1_probe,
         )? {
             FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
-                self.finish_response_local(pool_key, pooled, resp, &req_method),
+                self.finish_response_local(pool_key, pooled, resp, &req_method, req_body_empty)
+                    .await,
             )),
             FreshSendDecision::RecoverH2(h2_recovery) => {
                 Ok(DispatchOutcome::RecoverH2(h2_recovery))

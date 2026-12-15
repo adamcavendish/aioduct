@@ -110,12 +110,13 @@ impl LocalH1Returns {
 }
 
 impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
-    pub(in crate::client) fn finish_response_local(
+    pub(in crate::client) async fn finish_response_local(
         &self,
         key: PoolKey,
         mut conn: PooledConnection<RequestBodyLocal>,
         resp: Response,
         method: &http::Method,
+        request_body_empty: bool,
     ) -> Response {
         let mut resp = HttpEngineCore::retain_stream_permit(resp, method, &mut conn);
         if !self.core.no_connection_reuse {
@@ -134,7 +135,11 @@ impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
         };
         if resp.body_mut().is_end_stream() {
             if let Some(wait) = exchange.complete() {
-                R::spawn_local(wait);
+                if request_body_empty {
+                    wait.await;
+                } else {
+                    R::spawn_local(wait);
+                }
             }
             return resp;
         }
