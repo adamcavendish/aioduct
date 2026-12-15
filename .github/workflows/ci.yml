@@ -79,8 +79,8 @@ jobs:
       - uses: taiki-e/install-action@just
       - uses: taiki-e/install-action@mdbook
       - run: just book
-      - name: Check benchmark dashboard
-        run: just check-benchmark-dashboard
+      - name: Check site configurator and benchmark dashboard
+        run: just check-site
 
   duvet:
     name: RFC traceability (Duvet)

@@ -241,7 +241,7 @@ publish:
 # ---------- CI (run everything) ----------
 
 # Run the full CI pipeline locally
-ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasi-p2 coverage-lcov check-snippets check-benchmark-dashboard
+ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasi-p2 coverage-lcov check-snippets check-site
 
 # Cross-check the CLI for all cargo-dist targets (requires cross-compilers)
 cross-check:
@@ -261,11 +261,15 @@ check-snippets:
 check-benchmark-dashboard:
     node --test scripts/benchmark-dashboard.test.mjs
 
+# Check the landing page configurator and benchmark dashboard
+check-site: check-benchmark-dashboard
+    node --test scripts/configurator.test.mjs
+
 # Assemble the full site (landing page + mdBook docs)
-site-build: book check-benchmark-dashboard
+site-build: book check-site
     rm -rf _site
     mkdir -p _site
-    cp site/index.html site/style.css site/app.js _site/
+    cp site/index.html site/style.css site/app.js site/configurator.mjs _site/
     cp -r docs/book _site/docs
 
 # Serve the site locally on port 8080 (requires: cargo install miniserve)

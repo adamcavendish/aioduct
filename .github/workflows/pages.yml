@@ -57,15 +57,15 @@ jobs:
             exit 1
           fi
 
-      - name: Check benchmark dashboard
-        run: node --test scripts/benchmark-dashboard.test.mjs
+      - name: Check site configurator and benchmark dashboard
+        run: just check-site
 
       # --- Assemble deploy artifact ---
       - name: Assemble site
         run: |
           mkdir -p _site
           # Landing page at root
-          cp site/index.html site/style.css site/app.js _site/
+          cp site/index.html site/style.css site/app.js site/configurator.mjs _site/
           cp -r site/dev _site/dev
           if [ -f .benchmark-cache/benchmark-data.json ]; then
             cp .benchmark-cache/benchmark-data.json _site/dev/bench/benchmark-data.json

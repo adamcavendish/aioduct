@@ -1,129 +1,75 @@
-// Feature-flag constraint model
-const CONSTRAINTS = {
-    // feature → features it requires (auto-enabled)
-    dependencies: {
-        'http3': ['rustls'],
-        'doh': ['hickory-dns'],
-        'dot': ['hickory-dns'],
-        'hickory-dns': ['tokio'],
-        'blocking': ['tokio'],
-        'rustls-ring': ['rustls'],
-        'rustls-aws-lc-rs': ['rustls'],
-    },
-    // The guest targets wasm32-wasip2. The host is a separate native build.
-    nativeOnly: [
-        'tokio', 'smol', 'compio', 'wasmtime', 'http3', 'blocking', 'hickory-dns',
-        'doh', 'dot', 'rustls', 'rustls-ring', 'rustls-aws-lc-rs',
-    ],
-};
+import {
+    cargoToml, exampleRuntime, resolveFeatures, selectRuntime, setFeature,
+} from './configurator.mjs';
 
-const VERSION = '0.2.6';
-
-// --- Feature Configurator ---
-
-function getCheckedFeatures() {
-    const checkboxes = document.querySelectorAll('input[name="feature"]:checked');
-    return Array.from(checkboxes).map(cb => cb.value);
-}
-
-function setFeatureChecked(name, checked) {
-    const cb = document.querySelector(`input[name="feature"][value="${name}"]`);
-    if (cb && !cb.disabled) {
-        cb.checked = checked;
-    }
-}
-
-function setFeatureDisabled(name, disabled, reason) {
-    const cb = document.querySelector(`input[name="feature"][value="${name}"]`);
-    if (!cb) return;
-    const label = cb.closest('.feature-checkbox');
-    cb.disabled = disabled;
-    if (disabled) {
-        cb.checked = false;
-        label.classList.add('disabled');
-        label.title = reason || '';
-    } else {
-        label.classList.remove('disabled');
-        label.title = '';
-    }
-}
-
-function applyConstraints() {
-    // Apply dependencies: if feature X is checked, also check its deps
-    const checked = getCheckedFeatures();
-    for (const feature of checked) {
-        const deps = CONSTRAINTS.dependencies[feature];
-        if (deps) {
-            for (const dep of deps) {
-                setFeatureChecked(dep, true);
-            }
-        }
-    }
-
-    const guest = checked.includes('wasi-p2');
-    for (const feature of CONSTRAINTS.nativeOnly) {
-        setFeatureDisabled(feature, guest, 'Choose a native runtime to configure the host');
-    }
-
-    updateCargoOutput();
-}
-
-function updateCargoOutput() {
-    const features = getCheckedFeatures();
+function updateCargoOutput(features, runtime) {
     const output = document.getElementById('cargo-output');
     const warnings = document.getElementById('config-warnings');
+    const copy = document.getElementById('copy-btn');
 
-    let toml;
-    if (features.length === 0) {
-        toml = `[dependencies]\naioduct = "${VERSION}"`;
-    } else {
-        const featureStr = features.map(f => `"${f}"`).join(', ');
-        toml = `[dependencies]\naioduct = { version = "${VERSION}", features = [${featureStr}] }`;
+    copy.textContent = 'Copy';
+    copy.disabled = !runtime && !features.includes('wasi-p2');
+    if (copy.disabled) {
+        output.textContent = '';
+        warnings.textContent = features.includes('wasmtime')
+            ? 'Select Tokio, smol, or compio for the Wasmtime host.'
+            : 'Select a runtime to generate your Cargo.toml.';
+        return;
     }
-    output.textContent = toml;
 
-    // Warnings
-    let warningHtml = '';
-    if (features.includes('http3') && !features.includes('rustls-ring') && !features.includes('rustls-aws-lc-rs')) {
-        warningHtml += '<div class="warning">http3 requires a crypto backend: add rustls-ring or rustls-aws-lc-rs</div>';
+    output.textContent = cargoToml(features);
+    warnings.textContent = features.includes('http3') && !features.includes('tokio')
+        ? 'The built-in HTTP/3 transport requires Tokio.'
+        : '';
+}
+
+function updateExample(runtime) {
+    for (const button of document.querySelectorAll('.runtime-picker button')) {
+        button.setAttribute('aria-pressed', String(button.value === runtime));
     }
-    if (!features.some(f => ['tokio', 'smol', 'compio', 'wasi-p2'].includes(f))) {
-        warningHtml += '<div class="warning">No runtime selected — aioduct requires at least one runtime feature</div>';
+    for (const name of document.querySelectorAll('[data-client]')) {
+        name.textContent = runtime[0].toUpperCase() + runtime.slice(1) + 'Client';
     }
-    if (features.includes('wasmtime') && !features.some(f => ['tokio', 'smol', 'compio'].includes(f))) {
-        warningHtml += '<div class="warning">wasmtime requires a native host runtime: add tokio, smol, or compio</div>';
-    }
-    if (features.includes('rustls-ring') && features.includes('rustls-aws-lc-rs')) {
-        warningHtml += '<div class="info">Both crypto backends selected — only one is needed (ring is simpler to compile)</div>';
-    }
-    warnings.innerHTML = warningHtml;
+    document.getElementById('build-method').textContent = runtime === 'compio' ? 'build_local' : 'build';
+    document.getElementById('get-method').textContent = runtime === 'compio' ? 'get_local' : 'get';
+    document.getElementById('runtime-name').textContent = runtime;
+    document.querySelector('.install button').textContent = 'Copy';
 }
 
 function initConfigurator() {
-    document.querySelectorAll('input[name="feature"]').forEach(cb => {
-        cb.addEventListener('change', applyConstraints);
-    });
-    // Initial state
-    applyConstraints();
-}
+    const inputs = [...document.querySelectorAll('.config-features input')];
+    const checkedFeatures = () => inputs.filter(input => input.checked).map(input => input.value);
+    const selected = new Set(checkedFeatures());
 
-// Keep the request and the install command on the same runtime.
-function initExample() {
-    const buttons = document.querySelectorAll('.runtime-picker button');
-    for (const button of buttons) {
-        button.addEventListener('click', () => {
-            const local = button.value === 'compio';
-            for (const option of buttons) {
-                option.setAttribute('aria-pressed', String(option === button));
-            }
-            document.querySelectorAll('[data-client]').forEach(name => {
-                name.textContent = button.value[0].toUpperCase() + button.value.slice(1) + 'Client';
-            });
-            document.getElementById('build-method').textContent = local ? 'build_local' : 'build';
-            document.getElementById('get-method').textContent = local ? 'get_local' : 'get';
-            document.getElementById('runtime-name').textContent = button.value;
+    function render(preferred) {
+        const { features, disabled } = resolveFeatures(selected);
+        for (const input of inputs) {
+            input.checked = features.has(input.value);
+            input.disabled = disabled.has(input.value);
+            input.closest('label').classList.toggle('disabled', input.disabled);
+        }
+
+        const current = document.getElementById('runtime-name').textContent;
+        const runtime = exampleRuntime(features, current, preferred);
+        if (runtime && runtime !== current) updateExample(runtime);
+
+        // Use the same order as the visible controls, regardless of click order.
+        updateCargoOutput(checkedFeatures(), runtime);
+    }
+
+    for (const input of inputs) {
+        input.addEventListener('change', () => {
+            setFeature(selected, input.value, input.checked);
+            render(input.value);
         });
     }
+    for (const button of document.querySelectorAll('.runtime-picker button')) {
+        button.addEventListener('click', () => {
+            selectRuntime(selected, button.value);
+            render(button.value);
+        });
+    }
+    render();
 }
 
 function initCopy(button, source) {
@@ -142,7 +88,6 @@ function initCopy(button, source) {
 // --- Init ---
 
 document.addEventListener('DOMContentLoaded', () => {
-    initExample();
     initCopy(document.querySelector('.install button'), document.querySelector('.install code'));
     initCopy(document.getElementById('copy-btn'), document.getElementById('cargo-output'));
     initConfigurator();
