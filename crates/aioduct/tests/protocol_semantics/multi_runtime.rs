@@ -574,6 +574,94 @@ impl Drop for H2ForwardServer {
     }
 }
 
+/// Loopback prior-knowledge HTTP/2 server that drains the full request body and
+/// responds with its byte length.
+struct H2BodyLenServer {
+    addr: SocketAddr,
+    counter: ConnectionCounter,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl H2BodyLenServer {
+    fn spawn() -> Self {
+        let (ready, started) = mpsc::channel();
+        let (stop, stopped) = oneshot::channel();
+        let counter = ConnectionCounter::new();
+        let server_counter = counter.clone();
+
+        let thread = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    ready.send(addr).unwrap();
+
+                    tokio::spawn(async move {
+                        loop {
+                            let Ok((stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            stream.set_nodelay(true).unwrap();
+                            server_counter.inc_connections();
+                            let counter = server_counter.clone();
+
+                            tokio::spawn(async move {
+                                let io = TokioIo::new(stream);
+                                let _ = server_http2::Builder::new(TokioExec)
+                                    .serve_connection(
+                                        io,
+                                        service_fn(move |req: Request<hyper::body::Incoming>| {
+                                            let counter = counter.clone();
+                                            async move {
+                                                counter.inc_requests();
+                                                let body = req
+                                                    .into_body()
+                                                    .collect()
+                                                    .await
+                                                    .unwrap()
+                                                    .to_bytes();
+                                                Ok::<_, Infallible>(Response::new(Full::new(
+                                                    Bytes::from(body.len().to_string()),
+                                                )))
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                            });
+                        }
+                    });
+
+                    let _ = stopped.await;
+                });
+        });
+
+        let addr = started.recv().unwrap();
+        Self {
+            addr,
+            counter,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for H2BodyLenServer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! protocol_semantics_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -592,7 +680,7 @@ macro_rules! protocol_semantics_contract {
                 use http_body_util::Full;
 
                 use super::super::super::{
-                    H1UpgradeServer, H2CancelServer, H2ForwardServer, H2MuxServer,
+                    H1UpgradeServer, H2BodyLenServer, H2CancelServer, H2ForwardServer, H2MuxServer,
                     RuntimeCompletion, hyper_shutdown,
                 };
 
@@ -871,6 +959,36 @@ macro_rules! protocol_semantics_contract {
                             Some(&HeaderValue::from_static("/v1/items?page=2"))
                         );
                         assert_eq!(response.text().await.unwrap(), "forwarded:payload-h2c");
+                    })
+                    .unwrap();
+
+                    assert_eq!(server.counter.connections(), 1);
+                    assert_eq!(server.counter.requests(), 1);
+                }
+
+                #[test]
+                fn h2c_prior_knowledge_large_request_body() {
+                    let server = H2BodyLenServer::spawn();
+                    let url = server.url("/large");
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let payload = "x".repeat(1024 * 1024);
+                        let response = client
+                            .post(&url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .body(payload)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.version(), Version::HTTP_2);
+                        assert_eq!(response.text().await.unwrap(), "1048576");
                     })
                     .unwrap();
 

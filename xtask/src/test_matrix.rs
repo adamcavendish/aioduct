@@ -693,14 +693,6 @@ fn verify_matrix(
                         "{integration_key}: no runnable tests discovered for isolated `{isolated_rt}` build"
                     ));
                 }
-                if Capability::Tls.is_enabled(&config.features) {
-                    let tls_prefix = format!("{isolated_rt}_tls_tests::");
-                    if !runnable.iter().any(|name| name.contains(&tls_prefix)) {
-                        violations.push(format!(
-                            "{integration_key}: no runnable `{tls_prefix}*` tests discovered while `rustls` is enabled"
-                        ));
-                    }
-                }
             }
         }
     }
@@ -1040,10 +1032,7 @@ mod tests {
                 ),
                 (
                     "aioduct::tls".to_owned(),
-                    suite(&[(
-                        "multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
-                        false,
-                    )]),
+                    suite(&[("tokio_only_placeholder", false)]),
                 ),
                 (
                     "aioduct::transport".to_owned(),
@@ -1060,7 +1049,7 @@ mod tests {
         assert!(
             violations
                 .iter()
-                .any(|msg| msg.contains("smol_tls_tests::")),
+                .any(|msg| msg.contains("aioduct::tls:") && msg.contains("contract::smol::tls::*")),
             "unexpected violations: {violations:?}"
         );
     }
@@ -1108,7 +1097,7 @@ mod tests {
                 ),
                 (
                     "aioduct::smol_integration".to_owned(),
-                    suite(&[("smol_tls_tests::handshake", false)]),
+                    suite(&[("smol_plain_test", false)]),
                 ),
             ]),
         };

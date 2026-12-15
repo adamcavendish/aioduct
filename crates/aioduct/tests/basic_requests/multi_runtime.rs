@@ -1,13 +1,14 @@
 use std::net::TcpListener;
 use std::time::Duration;
 
+use aioduct::sse::SseEvent;
 use aioduct::{
     AioductError, HttpClient, ProxyConfig, RequestBuilderExt, ResponseExt, RuntimeCompletion,
 };
 use aioduct_test_server::h1::{H1Server, hello};
 use base64::engine::{Engine, general_purpose::STANDARD};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use http::{Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 
@@ -141,6 +142,70 @@ fn spawn_not_found_server() -> H1Server {
     })
 }
 
+fn spawn_body_len_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let len = req.collect().await.unwrap().to_bytes().len();
+        Ok(Response::new(Full::new(Bytes::from(len.to_string()))))
+    })
+}
+
+fn spawn_query_echo_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let query = req.uri().query().unwrap_or("none").to_owned();
+        Ok(Response::new(Full::new(Bytes::from(query))))
+    })
+}
+
+fn spawn_path_echo_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let path = req.uri().path().to_owned();
+        Ok(Response::new(Full::new(Bytes::from(path))))
+    })
+}
+
+fn spawn_content_type_and_body_echo_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let ct = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = req.collect().await.unwrap().to_bytes();
+        Ok(Response::new(Full::new(Bytes::from(format!(
+            "{ct}|{}",
+            String::from_utf8_lossy(&body)
+        )))))
+    })
+}
+
+fn spawn_header_and_body_echo_server(name: HeaderName) -> H1Server {
+    H1Server::spawn(move |req| {
+        let header_value = req
+            .headers()
+            .get(&name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("missing")
+            .to_owned();
+        async move {
+            let body = req.collect().await.unwrap().to_bytes();
+            Ok(Response::new(Full::new(Bytes::from(format!(
+                "{header_value}|{}",
+                String::from_utf8_lossy(&body)
+            )))))
+        }
+    })
+}
+
+fn spawn_sse_server(payload: &'static str) -> H1Server {
+    H1Server::spawn(move |_| async move {
+        Ok(Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Full::new(Bytes::from_static(payload.as_bytes())))
+            .unwrap())
+    })
+}
+
 fn assert_https_only_error(error: &AioductError, server: &H1Server) {
     assert!(matches!(
         error.inner().unwrap_or(error),
@@ -156,6 +221,8 @@ macro_rules! basic_request_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
+                use std::time::Duration;
+
                 use super::super::super::{
                     AUTHORIZATION,
                     H1Server,
@@ -163,15 +230,22 @@ macro_rules! basic_request_contract {
                     HeaderName,
                     HeaderValue,
                     RuntimeCompletion,
+                    SseEvent,
                     StatusCode,
                     USER_AGENT,
                     assert_https_only_error,
                     echo_header,
                     hello,
+                    spawn_body_len_server,
+                    spawn_content_type_and_body_echo_server,
                     spawn_fixed_length_server,
+                    spawn_header_and_body_echo_server,
                     spawn_not_found_server,
+                    spawn_path_echo_server,
                     spawn_post_echo_server,
                     spawn_proxy_auth_fixture,
+                    spawn_query_echo_server,
+                    spawn_sse_server,
                 };
                 use aioduct::$client as Client;
                 use aioduct::runtime::$runtime;
@@ -341,6 +415,244 @@ macro_rules! basic_request_contract {
                             response.error_for_status().unwrap_err().status(),
                             Some(StatusCode::NOT_FOUND)
                         );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn large_request_body() {
+                    $runtime::block_on(async {
+                        let server = spawn_body_len_server();
+                        let payload = "x".repeat(1024 * 1024);
+                        let response = Client::new()
+                            .post(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .body(payload)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "1048576");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn large_response_body() {
+                    $runtime::block_on(async {
+                        let server = spawn_fixed_length_server(512 * 1024);
+                        let response = Client::new()
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap().len(), 512 * 1024);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn query_params_encoded_on_request() {
+                    $runtime::block_on(async {
+                        let server = spawn_query_echo_server();
+                        let response = Client::new()
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .query(&[("key", "val"), ("a", "b")])
+                            .send()
+                            .await
+                            .unwrap();
+                        let body = response.text().await.unwrap();
+                        assert!(body.contains("key=val"), "unexpected query: {body}");
+                        assert!(body.contains("a=b"), "unexpected query: {body}");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn form_body_sets_content_type_and_payload() {
+                    $runtime::block_on(async {
+                        let server = spawn_content_type_and_body_echo_server();
+                        let response = Client::new()
+                            .post(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .form(&[("user", "alice"), ("role", "reader")])
+                            .send()
+                            .await
+                            .unwrap();
+                        let body = response.text().await.unwrap();
+                        assert!(
+                            body.starts_with("application/x-www-form-urlencoded|"),
+                            "unexpected form echo: {body}"
+                        );
+                        assert!(body.contains("user=alice"), "{body}");
+                        assert!(body.contains("role=reader"), "{body}");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn request_builder_try_clone_replays_headers_and_body() {
+                    $runtime::block_on(async {
+                        let server =
+                            spawn_header_and_body_echo_server(HeaderName::from_static("x-test"));
+                        let client = Client::new();
+                        let builder = client
+                            .post(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .header_str("x-test", "cloned-value")
+                            .unwrap()
+                            .body("cloned-payload");
+                        let cloned = builder
+                            .try_clone()
+                            .expect("buffered request builder should be cloneable");
+
+                        let first = builder.send().await.unwrap();
+                        assert_eq!(first.text().await.unwrap(), "cloned-value|cloned-payload");
+
+                        let second = cloned.send().await.unwrap();
+                        assert_eq!(second.text().await.unwrap(), "cloned-value|cloned-payload");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn base_url_resolves_relative_path() {
+                    $runtime::block_on(async {
+                        let server = spawn_path_echo_server();
+                        let client = Client::builder()
+                            .base_url(&format!("http://{}/v1/", server.addr))
+                            .unwrap()
+                            .build()
+                            .unwrap();
+                        let response = client.get("users").unwrap().send().await.unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "/v1/users");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn bandwidth_limiter_with_read_timeout_completes_download() {
+                    $runtime::block_on(async {
+                        let server = H1Server::spawn(hello);
+                        let client = Client::builder()
+                            .read_timeout(Duration::from_secs(5))
+                            .max_download_speed(1024 * 1024)
+                            .build()
+                            .unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn rate_limiter_allows_requests_within_budget() {
+                    $runtime::block_on(async {
+                        let server = H1Server::spawn(hello);
+                        let client = Client::builder()
+                            .max_requests_per_sec(100)
+                            .build()
+                            .unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn tcp_keepalive_options_complete_request() {
+                    $runtime::block_on(async {
+                        let server = H1Server::spawn(hello);
+                        let client = Client::builder()
+                            .tcp_keepalive(Duration::from_secs(60))
+                            .tcp_keepalive_interval(Duration::from_secs(10))
+                            .tcp_keepalive_retries(3)
+                            .build()
+                            .unwrap();
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn sse_stream_parses_events() {
+                    $runtime::block_on(async {
+                        let server = spawn_sse_server("data: event1\n\ndata: event2\n\n");
+                        let response = Client::new()
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+
+                        let mut stream = response.into_sse_stream();
+                        let first = stream.next().await.unwrap().unwrap();
+                        let second = stream.next().await.unwrap().unwrap();
+                        assert!(stream.next().await.is_none());
+
+                        match (&first, &second) {
+                            (SseEvent::Message(m1), SseEvent::Message(m2)) => {
+                                assert_eq!(m1.data, "event1");
+                                assert_eq!(m2.data, "event2");
+                            }
+                            other => panic!("expected two SSE messages, got: {other:?}"),
+                        }
+                    })
+                    .unwrap();
+                }
+            }
+
+            #[cfg(feature = "json")]
+            mod json {
+                use super::super::super::{
+                    RuntimeCompletion, spawn_content_type_and_body_echo_server,
+                };
+                use aioduct::$client as Client;
+                use aioduct::runtime::$runtime;
+
+                #[test]
+                fn json_body_sets_content_type_and_payload() {
+                    $runtime::block_on(async {
+                        let server = spawn_content_type_and_body_echo_server();
+                        let response = Client::new()
+                            .post(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .json(&serde_json::json!({"key": "value"}))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        let body = response.text().await.unwrap();
+                        assert!(
+                            body.starts_with("application/json|"),
+                            "unexpected json echo: {body}"
+                        );
+                        assert!(body.contains("\"key\""), "{body}");
+                        assert!(body.contains("\"value\""), "{body}");
                     })
                     .unwrap();
                 }

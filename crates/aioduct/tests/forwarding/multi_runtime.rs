@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aioduct::RuntimeCompletion;
 use aioduct::forwarded::{ForwardedElement, format_forwarded, parse_forwarded};
-use aioduct_test_server::h1::H1Server;
+use aioduct_test_server::h1::{H1Server, hello};
 use aioduct_test_support::random_password;
 use bytes::Bytes;
 use futures_util::stream;
@@ -379,11 +379,11 @@ macro_rules! forwarding_contract {
 
                 use super::super::super::{
                     AUTHORIZATION, BodyExt, Bytes, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE,
-                    Duration, FIRST_CHUNK, FORWARDED, ForwardedElement, Frame, Full, HOST,
-                    HeaderName, HeaderValue, Infallible, LOCATION, Method, RawHttpPeer, Request,
-                    RETRY_AFTER, RuntimeCompletion, SET_COOKIE, STALLED_UPLOAD_LENGTH,
+                    Duration, FIRST_CHUNK, FORWARDED, ForwardedElement, Frame, Full, H1Server,
+                    HOST, HeaderName, HeaderValue, Infallible, LOCATION, Method, RawHttpPeer,
+                    RETRY_AFTER, Request, RuntimeCompletion, SET_COOKIE, STALLED_UPLOAD_LENGTH,
                     StalledUploadBody, StatusCode, StreamBody, TE, TRAILER, Uri, VIA,
-                    append_comma_header, format_forwarded, parse_forwarded, random_password,
+                    append_comma_header, format_forwarded, hello, parse_forwarded, random_password,
                     spawn_echo_upstream, spawn_forwarded_via_upstream, spawn_routing_upstream,
                     spawn_status_passthrough_upstream, spawn_streaming_and_early_reject_upstream,
                     stream, valid_forward_request,
@@ -905,6 +905,43 @@ macro_rules! forwarding_contract {
                         assert_eq!(early_resp.text().await.unwrap(), "too large");
                     })
                     .unwrap();
+                }
+
+                #[test]
+                fn adaptive_h2c_caches_direct_h1_endpoint_without_pool_reuse() {
+                    let server = H1Server::spawn(hello);
+                    let upstream = format!("http://{}", server.addr);
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .no_connection_reuse()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        for path in ["/probe", "/cached"] {
+                            let request = Request::builder()
+                                .uri(path)
+                                .header(HOST, "downstream.test")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            let response = client
+                                .forward(valid_forward_request(request))
+                                .upstream(&upstream)
+                                .adaptive_h2c()
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        }
+                    })
+                    .unwrap();
+
+                    assert_eq!(
+                        server.counter.connections(),
+                        3,
+                        "one H2 probe, one H1 fallback, and one cached fresh H1 connection are expected"
+                    );
                 }
             }
         }

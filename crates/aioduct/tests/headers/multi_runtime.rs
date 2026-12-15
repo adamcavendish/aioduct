@@ -1,14 +1,18 @@
 use std::sync::{Arc, Mutex};
 
-use aioduct::{CookieJar, ResponseExt, RuntimeCompletion};
+use aioduct::hsts::HstsStore;
+use aioduct::{
+    AioductError, CookieJar, MessageSignatureComponent, MessageSignatureConfig, ResponseExt,
+    RuntimeCompletion,
+};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE, USER_AGENT,
-    WWW_AUTHENTICATE,
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE,
+    STRICT_TRANSPORT_SECURITY, USER_AGENT, WWW_AUTHENTICATE,
 };
-use http::{Response, StatusCode};
-use http_body_util::Full;
+use http::{Method, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
 
 const X_DEFAULT: HeaderName = HeaderName::from_static("x-default");
 const X_OVERRIDE: HeaderName = HeaderName::from_static("x-override");
@@ -247,6 +251,97 @@ fn default_contract_headers() -> HeaderMap {
     headers
 }
 
+fn static_contract_signature(_: &[u8]) -> Result<Vec<u8>, AioductError> {
+    Ok(b"contract".to_vec())
+}
+
+fn spawn_digest_post_echo_server() -> H1Server {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    H1Server::spawn(move |req| {
+        let attempts = server_attempts.clone();
+        async move {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let method = req.method().clone();
+            let header = req
+                .headers()
+                .get("x-finalized-request")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let auth = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+
+            assert_eq!(method, Method::POST);
+            assert_eq!(header, "first");
+            if attempt == 0 || !auth.starts_with("Digest ") {
+                Ok(Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(
+                        WWW_AUTHENTICATE,
+                        r#"Digest realm="api", nonce="xyz789", qop="auth""#,
+                    )
+                    .body(Full::new(Bytes::from_static(b"need auth")))
+                    .unwrap())
+            } else {
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from(format!(
+                        "ok:{}",
+                        String::from_utf8_lossy(&body)
+                    ))))
+                    .unwrap())
+            }
+        }
+    })
+}
+
+fn spawn_signature_echo_server() -> H1Server {
+    H1Server::spawn(|req| async move {
+        let signature_input = req
+            .headers()
+            .get("signature-input")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let signature = req
+            .headers()
+            .get("signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let content_digest = req
+            .headers()
+            .get("content-digest")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        Ok(Response::new(Full::new(Bytes::from(format!(
+            "signature-input={signature_input}\nsignature={signature}\ncontent-digest={content_digest}\nbody={}",
+            String::from_utf8_lossy(&body)
+        )))))
+    })
+}
+
+fn spawn_hsts_http_server() -> H1Server {
+    H1Server::spawn(|_req| async {
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                STRICT_TRANSPORT_SECURITY,
+                "max-age=31536000; includeSubDomains",
+            )
+            .body(Full::new(Bytes::from_static(b"hsts-http")))
+            .unwrap())
+    })
+}
+
 async fn assert_ok_body(response: impl ResponseExt, expected_body: &str) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.text().await.unwrap(), expected_body);
@@ -259,11 +354,16 @@ macro_rules! headers_contract {
             mod core {
                 use aioduct::runtime::$runtime;
                 use aioduct::$client as Client;
-                use http::header::{AUTHORIZATION, COOKIE, HeaderValue, USER_AGENT};
+                use http::header::{
+                    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+                };
 
                 use super::super::super::{
-                    CookieJar, CrossOriginRedirectFixture, HeaderOrigin, RuntimeCompletion,
-                    X_OVERRIDE, X_TRACE, assert_ok_body, default_contract_headers,
+                    CookieJar, CrossOriginRedirectFixture, HeaderOrigin, HstsStore,
+                    MessageSignatureComponent, MessageSignatureConfig, RuntimeCompletion,
+                    StatusCode, X_OVERRIDE, X_TRACE, assert_ok_body, default_contract_headers,
+                    spawn_digest_post_echo_server, spawn_hsts_http_server,
+                    spawn_signature_echo_server, static_contract_signature,
                 };
 
                 #[test]
@@ -389,6 +489,137 @@ macro_rules! headers_contract {
                         assert_ok_body(response, "authenticated").await;
 
                         origin.assert_digest_retry_succeeded();
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn bearer_auth_emits_authorization_header() {
+                    $runtime::block_on(async {
+                        let origin = HeaderOrigin::spawn_echo_ok(b"ok");
+                        let token = aioduct_test_support::random_password();
+                        let response = Client::new()
+                            .get(&origin.url("/bearer"))
+                            .unwrap()
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(response, "ok").await;
+
+                        origin.assert_basic_auth_header(&format!("Bearer {token}"));
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn digest_auth_retry_preserves_method_headers_and_body() {
+                    $runtime::block_on(async {
+                        let server = spawn_digest_post_echo_server();
+                        let password = aioduct_test_support::random_password();
+                        let client = Client::builder()
+                            .digest_auth("user", &password)
+                            .default_headers(HeaderMap::from_iter([(
+                                HeaderName::from_static("x-finalized-request"),
+                                HeaderValue::from_static("first"),
+                            )]))
+                            .build()
+                            .unwrap();
+
+                        let response = client
+                            .post(&format!("http://{}/submit", server.addr))
+                            .unwrap()
+                            .body("replayed digest payload")
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(response, "ok:replayed digest payload").await;
+                        assert_eq!(server.counter.requests(), 2);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn automatic_message_signature_signs_request() {
+                    $runtime::block_on(async {
+                        let server = spawn_signature_echo_server();
+                        let config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::method())
+                            .component(MessageSignatureComponent::request_target());
+                        let client = Client::builder()
+                            .message_signature(config, static_contract_signature)
+                            .build()
+                            .unwrap();
+
+                        let response = client
+                            .get(&format!("http://{}/signed", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let body = response.text().await.unwrap();
+                        assert!(body.contains("signature-input=sig1="), "{body}");
+                        assert!(body.contains("signature=sig1=:Y29udHJhY3Q=:"), "{body}");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn automatic_content_digest_computed_before_message_signature() {
+                    $runtime::block_on(async {
+                        let server = spawn_signature_echo_server();
+                        let config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::method())
+                            .component(MessageSignatureComponent::header(HeaderName::from_static(
+                                "content-digest",
+                            )));
+                        let client = Client::builder()
+                            .automatic_content_digest(true)
+                            .message_signature(config, static_contract_signature)
+                            .build()
+                            .unwrap();
+
+                        let response = client
+                            .post(&format!("http://{}/digest", server.addr))
+                            .unwrap()
+                            .body("hello")
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let body = response.text().await.unwrap();
+                        let expected = "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:";
+                        assert!(
+                            body.contains(&format!("content-digest={expected}")),
+                            "{body}"
+                        );
+                        assert!(body.contains("signature=sig1=:Y29udHJhY3Q=:"), "{body}");
+                        assert!(body.contains("body=hello"), "{body}");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn hsts_ignores_strict_transport_security_on_plain_http() {
+                    $runtime::block_on(async {
+                        let server = spawn_hsts_http_server();
+                        let hsts = HstsStore::new();
+                        let client = Client::builder().hsts(hsts.clone()).build().unwrap();
+
+                        let response = client
+                            .get(&format!("http://{}/", server.addr))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_ok_body(response, "hsts-http").await;
+                        assert!(
+                            !hsts.should_upgrade("127.0.0.1"),
+                            "HSTS must not be recorded from plain HTTP responses"
+                        );
                     })
                     .unwrap();
                 }

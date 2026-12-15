@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aioduct::RuntimeCompletion;
 use aioduct_test_server::ConnectionCounter;
@@ -196,6 +196,156 @@ impl Drop for StreamingDropPeer {
     }
 }
 
+/// Loopback prior-knowledge HTTP/2 peer that resets the first request stream
+/// with `CANCEL` before sending any response headers.
+struct H2FirstResetPeer {
+    addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl H2FirstResetPeer {
+    fn spawn() -> Self {
+        let (ready, started) = mpsc::channel();
+        let (stop, stopped) = oneshot::channel();
+        let thread = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    ready.send(addr).unwrap();
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    stream.set_nodelay(true).unwrap();
+                    let mut connection = h2::server::handshake(stream).await.unwrap();
+                    let (_request, mut response) = connection
+                        .accept()
+                        .await
+                        .expect("H2 connection ended before the first request")
+                        .expect("first H2 request was invalid");
+                    response.send_reset(h2::Reason::CANCEL);
+                    tokio::pin!(stopped);
+                    tokio::select! {
+                        _ = &mut stopped => {}
+                        _ = connection.accept() => {}
+                    }
+                });
+        });
+        let addr = started.recv().unwrap();
+        Self {
+            addr,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for H2FirstResetPeer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Raw HTTP/1.1 peer where connection 1 stalls without sending response headers
+/// (triggering client timeout), and subsequent connections reply with 200 OK.
+struct StalledFirstResponsePeer {
+    addr: SocketAddr,
+    counter: ConnectionCounter,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StalledFirstResponsePeer {
+    fn spawn() -> Self {
+        let (ready, started) = mpsc::channel();
+        let (stop, stopped) = oneshot::channel();
+        let counter = ConnectionCounter::new();
+        let server_counter = counter.clone();
+
+        let thread = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    ready.send(addr).unwrap();
+
+                    tokio::spawn(async move {
+                        let mut conn_index = 0usize;
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            stream.set_nodelay(true).unwrap();
+                            server_counter.inc_connections();
+                            conn_index += 1;
+                            let counter = server_counter.clone();
+
+                            if conn_index == 1 {
+                                tokio::spawn(async move {
+                                    if !read_request_headers(&mut stream).await {
+                                        return;
+                                    }
+                                    counter.inc_requests();
+                                    let mut sink = [0u8; 64];
+                                    let _ = stream.read(&mut sink).await;
+                                });
+                            } else {
+                                tokio::spawn(async move {
+                                    while read_request_headers(&mut stream).await {
+                                        counter.inc_requests();
+                                        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                                        if stream.write_all(response).await.is_err()
+                                            || stream.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+
+                    let _ = stopped.await;
+                });
+        });
+
+        let addr = started.recv().unwrap();
+        Self {
+            addr,
+            counter,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for StalledFirstResponsePeer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 async fn read_request_headers(stream: &mut TcpStream) -> bool {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
@@ -220,7 +370,8 @@ macro_rules! conn_lifecycle_contract {
                 use http::{StatusCode, Version};
 
                 use super::super::super::{
-                    H2Server, RuntimeCompletion, StreamingDropPeer, spawn_connection_close_server,
+                    H2FirstResetPeer, H2Server, Instant, RuntimeCompletion,
+                    StalledFirstResponsePeer, StreamingDropPeer, spawn_connection_close_server,
                     spawn_keepalive_server,
                 };
 
@@ -449,6 +600,68 @@ macro_rules! conn_lifecycle_contract {
                         assert_eq!(client.pool_stats().checkout_hits, 2);
                     })
                     .unwrap();
+                }
+
+                #[test]
+                fn h2_reset_before_first_response_removes_published_sender() {
+                    let peer = H2FirstResetPeer::spawn();
+                    let url = peer.url("/reset");
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .timeout(Duration::from_secs(2))
+                            .build()
+                            .unwrap();
+                        let error = client
+                            .get(&url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(error.to_string().contains("http2 error"), "{error}");
+                        assert_eq!(client.pool_stats().reusable_connections, 0);
+
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !client.pool_stats().hosts.is_empty() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "closed H2 sender stayed indexed without a subsequent checkout"
+                            );
+                            $runtime::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn timed_out_request_evicts_connection_cleanly() {
+                    let peer = StalledFirstResponsePeer::spawn();
+                    let url = peer.url("/");
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .pool_idle_timeout(Duration::from_secs(60))
+                            .timeout(Duration::from_millis(150))
+                            .build()
+                            .unwrap();
+
+                        let err = client.get(&url).unwrap().send().await.unwrap_err();
+                        assert!(err.is_timeout(), "expected timeout error, got: {err:?}");
+
+                        $runtime::sleep(Duration::from_millis(50)).await;
+
+                        let resp = client.get(&url).unwrap().send().await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "ok");
+                    })
+                    .unwrap();
+
+                    assert!(
+                        peer.counter.connections() >= 2,
+                        "expected >= 2 accepted connections after timeout eviction, got {}",
+                        peer.counter.connections()
+                    );
                 }
             }
         }
