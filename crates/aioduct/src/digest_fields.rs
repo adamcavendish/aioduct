@@ -145,6 +145,101 @@ fn byte_sequence_member(member: &str) -> Result<Vec<u8>, MessageSignatureError> 
         .map_err(|_| MessageSignatureError::MalformedContentDigest)
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use base64::Engine as _;
+    use http::HeaderMap;
+
+    use crate::message_signatures::MessageSignatureError;
+    use crate::structured_fields;
+
+    pub fn has_content_digest(headers: &HeaderMap) -> bool {
+        super::has_content_digest(headers)
+    }
+
+    pub fn verify_sha256_content_digest(
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), MessageSignatureError> {
+        super::verify_sha256_content_digest(headers, body)
+    }
+
+    pub fn check_byte_sequence_member(member: &str) -> Result<(), String> {
+        let Ok(decoded) = super::byte_sequence_member(member) else {
+            return Ok(());
+        };
+        let canonical = format!(
+            ":{}:",
+            base64::engine::general_purpose::STANDARD.encode(&decoded)
+        );
+        let reparsed = super::byte_sequence_member(&canonical)
+            .map_err(|err| format!("canonical byte sequence `{canonical}` failed: {err}"))?;
+        if reparsed != decoded {
+            return Err("byte sequence decode/encode mismatch".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn check_dictionary_roundtrip(input: &str) -> Result<(), String> {
+        let dict_res = structured_fields::parse_dictionary_field(input);
+        let raw_res = structured_fields::dictionary(input);
+        if dict_res.is_ok() != raw_res.is_ok() {
+            return Err(format!(
+                "parse_dictionary_field vs dictionary disagreement for {input:?}: {dict_res:?} vs {raw_res:?}"
+            ));
+        }
+        let (Ok(dict), Ok(raw_entries)) = (dict_res, raw_res) else {
+            return Ok(());
+        };
+
+        let serialized = dict.serialize();
+        let reparsed = structured_fields::parse_dictionary_field(&serialized).map_err(|err| {
+            format!("re-parsing serialized dictionary {serialized:?} failed: {err:?}")
+        })?;
+        if reparsed != dict || reparsed.serialize() != serialized {
+            return Err(format!(
+                "dictionary round-trip mismatch for {input:?}: {serialized:?} vs {:?}",
+                reparsed.serialize()
+            ));
+        }
+
+        let mut deduped: Vec<(String, String)> = Vec::new();
+        for (key, value) in &raw_entries {
+            if let Some(existing) = deduped.iter_mut().find(|(k, _)| k == key) {
+                existing.1 = value.clone();
+            } else {
+                deduped.push((key.clone(), value.clone()));
+            }
+        }
+        let via_entries = structured_fields::serialize_dictionary(&deduped);
+        if via_entries != serialized {
+            return Err(format!(
+                "serialize_dictionary mismatch for {input:?}: {via_entries:?} vs {serialized:?}"
+            ));
+        }
+        for (key, expected_member) in &deduped {
+            let actual = dict.member(key).map(|m| m.serialize());
+            if actual.as_deref() != Some(expected_member.as_str()) {
+                return Err(format!(
+                    "dictionary member lookup mismatch for key {key:?}: {actual:?} vs {expected_member:?}"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn compute_sha256(body: &[u8]) -> [u8; 32] {
+        crate::sha256::compute(body)
+    }
+
+    pub fn encode_base64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,10 @@ use std::sync::Arc;
 use http::header::{HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
+
 #[cfg(test)]
 mod tests;
 

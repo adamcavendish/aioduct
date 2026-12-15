@@ -1,0 +1,1 @@
+h3=":443"; ma=86400, h3-29=":443", http%2F1.1="alt.example.com:8443"; ma=3600; persist=1

@@ -1,20 +1,25 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::Version;
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use lru::LruCache;
 
 use crate::http_field::{directive, is_token, parse_quoted_string_strict, split_unquoted};
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::pool::PoolOrigin;
 
 const MAX_ALTERNATIVES: usize = 5000;
 
 /// Transport dispatch time of the request that produced an advertisement.
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 pub(crate) struct RequestTime(Instant);
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl RequestTime {
     pub(crate) async fn measure<E>(
         enabled: bool,
@@ -43,6 +48,7 @@ impl RequestTime {
 }
 
 // RFC 9111 §4.2.3: account for both the origin's Date and the cache's Age.
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn response_age(headers: &http::HeaderMap, delay: Duration) -> Duration {
     let apparent = headers
         .get(http::header::DATE)
@@ -84,11 +90,13 @@ impl AltSvcEntry {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub(crate) struct AltSvcCache {
     inner: Arc<OnceLock<Mutex<Advertisements>>>,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl AltSvcCache {
     pub fn new() -> Self {
         Self {
@@ -128,6 +136,7 @@ impl AltSvcCache {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 struct Advertisements {
     // A response publishes its origin's whole list together. put records the
     // write order, and peek_mut preserves that order during reads and expiry.
@@ -135,6 +144,7 @@ struct Advertisements {
     count: usize,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl Default for Advertisements {
     fn default() -> Self {
         Self {
@@ -145,6 +155,7 @@ impl Default for Advertisements {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl Advertisements {
     //= references/rfc/rfc7838.txt#section-3.1
     //# When an Alt-Svc response header field is received from an origin, its
@@ -194,6 +205,7 @@ impl Advertisements {
 }
 
 // Expiry or partial FIFO eviction can leave just one live item in a large list.
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 fn shrink_sparse(entries: &mut VecDeque<AltSvcEntry>) {
     if entries.len() < entries.capacity() / 4 {
         entries.shrink_to_fit();
@@ -202,7 +214,7 @@ fn shrink_sparse(entries: &mut VecDeque<AltSvcEntry>) {
 
 /// A recognized list replaces the origin's advertisement even when every
 /// lifetime is zero. A field with no recognized alternatives has no effect.
-#[cfg(test)]
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) fn parse_alt_svc(header_value: &str, age: Duration) -> Option<VecDeque<AltSvcEntry>> {
     parse_alt_svc_headers([header_value], age)
 }
@@ -331,17 +343,73 @@ fn parse_authority(s: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use std::time::Duration;
+
+    use http::Version;
+
+    pub const MAX_ALTERNATIVES: usize = super::MAX_ALTERNATIVES;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ParsedAltSvcEntry {
+        pub protocol: Version,
+        pub host: Option<String>,
+        pub port: u16,
+        pub max_age: Duration,
+        pub supports_h3: bool,
+    }
+
+    pub fn parse_alt_svc(header_value: &str, age: Duration) -> Option<Vec<ParsedAltSvcEntry>> {
+        super::parse_alt_svc(header_value, age).map(convert_entries)
+    }
+
+    pub fn parse_alt_svc_headers<'a>(
+        header_values: impl IntoIterator<Item = &'a str>,
+        age: Duration,
+    ) -> Option<Vec<ParsedAltSvcEntry>> {
+        super::parse_alt_svc_headers(header_values, age).map(convert_entries)
+    }
+
+    pub fn parse_authority(input: &str) -> Option<(String, u16)> {
+        super::parse_authority(input)
+    }
+
+    fn convert_entries(
+        entries: std::collections::VecDeque<super::AltSvcEntry>,
+    ) -> Vec<ParsedAltSvcEntry> {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let _ = entry.is_expired(entry.recorded_at);
+                ParsedAltSvcEntry {
+                    protocol: entry.protocol,
+                    host: entry.host.clone(),
+                    port: entry.port,
+                    max_age: entry.max_age,
+                    supports_h3: entry.supports_h3(),
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     use http::uri::Scheme;
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     mod capacity;
 
     fn parse_fresh(field: &str) -> Option<VecDeque<AltSvcEntry>> {
         parse_alt_svc(field, Duration::ZERO)
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     fn https_origin(authority: &str) -> PoolOrigin {
         PoolOrigin::new(Scheme::HTTPS, &authority.parse().unwrap())
     }
@@ -412,13 +480,16 @@ mod tests {
         }
 
         // Unrecognized non-lowercase "Clear"/"CLEAR" headers must leave cached entries intact.
-        let cache = AltSvcCache::new();
-        let origin = https_origin("example.com");
-        cache.insert(origin.clone(), parse_fresh(r#"h3=":443""#).unwrap());
-        if let Some(entries) = parse_fresh("CLEAR") {
-            cache.insert(origin.clone(), entries);
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        {
+            let cache = AltSvcCache::new();
+            let origin = https_origin("example.com");
+            cache.insert(origin.clone(), parse_fresh(r#"h3=":443""#).unwrap());
+            if let Some(entries) = parse_fresh("CLEAR") {
+                cache.insert(origin.clone(), entries);
+            }
+            assert_eq!(cache.lookup_h3(&origin), Some((None, 443)));
         }
-        assert_eq!(cache.lookup_h3(&origin), Some((None, 443)));
     }
 
     //= references/rfc/rfc7838.txt#section-3.1
@@ -426,6 +497,7 @@ mod tests {
     //# When an alternative service is advertised using Alt-Svc, it is
     //# considered fresh for 24 hours from generation of the message.  This
     //# can be modified with the "ma" (max-age) parameter.
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn response_age_reduces_each_advertised_lifetime() {
         let mut headers = http::HeaderMap::new();
@@ -504,6 +576,7 @@ mod tests {
     //# When an Alt-Svc response header field is received from an origin, its
     //# value invalidates and replaces all cached alternative services for
     //# that origin.
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn zero_lifetime_replaces_the_list_and_keeps_only_fresh_alternatives() {
         let cache = AltSvcCache::new();
@@ -527,6 +600,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_insert_and_lookup() {
         let cache = AltSvcCache::new();
@@ -547,6 +621,7 @@ mod tests {
         assert_eq!(port, 443);
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_clear_removes_entries() {
         let cache = AltSvcCache::new();
@@ -564,6 +639,7 @@ mod tests {
         assert!(cache.lookup_h3(&origin).is_none());
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_expired_entries() {
         let cache = AltSvcCache::new();
@@ -580,6 +656,7 @@ mod tests {
         assert!(cache.lookup_h3(&origin).is_none());
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_no_h3_entry() {
         let cache = AltSvcCache::new();
@@ -640,6 +717,7 @@ mod tests {
         assert!(!entry.supports_h3());
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_clone_shares_state() {
         let cache = AltSvcCache::new();
@@ -673,6 +751,7 @@ mod tests {
         assert!(parse_fresh("h3=\":notaport\"").is_none());
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_mixed_h3_and_non_h3() {
         let cache = AltSvcCache::new();
@@ -699,6 +778,7 @@ mod tests {
         assert_eq!(result.1, 8443);
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn test_cache_lookup_evicts_all_expired() {
         let cache = AltSvcCache::new();

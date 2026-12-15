@@ -164,7 +164,10 @@ pub mod wasi_p2;
 #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
 pub mod wasmtime;
 
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+#[cfg(any(
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+    feature = "__fuzz"
+))]
 mod alt_svc;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 transport layer using QUIC.
@@ -460,6 +463,33 @@ pub mod __bench {
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub mod __fuzz {
+    pub mod alt_svc {
+        pub use crate::alt_svc::fuzz_harness::{
+            MAX_ALTERNATIVES, ParsedAltSvcEntry, parse_alt_svc, parse_alt_svc_headers,
+            parse_authority,
+        };
+    }
+
+    pub mod content_range {
+        pub use crate::content_range::fuzz_harness::{
+            from_response, is_multipart_byteranges, parse,
+        };
+    }
+
+    pub mod digest_auth {
+        pub use crate::digest_auth::fuzz_harness::{
+            StructuredChallengeSpec, StructuredDigestInput, check_raw_digest_auth,
+            check_structured_digest_auth,
+        };
+    }
+
+    pub mod digest_fields {
+        pub use crate::digest_fields::fuzz_harness::{
+            check_byte_sequence_member, check_dictionary_roundtrip, compute_sha256, encode_base64,
+            has_content_digest, verify_sha256_content_digest,
+        };
+    }
+
     pub mod dns_wire {
         pub use crate::dns::wire::fuzz_harness::{
             StructuredWireInput, check_name_from_ascii, check_raw_packet,

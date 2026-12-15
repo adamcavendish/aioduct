@@ -1,0 +1,3 @@
+Digest realm="unterminated
+Digest realm="r", REALM="r2", nonce="n", algorithm=SHA-512-256, charset=ISO-8859-1
+Digest realm="ok", nonce="n2", qop="auth-int"

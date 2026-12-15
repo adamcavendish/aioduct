@@ -85,3 +85,31 @@ path = "fuzz_targets/parse_dns_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_digest_auth"
+path = "fuzz_targets/parse_digest_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_digest_fields"
+path = "fuzz_targets/parse_digest_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_alt_svc"
+path = "fuzz_targets/parse_alt_svc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_content_range"
+path = "fuzz_targets/parse_content_range.rs"
+test = false
+doc = false
+bench = false

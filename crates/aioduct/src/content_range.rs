@@ -212,6 +212,27 @@ fn parse_rfc_digits(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use http::{HeaderMap, StatusCode};
+
+    use super::ContentRange;
+
+    pub fn parse(value: &str) -> Option<ContentRange> {
+        ContentRange::parse(value)
+    }
+
+    pub fn from_response(status: StatusCode, headers: &HeaderMap) -> Option<ContentRange> {
+        ContentRange::from_response(status, headers)
+    }
+
+    pub fn is_multipart_byteranges(headers: &HeaderMap) -> bool {
+        super::is_multipart_byteranges(headers)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;

@@ -1,0 +1,1 @@
+h3=:443, h3=":0", h3="::1", h3="[not-ipv6]:443", h3="user@example.com:443", h3=":443"junk

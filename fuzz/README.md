@@ -54,6 +54,29 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   uncompressed/compressed round-trips, 0x20 case preservation, `Unicast` vs
   `Multicast` bit-15 isolation, EDNS0 OPT constraints, RFC 5452 response
   matching, and RFC 2308 negative TTL zone ownership.
+- `parse_digest_auth`: fuzzes internal `aioduct::digest_auth` (RFC 7616 / RFC 9110 §11.6.1)
+  with raw `WWW-Authenticate` / `Authentication-Info`-shaped inputs and
+  structure-aware multi-challenge generators verifying SHA-256 vs MD5 preference,
+  `-sess` `qop` enforcement, `userhash`, `charset=UTF-8`, RFC 5987 `username*`,
+  quoted-pair round-trips, CTL rejection, duplicate-parameter rejection, and
+  single- vs multi-header parity.
+- `parse_digest_fields`: fuzzes `aioduct::digest_fields` and RFC 9651 structured
+  dictionaries (RFC 9530 `Content-Digest` / `Repr-Digest` / `Want-Content-Digest`
+  / `Want-Repr-Digest`) with raw headers/bodies and structure-aware multi-algorithm
+  generators verifying SHA-256 verification, last-member-wins duplicates, invalid
+  base64 and non-byte-sequence rejection, deprecated/unknown algorithm handling,
+  and single- vs multi-header parity.
+- `parse_alt_svc`: fuzzes internal `aioduct::alt_svc` (RFC 7838) with raw single-
+  and multi-line headers, raw authority inputs, and structure-aware generators
+  verifying case-sensitive `%s"clear"` vs `"CLEAR"`, IPv4/IPv6/port-only
+  authorities, quoted-pair unescaping, `ma` lifetime subtraction and overflow
+  saturation, `persist`/unknown parameter ignoring, and single- vs multi-header
+  equivalence.
+- `parse_content_range`: fuzzes `aioduct::ContentRange` (RFC 9110 §§14.4, 15.3.7,
+  15.5.17) with raw strings, raw response headers, and structure-aware generators
+  verifying `bytes a-b/c`, `bytes a-b/*`, `bytes */c`, `Display` round-trips,
+  `206`/`416` status and `multipart/byteranges` rules, `u64` overflow, inverted
+  bounds, and invalid range units.
 
 ## Common commands
 
@@ -71,6 +94,10 @@ just fuzz-check parse_hsts
 just fuzz-check parse_netrc
 just fuzz-check parse_no_proxy
 just fuzz-check parse_dns_wire
+just fuzz-check parse_digest_auth
+just fuzz-check parse_digest_fields
+just fuzz-check parse_alt_svc
+just fuzz-check parse_content_range
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -83,6 +110,10 @@ just fuzz-explore parse_hsts 30
 just fuzz-explore parse_netrc 30
 just fuzz-explore parse_no_proxy 30
 just fuzz-explore parse_dns_wire 30
+just fuzz-explore parse_digest_auth 30
+just fuzz-explore parse_digest_fields 30
+just fuzz-explore parse_alt_svc 30
+just fuzz-explore parse_content_range 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

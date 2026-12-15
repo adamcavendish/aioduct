@@ -1,0 +1,1 @@
+Digest realm="api@example.org", qop="auth, auth-int", algorithm=SHA-256-sess, nonce="n-utf8-1", charset=UTF-8, userhash=true, stale=true

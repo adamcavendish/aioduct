@@ -1,0 +1,1 @@
+sha-256=10, sha-512=3, md5=0;deprecated=?1, blake2b-256=7
