@@ -15,14 +15,35 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!MUST,implementation,test]: contain pointers.
 
 SPECIFICATION: references/rfc/rfc2181.txt
+  SECTION: [TTLs of RRs in an RRSet](#section-5.2)
+    TEXT[!MUST,implementation,test]:    Consequently the use of differing TTLs in an RRSet is hereby
+    TEXT[!MUST,implementation,test]:    deprecated, the TTLs of all RRs in an RRSet must be the same.
+
+  SECTION: [Receiving RRSets](#section-5.4)
+    TEXT[!MUST,implementation,test]:    Servers must never merge RRs from a response with RRs in their cache
+    TEXT[!MUST,implementation,test]:    to form an RRSet.
+
   SECTION: [Time to Live (TTL)](#section-8)
     TEXT[!SHOULD,implementation,test]:    Implementations should treat TTL values received with the most
     TEXT[!SHOULD,implementation,test]:    significant bit set as if the entire value received was zero.
+    TEXT[implementation,test]:    Implementations are always free to place an upper bound on any TTL
+    TEXT[implementation,test]:    received, and treat any larger values as if they were that upper
+    TEXT[implementation,test]:    bound.  The TTL specifies a maximum time to live, not a mandatory
+    TEXT[implementation,test]:    time to live.
 
 SPECIFICATION: references/rfc/rfc2308.txt
   SECTION: [- Caching Negative Answers](#section-5)
+    TEXT[implementation,test]: This is done by
+    TEXT[implementation,test]:    including the SOA record from the zone in the authority section of
+    TEXT[implementation,test]:    the reply.
     TEXT[implementation,test]: When the authoritative server creates this record its TTL
     TEXT[implementation,test]:    is taken from the minimum of the SOA.MINIMUM field and SOA's TTL.
+    TEXT[!MUST,implementation,test]:    This TTL decrements in a similar manner to a normal cached answer and
+    TEXT[!MUST,implementation,test]:    upon reaching zero (0) indicates the cached negative answer MUST NOT
+    TEXT[!MUST,implementation,test]:    be used again.
+    TEXT[!SHOULD,implementation,test]:    Negative responses without SOA records SHOULD NOT be cached as there
+    TEXT[!SHOULD,implementation,test]:    is no way to prevent the negative responses looping forever between a
+    TEXT[!SHOULD,implementation,test]:    pair of servers even with a short TTL.
 
 SPECIFICATION: references/rfc/rfc3597.txt
   SECTION: [Transparency](#section-3)
@@ -381,6 +402,17 @@ SPECIFICATION: references/rfc/rfc7838.txt
     TEXT[implementation,test]:    When an Alt-Svc response header field is received from an origin, its
     TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
     TEXT[implementation,test]:    that origin.
+
+SPECIFICATION: references/rfc/rfc8767.txt
+  SECTION: [Standards Action](#section-4)
+    TEXT[!MAY,implementation,test]: If the data is
+    TEXT[!MAY,implementation,test]:         unable to be authoritatively refreshed when the TTL expires, the
+    TEXT[!MAY,implementation,test]:         record MAY be used as though it is unexpired.
+
+  SECTION: [Implementation Caveats](#section-7)
+    TEXT[implementation,test]:    The continuing prohibition against using data with a 0-second TTL
+    TEXT[implementation,test]:    beyond the current transaction explicitly extends to it being
+    TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
 
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Location](#section-10.2.2)
