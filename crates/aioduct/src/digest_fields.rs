@@ -41,6 +41,23 @@ pub fn sha256_content_digest_value(
 pub fn sha256_content_digest_value_from_digest(
     digest: [u8; 32],
 ) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    //= references/rfc/rfc9530.txt#section-2
+    //# The Content-Digest HTTP field can be used in requests and responses
+    //# to communicate digests that are calculated using a hashing algorithm
+    //# applied to the actual message content (see Section 6.4 of [HTTP]).
+    //# It is a Dictionary (see Section 3.2 of [STRUCTURED-FIELDS]), where
+    //# each:
+    //#
+    //# *  key conveys the hashing algorithm (see Section 5) used to compute
+    //#    the digest;
+    //#
+    //# *  value is a Byte Sequence (Section 3.3.5 of [STRUCTURED-FIELDS])
+    //#    that conveys an encoded version of the byte output produced by the
+    //#    digest calculation.
+    //= references/rfc/rfc9530.txt#section-5
+    //# Algorithms with a status value of "Active" are suitable for many
+    //# purposes and it is RECOMMENDED that applications use these
+    //# algorithms.
     let digest = base64::engine::general_purpose::STANDARD.encode(digest);
     HeaderValue::from_str(&format!("sha-256=:{digest}:"))
 }
@@ -69,6 +86,17 @@ pub(crate) fn verify_sha256_content_digest(
     })?;
     let entries = structured_fields::dictionary(&value)
         .map_err(|_| MessageSignatureError::MalformedContentDigest)?;
+    //= references/rfc/rfc9530.txt#section-2
+    //# A recipient MAY ignore any or all digests.  Application-specific
+    //# behavior or local policy MAY set additional constraints on the
+    //# processing and validation practices of the conveyed digests.
+    //= references/rfc/rfc9530.txt#section-5
+    //# Algorithms with a status value of "Deprecated" either provide none of
+    //# these properties or are known to be weak (see [NO-MD5] and [NO-SHA]).
+    //# These algorithms MAY be used to preserve integrity against
+    //# corruption, but MUST NOT be used in a potentially adversarial
+    //# setting, for example, when signing Integrity fields' values for
+    //# authenticity.
     let Some((_, member)) = entries
         .iter()
         .rev()
@@ -121,6 +149,25 @@ fn byte_sequence_member(member: &str) -> Result<Vec<u8>, MessageSignatureError> 
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc9530.txt#section-2
+    //= type=test
+    //# The Content-Digest HTTP field can be used in requests and responses
+    //# to communicate digests that are calculated using a hashing algorithm
+    //# applied to the actual message content (see Section 6.4 of [HTTP]).
+    //# It is a Dictionary (see Section 3.2 of [STRUCTURED-FIELDS]), where
+    //# each:
+    //#
+    //# *  key conveys the hashing algorithm (see Section 5) used to compute
+    //#    the digest;
+    //#
+    //# *  value is a Byte Sequence (Section 3.3.5 of [STRUCTURED-FIELDS])
+    //#    that conveys an encoded version of the byte output produced by the
+    //#    digest calculation.
+    //= references/rfc/rfc9530.txt#section-5
+    //= type=test
+    //# Algorithms with a status value of "Active" are suitable for many
+    //# purposes and it is RECOMMENDED that applications use these
+    //# algorithms.
     #[test]
     fn formats_sha256_content_digest() {
         let value = sha256_content_digest_value(b"hello").unwrap();
@@ -154,6 +201,20 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9530.txt#section-2
+    //= type=test
+    //# The Content-Digest HTTP field can be used in requests and responses
+    //# to communicate digests that are calculated using a hashing algorithm
+    //# applied to the actual message content (see Section 6.4 of [HTTP]).
+    //# It is a Dictionary (see Section 3.2 of [STRUCTURED-FIELDS]), where
+    //# each:
+    //#
+    //# *  key conveys the hashing algorithm (see Section 5) used to compute
+    //#    the digest;
+    //#
+    //# *  value is a Byte Sequence (Section 3.3.5 of [STRUCTURED-FIELDS])
+    //#    that conveys an encoded version of the byte output produced by the
+    //#    digest calculation.
     #[test]
     fn verifies_sha256_content_digest() {
         let mut headers = HeaderMap::new();
@@ -177,5 +238,115 @@ mod tests {
             verify_sha256_content_digest(&headers, b"goodbye"),
             Err(MessageSignatureError::ContentDigestMismatch)
         ));
+    }
+
+    //= references/rfc/rfc9530.txt#section-2
+    //= type=test
+    //# The Content-Digest HTTP field can be used in requests and responses
+    //# to communicate digests that are calculated using a hashing algorithm
+    //# applied to the actual message content (see Section 6.4 of [HTTP]).
+    //# It is a Dictionary (see Section 3.2 of [STRUCTURED-FIELDS]), where
+    //# each:
+    //#
+    //# *  key conveys the hashing algorithm (see Section 5) used to compute
+    //#    the digest;
+    //#
+    //# *  value is a Byte Sequence (Section 3.3.5 of [STRUCTURED-FIELDS])
+    //#    that conveys an encoded version of the byte output produced by the
+    //#    digest calculation.
+    #[test]
+    fn matches_rfc9530_sample_vectors_and_rejects_malformed_byte_sequences() {
+        // RFC 9530 Appendix B.2: empty content digest.
+        let empty = sha256_content_digest_value(b"").unwrap();
+        assert_eq!(
+            empty,
+            HeaderValue::from_static("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:")
+        );
+
+        // RFC 9530 Appendix D: {"hello": "world"} without trailing LF.
+        let json = sha256_content_digest_value(br#"{"hello": "world"}"#).unwrap();
+        assert_eq!(
+            json,
+            HeaderValue::from_static("sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:")
+        );
+
+        // Non-byte-sequence or syntactically invalid values are rejected.
+        for malformed in [
+            r#"sha-256="LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=""#,
+            "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+            "sha-256=:!!!not-base64!!!:",
+            "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:trailing",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(CONTENT_DIGEST),
+                HeaderValue::from_str(malformed).unwrap(),
+            );
+            assert!(
+                matches!(
+                    verify_sha256_content_digest(&headers, b"hello"),
+                    Err(MessageSignatureError::MalformedContentDigest)
+                ),
+                "expected MalformedContentDigest for {malformed}"
+            );
+        }
+    }
+
+    //= references/rfc/rfc9530.txt#section-2
+    //= type=test
+    //# A recipient MAY ignore any or all digests.  Application-specific
+    //# behavior or local policy MAY set additional constraints on the
+    //# processing and validation practices of the conveyed digests.
+    #[test]
+    fn verifies_sha256_among_multiple_algorithms_and_header_lines() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            HeaderName::from_static(CONTENT_DIGEST),
+            HeaderValue::from_static(
+                "sha-512=:YMAam51Jz/jOATT6/zvHrLVgOYTGFy1d6GJiOHTohq4yP+pgk4vf2aCsyRZOtw8MjkM7iw7yZ/WkppmM44T3qg==:",
+            ),
+        );
+        headers.append(
+            HeaderName::from_static(CONTENT_DIGEST),
+            HeaderValue::from_static(
+                "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:;foo=1",
+            ),
+        );
+
+        verify_sha256_content_digest(&headers, b"hello").unwrap();
+    }
+
+    //= references/rfc/rfc9530.txt#section-5
+    //= type=test
+    //# Algorithms with a status value of "Deprecated" either provide none of
+    //# these properties or are known to be weak (see [NO-MD5] and [NO-SHA]).
+    //# These algorithms MAY be used to preserve integrity against
+    //# corruption, but MUST NOT be used in a potentially adversarial
+    //# setting, for example, when signing Integrity fields' values for
+    //# authenticity.
+    #[test]
+    fn rejects_deprecated_algorithms_during_signature_verification() {
+        // RFC 9530 §7.2 / Appendix D deprecated algorithms.
+        for header_val in [
+            "md5=:Sd/dVLAcvNLSq16eXua5uQ==:",
+            "sha=:07CavjDP4u3/TungoUHJO/Wzr4c=:",
+            "unixsum=:GQU=:",
+            "unixcksum=:7zsHAA==:",
+            "adler=:OZkGFw==:",
+            "crc32c=:Q3lHIA==:",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(CONTENT_DIGEST),
+                HeaderValue::from_static(header_val),
+            );
+            assert!(
+                matches!(
+                    verify_sha256_content_digest(&headers, br#"{"hello": "world"}"#),
+                    Err(MessageSignatureError::UnsupportedContentDigestAlgorithm)
+                ),
+                "expected deprecated algorithm to be rejected: {header_val}"
+            );
+        }
     }
 }

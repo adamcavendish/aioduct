@@ -65,6 +65,11 @@ fn digest_response_generation() {
     assert!(v.contains("qop=auth"));
 }
 
+//= references/rfc/rfc7616.txt#section-3.3
+//= type=test
+//# A string of data, specified by the server, that SHOULD be returned
+//# by the client unchanged in the Authorization header field of
+//# subsequent requests with URIs in the same protection space.
 #[test]
 fn rfc7616_section_3_9_1_sha256_and_md5_test_vectors() {
     let auth = DigestAuth::new("Mufasa".into(), "Circle of Life".into());
@@ -300,6 +305,13 @@ fn authorize_uri_without_path() {
     assert!(value.is_some());
 }
 
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# The nc value is the
+//# hexadecimal count of the number of requests (including the current
+//# request) that the client has sent with the nonce value in this
+//# request.  For example, in the first request sent in response to a
+//# given nonce value, the client sends "nc=00000001".
 #[test]
 fn authorize_nonce_count_increments() {
     let auth = DigestAuth::new("user".into(), "pass".into());
@@ -643,6 +655,10 @@ fn digest_followed_by_basic_does_not_overwrite_digest_realm() {
 
 // ── Multiple Digest Challenges & Algorithm/QoP Negotiation (RFC 7616 §3.3 / §3.7) ──
 
+//= references/rfc/rfc7616.txt#section-3.7
+//= type=test
+//# When the client receives the first challenge, it SHOULD use the first
+//# challenge it supports, unless a local policy dictates otherwise.
 #[test]
 fn prefers_sha256_over_md5_even_when_md5_appears_first() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -680,6 +696,11 @@ fn prefers_sha256_over_md5_even_when_md5_appears_first() {
     assert_eq!(p2.get("nonce").unwrap(), "sha-n");
 }
 
+//= references/rfc/rfc7616.txt#section-3.3
+//= type=test
+//# If this is not present, it is assumed to be
+//# "MD5".  If the algorithm is not understood, the challenge SHOULD
+//# be ignored (and a different one used, if there is more than one).
 #[test]
 fn skips_unsupported_algorithm_and_selects_supported_digest_challenge() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -710,6 +731,11 @@ fn skips_unsupported_algorithm_and_selects_supported_digest_challenge() {
     assert_eq!(params.get("nonce").unwrap(), "n-sha256");
 }
 
+//= references/rfc/rfc7616.txt#section-3.3
+//= type=test
+//# If this is not present, it is assumed to be
+//# "MD5".  If the algorithm is not understood, the challenge SHOULD
+//# be ignored (and a different one used, if there is more than one).
 #[test]
 fn rejects_unknown_or_unsupported_algorithm_instead_of_hashing_with_md5() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -758,6 +784,10 @@ fn skips_unsupported_qop_and_selects_supported_digest_challenge() {
     assert_eq!(params.get("qop").unwrap(), "auth");
 }
 
+//= references/rfc/rfc7616.txt#section-3.7
+//= type=test
+//# When the client receives the first challenge, it SHOULD use the first
+//# challenge it supports, unless a local policy dictates otherwise.
 #[test]
 fn preserves_server_order_among_equal_strength_challenges() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -800,6 +830,23 @@ fn prefers_qop_auth_over_legacy_no_qop_within_same_algorithm() {
 
 // ── QoP Handling (RFC 7616 §3.3 / §3.4) ──
 
+//= references/rfc/rfc7616.txt#section-3.3
+//= type=test
+//# It is a
+//# quoted string of one or more tokens indicating the "quality of
+//# protection" values supported by the server.  The value "auth"
+//# indicates authentication; the value "auth-int" indicates
+//# authentication with integrity protection.  See the descriptions
+//# below for calculating the response parameter value for the
+//# application of this choice.  Unrecognized options MUST be ignored.
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# Indicates what "quality of protection" the client has applied to
+//# the message.  Its value MUST be one of the alternatives the server
+//# indicated it supports in the WWW-Authenticate header field.  These
+//# values affect the computation of the response.  Note that this is
+//# a single token, not a quoted list of alternatives as in WWW-
+//# Authenticate.
 #[test]
 fn qop_selects_auth_from_token_list_and_unquoted_token() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -824,6 +871,14 @@ fn qop_selects_auth_from_token_list_and_unquoted_token() {
     }
 }
 
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# Indicates what "quality of protection" the client has applied to
+//# the message.  Its value MUST be one of the alternatives the server
+//# indicated it supports in the WWW-Authenticate header field.  These
+//# values affect the computation of the response.  Note that this is
+//# a single token, not a quoted list of alternatives as in WWW-
+//# Authenticate.
 #[test]
 fn qop_rejects_unsupported_qop_without_downgrading() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -935,6 +990,13 @@ fn quoted_pair_unescapes_for_hash_and_re_escapes_in_authorization() {
 
 // ── userhash, charset, stale, and RFC 7616 §3.9.2 username* ──
 
+//= references/rfc/rfc7616.txt#section-3.4.4
+//= type=test
+//# If the client supports the userhash parameter, and the userhash
+//# parameter value in the WWW-Authentication header field is set to
+//# "true", then the client MUST calculate a hash of the username after
+//# any other hash calculation and include the userhash parameter with
+//# the value of "true" in the Authorization header field.
 #[test]
 fn userhash_hashes_username_after_a1_and_emits_userhash_true() {
     let auth = DigestAuth::new("Jäsøn Doe".into(), "Secret, or not?".into());
@@ -976,6 +1038,12 @@ fn userhash_hashes_username_after_a1_and_emits_userhash_true() {
     assert_eq!(params.get("response").unwrap(), &expected_resp);
 }
 
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# If the username contains characters not allowed inside
+//# the ABNF quoted-string production, the username* parameter can be
+//# used.  Sending both username and username* in the same header
+//# option MUST be treated as an error.
 #[test]
 fn non_ascii_username_without_userhash_uses_rfc5987_username_star() {
     let auth = DigestAuth::new("Jäsøn Doe".into(), "Secret, or not?".into());
@@ -1002,6 +1070,10 @@ fn non_ascii_username_without_userhash_uses_rfc5987_username_star() {
     assert!(!text.contains("userhash="));
 }
 
+//= references/rfc/rfc7616.txt#section-4
+//= type=test
+//# The only allowed value is "UTF-8", to be matched case-insensitively
+//# (see Section 2.3 in [RFC2978]).
 #[test]
 fn charset_accepts_utf8_case_insensitively_and_rejects_other_charsets() {
     let auth = DigestAuth::new("alice".into(), "secret".into());
@@ -1169,4 +1241,92 @@ fn nonce_count_overflow_returns_none_instead_of_replaying() {
         auth.authorize_prepared(&Method::GET, &uri, &challenge)
             .is_none()
     );
+}
+
+//= references/rfc/rfc7616.txt#section-3.3
+//= type=test
+//# If this is not present, it is assumed to be
+//# "MD5".  If the algorithm is not understood, the challenge SHOULD
+//# be ignored (and a different one used, if there is more than one).
+#[test]
+fn default_algorithm_assumes_md5_when_omitted() {
+    let auth = DigestAuth::new("Mufasa".into(), "Circle of Life".into());
+    let uri: Uri = "http://www.example.org/dir/index.html".parse().unwrap();
+    let cnonce = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
+    let nc = "00000001";
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static(
+            r#"Digest realm="http-auth@example.org", qop="auth, auth-int", nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#,
+        ),
+    );
+
+    let challenge = auth.prepare(&headers).unwrap();
+    assert_eq!(challenge.algorithm, DigestAlgorithm::Md5);
+    assert!(!challenge.algorithm_specified);
+
+    let value = auth
+        .authorization_value(&Method::GET, &uri, &challenge, nc, cnonce)
+        .unwrap();
+    let text = value.to_str().unwrap();
+    assert!(!text.contains("algorithm="));
+    let params = parse_auth_header(&value);
+    assert_eq!(
+        params.get("response").unwrap(),
+        "8ca523f5e9506fed4657c9700eebdbec"
+    );
+}
+
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# For historical reasons, a sender MUST only generate the quoted string
+//# syntax for the following parameters: username, realm, nonce, uri,
+//# response, cnonce, and opaque.
+//= references/rfc/rfc7616.txt#section-3.4
+//= type=test
+//# For historical reasons, a sender MUST NOT generate the quoted string
+//# syntax for the following parameters: algorithm, qop, and nc.
+#[test]
+fn authorization_parameter_quoting_follows_rfc7616_section_3_4() {
+    let auth = DigestAuth::new("Mufasa".into(), "Circle of Life".into());
+    let uri: Uri = "http://www.example.org/dir/index.html".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static(
+            r#"Digest realm="http-auth@example.org", qop="auth", algorithm=SHA-256, nonce="n1", opaque="op1""#,
+        ),
+    );
+
+    let challenge = auth.prepare(&headers).unwrap();
+    let value = auth
+        .authorization_value(&Method::GET, &uri, &challenge, "00000001", "cn1")
+        .unwrap();
+    let text = value.to_str().unwrap();
+
+    // Parameters that MUST use quoted-string syntax.
+    assert!(text.contains(r#"username="Mufasa""#), "got: {text}");
+    assert!(
+        text.contains(r#"realm="http-auth@example.org""#),
+        "got: {text}"
+    );
+    assert!(text.contains(r#"nonce="n1""#), "got: {text}");
+    assert!(text.contains(r#"uri="/dir/index.html""#), "got: {text}");
+    assert!(text.contains(r#"cnonce="cn1""#), "got: {text}");
+    assert!(text.contains(r#"opaque="op1""#), "got: {text}");
+    let params = parse_auth_header(&value);
+    let response = params.get("response").unwrap();
+    assert!(
+        text.contains(&format!(r#"response="{response}""#)),
+        "got: {text}"
+    );
+
+    // Parameters that MUST NOT use quoted-string syntax.
+    assert!(text.contains(", qop=auth,"), "got: {text}");
+    assert!(text.contains(", nc=00000001,"), "got: {text}");
+    assert!(text.ends_with(", algorithm=SHA-256"), "got: {text}");
+    assert!(!text.contains(r#"qop=""#), "got: {text}");
+    assert!(!text.contains(r#"nc=""#), "got: {text}");
+    assert!(!text.contains(r#"algorithm=""#), "got: {text}");
 }

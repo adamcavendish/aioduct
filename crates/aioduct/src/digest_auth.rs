@@ -102,21 +102,31 @@ impl PreparedDigestChallenge {
             return None;
         }
 
-        // RFC 7616 §3.3 / §4: the only allowed charset value is UTF-8 (case-insensitive).
+        //= references/rfc/rfc7616.txt#section-4
+        //# The only allowed value is "UTF-8", to be matched case-insensitively
+        //# (see Section 2.3 in [RFC2978]).
         if let Some(charset) = raw.params.get("charset")
             && !charset.eq_ignore_ascii_case("UTF-8")
         {
             return None;
         }
 
-        // RFC 7616 §3.3: default algorithm is MD5; unknown algorithms MUST be ignored.
+        //= references/rfc/rfc7616.txt#section-3.3
+        //# If this is not present, it is assumed to be
+        //# "MD5".  If the algorithm is not understood, the challenge SHOULD
+        //# be ignored (and a different one used, if there is more than one).
         let (algorithm, algorithm_specified) = match raw.params.get("algorithm") {
             Some(raw_alg) => (DigestAlgorithm::parse(raw_alg)?, true),
             None => (DigestAlgorithm::Md5, false),
         };
 
-        // RFC 7616 §3.3 / §3.4: if qop is present, client MUST select a supported option
-        // offered by the server; never silently downgrade to legacy no-qop.
+        //= references/rfc/rfc7616.txt#section-3.4
+        //# Indicates what "quality of protection" the client has applied to
+        //# the message.  Its value MUST be one of the alternatives the server
+        //# indicated it supports in the WWW-Authenticate header field.  These
+        //# values affect the computation of the response.  Note that this is
+        //# a single token, not a quoted list of alternatives as in WWW-
+        //# Authenticate.
         let qop = match raw.params.get("qop") {
             Some(qop_list) => {
                 if has_qop_auth(qop_list) {
@@ -199,6 +209,9 @@ impl DigestAuth {
                 let Some(candidate) = PreparedDigestChallenge::from_raw(raw) else {
                     continue;
                 };
+                //= references/rfc/rfc7616.txt#section-3.7
+                //# When the client receives the first challenge, it SHOULD use the first
+                //# challenge it supports, unless a local policy dictates otherwise.
                 let is_better = best
                     .as_ref()
                     .is_none_or(|current| candidate.preference_rank() > current.preference_rank());
@@ -236,6 +249,12 @@ impl DigestAuth {
                 break;
             }
         }
+        //= references/rfc/rfc7616.txt#section-3.4
+        //# The nc value is the
+        //# hexadecimal count of the number of requests (including the current
+        //# request) that the client has sent with the nonce value in this
+        //# request.  For example, in the first request sent in response to a
+        //# given nonce value, the client sends "nc=00000001".
         let nc = counts
             .get(&challenge.nonce)
             .copied()
@@ -305,7 +324,18 @@ impl DigestAuth {
         let mut value = String::with_capacity(256);
         value.push_str("Digest ");
 
+        //= references/rfc/rfc7616.txt#section-3.4
+        //# If the username contains characters not allowed inside
+        //# the ABNF quoted-string production, the username* parameter can be
+        //# used.  Sending both username and username* in the same header
+        //# option MUST be treated as an error.
         if challenge.userhash {
+            //= references/rfc/rfc7616.txt#section-3.4.4
+            //# If the client supports the userhash parameter, and the userhash
+            //# parameter value in the WWW-Authentication header field is set to
+            //# "true", then the client MUST calculate a hash of the username after
+            //# any other hash calculation and include the userhash parameter with
+            //# the value of "true" in the Authorization header field.
             let hashed_username = alg.hash_hex(&format!("{}:{}", self.username, challenge.realm));
             let _ = write!(value, "username=\"{hashed_username}\"");
         } else if self.username.is_ascii() {
@@ -318,6 +348,10 @@ impl DigestAuth {
             push_rfc5987_value(&mut value, &self.username);
         }
 
+        //= references/rfc/rfc7616.txt#section-3.4
+        //# For historical reasons, a sender MUST only generate the quoted string
+        //# syntax for the following parameters: username, realm, nonce, uri,
+        //# response, cnonce, and opaque.
         value.push_str(", realm=\"");
         push_escaped_quoted_string(&mut value, &challenge.realm);
         value.push_str("\", nonce=\"");
@@ -327,9 +361,16 @@ impl DigestAuth {
         let _ = write!(value, "\", response=\"{response}\"");
 
         if challenge.qop == DigestQop::Auth {
+            //= references/rfc/rfc7616.txt#section-3.4
+            //# For historical reasons, a sender MUST NOT generate the quoted string
+            //# syntax for the following parameters: algorithm, qop, and nc.
             let _ = write!(value, ", qop=auth, nc={nc_str}, cnonce=\"{cnonce}\"");
         }
 
+        //= references/rfc/rfc7616.txt#section-3.3
+        //# A string of data, specified by the server, that SHOULD be returned
+        //# by the client unchanged in the Authorization header field of
+        //# subsequent requests with URIs in the same protection space.
         if let Some(opaque) = &challenge.opaque {
             value.push_str(", opaque=\"");
             push_escaped_quoted_string(&mut value, opaque);
@@ -337,6 +378,9 @@ impl DigestAuth {
         }
 
         if challenge.algorithm_specified || alg != DigestAlgorithm::Md5 {
+            //= references/rfc/rfc7616.txt#section-3.4
+            //# For historical reasons, a sender MUST NOT generate the quoted string
+            //# syntax for the following parameters: algorithm, qop, and nc.
             let _ = write!(value, ", algorithm={}", alg.as_str());
         }
 
@@ -665,6 +709,14 @@ fn push_rfc5987_value(out: &mut String, s: &str) {
     }
 }
 
+//= references/rfc/rfc7616.txt#section-3.3
+//# It is a
+//# quoted string of one or more tokens indicating the "quality of
+//# protection" values supported by the server.  The value "auth"
+//# indicates authentication; the value "auth-int" indicates
+//# authentication with integrity protection.  See the descriptions
+//# below for calculating the response parameter value for the
+//# application of this choice.  Unrecognized options MUST be ignored.
 fn has_qop_auth(qop: &str) -> bool {
     qop.split(',')
         .map(|item| item.trim_matches([' ', '\t']))
