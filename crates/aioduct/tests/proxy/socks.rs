@@ -431,7 +431,7 @@ async fn socks5_no_acceptable_auth_methods_is_error() {
 
     let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let socks_addr = socks_listener.local_addr().unwrap();
-    let observer = crate::ProxyPhaseObserver::default();
+    let observer = crate::tokio_cases::ProxyPhaseObserver::default();
 
     tokio::spawn(async move {
         let (mut client, _) = socks_listener.accept().await.unwrap();
@@ -567,7 +567,7 @@ async fn https_proxy_observer_reports_completed_phases_before_origin_tls_failure
     let connector = aioduct::tls::RustlsConnector::new(
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
-    let observer = crate::ProxyPhaseObserver::default();
+    let observer = crate::tokio_cases::ProxyPhaseObserver::default();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(

@@ -7,7 +7,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{
+use crate::common::{
     AtomicOrdering, Duration, HttpEngine, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
     connect_proxy,
 };
