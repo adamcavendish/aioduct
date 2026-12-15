@@ -75,6 +75,14 @@ pub struct OffloadCaps {
     pub rx_udp_cksum: bool,
     /// Device computes outgoing UDP checksums in hardware (expects IPv4 pseudo-header sum).
     pub tx_udp_cksum: bool,
+    /// Device validates incoming TCP checksums in hardware.
+    pub rx_tcp_cksum: bool,
+    /// Device computes outgoing TCP checksums in hardware (expects IPv4 pseudo-header sum).
+    pub tx_tcp_cksum: bool,
+    /// Device supports hardware TCP Segmentation Offload (TSO).
+    pub tx_tcp_tso: bool,
+    /// Maximum TCP payload bytes per single TSO super-segment (`0` defaults to `32 * 1024`).
+    pub max_tso_payload: u32,
     /// Device supports multi-segment scatter-gather TX descriptors.
     pub tx_multi_segs: bool,
     /// Maximum supported receive Ethernet frame size in bytes (excluding FCS).
@@ -92,6 +100,10 @@ pub struct RxFrameMeta {
     pub rx_udp_cksum_good: bool,
     /// Hardware flagged the L4 UDP checksum as invalid.
     pub rx_udp_cksum_bad: bool,
+    /// Hardware verified the L4 TCP checksum as valid.
+    pub rx_tcp_cksum_good: bool,
+    /// Hardware flagged the L4 TCP checksum as invalid.
+    pub rx_tcp_cksum_bad: bool,
 }
 
 /// Per-frame transmit offload metadata passed to a [`PacketDevice`].
@@ -101,10 +113,18 @@ pub struct TxFrameMeta {
     pub tx_ipv4_cksum: bool,
     /// Request hardware UDP checksum insertion (pseudo-header sum pre-filled).
     pub tx_udp_cksum: bool,
+    /// Request hardware TCP checksum insertion (pseudo-header sum pre-filled).
+    pub tx_tcp_cksum: bool,
+    /// Request hardware TCP Segmentation Offload (TSO) using `tso_segsz`.
+    pub tx_tcp_tso: bool,
     /// Length of the L2 header in bytes (14 for Ethernet II, 18 with 802.1Q VLAN).
     pub l2_len: u8,
     /// Length of the L3 IPv4 header in bytes (20 without options).
     pub l3_len: u8,
+    /// Length of the L4 TCP header in bytes (20..=60) when TCP offload or TSO is requested.
+    pub l4_len: u8,
+    /// Maximum segment payload size (MSS) for TSO super-segments (`0` when TSO is unused).
+    pub tso_segsz: u16,
 }
 
 /// An incoming Ethernet frame delivered by a [`PacketDevice`].

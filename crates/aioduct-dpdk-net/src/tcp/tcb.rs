@@ -1,0 +1,1657 @@
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+
+use crate::device::OffloadCaps;
+use crate::tcp::cc::CongestionControl;
+use crate::tcp::reass::ReassemblyQueue;
+use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue, SentSegment};
+use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
+use crate::tcp::socket::{KeepaliveParams, ListenerShared, TcpSocketShared};
+use crate::tcp::table::{TcpConfig, TcpTuple};
+use crate::tcp::timer::{ConnTimers, TimerKind};
+use crate::wire::{
+    IPV4_MIN_HDR_LEN, TCP_ACK, TCP_FIN, TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, TCP_PSH, TCP_RST,
+    TCP_SYN, TcpOptions, TcpSegment,
+};
+
+/// Maximum Persist zero-window probe interval (60 seconds).
+const MAX_PERSIST_NS: u64 = 60_000_000_000;
+/// Initial Persist zero-window probe interval (100 ms).
+const INITIAL_PERSIST_NS: u64 = 100_000_000;
+/// Maximum TSO payload that fits inside an IPv4 `u16` total-length field with max TCP options.
+pub(crate) const MAX_SAFE_TSO_PAYLOAD: usize = 65_535 - IPV4_MIN_HDR_LEN - TCP_MAX_HDR_LEN;
+
+/// Policy controlling whether SACK/D-SACK blocks may be included in an outbound segment's options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SackPolicy {
+    Include,
+    Omit,
+}
+
+/// Whether emitting an ACK-bearing segment satisfies pending delayed/immediate ACK state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckClear {
+    Clear,
+    Keep,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AckSegMeta {
+    seq: SeqNum,
+    flags: u8,
+    sack: SackPolicy,
+    tso_segsz: u16,
+    ack_clear: AckClear,
+}
+
+/// Active loss-recovery episode state (RFC 6675 §5 / RFC 9438 §4.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryState {
+    None,
+    /// Fast recovery entered via RACK/SACK/TLP loss: `cwnd` stays frozen until `SEG.ACK >= recover`.
+    Fast(SeqNum),
+    /// RTO recovery: `recover` prevents re-entering fast recovery while `cwnd` slow-starts up to `ssthresh`.
+    Rto(SeqNum),
+}
+
+impl RecoveryState {
+    fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn is_fast(self) -> bool {
+        matches!(self, Self::Fast(_))
+    }
+
+    fn end_seq(self) -> Option<SeqNum> {
+        match self {
+            Self::None => None,
+            Self::Fast(seq) | Self::Rto(seq) => Some(seq),
+        }
+    }
+}
+
+/// RFC 9293 §3.3.2 TCP connection states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TcpState {
+    /// No connection state exists.
+    Closed,
+    /// Passive open waiting for incoming SYN.
+    Listen,
+    /// Active open waiting for matching SYN-ACK.
+    SynSent,
+    /// Passive open waiting for final handshake ACK.
+    SynReceived,
+    /// Open bidirectional data transfer state.
+    Established,
+    /// Local write half closed (`SHUT_WR`); waiting for FIN ACK or peer FIN.
+    FinWait1,
+    /// Local FIN acknowledged; waiting for peer FIN while continuing to receive data.
+    FinWait2,
+    /// Peer sent FIN; waiting for local application to finish writing and close.
+    CloseWait,
+    /// Simultaneous close; waiting for peer ACK of our FIN.
+    Closing,
+    /// Peer FIN received and local FIN sent; waiting for final ACK.
+    LastAck,
+    /// Waiting 2MSL before port tuple reuse.
+    TimeWait,
+}
+
+/// Outbound TCP segment emitted by [`Tcb`] for L2/L3 framing by [`crate::NetStack`].
+#[derive(Clone, Debug)]
+pub(crate) struct OutboundTcpSegment {
+    pub(crate) dst_ip: Ipv4Addr,
+    pub(crate) src_port: u16,
+    pub(crate) dst_port: u16,
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) flags: u8,
+    pub(crate) window: u16,
+    pub(crate) options: TcpOptions,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) tso_segsz: u16,
+}
+
+/// Initialization identity bundled for constructing an active or passive [`Tcb`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TcbStart {
+    pub(crate) tuple: TcpTuple,
+    pub(crate) iss: SeqNum,
+    pub(crate) local_mtu: u16,
+}
+
+/// Pure safe Rust RFC 9293 / 7323 / 2018 / 2883 / 8985 / 9438 TCP Control Block.
+pub(crate) struct Tcb {
+    pub(crate) tuple: TcpTuple,
+    pub(crate) state: TcpState,
+    pub(crate) shared: Arc<TcpSocketShared>,
+    pub(crate) listener: Option<Arc<ListenerShared>>,
+    pub(crate) timers: ConnTimers,
+    /// Deadline currently registered in the worker's timing wheel, if any.
+    pub(crate) wheel_deadline_ns: Option<u64>,
+    /// True when `connect_tcp` was invoked outside `poll_once` and the initial SYN RTO
+    /// should be armed with the live monotonic clock on the next `poll_timers_and_tx`.
+    pub(crate) syn_timer_needs_arm: bool,
+
+    rx_buffer_bytes: usize,
+    delayed_ack_ns: u64,
+    fin_wait_2_ns: u64,
+    max_syn_retries: u32,
+    max_rto_retries: u32,
+    max_tso_payload: usize,
+
+    /// Negotiated RFC 6691 MSS (excluding IPv4 + fixed TCP header, before TCP options).
+    pub(crate) eff_mss: u16,
+    local_mss: u16,
+    rcv_wscale: u8,
+    snd_wscale: u8,
+    wscale_enabled: bool,
+    sack_enabled: bool,
+    ts_enabled: bool,
+    ts_recent: u32,
+    last_ack_sent: SeqNum,
+
+    /// Next expected receive sequence number (`RCV.NXT`).
+    pub(crate) rcv_nxt: SeqNum,
+    /// Sequence number of an out-of-order FIN waiting for missing bytes before `rcv_nxt`.
+    pending_fin_seq: Option<SeqNum>,
+
+    /// Peer's advertised send window in unscaled bytes (`SND.WND`).
+    snd_wnd: u32,
+    /// Maximum send window ever advertised by peer (RFC 9293 §3.8.6.2.1 sender SWS avoidance).
+    max_snd_wnd: u32,
+    snd_wl1: SeqNum,
+    snd_wl2: SeqNum,
+
+    /// True once our FIN has been queued into `rtx` (`FinWait1` / `LastAck`).
+    fin_queued: bool,
+    /// True when an immediate pure ACK should be transmitted on the next TX pass.
+    ack_now: bool,
+    /// True once the SWS override timer expires so a sub-MSS segment may be transmitted.
+    sws_override: bool,
+    /// Count of in-order full segments received since last ACK (RFC 9293 §3.8.6.3).
+    in_order_unacked_segs: u8,
+    /// Active loss recovery state (`recover` per RFC 6675 / RFC 8985 / RFC 9438).
+    recovery: RecoveryState,
+
+    /// Retransmission queue + RTT/RTO + RACK-TLP tracker.
+    pub(crate) rtx: RetransmitQueue,
+    /// Out-of-order receive reassembly queue + SACK/D-SACK generator.
+    reass: ReassemblyQueue,
+    /// Pluggable congestion controller (RFC 9438 CUBIC default).
+    cc: Box<dyn CongestionControl>,
+
+    // Persist & Keepalive state.
+    persist_backoff_ns: u64,
+    keepalive: Option<KeepaliveParams>,
+    keepalive_probes_sent: u32,
+    last_rx_ns: u64,
+}
+
+fn compute_rcv_wscale(rx_cap: usize) -> u8 {
+    let mut shift = 0u8;
+    while shift < 14 && (rx_cap >> shift) > usize::from(u16::MAX) {
+        shift += 1;
+    }
+    shift
+}
+
+impl Tcb {
+    /// Construct an active-open TCB in `SynSent` and emit the initial `SYN` segment.
+    ///
+    /// When `defer_syn_timer` is `true` (dialed outside `poll_once`), the initial SYN RTO timer
+    /// is armed with the live monotonic timestamp on the next `poll_timers_and_tx` tick instead
+    /// of risking a stale idle `now_ns`.
+    pub(crate) fn new_active(
+        start: TcbStart,
+        config: &TcpConfig,
+        shared: Arc<TcpSocketShared>,
+        now_ns: u64,
+        defer_syn_timer: bool,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> Self {
+        let local_mss = start
+            .local_mtu
+            .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+            .max(536);
+        let rcv_wscale = compute_rcv_wscale(config.rx_buffer_bytes);
+        let max_cwnd = config.tx_buffer_bytes.min(u32::MAX as usize) as u32;
+        let mut rtx = RetransmitQueue::new(start.iss, config.min_rto_ns);
+        rtx.record_syn(start.iss, now_ns);
+
+        let mut tcb = Self {
+            tuple: start.tuple,
+            state: TcpState::SynSent,
+            shared,
+            listener: None,
+            timers: ConnTimers::default(),
+            wheel_deadline_ns: None,
+            syn_timer_needs_arm: defer_syn_timer,
+            rx_buffer_bytes: config.rx_buffer_bytes,
+            delayed_ack_ns: config.delayed_ack_ns,
+            fin_wait_2_ns: config.time_wait_ns.max(1_000_000_000),
+            max_syn_retries: config.max_syn_retries,
+            max_rto_retries: config.max_rto_retries,
+            max_tso_payload: config.max_tso_payload.min(MAX_SAFE_TSO_PAYLOAD),
+            eff_mss: local_mss,
+            local_mss,
+            rcv_wscale,
+            snd_wscale: 0,
+            wscale_enabled: false,
+            sack_enabled: false,
+            ts_enabled: false,
+            ts_recent: 0,
+            last_ack_sent: SeqNum(0),
+            rcv_nxt: SeqNum(0),
+            pending_fin_seq: None,
+            snd_wnd: 0,
+            max_snd_wnd: 0,
+            snd_wl1: SeqNum(0),
+            snd_wl2: start.iss,
+            fin_queued: false,
+            ack_now: false,
+            sws_override: false,
+            in_order_unacked_segs: 0,
+            recovery: RecoveryState::None,
+            rtx,
+            reass: ReassemblyQueue::new(config.max_ooo_bytes),
+            cc: config.make_cc(u32::from(local_mss), max_cwnd),
+            persist_backoff_ns: INITIAL_PERSIST_NS,
+            keepalive: None,
+            keepalive_probes_sent: 0,
+            last_rx_ns: now_ns,
+        };
+        tcb.emit_syn(start.iss, now_ns, out);
+        if !defer_syn_timer {
+            tcb.timers.arm(
+                TimerKind::Retransmit,
+                now_ns.saturating_add(tcb.rtx.rto_ns()),
+            );
+        }
+        tcb
+    }
+
+    /// Construct a passive-open TCB in `SynReceived` from an incoming `SYN` and emit `SYN|ACK`.
+    pub(crate) fn new_passive(
+        start: TcbStart,
+        syn: &TcpSegment<'_>,
+        config: &TcpConfig,
+        shared: Arc<TcpSocketShared>,
+        listener: Arc<ListenerShared>,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> Self {
+        let local_mss = start
+            .local_mtu
+            .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+            .max(536);
+        let peer_mss = syn.options.mss.unwrap_or(536).max(536);
+        let eff_mss = local_mss.min(peer_mss).max(536);
+        let rcv_wscale = compute_rcv_wscale(config.rx_buffer_bytes);
+        let (wscale_enabled, snd_wscale) = match syn.options.window_scale {
+            Some(ws) => (true, ws.min(14)),
+            None => (false, 0),
+        };
+        let sack_enabled = syn.options.sack_permitted;
+        let (ts_enabled, ts_recent) = match syn.options.timestamps {
+            Some((ts_val, _)) => (true, ts_val),
+            None => (false, 0),
+        };
+
+        let max_cwnd = config.tx_buffer_bytes.min(u32::MAX as usize) as u32;
+        let payload_mss = usize::from(eff_mss)
+            .saturating_sub(if ts_enabled { 12 } else { 0 })
+            .max(512) as u32;
+        let mut rtx = RetransmitQueue::new(start.iss, config.min_rto_ns);
+        rtx.record_syn(start.iss, now_ns);
+
+        let rcv_nxt = SeqNum(syn.seq).wrapping_add(1);
+        let init_snd_wnd = u32::from(syn.window);
+        let mut tcb = Self {
+            tuple: start.tuple,
+            state: TcpState::SynReceived,
+            shared,
+            listener: Some(listener),
+            timers: ConnTimers::default(),
+            wheel_deadline_ns: None,
+            syn_timer_needs_arm: false,
+            rx_buffer_bytes: config.rx_buffer_bytes,
+            delayed_ack_ns: config.delayed_ack_ns,
+            fin_wait_2_ns: config.time_wait_ns.max(1_000_000_000),
+            max_syn_retries: config.max_syn_retries,
+            max_rto_retries: config.max_rto_retries,
+            max_tso_payload: config.max_tso_payload.min(MAX_SAFE_TSO_PAYLOAD),
+            eff_mss,
+            local_mss,
+            rcv_wscale,
+            snd_wscale,
+            wscale_enabled,
+            sack_enabled,
+            ts_enabled,
+            ts_recent,
+            last_ack_sent: rcv_nxt,
+            rcv_nxt,
+            pending_fin_seq: None,
+            // RFC 7323 §2.2: SYN segment window is NEVER scaled.
+            snd_wnd: init_snd_wnd,
+            max_snd_wnd: init_snd_wnd,
+            snd_wl1: SeqNum(syn.seq),
+            snd_wl2: start.iss,
+            fin_queued: false,
+            ack_now: false,
+            sws_override: false,
+            in_order_unacked_segs: 0,
+            recovery: RecoveryState::None,
+            rtx,
+            reass: ReassemblyQueue::new(config.max_ooo_bytes),
+            cc: config.make_cc(payload_mss, max_cwnd),
+            persist_backoff_ns: INITIAL_PERSIST_NS,
+            keepalive: None,
+            keepalive_probes_sent: 0,
+            last_rx_ns: now_ns,
+        };
+        tcb.sync_mss_hint();
+        tcb.emit_syn_ack(start.iss, now_ns, out);
+        tcb.timers.arm(
+            TimerKind::Retransmit,
+            now_ns.saturating_add(tcb.rtx.rto_ns()),
+        );
+        tcb
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state == TcpState::Closed
+    }
+
+    pub(crate) fn is_time_wait(&self) -> bool {
+        self.state == TcpState::TimeWait
+    }
+
+    pub(crate) fn ts_enabled(&self) -> bool {
+        self.ts_enabled
+    }
+
+    pub(crate) fn ts_recent(&self) -> u32 {
+        self.ts_recent
+    }
+
+    pub(crate) fn ooo_bytes(&self) -> usize {
+        self.reass.buffered_bytes()
+    }
+
+    /// Arm a deferred initial SYN RTO timer with the live monotonic timestamp.
+    pub(crate) fn arm_deferred_syn_timer(&mut self, now_ns: u64) {
+        if self.syn_timer_needs_arm {
+            self.syn_timer_needs_arm = false;
+            if self.state == TcpState::SynSent && self.rtx.has_unacked() {
+                self.rtx.refresh_syn_xmit_ns(now_ns);
+                self.timers.arm(
+                    TimerKind::Retransmit,
+                    now_ns.saturating_add(self.rtx.rto_ns()),
+                );
+            }
+        }
+    }
+
+    /// Maximum TCP payload bytes per single wire segment (RFC 6691 §2: accounts for TCP options).
+    pub(crate) fn max_seg_payload(&self) -> usize {
+        let opt_bytes = if self.ts_enabled { 12usize } else { 0usize };
+        usize::from(self.eff_mss).saturating_sub(opt_bytes).max(512)
+    }
+
+    /// Clamp effective MSS after a validated RFC 1191 ICMP Fragmentation Needed message,
+    /// splitting oversized unacknowledged segments so retransmissions never drop tails.
+    pub(crate) fn apply_pmtu(&mut self, next_hop_mtu: u16) {
+        let new_mss = next_hop_mtu
+            .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+            .max(536);
+        if new_mss < self.eff_mss {
+            self.eff_mss = new_mss;
+            let max_payload = self.max_seg_payload();
+            self.rtx.split_segments_for_mss(max_payload);
+            self.cc.on_mss_change(max_payload as u32);
+            self.sync_mss_hint();
+        }
+    }
+
+    fn sync_mss_hint(&self) {
+        self.shared.update_mss_hint(self.max_seg_payload() as u32);
+    }
+
+    fn current_rcv_wnd(&self) -> u32 {
+        self.shared.rx_free_space().min(u32::MAX as usize) as u32
+    }
+
+    fn rcv_wscale_shift(&self) -> u8 {
+        if self.wscale_enabled {
+            self.rcv_wscale
+        } else {
+            0
+        }
+    }
+
+    /// Build RFC 6691 §2 MTU-safe TCP options that never exceed `eff_mss - payload_len`.
+    fn base_options(&mut self, now_ns: u64, sack: SackPolicy, payload_len: usize) -> TcpOptions {
+        let mut opts = TcpOptions::default();
+        let mut remaining = usize::from(self.eff_mss)
+            .saturating_sub(payload_len)
+            .min(40);
+        if self.ts_enabled && remaining >= 12 {
+            opts.timestamps = Some((now_ns_to_ts_ms(now_ns), self.ts_recent));
+            remaining -= 12;
+        }
+        if sack == SackPolicy::Include && self.sack_enabled && remaining >= 12 {
+            // SACK option wire size is `4 + 8 * k` bytes (with 2 NOP padding bytes).
+            let max_by_mtu = (remaining - 4) / 8;
+            let max_blocks = max_by_mtu.min(if opts.timestamps.is_some() { 3 } else { 4 });
+            if max_blocks > 0 {
+                let n =
+                    self.reass
+                        .build_sack_blocks(self.rcv_nxt, max_blocks, &mut opts.sack_blocks);
+                opts.sack_block_count = n;
+            }
+        }
+        opts
+    }
+
+    /// Shared helper emitting any ACK-bearing segment (data, FIN, retransmit, pure ACK, or probe),
+    /// atomically computing and recording the advertised window under a single lock acquisition.
+    fn push_ack_segment(
+        &mut self,
+        meta: AckSegMeta,
+        payload: Vec<u8>,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) {
+        let raw_wnd = self.shared.compute_and_record_advertised_window(
+            self.rcv_wscale_shift(),
+            self.last_ack_sent,
+            self.rcv_nxt,
+        );
+        self.last_ack_sent = self.rcv_nxt;
+        let seg_payload_len = if meta.tso_segsz > 0 {
+            usize::from(meta.tso_segsz)
+        } else {
+            payload.len()
+        };
+        let opts = self.base_options(now_ns, meta.sack, seg_payload_len);
+        if meta.ack_clear == AckClear::Clear {
+            self.ack_now = false;
+            self.in_order_unacked_segs = 0;
+            self.timers.cancel(TimerKind::DelayedAck);
+        }
+        out.push(OutboundTcpSegment {
+            dst_ip: *self.tuple.remote.ip(),
+            src_port: self.tuple.local_port,
+            dst_port: self.tuple.remote.port(),
+            seq: meta.seq.0,
+            ack: self.rcv_nxt.0,
+            flags: meta.flags,
+            window: raw_wnd,
+            options: opts,
+            payload,
+            tso_segsz: meta.tso_segsz,
+        });
+    }
+
+    fn emit_syn(&mut self, seq: SeqNum, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        let raw_wnd = self.rx_buffer_bytes.min(usize::from(u16::MAX)) as u16;
+        let opts = TcpOptions {
+            mss: Some(self.local_mss),
+            window_scale: Some(self.rcv_wscale),
+            sack_permitted: true,
+            timestamps: Some((now_ns_to_ts_ms(now_ns), 0)),
+            ..TcpOptions::default()
+        };
+        out.push(OutboundTcpSegment {
+            dst_ip: *self.tuple.remote.ip(),
+            src_port: self.tuple.local_port,
+            dst_port: self.tuple.remote.port(),
+            seq: seq.0,
+            ack: 0,
+            flags: TCP_SYN,
+            window: raw_wnd,
+            options: opts,
+            payload: Vec::new(),
+            tso_segsz: 0,
+        });
+    }
+
+    fn emit_syn_ack(&mut self, seq: SeqNum, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        let raw_wnd = self.rx_buffer_bytes.min(usize::from(u16::MAX)) as u16;
+        let opts = TcpOptions {
+            mss: Some(self.local_mss),
+            window_scale: self.wscale_enabled.then_some(self.rcv_wscale),
+            sack_permitted: self.sack_enabled,
+            timestamps: self
+                .ts_enabled
+                .then_some((now_ns_to_ts_ms(now_ns), self.ts_recent)),
+            ..TcpOptions::default()
+        };
+        self.last_ack_sent = self.rcv_nxt;
+        out.push(OutboundTcpSegment {
+            dst_ip: *self.tuple.remote.ip(),
+            src_port: self.tuple.local_port,
+            dst_port: self.tuple.remote.port(),
+            seq: seq.0,
+            ack: self.rcv_nxt.0,
+            flags: TCP_SYN | TCP_ACK,
+            window: raw_wnd,
+            options: opts,
+            payload: Vec::new(),
+            tso_segsz: 0,
+        });
+    }
+
+    fn emit_ack(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        self.push_ack_segment(
+            AckSegMeta {
+                seq: self.rtx.snd_nxt,
+                flags: TCP_ACK,
+                sack: SackPolicy::Include,
+                tso_segsz: 0,
+                ack_clear: AckClear::Clear,
+            },
+            Vec::new(),
+            now_ns,
+            out,
+        );
+    }
+
+    fn emit_retransmit_segment(
+        &mut self,
+        seg: SentSegment,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) {
+        if seg.is_syn {
+            if self.state == TcpState::SynSent {
+                self.emit_syn(seg.seq, now_ns, out);
+            } else {
+                self.emit_syn_ack(seg.seq, now_ns, out);
+            }
+            return;
+        }
+        let mut payload = Vec::with_capacity(seg.len as usize);
+        self.rtx.copy_payload(seg.seq, seg.len, &mut payload);
+        let flags = TCP_ACK
+            | if seg.is_fin { TCP_FIN } else { 0 }
+            | if !payload.is_empty() { TCP_PSH } else { 0 };
+        self.push_ack_segment(
+            AckSegMeta {
+                seq: seg.seq,
+                flags,
+                sack: SackPolicy::Include,
+                tso_segsz: 0,
+                ack_clear: AckClear::Clear,
+            },
+            payload,
+            now_ns,
+            out,
+        );
+    }
+
+    /// Emit a 0-length probe at `SND.UNA - 1` (shared by Persist ZWP and Keepalive per RFC 9293).
+    fn emit_zero_window_probe(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        self.push_ack_segment(
+            AckSegMeta {
+                seq: self.rtx.snd_una.wrapping_sub(1),
+                flags: TCP_ACK,
+                sack: SackPolicy::Omit,
+                tso_segsz: 0,
+                ack_clear: AckClear::Keep,
+            },
+            Vec::new(),
+            now_ns,
+            out,
+        );
+    }
+
+    fn emit_rst(&self, seq: SeqNum, ack: Option<SeqNum>, out: &mut Vec<OutboundTcpSegment>) {
+        let (flags, ack_num) = match ack {
+            Some(a) => (TCP_RST | TCP_ACK, a.0),
+            None => (TCP_RST, 0),
+        };
+        out.push(OutboundTcpSegment {
+            dst_ip: *self.tuple.remote.ip(),
+            src_port: self.tuple.local_port,
+            dst_port: self.tuple.remote.port(),
+            seq: seq.0,
+            ack: ack_num,
+            flags,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: Vec::new(),
+            tso_segsz: 0,
+        });
+    }
+
+    /// Process an incoming TCP segment matching this connection's 4-tuple (RFC 9293 §3.10.7).
+    ///
+    /// Returns `true` if the connection now has follow-up TX work and should be scheduled for `poll_tx`.
+    pub(crate) fn on_segment(
+        &mut self,
+        seg: &TcpSegment<'_>,
+        now_ns: u64,
+        worker_ooo_avail: usize,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> bool {
+        self.last_rx_ns = now_ns;
+        self.keepalive_probes_sent = 0;
+        if let Some(ka) = self.keepalive
+            && self.state == TcpState::Established
+        {
+            self.timers
+                .arm(TimerKind::Keepalive, now_ns.saturating_add(ka.idle_ns));
+        }
+
+        match self.state {
+            TcpState::Closed | TcpState::Listen => false,
+            TcpState::SynSent => self.on_segment_syn_sent(seg, now_ns, out),
+            TcpState::TimeWait => {
+                if (seg.flags & TCP_RST) == 0 && (seg.flags & TCP_FIN) != 0 {
+                    self.emit_ack(now_ns, out);
+                }
+                false
+            }
+            _ => self.on_segment_synchronized(seg, now_ns, worker_ooo_avail, out),
+        }
+    }
+
+    fn on_segment_syn_sent(
+        &mut self,
+        seg: &TcpSegment<'_>,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> bool {
+        let has_ack = (seg.flags & TCP_ACK) != 0;
+        let has_rst = (seg.flags & TCP_RST) != 0;
+        let has_syn = (seg.flags & TCP_SYN) != 0;
+        let seg_ack = SeqNum(seg.ack);
+
+        // RFC 9293 §3.10.7.3: validate ACK if present.
+        if has_ack && (seg_ack.le(self.rtx.snd_una) || seg_ack.gt(self.rtx.snd_nxt)) {
+            if !has_rst {
+                self.emit_rst(seg_ack, None, out);
+            }
+            return false;
+        }
+        if has_rst {
+            if has_ack {
+                self.timers.cancel_all();
+                self.state = TcpState::Closed;
+                self.shared.fail_and_close(io::ErrorKind::ConnectionRefused);
+            }
+            return false;
+        }
+        if !has_syn {
+            return false;
+        }
+
+        // Negotiate options from SYN or SYN-ACK.
+        let peer_mss = seg.options.mss.unwrap_or(536).max(536);
+        self.eff_mss = self.local_mss.min(peer_mss).max(536);
+        if let Some(ws) = seg.options.window_scale {
+            self.wscale_enabled = true;
+            self.snd_wscale = ws.min(14);
+        }
+        self.sack_enabled = seg.options.sack_permitted;
+        if let Some((ts_val, _)) = seg.options.timestamps {
+            self.ts_enabled = true;
+            self.ts_recent = ts_val;
+        }
+        self.cc.on_mss_change(self.max_seg_payload() as u32);
+        self.sync_mss_hint();
+
+        self.rcv_nxt = SeqNum(seg.seq).wrapping_add(1);
+        self.last_ack_sent = self.rcv_nxt;
+        // RFC 7323 §2.2: SYN / SYN-ACK window field is never scaled.
+        self.snd_wnd = u32::from(seg.window);
+        self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
+        self.snd_wl1 = SeqNum(seg.seq);
+        self.snd_wl2 = seg_ack;
+        self.syn_timer_needs_arm = false;
+        self.recovery = RecoveryState::None;
+
+        if has_ack {
+            let _ = self.rtx.on_ack(AckInput {
+                ack: seg_ack,
+                sack_blocks: &[],
+                ts_rtt_ns: None,
+                now_ns,
+                is_pure_dupack: false,
+            });
+            self.timers.cancel(TimerKind::Retransmit);
+            self.state = TcpState::Established;
+            self.emit_ack(now_ns, out);
+            self.shared.mark_connected();
+            if let Some(ka) = self.keepalive {
+                self.timers
+                    .arm(TimerKind::Keepalive, now_ns.saturating_add(ka.idle_ns));
+            }
+            true
+        } else {
+            // Simultaneous open (RFC 9293 §3.10.7.3).
+            self.state = TcpState::SynReceived;
+            self.emit_syn_ack(self.rtx.snd_una, now_ns, out);
+            self.timers.arm(
+                TimerKind::Retransmit,
+                now_ns.saturating_add(self.rtx.rto_ns()),
+            );
+            false
+        }
+    }
+
+    fn on_segment_synchronized(
+        &mut self,
+        seg: &TcpSegment<'_>,
+        now_ns: u64,
+        worker_ooo_avail: usize,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> bool {
+        let seg_seq = SeqNum(seg.seq);
+        let seg_ack = SeqNum(seg.ack);
+        let has_syn = (seg.flags & TCP_SYN) != 0;
+        let has_rst = (seg.flags & TCP_RST) != 0;
+        let has_ack = (seg.flags & TCP_ACK) != 0;
+        let has_fin = (seg.flags & TCP_FIN) != 0;
+        let seg_len = seg.payload.len() as u32 + u32::from(has_syn) + u32::from(has_fin);
+        let rcv_wnd = self.current_rcv_wnd();
+
+        // 0. Simultaneous open SYN|ACK arriving in active-originated SynReceived (RFC 9293 §3.10.7.3/4):
+        //    strictly requires `self.listener.is_none()` so passive server sockets reject forged SYN|ACK.
+        if self.state == TcpState::SynReceived
+            && self.listener.is_none()
+            && has_syn
+            && has_ack
+            && !has_rst
+            && seg_seq == self.rcv_nxt.wrapping_sub(1)
+            && seg_ack.gt(self.rtx.snd_una)
+            && seg_ack.le(self.rtx.snd_nxt)
+        {
+            if let Some((ts_val, _)) = seg.options.timestamps {
+                self.ts_enabled = true;
+                self.ts_recent = ts_val;
+            }
+            let _ = self.rtx.on_ack(AckInput {
+                ack: seg_ack,
+                sack_blocks: &[],
+                ts_rtt_ns: None,
+                now_ns,
+                is_pure_dupack: false,
+            });
+            self.timers.cancel(TimerKind::Retransmit);
+            self.state = TcpState::Established;
+            // RFC 7323 §2.2: SYN-ACK window is unscaled.
+            self.snd_wnd = u32::from(seg.window);
+            self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
+            self.snd_wl1 = seg_seq;
+            self.snd_wl2 = seg_ack;
+            self.recovery = RecoveryState::None;
+            self.shared.mark_connected();
+            self.emit_ack(now_ns, out);
+            return true;
+        }
+
+        // 0b. Retransmitted pure SYN from peer in SynReceived (RFC 9293 §3.10.7.4):
+        //     re-emit SYN|ACK instead of falling through to a bare ACK.
+        if self.state == TcpState::SynReceived
+            && has_syn
+            && !has_ack
+            && !has_rst
+            && seg_seq == self.rcv_nxt.wrapping_sub(1)
+        {
+            if self.ts_enabled
+                && let Some((ts_val, _)) = seg.options.timestamps
+                && !ts_lt(ts_val, self.ts_recent)
+            {
+                self.ts_recent = ts_val;
+            }
+            self.emit_syn_ack(self.rtx.snd_una, now_ns, out);
+            return false;
+        }
+
+        // 1. RFC 7323 §3.2 & §5.2 PAWS check (skip for RST).
+        if self.ts_enabled && !has_rst {
+            let Some((ts_val, _)) = seg.options.timestamps else {
+                // RFC 7323 §3.2: silently drop non-RST segments missing negotiated TSopt.
+                return false;
+            };
+            if ts_lt(ts_val, self.ts_recent) {
+                self.emit_ack(now_ns, out);
+                return false;
+            }
+        }
+
+        // 2. RFC 9293 §3.10.7.4 sequence acceptability check (plus §3.8.6.1 / MUST-66:
+        //    when RCV.WND == 0 and a 1-byte ZWP/data segment arrives at `RCV.NXT`,
+        //    still accept its RST / ACK / window update before discarding unbufferable payload;
+        //    a standalone 0-payload FIN at `RCV.NXT` is also accepted and processed normally).
+        let rcv_end = self.rcv_nxt.wrapping_add(rcv_wnd);
+        let zwp_at_zero_wnd = rcv_wnd == 0 && !seg.payload.is_empty() && seg_seq == self.rcv_nxt;
+        let fin_at_zero_wnd =
+            rcv_wnd == 0 && seg.payload.is_empty() && has_fin && seg_seq == self.rcv_nxt;
+        let acceptable = if seg_len == 0 {
+            if rcv_wnd == 0 {
+                seg_seq == self.rcv_nxt
+            } else {
+                seg_seq.in_range(self.rcv_nxt, rcv_end)
+            }
+        } else if rcv_wnd == 0 {
+            zwp_at_zero_wnd || fin_at_zero_wnd
+        } else {
+            let seg_last = seg_seq.wrapping_add(seg_len - 1);
+            seg_seq.in_range(self.rcv_nxt, rcv_end)
+                || seg_last.in_range(self.rcv_nxt, rcv_end)
+                || (seg_seq.lt(self.rcv_nxt) && seg_last.ge(rcv_end))
+        };
+
+        if !acceptable {
+            if !has_rst {
+                if !seg.payload.is_empty() && seg_seq.lt(self.rcv_nxt) {
+                    let dup_end = seg_seq
+                        .wrapping_add(seg.payload.len() as u32)
+                        .min_seq(self.rcv_nxt);
+                    self.reass.record_dsack(seg_seq, dup_end);
+                }
+                self.emit_ack(now_ns, out);
+            }
+            return false;
+        }
+
+        // 3. RFC 9293 / RFC 5961 RST handling.
+        if has_rst {
+            if seg_seq == self.rcv_nxt {
+                let err_kind = if self.state == TcpState::SynReceived && self.listener.is_none() {
+                    io::ErrorKind::ConnectionRefused
+                } else {
+                    io::ErrorKind::ConnectionReset
+                };
+                self.timers.cancel_all();
+                self.state = TcpState::Closed;
+                self.reass.clear();
+                self.shared.fail_and_close(err_kind);
+            } else {
+                // RFC 5961 §3.2: in-window but non-exact RST -> emit challenge ACK.
+                self.emit_ack(now_ns, out);
+            }
+            return false;
+        }
+
+        // 4. RFC 5961 §4.2: SYN inside synchronized state -> emit challenge ACK.
+        if has_syn {
+            self.emit_ack(now_ns, out);
+            return false;
+        }
+
+        // 5. Require ACK bit in synchronized states (RFC 9293 §3.10.7.4 Step 5).
+        if !has_ack {
+            return false;
+        }
+
+        // Update RFC 7323 TS.Recent when segment contains `Last.ACK.sent`.
+        if self.ts_enabled
+            && let Some((ts_val, _)) = seg.options.timestamps
+            && seg_seq.le(self.last_ack_sent)
+            && seg_seq.wrapping_add(seg_len).ge(self.last_ack_sent)
+        {
+            self.ts_recent = ts_val;
+        }
+
+        // Validate SynReceived ACK before invoking the single `rtx.on_ack` call.
+        let completing_syn_rcvd = self.state == TcpState::SynReceived;
+        if completing_syn_rcvd && (seg_ack.le(self.rtx.snd_una) || seg_ack.gt(self.rtx.snd_nxt)) {
+            self.emit_rst(seg_ack, None, out);
+            return false;
+        }
+
+        if seg_ack.gt(self.rtx.snd_nxt) {
+            self.emit_ack(now_ns, out);
+            return false;
+        }
+
+        let mut schedule_tx = false;
+        let mut window_changed = false;
+
+        // Update send window per RFC 9293 §3.10.7.4 (ignore stale ACKs below SND.UNA).
+        if completing_syn_rcvd
+            || (seg_ack.ge(self.rtx.snd_una)
+                && (self.snd_wl1.lt(seg_seq)
+                    || (self.snd_wl1 == seg_seq && self.snd_wl2.le(seg_ack))))
+        {
+            let new_wnd = self.decode_peer_window(seg.window);
+            let was_zero = self.snd_wnd == 0;
+            window_changed = new_wnd != self.snd_wnd;
+            self.max_snd_wnd = self.max_snd_wnd.max(new_wnd);
+            if new_wnd > self.snd_wnd {
+                schedule_tx = true;
+            }
+            self.snd_wnd = new_wnd;
+            self.snd_wl1 = seg_seq;
+            self.snd_wl2 = seg_ack;
+            if was_zero && new_wnd > 0 {
+                self.timers.cancel(TimerKind::Persist);
+                self.persist_backoff_ns = INITIAL_PERSIST_NS;
+                schedule_tx = true;
+            }
+        }
+
+        // Optional RFC 7323 timestamp RTT sample (rtx.on_ack applies it ONLY when seg_ack > snd_una).
+        let ts_rtt_ns = if self.ts_enabled
+            && let Some((_, ts_ecr)) = seg.options.timestamps
+            && ts_ecr != 0
+        {
+            let delta_ms = now_ns_to_ts_ms(now_ns).wrapping_sub(ts_ecr);
+            if delta_ms > 0 && delta_ms < 60_000 {
+                Some(u64::from(delta_ms) * 1_000_000)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_pure_dupack = seg.payload.is_empty() && !has_fin && !has_syn && !window_changed;
+        let ack_out = self.rtx.on_ack(AckInput {
+            ack: seg_ack,
+            sack_blocks: seg.options.sack_slice(),
+            ts_rtt_ns,
+            now_ns,
+            is_pure_dupack,
+        });
+
+        if completing_syn_rcvd {
+            self.timers.cancel(TimerKind::Retransmit);
+            self.state = TcpState::Established;
+            self.shared.mark_connected();
+            if let Some(listener) = self.listener.take()
+                && !listener.push_accepted(Arc::clone(&self.shared))
+            {
+                self.emit_rst(self.rtx.snd_nxt, None, out);
+                self.timers.cancel_all();
+                self.state = TcpState::Closed;
+                self.shared.fail_and_close(io::ErrorKind::ConnectionAborted);
+                return false;
+            }
+            schedule_tx = true;
+        }
+
+        if ack_out.spurious_retransmit {
+            self.cc.on_spurious_retransmit();
+            schedule_tx = true;
+        }
+
+        if ack_out.tlp_loss_repaired {
+            // RFC 8985 §7.4.2: TLP repaired a tail loss without D-SACK -> notify congestion control.
+            self.enter_loss_recovery(now_ns);
+        }
+
+        // Exit loss recovery on any advancing ACK reaching `recover` (including SYN/FIN ACKs).
+        if let Some(rec) = self.recovery.end_seq()
+            && seg_ack.ge(rec)
+        {
+            self.recovery = RecoveryState::None;
+            self.rtx.on_recovery_exit();
+        }
+
+        // Enter loss recovery BEFORE growing cwnd or re-arming TLP when this ACK detected new loss
+        // (RFC 6675 §5 / RFC 5681 §3.1).
+        if ack_out.newly_lost {
+            self.enter_loss_recovery(now_ns);
+            schedule_tx = true;
+        }
+
+        // RFC 5681 §3.1: credit each newly delivered byte ONCE (unsacked cumACK + newly SACKed).
+        // Fast recovery freezes cwnd until `recover` is ACKed; RTO recovery slow-starts up to ssthresh.
+        let cc_progress_bytes = ack_out
+            .newly_acked_unsacked
+            .saturating_add(ack_out.newly_sacked_bytes);
+        if ack_out.newly_acked_payload > 0 || ack_out.newly_sacked_bytes > 0 {
+            schedule_tx = true;
+            if !self.recovery.is_fast() && cc_progress_bytes > 0 {
+                self.cc
+                    .on_ack(cc_progress_bytes, ack_out.rtt_sample_ns, now_ns);
+            }
+        }
+
+        // Rearm / cancel RTO & TLP based on remaining unacked flight.
+        if !self.rtx.has_unacked() {
+            self.timers.cancel(TimerKind::Retransmit);
+            self.timers.cancel(TimerKind::RackReorder);
+            self.timers.cancel(TimerKind::Tlp);
+        } else if ack_out.newly_acked_payload > 0 || ack_out.syn_acked || ack_out.fin_acked {
+            self.timers.arm(
+                TimerKind::Retransmit,
+                now_ns.saturating_add(self.rtx.rto_ns()),
+            );
+            if !self.recovery.is_active() && !self.rtx.has_active_tlp() {
+                self.timers
+                    .arm(TimerKind::Tlp, now_ns.saturating_add(self.rtx.tlp_pto_ns()));
+            } else {
+                self.timers.cancel(TimerKind::Tlp);
+            }
+        }
+
+        if let Some(dl) = ack_out.rack_reorder_deadline_ns {
+            self.timers.arm(TimerKind::RackReorder, dl);
+        } else {
+            self.timers.cancel(TimerKind::RackReorder);
+        }
+
+        // Handle ACK of our FIN (state transitions).
+        if ack_out.fin_acked {
+            match self.state {
+                TcpState::FinWait1 => {
+                    self.state = TcpState::FinWait2;
+                    if self.shared.is_app_dropped() {
+                        self.timers.arm(
+                            TimerKind::FinWait2,
+                            now_ns.saturating_add(self.fin_wait_2_ns),
+                        );
+                    }
+                }
+                TcpState::Closing => {
+                    self.enter_time_wait();
+                    return false;
+                }
+                TcpState::LastAck => {
+                    self.timers.cancel_all();
+                    self.state = TcpState::Closed;
+                    self.shared.mark_worker_closed();
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        // If this was a 1-byte ZWP arriving at RCV.WND == 0, discard unbufferable payload
+        // and immediately reply with ACK advertising the current window.
+        if zwp_at_zero_wnd {
+            self.emit_ack(now_ns, out);
+            return schedule_tx && !self.is_closed() && !self.is_time_wait();
+        }
+
+        // 6. Deliver payload data (in-order or out-of-order reassembly).
+        if !seg.payload.is_empty()
+            && matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            if self.shared.is_app_dropped() {
+                // RFC 1122 §4.2.2.13: data received after local application closed its
+                // handle cannot be delivered, so reset the connection immediately.
+                self.emit_rst(self.rtx.snd_nxt, None, out);
+                self.timers.cancel_all();
+                self.reass.clear();
+                self.state = TcpState::Closed;
+                self.shared.mark_worker_closed();
+                return false;
+            }
+            self.deliver_rx_payload(seg_seq, seg.payload, now_ns, worker_ooo_avail);
+        }
+
+        // 7. Handle FIN (either immediately at rcv_nxt or parked behind OOO gap).
+        if has_fin
+            && matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            let fin_seq = seg_seq.wrapping_add(seg.payload.len() as u32);
+            if fin_seq == self.rcv_nxt {
+                self.process_in_order_fin(now_ns, out);
+            } else if fin_seq.gt(self.rcv_nxt) {
+                self.pending_fin_seq = Some(fin_seq);
+                // RFC 9293 §3.8.6.3: ACK immediately upon out-of-order FIN.
+                self.ack_now = true;
+            }
+        } else if let Some(fin_seq) = self.pending_fin_seq
+            && self.rcv_nxt == fin_seq
+        {
+            self.pending_fin_seq = None;
+            self.process_in_order_fin(now_ns, out);
+        }
+
+        if self.ack_now && self.state != TcpState::Closed {
+            self.emit_ack(now_ns, out);
+        }
+
+        schedule_tx && !self.is_closed() && !self.is_time_wait()
+    }
+
+    fn decode_peer_window(&self, raw: u16) -> u32 {
+        let shift = if self.wscale_enabled {
+            self.snd_wscale
+        } else {
+            0
+        };
+        u32::from(raw) << shift
+    }
+
+    fn enter_loss_recovery(&mut self, now_ns: u64) {
+        self.timers.cancel(TimerKind::Tlp);
+        let already_in_recovery = self
+            .recovery
+            .end_seq()
+            .is_some_and(|rec| self.rtx.snd_una.lt(rec));
+        if !already_in_recovery {
+            self.recovery = RecoveryState::Fast(self.rtx.snd_nxt);
+            self.cc.on_congestion_event(now_ns);
+        }
+    }
+
+    fn deliver_rx_payload(
+        &mut self,
+        mut seq: SeqNum,
+        mut payload: &[u8],
+        now_ns: u64,
+        worker_ooo_avail: usize,
+    ) {
+        if seq.lt(self.rcv_nxt) {
+            let skip = seq.distance_to(self.rcv_nxt) as usize;
+            let dup_len = skip.min(payload.len()) as u32;
+            self.reass.record_dsack(seq, seq.wrapping_add(dup_len));
+            self.ack_now = true;
+            if skip >= payload.len() {
+                return;
+            }
+            payload = &payload[skip..];
+            seq = self.rcv_nxt;
+        }
+
+        let free_wnd = self.current_rcv_wnd() as usize;
+        if free_wnd == 0 {
+            self.ack_now = true;
+            return;
+        }
+
+        if seq == self.rcv_nxt {
+            self.shared
+                .deliver_in_order_and_reass(payload, &mut self.rcv_nxt, &mut self.reass);
+
+            if !self.reass.is_empty() || self.delayed_ack_ns == 0 {
+                self.ack_now = true;
+            } else {
+                self.in_order_unacked_segs = self.in_order_unacked_segs.saturating_add(1);
+                if self.in_order_unacked_segs >= 2 {
+                    self.ack_now = true;
+                } else if !self.timers.is_armed(TimerKind::DelayedAck) {
+                    self.timers.arm(
+                        TimerKind::DelayedAck,
+                        now_ns.saturating_add(self.delayed_ack_ns),
+                    );
+                }
+            }
+        } else {
+            // Out-of-order segment: trim to receive window, buffer, and ACK immediately with SACK.
+            let offset = self.rcv_nxt.distance_to(seq) as usize;
+            if offset < free_wnd {
+                let take = payload.len().min(free_wnd - offset);
+                let _ = self
+                    .reass
+                    .insert(self.rcv_nxt, seq, &payload[..take], worker_ooo_avail);
+            }
+            self.ack_now = true;
+        }
+    }
+
+    fn process_in_order_fin(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        self.pending_fin_seq = None;
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.shared.mark_rx_eof();
+        match self.state {
+            TcpState::Established => {
+                self.state = TcpState::CloseWait;
+                self.emit_ack(now_ns, out);
+            }
+            TcpState::FinWait1 => {
+                self.state = TcpState::Closing;
+                self.emit_ack(now_ns, out);
+            }
+            TcpState::FinWait2 => {
+                self.emit_ack(now_ns, out);
+                self.enter_time_wait();
+            }
+            _ => {
+                self.emit_ack(now_ns, out);
+            }
+        }
+    }
+
+    fn enter_time_wait(&mut self) {
+        self.timers.cancel_all();
+        self.state = TcpState::TimeWait;
+        self.reass.clear();
+        self.shared.mark_worker_closed();
+    }
+
+    /// Check application state changes (drop, `SHUT_WR`, window update, keepalive) and emit
+    /// outbound TCP segments (cwnd/pipe/snd_wnd-gated retransmits, TSO or MSS data, FIN, ACKs).
+    ///
+    /// Returns `true` if the per-tick segment budget was reached while more ready TX work remains.
+    pub(crate) fn poll_tx(
+        &mut self,
+        now_ns: u64,
+        max_segments: usize,
+        offloads: OffloadCaps,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) -> bool {
+        if matches!(
+            self.state,
+            TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+        ) {
+            return false;
+        }
+
+        let app = self.shared.take_app_poll_state();
+
+        if let Some(ka) = app.keepalive_update {
+            self.keepalive = ka;
+            if let Some(params) = ka
+                && self.state == TcpState::Established
+            {
+                self.timers.arm(
+                    TimerKind::Keepalive,
+                    self.last_rx_ns.saturating_add(params.idle_ns),
+                );
+            } else {
+                self.timers.cancel(TimerKind::Keepalive);
+            }
+        }
+
+        // Handle application drop (abortive RST on handshake/unread data per RFC 1122 §4.2.2.13,
+        // FinWait2 orphan timeout, or graceful FIN otherwise).
+        if app.app_dropped {
+            match self.state {
+                TcpState::SynSent => {
+                    self.timers.cancel_all();
+                    self.state = TcpState::Closed;
+                    self.shared.mark_worker_closed();
+                    return false;
+                }
+                TcpState::SynReceived => {
+                    self.emit_rst(self.rtx.snd_nxt, None, out);
+                    self.timers.cancel_all();
+                    self.state = TcpState::Closed;
+                    self.shared.mark_worker_closed();
+                    return false;
+                }
+                TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                    if app.has_unread_rx =>
+                {
+                    self.emit_rst(self.rtx.snd_nxt, Some(self.rcv_nxt), out);
+                    self.timers.cancel_all();
+                    self.state = TcpState::Closed;
+                    self.reass.clear();
+                    self.shared.mark_worker_closed();
+                    return false;
+                }
+                TcpState::FinWait2 if !self.timers.is_armed(TimerKind::FinWait2) => {
+                    self.timers.arm(
+                        TimerKind::FinWait2,
+                        now_ns.saturating_add(self.fin_wait_2_ns),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Immediate window update ACK if application freed receive buffer space.
+        if app.window_update_needed
+            && matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            self.ack_now = true;
+        }
+
+        // 2. Retransmit segments marked lost by RACK/SACK/RTO, strictly gated by cwnd,
+        //    RFC 6675 §4 `pipe`, and `snd_wnd` (RFC 6298 §5.4 / RFC 6675 §5).
+        let mut emitted = 0usize;
+        let mut hit_budget_with_work = false;
+        while emitted < max_segments {
+            let Some(peek) = self.rtx.peek_next_lost_retransmit() else {
+                break;
+            };
+            if !peek.is_syn {
+                let pipe = self.rtx.pipe_bytes();
+                let cwnd_room = self.cc.cwnd().saturating_sub(pipe);
+                let seg_span = peek.len.max(1);
+                let within_cwnd = cwnd_room >= seg_span || (pipe == 0 && cwnd_room > 0);
+                let dist = self.rtx.snd_una.distance_to(peek.end_seq());
+                // RFC 7323 §2.4 Rule 4: allow up to 1 window-scale unit of retraction on first retransmit.
+                let wscale_slack = if self.wscale_enabled {
+                    1u32 << self.snd_wscale
+                } else {
+                    0
+                };
+                let within_wnd =
+                    !peek.retransmitted || dist <= self.snd_wnd.saturating_add(wscale_slack);
+                if !within_cwnd || !within_wnd {
+                    break;
+                }
+            }
+            let Some(seg) = self.rtx.pop_next_lost_retransmit(now_ns) else {
+                break;
+            };
+            self.emit_retransmit_segment(seg, now_ns, out);
+            emitted += 1;
+        }
+        if emitted >= max_segments && self.rtx.peek_next_lost_retransmit().is_some() {
+            hit_budget_with_work = true;
+        }
+
+        // 3. Transmit new payload bytes (and/or FIN) in Established or CloseWait.
+        let want_fin = (app.tx_shutdown || app.app_dropped)
+            && !self.fin_queued
+            && matches!(self.state, TcpState::Established | TcpState::CloseWait);
+
+        if matches!(self.state, TcpState::Established | TcpState::CloseWait)
+            && (app.has_tx_bytes || want_fin)
+        {
+            let mss = self.max_seg_payload();
+            let in_flight_total = self.rtx.snd_una.distance_to(self.rtx.snd_nxt);
+            let peer_wnd_rem = self.snd_wnd.saturating_sub(in_flight_total);
+            let cwnd_rem = self.cc.cwnd().saturating_sub(self.rtx.pipe_bytes());
+            let mut budget = peer_wnd_rem.min(cwnd_rem) as usize;
+
+            if (app.has_tx_bytes || want_fin)
+                && self.snd_wnd == 0
+                && !self.timers.is_armed(TimerKind::Persist)
+            {
+                self.timers.arm(
+                    TimerKind::Persist,
+                    now_ns.saturating_add(self.persist_backoff_ns),
+                );
+            }
+
+            let use_tso = offloads.tx_tcp_tso
+                && !self.recovery.is_active()
+                && self.rtx.peek_next_lost_retransmit().is_none();
+            let max_tso = if offloads.max_tso_payload > 0 {
+                (offloads.max_tso_payload as usize).min(self.max_tso_payload)
+            } else {
+                self.max_tso_payload
+            }
+            .min(MAX_SAFE_TSO_PAYLOAD)
+            .max(mss);
+
+            let mut tx_empty = !app.has_tx_bytes;
+            while emitted < max_segments && budget > 0 && !tx_empty {
+                // RFC 9293 §3.8.6.2.1 (MUST-38): sender SWS avoidance for sub-MSS windows.
+                let in_flight_now = self.rtx.snd_una.distance_to(self.rtx.snd_nxt);
+                if !self.sws_override
+                    && budget < mss
+                    && (self.max_snd_wnd == 0 || budget < (self.max_snd_wnd / 2) as usize)
+                {
+                    let tx_queued = self.shared.tx_buffered_bytes();
+                    if in_flight_now > 0 || tx_queued > budget {
+                        if in_flight_now == 0 && !self.timers.is_armed(TimerKind::Persist) {
+                            self.timers.arm(
+                                TimerKind::Persist,
+                                now_ns.saturating_add(self.persist_backoff_ns),
+                            );
+                        }
+                        break;
+                    }
+                }
+
+                let chunk_cap = if use_tso && budget > mss {
+                    budget.min(max_tso)
+                } else {
+                    budget.min(mss)
+                };
+
+                let mut payload = Vec::new();
+                let (taken, now_empty) = self.shared.take_tx_chunk(chunk_cap, &mut payload);
+                tx_empty = now_empty;
+                if taken == 0 {
+                    break;
+                }
+                self.sws_override = false;
+                if self.snd_wnd > 0 {
+                    self.timers.cancel(TimerKind::Persist);
+                }
+
+                // Piggyback FIN only if at least 1 byte of window remains beyond `taken`.
+                let send_fin = want_fin && tx_empty && !self.fin_queued && budget > taken;
+                let seq = self.rtx.snd_nxt;
+                let is_tso_super = use_tso && taken > mss;
+                let fin_flag = if send_fin {
+                    RecordFin::Yes
+                } else {
+                    RecordFin::No
+                };
+                self.rtx.record_data_sent(&payload, mss, fin_flag, now_ns);
+                if send_fin {
+                    self.fin_queued = true;
+                    self.transition_on_fin_sent();
+                }
+
+                let flags = TCP_ACK
+                    | if tx_empty { TCP_PSH } else { 0 }
+                    | if send_fin { TCP_FIN } else { 0 };
+                let tso_segsz = if is_tso_super { mss as u16 } else { 0 };
+                self.push_ack_segment(
+                    AckSegMeta {
+                        seq,
+                        flags,
+                        sack: SackPolicy::Omit,
+                        tso_segsz,
+                        ack_clear: AckClear::Clear,
+                    },
+                    payload,
+                    now_ns,
+                    out,
+                );
+
+                budget = budget.saturating_sub(taken + usize::from(send_fin));
+                emitted += 1;
+            }
+
+            if emitted >= max_segments && budget > 0 && !tx_empty {
+                hit_budget_with_work = true;
+            }
+
+            // Emit standalone FIN only when TX ring is drained AND >= 1 byte of window & budget remain.
+            let in_flight_now = self.rtx.snd_una.distance_to(self.rtx.snd_nxt);
+            let fin_wnd_ok = self.snd_wnd > in_flight_now;
+            if want_fin && !self.fin_queued && tx_empty && fin_wnd_ok && emitted < max_segments {
+                let seq = self.rtx.snd_nxt;
+                self.rtx.record_data_sent(&[], mss, RecordFin::Yes, now_ns);
+                self.fin_queued = true;
+                self.transition_on_fin_sent();
+                self.push_ack_segment(
+                    AckSegMeta {
+                        seq,
+                        flags: TCP_FIN | TCP_ACK,
+                        sack: SackPolicy::Include,
+                        tso_segsz: 0,
+                        ack_clear: AckClear::Clear,
+                    },
+                    Vec::new(),
+                    now_ns,
+                    out,
+                );
+                emitted += 1;
+            } else if want_fin && !self.fin_queued && tx_empty && fin_wnd_ok {
+                hit_budget_with_work = true;
+            }
+        }
+
+        // Only arm/re-arm RTO & TLP when segments were actually emitted (prevents TLP starvation
+        // when `poll_tx` runs with `budget == 0`).
+        if emitted > 0 && self.rtx.has_unacked() {
+            if !self.timers.is_armed(TimerKind::Retransmit) {
+                self.timers.arm(
+                    TimerKind::Retransmit,
+                    now_ns.saturating_add(self.rtx.rto_ns()),
+                );
+            }
+            if !self.recovery.is_active() && !self.rtx.has_active_tlp() {
+                self.timers
+                    .arm(TimerKind::Tlp, now_ns.saturating_add(self.rtx.tlp_pto_ns()));
+            }
+        }
+
+        // 4. Emit standalone ACK if still needed (e.g. window update with no piggybacked data).
+        if self.ack_now {
+            self.emit_ack(now_ns, out);
+        }
+
+        hit_budget_with_work
+    }
+
+    fn transition_on_fin_sent(&mut self) {
+        self.state = match self.state {
+            TcpState::Established => TcpState::FinWait1,
+            TcpState::CloseWait => TcpState::LastAck,
+            other => other,
+        };
+    }
+
+    /// Drive all expired per-connection timers at `now_ns`.
+    ///
+    /// Returns `true` if timer handling created follow-up TX work (e.g. RACK marked segments lost).
+    pub(crate) fn poll_timers(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) -> bool {
+        if matches!(
+            self.state,
+            TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+        ) {
+            return false;
+        }
+
+        let mut schedule_tx = false;
+
+        // 1. Delayed ACK expiry.
+        if self.timers.take_expired(TimerKind::DelayedAck, now_ns) {
+            self.emit_ack(now_ns, out);
+        }
+
+        // 2. RACK reorder timer expiry (RFC 8985 §6.2).
+        if self.timers.take_expired(TimerKind::RackReorder, now_ns) {
+            let (newly_lost, next_dl) = self.rtx.detect_rack_losses(now_ns);
+            if let Some(dl) = next_dl {
+                self.timers.arm(TimerKind::RackReorder, dl);
+            }
+            if newly_lost {
+                self.enter_loss_recovery(now_ns);
+                schedule_tx = true;
+            }
+        }
+
+        // 3. Retransmission Timeout (RTO, RFC 6298 §5.4–5.6): takes precedence over TLP when
+        //    both have elapsed; retransmit ONLY the oldest segment (`1 SMSS`, matching `cwnd`).
+        if self.timers.take_expired(TimerKind::Retransmit, now_ns) && self.rtx.has_unacked() {
+            self.timers.cancel(TimerKind::Tlp);
+            let max_retries = match self.state {
+                TcpState::SynSent | TcpState::SynReceived => self.max_syn_retries,
+                _ => self.max_rto_retries,
+            };
+            if self.rtx.rto_backoff() >= max_retries {
+                self.timers.cancel_all();
+                self.state = TcpState::Closed;
+                self.reass.clear();
+                self.shared.fail_and_close(io::ErrorKind::TimedOut);
+                return false;
+            }
+            self.cc.on_rto(now_ns);
+            if !matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
+                self.recovery = RecoveryState::Rto(self.rtx.snd_nxt);
+            }
+            let first_seg = self.rtx.on_rto(now_ns);
+            self.timers.arm(
+                TimerKind::Retransmit,
+                now_ns.saturating_add(self.rtx.rto_ns()),
+            );
+            if let Some(seg) = first_seg {
+                self.emit_retransmit_segment(seg, now_ns, out);
+            }
+        }
+
+        // 4. Tail Loss Probe expiry (RFC 8985 §7.2–7.3): emit probe only outside loss
+        //    recovery with no active TLP episode, and ensure RTO is armed.
+        if self.timers.take_expired(TimerKind::Tlp, now_ns)
+            && !self.recovery.is_active()
+            && !self.rtx.has_active_tlp()
+            && self.rtx.has_unacked()
+            && self.rtx.peek_next_lost_retransmit().is_none()
+            && matches!(
+                self.state,
+                TcpState::Established
+                    | TcpState::FinWait1
+                    | TcpState::CloseWait
+                    | TcpState::LastAck
+            )
+            && let Some(seg) = self.rtx.select_tlp_retransmit(now_ns)
+        {
+            self.emit_retransmit_segment(seg, now_ns, out);
+            if !self.timers.is_armed(TimerKind::Retransmit) {
+                self.timers.arm(
+                    TimerKind::Retransmit,
+                    now_ns.saturating_add(self.rtx.rto_ns()),
+                );
+            }
+        }
+
+        // 5. Persist Zero-Window Probe (RFC 9293 §3.8.6.1) or Sender SWS override (§3.8.6.2.1).
+        if self.timers.take_expired(TimerKind::Persist, now_ns) && self.shared.has_tx_or_shutdown()
+        {
+            if self.snd_wnd == 0 {
+                self.emit_zero_window_probe(now_ns, out);
+                self.persist_backoff_ns = self
+                    .persist_backoff_ns
+                    .saturating_mul(2)
+                    .min(MAX_PERSIST_NS);
+                self.timers.arm(
+                    TimerKind::Persist,
+                    now_ns.saturating_add(self.persist_backoff_ns),
+                );
+            } else {
+                self.sws_override = true;
+                schedule_tx = true;
+            }
+        }
+
+        // 6. Keepalive probe (RFC 9293 §3.8.4).
+        if self.timers.take_expired(TimerKind::Keepalive, now_ns)
+            && self.state == TcpState::Established
+            && let Some(ka) = self.keepalive
+        {
+            if self.keepalive_probes_sent >= ka.retries {
+                self.emit_rst(self.rtx.snd_nxt, Some(self.rcv_nxt), out);
+                self.timers.cancel_all();
+                self.state = TcpState::Closed;
+                self.reass.clear();
+                self.shared.fail_and_close(io::ErrorKind::TimedOut);
+                return false;
+            }
+            self.keepalive_probes_sent += 1;
+            self.emit_zero_window_probe(now_ns, out);
+            self.timers
+                .arm(TimerKind::Keepalive, now_ns.saturating_add(ka.interval_ns));
+        }
+
+        // 7. Orphaned FIN_WAIT_2 timeout (prevents permanent TCB leaks after app drop).
+        if self.timers.take_expired(TimerKind::FinWait2, now_ns)
+            && self.state == TcpState::FinWait2
+            && self.shared.is_app_dropped()
+        {
+            self.timers.cancel_all();
+            self.state = TcpState::Closed;
+            self.reass.clear();
+            self.shared.mark_worker_closed();
+            return false;
+        }
+
+        schedule_tx
+    }
+}

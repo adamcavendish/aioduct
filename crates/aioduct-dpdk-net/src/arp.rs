@@ -269,6 +269,17 @@ impl ArpTable {
         }
     }
 
+    /// Read-only lookup returning only pinned static neighbor entries (used on isolated ports).
+    #[must_use]
+    pub fn lookup_pinned(&self, next_hop: Ipv4Addr) -> Option<MacAddr> {
+        match self.entries.get(&next_hop) {
+            Some(NeighborState::Resolved {
+                mac, pinned: true, ..
+            }) => Some(*mac),
+            _ => None,
+        }
+    }
+
     /// Refresh an observed same-subnet `(ip, mac)` pair on RX without excessive map lookups.
     pub fn touch(&mut self, ip: Ipv4Addr, mac: MacAddr, now_ns: u64) -> Vec<PendingUdp> {
         if let Some((cached_ip, cached_mac, updated_ns, pinned)) = self.last_resolved

@@ -1,0 +1,349 @@
+/// Pluggable TCP congestion control algorithm interface.
+///
+/// Default implementation is RFC 9438 [`Cubic`]; future RTT-based (Swift) or ECN-based
+/// (DCTCP) controllers plug into the same boundary without altering the TCB state machine.
+pub trait CongestionControl: Send + 'static {
+    /// Current congestion window (`cwnd`) in bytes.
+    fn cwnd(&self) -> u32;
+    /// Current slow-start threshold (`ssthresh`) in bytes.
+    fn ssthresh(&self) -> u32;
+    /// Called when `acked_bytes` of newly acknowledged (un-SACKed + newly SACKed) payload arrive.
+    fn on_ack(&mut self, acked_bytes: u32, rtt_ns: Option<u64>, now_ns: u64);
+    /// Called once per loss recovery epoch (RACK/SACK loss or ECN-CE).
+    fn on_congestion_event(&mut self, now_ns: u64);
+    /// Called on a Retransmission Timeout (RFC 6298 / RFC 9438 §4.8).
+    fn on_rto(&mut self, now_ns: u64);
+    /// Called when RFC 2883 D-SACK proves the last congestion reduction was spurious.
+    fn on_spurious_retransmit(&mut self);
+    /// Called when Path MTU Discovery updates the effective MSS.
+    fn on_mss_change(&mut self, new_mss: u32);
+}
+
+/// RFC 9438 CUBIC congestion control parameters.
+const CUBIC_C: f64 = 0.4;
+const CUBIC_BETA: f64 = 0.7;
+const CUBIC_ALPHA: f64 = 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA); // ~0.5294
+
+/// RFC 6928 §2 initial congestion window: `min(10 * SMSS, max(2 * SMSS, 14600))`.
+fn initial_cwnd(mss: u32, max_cwnd: u32) -> u32 {
+    mss.saturating_mul(10)
+        .min(14_600u32.max(mss.saturating_mul(2)))
+        .min(max_cwnd)
+}
+
+/// Saved snapshot allowing RFC 2883 D-SACK congestion-window undo.
+#[derive(Clone, Copy, Debug)]
+struct UndoSnapshot {
+    cwnd: u32,
+    ssthresh: u32,
+    w_max: f64,
+    w_last_max: f64,
+    epoch_start_ns: Option<u64>,
+    k: f64,
+    w_est: f64,
+}
+
+/// RFC 9438 CUBIC congestion controller with RFC 6928 IW10, fast convergence,
+/// ACK-clocked Reno-friendly region, fractional byte accumulator, and RFC 2883 D-SACK undo.
+#[derive(Debug)]
+pub struct Cubic {
+    mss: u32,
+    max_cwnd: u32,
+    cwnd: u32,
+    ssthresh: u32,
+    /// Fractional byte accumulator preventing integer-truncation stall at large `cwnd` (RFC 9438 §4.4).
+    cwnd_cnt: u32,
+    /// `W_max` in segments (RFC 9438 §4.1).
+    w_max: f64,
+    /// Previous `W_max` for fast convergence (RFC 9438 §4.7).
+    w_last_max: f64,
+    /// Timestamp (`t_epoch`) when the current congestion avoidance epoch started.
+    epoch_start_ns: Option<u64>,
+    /// Last ACK or congestion timestamp used to exclude app-limited idle gaps from `t` (RFC 9438 §4.2).
+    last_ack_ns: u64,
+    /// `K` in seconds (`cbrt(W_max * (1 - beta) / C)`).
+    k: f64,
+    /// ACK-clocked Reno-friendly window estimate `W_est` in segments (RFC 9438 §4.3).
+    w_est: f64,
+    /// Minimum observed RTT in seconds for `W_cubic(t + RTT)`.
+    min_rtt_s: Option<f64>,
+    /// True once any ACK or congestion event has updated `cwnd` beyond initial IW10.
+    had_ack_or_loss: bool,
+    /// Undo snapshot captured before the most recent reduction.
+    undo: Option<UndoSnapshot>,
+}
+
+impl Cubic {
+    /// Construct a new RFC 9438 CUBIC controller starting at RFC 6928 IW10 (`10 * mss`).
+    #[must_use]
+    pub fn new(mss: u32, max_cwnd: u32) -> Self {
+        let mss = mss.max(512);
+        let max_cwnd = max_cwnd.max(mss.saturating_mul(4));
+        let iw = initial_cwnd(mss, max_cwnd);
+        Self {
+            mss,
+            max_cwnd,
+            cwnd: iw,
+            ssthresh: u32::MAX,
+            cwnd_cnt: 0,
+            w_max: 0.0,
+            w_last_max: 0.0,
+            epoch_start_ns: None,
+            last_ack_ns: 0,
+            k: 0.0,
+            w_est: 0.0,
+            min_rtt_s: None,
+            had_ack_or_loss: false,
+            undo: None,
+        }
+    }
+
+    fn cubic_window_segs(&self, t_sec: f64) -> f64 {
+        let dt = t_sec - self.k;
+        CUBIC_C * dt * dt * dt + self.w_max
+    }
+
+    fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            cwnd: self.cwnd,
+            ssthresh: self.ssthresh,
+            w_max: self.w_max,
+            w_last_max: self.w_last_max,
+            epoch_start_ns: self.epoch_start_ns,
+            k: self.k,
+            w_est: self.w_est,
+        }
+    }
+}
+
+impl CongestionControl for Cubic {
+    fn cwnd(&self) -> u32 {
+        self.cwnd
+    }
+
+    fn ssthresh(&self) -> u32 {
+        self.ssthresh
+    }
+
+    fn on_ack(&mut self, acked_bytes: u32, rtt_ns: Option<u64>, now_ns: u64) {
+        if acked_bytes == 0 {
+            return;
+        }
+        if let Some(rtt) = rtt_ns {
+            let rtt_s = ((rtt as f64) * 1e-9).max(0.000_02);
+            self.min_rtt_s = Some(match self.min_rtt_s {
+                Some(cur) => cur.min(rtt_s),
+                None => rtt_s,
+            });
+        }
+        self.had_ack_or_loss = true;
+        if self.undo.is_some_and(|snap| self.cwnd >= snap.cwnd) {
+            self.undo = None;
+        }
+
+        // RFC 9438 §4.2 / §5.8: exclude app-limited idle gaps from the CUBIC epoch clock `t`.
+        if let Some(epoch_ns) = self.epoch_start_ns
+            && self.last_ack_ns > 0
+        {
+            let gap_ns = now_ns.saturating_sub(self.last_ack_ns);
+            let min_rtt_ns = (self.min_rtt_s.unwrap_or(0.001) * 1e9) as u64;
+            let idle_thresh_ns = min_rtt_ns.saturating_mul(4).max(100_000_000);
+            if gap_ns > idle_thresh_ns {
+                self.epoch_start_ns = Some(epoch_ns.saturating_add(gap_ns));
+            }
+        }
+        self.last_ack_ns = now_ns;
+
+        // Slow Start (RFC 5681 §3.1): grow cwnd by newly acknowledged bytes.
+        if self.cwnd < self.ssthresh {
+            self.cwnd = self.cwnd.saturating_add(acked_bytes).min(self.max_cwnd);
+            return;
+        }
+
+        // Congestion Avoidance (RFC 9438 §§4.2–4.5) with fractional byte accumulation.
+        let mss_f = f64::from(self.mss);
+        let cwnd_segs = f64::from(self.cwnd) / mss_f;
+
+        let epoch_ns = match self.epoch_start_ns {
+            Some(ts) => ts,
+            None => {
+                self.epoch_start_ns = Some(now_ns);
+                self.w_est = cwnd_segs;
+                if self.w_max <= cwnd_segs {
+                    self.k = 0.0;
+                    self.w_max = cwnd_segs;
+                } else {
+                    self.k = ((self.w_max - cwnd_segs) / CUBIC_C).cbrt();
+                }
+                now_ns
+            }
+        };
+
+        // RFC 9438 §4.3 Figure 4: ACK-clocked Reno-friendly W_est estimate.
+        let alpha = if self.w_est >= self.w_max {
+            1.0
+        } else {
+            CUBIC_ALPHA
+        };
+        self.w_est += alpha * (f64::from(acked_bytes) / f64::from(self.cwnd.max(self.mss)));
+
+        let t_sec = (now_ns.saturating_sub(epoch_ns) as f64) * 1e-9;
+        let min_rtt = self.min_rtt_s.unwrap_or(0.001);
+        let w_cubic_next = self.cubic_window_segs(t_sec + min_rtt);
+        // RFC 9438 §4.2: target MUST NOT exceed 1.5 * cwnd.
+        let target_segs = w_cubic_next.max(self.w_est).min(1.5 * cwnd_segs);
+
+        // Compute `cnt` = number of MSS packets needed for +1 SMSS increase (RFC 9438 §4.4–4.5).
+        // Because `target_segs <= 1.5 * cwnd_segs`, `cnt_segs >= 2.0` (at most +0.5 * cwnd / RTT).
+        let cnt_segs = if target_segs > cwnd_segs {
+            (cwnd_segs / (target_segs - cwnd_segs)).max(2.0)
+        } else {
+            (100.0 * cwnd_segs).max(2.0)
+        };
+        let threshold_bytes = ((cnt_segs * mss_f) as u64)
+            .clamp(u64::from(self.mss).saturating_mul(2), u64::from(u32::MAX))
+            as u32;
+
+        self.cwnd_cnt = self.cwnd_cnt.saturating_add(acked_bytes);
+        while self.cwnd_cnt >= threshold_bytes && self.cwnd < self.max_cwnd {
+            self.cwnd_cnt -= threshold_bytes;
+            self.cwnd = self.cwnd.saturating_add(self.mss).min(self.max_cwnd);
+        }
+    }
+
+    fn on_congestion_event(&mut self, now_ns: u64) {
+        self.undo = Some(self.snapshot());
+        self.had_ack_or_loss = true;
+        self.last_ack_ns = now_ns;
+        let mss_f = f64::from(self.mss);
+        let cwnd_segs = f64::from(self.cwnd) / mss_f;
+
+        // RFC 9438 §4.7 Fast Convergence.
+        if cwnd_segs < self.w_last_max {
+            self.w_last_max = cwnd_segs;
+            self.w_max = cwnd_segs * (1.0 + CUBIC_BETA) / 2.0;
+        } else {
+            self.w_last_max = cwnd_segs;
+            self.w_max = cwnd_segs;
+        }
+
+        let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
+            .max(self.mss.saturating_mul(2))
+            .min(self.max_cwnd);
+        self.ssthresh = reduced;
+        self.cwnd = reduced;
+        self.w_est = f64::from(reduced) / mss_f;
+        self.cwnd_cnt = 0;
+        self.epoch_start_ns = None;
+    }
+
+    fn on_rto(&mut self, now_ns: u64) {
+        self.undo = Some(self.snapshot());
+        self.had_ack_or_loss = true;
+        self.last_ack_ns = now_ns;
+        let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
+            .max(self.mss.saturating_mul(2))
+            .min(self.max_cwnd);
+        self.ssthresh = reduced;
+        // RFC 9438 §4.8: on RTO reset cwnd to 1 SMSS, K = 0, W_max = ssthresh / mss, epoch = None.
+        self.w_max = f64::from(reduced) / f64::from(self.mss);
+        self.w_last_max = self.w_max;
+        self.k = 0.0;
+        self.cwnd = self.mss;
+        self.w_est = 1.0;
+        self.cwnd_cnt = 0;
+        self.epoch_start_ns = None;
+    }
+
+    fn on_spurious_retransmit(&mut self) {
+        if let Some(snap) = self.undo.take()
+            && snap.cwnd > self.cwnd
+        {
+            self.cwnd = snap.cwnd.min(self.max_cwnd);
+            self.ssthresh = snap.ssthresh;
+            self.w_max = snap.w_max;
+            self.w_last_max = snap.w_last_max;
+            self.epoch_start_ns = snap.epoch_start_ns;
+            self.k = snap.k;
+            self.w_est = snap.w_est;
+            self.cwnd_cnt = 0;
+        }
+    }
+
+    fn on_mss_change(&mut self, new_mss: u32) {
+        let new_mss = new_mss.max(512);
+        let old_mss = self.mss;
+        self.mss = new_mss;
+        if !self.had_ack_or_loss {
+            self.cwnd = initial_cwnd(new_mss, self.max_cwnd);
+        } else if new_mss < old_mss && self.cwnd > new_mss.saturating_mul(2) {
+            let segs = self.cwnd / old_mss;
+            self.cwnd = segs.saturating_mul(new_mss).max(new_mss.saturating_mul(2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_slow_start_decrease_recovery_and_dsack_undo() {
+        let mut cc = Cubic::new(1460, 16 * 1024 * 1024);
+        assert_eq!(cc.cwnd(), 14_600);
+        assert_eq!(cc.ssthresh(), u32::MAX);
+
+        // Slow start grows cwnd linearly with acked bytes.
+        cc.on_ack(14_600, Some(2_000_000), 10_000_000);
+        assert_eq!(cc.cwnd(), 29_200);
+
+        // Loss cuts cwnd by beta = 0.7 and records undo snapshot.
+        let before_loss = cc.cwnd();
+        cc.on_congestion_event(20_000_000);
+        assert!(cc.cwnd() < before_loss);
+        assert_eq!(cc.ssthresh(), cc.cwnd());
+
+        // D-SACK undo restores pre-loss cwnd.
+        cc.on_spurious_retransmit();
+        assert_eq!(cc.cwnd(), before_loss);
+
+        // Congestion avoidance continues growing past 4 MiB without truncation stall!
+        cc.on_congestion_event(25_000_000);
+        cc.cwnd = 4 * 1024 * 1024;
+        cc.ssthresh = 2 * 1024 * 1024;
+        let large_before = cc.cwnd();
+        for step in 1..=200u64 {
+            cc.on_ack(1460 * 16, Some(2_000_000), 30_000_000 + step * 500_000);
+        }
+        assert!(
+            cc.cwnd() > large_before,
+            "CUBIC must keep growing above 4 MiB without integer truncation stall"
+        );
+
+        // RTO drops cwnd to 1 SMSS with K = 0.
+        cc.on_rto(500_000_000);
+        assert_eq!(cc.cwnd(), 1460);
+    }
+
+    #[test]
+    fn cubic_caps_target_after_idle_gap_and_recomputes_iw10_on_handshake_mss() {
+        // RFC 6928 IW10 on jumbo-MTU -> 1448-byte handshake negotiation.
+        let mut cc = Cubic::new(8960, 16 * 1024 * 1024);
+        cc.on_mss_change(1448);
+        assert_eq!(cc.cwnd(), 14_480);
+
+        // Enter congestion avoidance, pause 10 seconds idle, then acknowledge 1 cwnd:
+        // growth MUST be bounded by RFC 9438 §4.2 (<= +0.5 * cwnd per RTT).
+        cc.on_ack(14_480, Some(1_000_000), 10_000_000);
+        cc.on_congestion_event(20_000_000);
+        let post_loss = cc.cwnd();
+        cc.on_ack(1448, Some(1_000_000), 25_000_000);
+        let before_idle = cc.cwnd();
+        cc.on_ack(before_idle, Some(1_000_000), 10_025_000_000);
+        assert!(
+            cc.cwnd() <= before_idle + before_idle / 2 + 1448,
+            "idle gap must not cause slow-start-rate jump in CA (post_loss={post_loss}, before={before_idle}, after={})",
+            cc.cwnd()
+        );
+    }
+}
