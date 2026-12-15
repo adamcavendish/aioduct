@@ -14,6 +14,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "decompression",
     "forwarding",
     "headers",
+    "http1",
     "observability",
     "proxy",
     "redirects",
