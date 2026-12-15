@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{AioductError, HttpEngineSend};
+use aioduct::{AioductError, HttpEngine};
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -50,7 +50,7 @@ async fn assert_streaming_body_redirect_rejected(status: u16, payload: &'static 
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

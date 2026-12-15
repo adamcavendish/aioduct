@@ -16,7 +16,7 @@ use super::ConnectInfo;
 /// Wraps a `LayeredConnectorSend<C>` but erases the `C` type parameter so the parent
 /// struct doesn't need `C: ConnectorSend` in its definition.
 #[derive(Clone)]
-pub(crate) struct TowerConnectorSendSlot {
+pub struct TowerConnectorSendSlot {
     inner: Arc<dyn std::any::Any + Send + Sync>,
 }
 

@@ -730,7 +730,7 @@ mod contract {
         CompioRuntime,
         CompioClient,
         BlockingCompioClient,
-        build_local
+        build
     );
 }
 

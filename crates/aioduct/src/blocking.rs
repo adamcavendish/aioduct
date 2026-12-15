@@ -225,35 +225,12 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<AR, AC, O, R> BlockingRequestBuilder<crate::client::HttpEngineSend<AR, AC, O>, R>
+impl<AR, AC, O, M, R> BlockingRequestBuilder<crate::client::HttpEngine<AR, AC, O, M>, R>
 where
-    AR: crate::runtime::RuntimePoll,
-    AC: crate::runtime::ConnectorSend,
-    O: crate::observer::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-    R: BlockingRuntime,
-{
-    /// Skip observation for this logical request, before `Observer::begin`.
-    pub fn disable_observation(mut self) -> Self {
-        self.inner = self.inner.disable_observation();
-        self
-    }
-
-    /// Supply request-scoped context to the configured observer.
-    pub fn observation_context(mut self, context: O::Context) -> Self {
-        self.inner = self.inner.observation_context(context);
-        self
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<AR, AC, O, R> BlockingRequestBuilder<crate::client::HttpEngineLocal<AR, AC, O>, R>
-where
-    AR: crate::runtime::RuntimeLocal,
-    AC: crate::runtime::ConnectorLocal + Clone,
+    AR: 'static,
+    AC: Clone + 'static,
     O: crate::observer::Observer,
+    M: crate::mode::EngineMode<AR, AC, O>,
     R: BlockingRuntime,
 {
     /// Skip observation for this logical request, before `Observer::begin`.
@@ -446,7 +423,7 @@ mod tests {
     #[test]
     fn blocking_tokio_default_headers() {
         use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::builder()
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::builder()
             .user_agent("blocking-test/1.0")
             .build()
             .unwrap();
@@ -460,7 +437,7 @@ mod tests {
     fn blocking_tokio_wraps_http2_keep_alive_config() {
         use crate::runtime::tokio_rt::TcpConnector;
 
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::builder()
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::builder()
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
@@ -481,7 +458,7 @@ mod tests {
     fn blocking_smol_wraps_http2_keep_alive_config() {
         use crate::runtime::smol_rt::TcpConnector;
 
-        let engine = crate::HttpEngineSend::<crate::runtime::SmolRuntime, TcpConnector>::builder()
+        let engine = crate::HttpEngine::<crate::runtime::SmolRuntime, TcpConnector>::builder()
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
@@ -500,16 +477,13 @@ mod tests {
     #[cfg(feature = "compio")]
     #[test]
     fn blocking_compio_wraps_http2_keep_alive_config() {
-        use crate::runtime::compio_rt::TcpConnector;
-
-        let engine =
-            crate::HttpEngineLocal::<crate::runtime::CompioRuntime, TcpConnector>::builder()
-                .http2_keep_alive_interval(Duration::from_secs(30))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
-                .timeout(Duration::from_secs(5))
-                .build_local()
-                .unwrap();
+        let engine = crate::CompioClient::builder()
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
 
         let client = BlockingClient::<_, crate::runtime::CompioRuntime>::new(engine).unwrap();
         let config = client.inner.core.http2.as_ref().expect("http2 config");
@@ -523,7 +497,7 @@ mod tests {
     #[test]
     fn blocking_client_all_methods() {
         use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         assert!(client.get("http://127.0.0.1:1/").is_ok());
         assert!(client.head("http://127.0.0.1:1/").is_ok());
@@ -542,7 +516,7 @@ mod tests {
     #[test]
     fn blocking_client_invalid_url() {
         use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         assert!(client.get("not a valid url\n").is_err());
     }
@@ -551,7 +525,7 @@ mod tests {
     #[test]
     fn blocking_client_invalid_url_all_methods() {
         use crate::runtime::tokio_rt::TcpConnector;
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let bad_url = "not a valid url\n";
         assert!(client.head(bad_url).is_err());
@@ -568,7 +542,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -584,7 +558,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -600,7 +574,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -617,7 +591,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -642,7 +616,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -664,7 +638,7 @@ mod tests {
         struct Marker(&'static str);
 
         let addr = aioduct_test_server::h1::spawn_h1_server();
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let mut resp = client
             .get(&format!("http://{addr}/"))
@@ -690,7 +664,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .head(&format!("http://{}/test", addr))
@@ -706,7 +680,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .post(&format!("http://{}/submit", addr))
@@ -732,7 +706,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .put(&format!("http://{}/resource", addr))
@@ -758,7 +732,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .patch(&format!("http://{}/resource", addr))
@@ -784,7 +758,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .delete(&format!("http://{}/resource/42", addr))
@@ -809,7 +783,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let addr = aioduct_test_server::h1::spawn_h1_server_with(aioduct_test_server::h1::echo);
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .request(Method::OPTIONS, &format!("http://{}/options", addr))
@@ -835,7 +809,7 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("not found")))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/missing", addr))
@@ -863,7 +837,7 @@ mod tests {
                 )))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/fail", addr))
@@ -891,7 +865,7 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("forbidden")))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/secret", addr))
@@ -917,7 +891,7 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("1234567")))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))
@@ -938,7 +912,7 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from("AAAA")))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<
+        let engine = crate::HttpEngine::<
             crate::runtime::TokioRuntime,
             crate::runtime::tokio_rt::TcpConnector,
         >::new();
@@ -967,7 +941,7 @@ mod tests {
                 .body(http_body_util::Full::new(bytes::Bytes::from(body)))
                 .unwrap())
         });
-        let engine = crate::HttpEngineSend::<crate::runtime::TokioRuntime, TcpConnector>::new();
+        let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::new();
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
         let resp = client
             .get(&format!("http://{}/", addr))

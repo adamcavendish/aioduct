@@ -17,7 +17,7 @@ use hyper::{Request, Response};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 use aioduct::runtime::smol_rt::{SmolIo, SmolRuntime, TcpConnector};
-use aioduct::{HttpEngineSend, Probe, Validator};
+use aioduct::{HttpEngine, Probe, Validator};
 
 #[test]
 fn explicit_h3_without_a_smol_endpoint_returns_unsupported_before_dialing() {
@@ -89,7 +89,7 @@ fn test_smol_timeout_triggers() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let result = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -151,10 +151,9 @@ fn test_smol_h2_prior_knowledge() {
         })
         .await;
 
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .build()
+            .unwrap();
 
         let resp = client
             .get(&format!("http://{addr}/"))
@@ -177,10 +176,9 @@ fn test_smol_h2_multiple_requests() {
         })
         .await;
 
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .build()
+            .unwrap();
         let url = format!("http://{addr}/");
 
         let resp1 = client
@@ -215,7 +213,7 @@ fn test_smol_large_body() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let payload = "x".repeat(1024 * 1024);
         let resp = client
             .post(&format!("http://{addr}/"))
@@ -240,10 +238,9 @@ fn test_smol_h2_large_body() {
         })
         .await;
 
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .build()
+            .unwrap();
         let payload = "x".repeat(1024 * 1024);
         let resp = client
             .post(&format!("http://{addr}/"))
@@ -268,7 +265,7 @@ fn test_smol_large_response_body() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -290,7 +287,7 @@ fn test_smol_connection_pool_reuse_after_body_consumed() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let url = format!("http://{addr}/");
 
         for _ in 0..5 {
@@ -314,7 +311,7 @@ fn test_smol_head_request() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let resp = client
             .request(http::Method::HEAD, &format!("http://{addr}/"))
             .unwrap()
@@ -339,13 +336,12 @@ fn test_smol_head_request() {
 fn test_smol_tcp_keepalive_request() {
     smol::block_on(async {
         let addr = start_server().await;
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .tcp_keepalive(Duration::from_secs(60))
-                .tcp_keepalive_interval(Duration::from_secs(10))
-                .tcp_keepalive_retries(3)
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .tcp_keepalive(Duration::from_secs(60))
+            .tcp_keepalive_interval(Duration::from_secs(10))
+            .tcp_keepalive_retries(3)
+            .build()
+            .unwrap();
 
         let resp = client
             .get(&format!("http://{addr}/"))
@@ -371,7 +367,7 @@ mod smol_tls_tests {
     use hyper::service::service_fn;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    use aioduct::HttpEngineSend;
+    use aioduct::HttpEngine;
     use aioduct::runtime::smol_rt::{SmolRuntime, TcpConnector};
 
     use aioduct_test_server::tls::{crypto_provider, install_crypto_provider as install_crypto};
@@ -480,7 +476,7 @@ mod smol_tls_tests {
                 .with_no_client_auth();
             let tls_config = aioduct::tls::RustlsConnector::new(Arc::new(config));
 
-            let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+            let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
                 .tls(tls_config)
                 .timeout(std::time::Duration::from_secs(5))
                 .resolve("localhost", addr)
@@ -517,7 +513,7 @@ mod smol_tls_tests {
                 .with_no_client_auth();
             let tls_config = aioduct::tls::RustlsConnector::new(Arc::new(config));
 
-            let client = HttpEngineSend::<SmolRuntime, TcpConnector>::builder()
+            let client = HttpEngine::<SmolRuntime, TcpConnector>::builder()
                 .tls(tls_config)
                 .pool_idle_timeout(std::time::Duration::from_secs(30))
                 .timeout(std::time::Duration::from_secs(5))
@@ -571,12 +567,11 @@ fn drop_send_future_after_poll_evicts_connection_smol() {
             }
         });
 
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .pool_idle_timeout(Duration::from_secs(60))
-                .timeout(Duration::from_millis(200))
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .pool_idle_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
 
         let url = format!("http://{addr}/");
 
@@ -630,12 +625,11 @@ fn drop_body_stream_after_one_chunk_no_hang_smol() {
             }
         });
 
-        let client =
-            HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
-                .pool_idle_timeout(Duration::from_secs(60))
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::builder()
+            .pool_idle_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
 
         let url = format!("http://{addr}/");
 
@@ -716,7 +710,7 @@ fn smol_chunk_download_decodes_content_encoded_206_gzip() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, aioduct::runtime::smol_rt::TcpConnector>::new();
         let url = format!("http://{addr}/file");
 
         let result = client
@@ -760,7 +754,7 @@ fn smol_chunk_download_head_403_falls_back_to_get() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::new();
         let result = client
             .chunk_download(&format!("http://{addr}/file"))
             .chunks(2)
@@ -798,7 +792,7 @@ fn smol_chunk_download_rejects_mismatched_content_range() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::new();
         let url = format!("http://{addr}/file");
         let err = client
             .chunk_download(&url)
@@ -860,7 +854,7 @@ fn smol_chunk_download_probe_get_download_into_and_cancellation() {
         })
         .await;
 
-        let client = HttpEngineSend::<SmolRuntime, TcpConnector>::new();
+        let client = HttpEngine::<SmolRuntime, TcpConnector>::new();
         let mut out = b"PRE:".to_vec();
         let written = client
             .chunk_download(&format!("http://{addr}/file"))

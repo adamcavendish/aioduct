@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TestObserver, TokioRuntime, h1_server, h1_server_with, h2_server_with,
 };
 // ── 38. HSTS store_from_response via HTTPS ────────────────────────────────────
@@ -28,7 +28,7 @@ async fn hsts_stored_from_https_response() {
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
     let hsts = aioduct::HstsStore::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .hsts(hsts.clone())
         .timeout(Duration::from_secs(5))
@@ -78,7 +78,7 @@ async fn cache_invalidation_on_post() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -145,7 +145,7 @@ async fn redirect_307_preserves_method_and_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -177,7 +177,7 @@ async fn observer_fires_connection_metrics_on_checkin() {
     let (addr, _counter) = h1_server().await;
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -217,7 +217,7 @@ async fn observer_fires_connection_metrics_on_h2_multiplex_clone() {
     let obs = TestObserver::default();
 
     let client = Arc::new(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .pool_idle_timeout(Duration::from_secs(60))
             .observer(obs.clone())
             .build()
@@ -266,7 +266,7 @@ async fn hsts_upgrade_redirects_http_to_https() {
     // Verify HSTS is stored
     assert!(hsts.should_upgrade("localhost"));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .hsts(hsts)
         .timeout(Duration::from_millis(500))
         .build()
@@ -305,7 +305,7 @@ async fn default_headers_applied_to_request() {
         http::header::HeaderValue::from_static("default-value"),
     );
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(headers)
         .build()
         .unwrap();
@@ -344,7 +344,7 @@ async fn default_headers_do_not_override_explicit() {
         http::header::HeaderValue::from_static("default-value"),
     );
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(headers)
         .build()
         .unwrap();
@@ -380,7 +380,7 @@ async fn redirect_308_streaming_body_errors() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -426,7 +426,7 @@ async fn redirect_policy_none_returns_redirect_directly() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::none())
         .timeout(Duration::from_secs(5))
         .build()
@@ -474,7 +474,7 @@ async fn referer_header_added_on_redirect() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .referer(true)
         .timeout(Duration::from_secs(5))
         .build()
@@ -534,7 +534,7 @@ async fn cache_304_revalidation_via_execute_send() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -594,7 +594,7 @@ async fn cache_stale_if_error_on_5xx_via_execute_send() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -658,7 +658,7 @@ async fn digest_auth_retry_via_execute_send() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .timeout(Duration::from_secs(5))
         .build()
@@ -716,7 +716,7 @@ async fn cookie_jar_stores_and_sends_on_next_request() {
     .await;
 
     let jar = aioduct::CookieJar::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(jar)
         .build()
         .unwrap();
@@ -760,7 +760,7 @@ async fn host_header_auto_inserted() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -783,7 +783,7 @@ async fn observer_receives_stale_retry_event() {
     let (addr, counter) = aioduct_test_server::stale::h1_rst_on_reuse().await;
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .observer(obs.clone())

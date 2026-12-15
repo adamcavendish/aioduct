@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TokioRuntime, h1_server_with,
 };
 
@@ -38,7 +38,7 @@ async fn cache_invalidated_by_post_request() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(5))
         .build()
@@ -134,7 +134,7 @@ async fn stale_if_error_serves_stale_on_503() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(5))
         .build()
@@ -189,7 +189,7 @@ async fn stale_if_error_serves_stale_on_connection_failure() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
         .timeout(Duration::from_secs(5))
         .build()
@@ -211,7 +211,7 @@ async fn stale_if_error_serves_stale_on_connection_failure() {
         drop(listener);
         port
     };
-    let client2 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client2 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(2))
         .resolver(move |_request: aioduct::ResolveRequest| {
@@ -261,7 +261,7 @@ async fn finalize_response_stores_cacheable_response() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(5))
         .build()
@@ -328,7 +328,7 @@ async fn cookie_jar_stores_set_cookie_from_response() {
     .await;
 
     let jar = aioduct::CookieJar::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(jar)
         .timeout(Duration::from_secs(5))
         .build()

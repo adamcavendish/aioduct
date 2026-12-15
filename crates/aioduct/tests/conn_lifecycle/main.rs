@@ -12,19 +12,19 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 
-fn client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap()
 }
 
-fn client_with_timeout(t: Duration) -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn client_with_timeout(t: Duration) -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(t)
         .build()

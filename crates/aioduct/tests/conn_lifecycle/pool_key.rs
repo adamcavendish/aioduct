@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtomicU32, Bytes, ConnectorSend, Duration, Full, Future, HttpEngineSend, Infallible,
-    IpAddr, Ordering, Response, SocketAddr, TcpConnector, TokioRuntime, io, valid_forward_request,
+    Arc, AtomicU32, Bytes, ConnectorSend, Duration, Full, Future, HttpEngine, Infallible, IpAddr,
+    Ordering, Response, SocketAddr, TcpConnector, TokioRuntime, io, valid_forward_request,
 };
 // ── Pool Key Bug-Finding Tests ────────────────────────────────────────
 
@@ -9,7 +9,7 @@ use super::{
 #[tokio::test]
 async fn pool_key_should_normalize_default_port() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -58,7 +58,7 @@ async fn h1_slow_body_should_not_allow_concurrent_reuse() {
         aioduct_test_server::h1::h1_slow_body_server(100, std::time::Duration::from_millis(10))
             .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -135,7 +135,7 @@ async fn h1_connection_close_should_not_be_pooled() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -300,12 +300,10 @@ async fn tcp_keepalive_is_disabled_by_default() {
     let connector_ref = connector.clone();
 
     let client =
-        HttpEngineSend::<TokioRuntime, KeepaliveCountingConnector>::builder_with_connector(
-            connector,
-        )
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
+        HttpEngine::<TokioRuntime, KeepaliveCountingConnector>::builder_with_connector(connector)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -336,13 +334,11 @@ async fn adaptive_h2c_fallback_applies_socket_config() {
     let connector_ref = connector.clone();
 
     let client =
-        HttpEngineSend::<TokioRuntime, KeepaliveCountingConnector>::builder_with_connector(
-            connector,
-        )
-        .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
+        HttpEngine::<TokioRuntime, KeepaliveCountingConnector>::builder_with_connector(connector)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
 
     let url = format!("http://{addr}/");
 
@@ -380,7 +376,7 @@ async fn adaptive_h2c_fallback_applies_socket_config() {
 async fn adaptive_h2c_fallback_reports_correct_remote_addr() {
     let (addr, _counter) = aioduct_test_server::h1::h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -475,7 +471,7 @@ async fn h1_lifetime_includes_the_first_dial() {
     for (cap, idle) in [(0, 10), (1, 10), (1, 0)] {
         let (addr, peer) = aioduct_test_server::h1::h1_server().await;
         let connector = SlowFirstConnector::new(Duration::from_millis(350), 1);
-        let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(connector)
+        let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector)
             .pool_max_connections_per_key(cap)
             .pool_max_idle_connections_per_key(idle)
             .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -547,11 +543,10 @@ async fn cold_h2_burst_shares_setup_without_an_implicit_timeout() {
         let (addr, counter) = aioduct_test_server::h2::h2_server().await;
         let (open, gate) = tokio::sync::watch::channel(false);
         let calls = Arc::new(AtomicU32::new(0));
-        let mut builder =
-            HttpEngineSend::<TokioRuntime, _>::builder_with_connector(GatedConnector {
-                calls: calls.clone(),
-                gate,
-            });
+        let mut builder = HttpEngine::<TokioRuntime, _>::builder_with_connector(GatedConnector {
+            calls: calls.clone(),
+            gate,
+        });
         if expand {
             builder = builder.pool_http2_expand_to(4);
         }
@@ -612,7 +607,7 @@ async fn h1_burst() {
         .await;
     let (open, gate) = tokio::sync::watch::channel(false);
     let calls = Arc::new(AtomicU32::new(0));
-    let client = HttpEngineSend::<TokioRuntime, _>::builder_with_connector(GatedConnector {
+    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(GatedConnector {
         calls: calls.clone(),
         gate,
     })
@@ -699,7 +694,7 @@ async fn deferred_checkin_times_out_on_dropped_body() {
     });
 
     let idle_timeout = Duration::from_millis(200);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(idle_timeout)
         .build()
         .unwrap();
@@ -765,7 +760,7 @@ async fn pool_reaper_evicts_idle_connections() {
     });
 
     let idle_timeout = Duration::from_millis(150);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(idle_timeout)
         .build()
         .unwrap();

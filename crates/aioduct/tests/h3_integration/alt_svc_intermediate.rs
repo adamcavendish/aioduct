@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt::TcpConnector};
 use aioduct::tls::{Certificate, RustlsConnector};
-use aioduct::{HttpCache, HttpEngineBuilder, HttpEngineSend, RetryConfig};
+use aioduct::{HttpCache, HttpEngine, HttpEngineBuilder, RetryConfig};
 use aioduct_test_server::{ConnectionCounter, h3::h3_server_streaming, tls::tls_server_with};
 use bytes::Bytes;
 use http::header::{
@@ -135,7 +135,7 @@ impl Peers {
     }
 
     fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
-        HttpEngineSend::<R, C>::builder()
+        HttpEngine::<R, C>::builder()
             .tls(RustlsConnector::with_extra_roots(&self.roots))
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
@@ -147,7 +147,7 @@ impl Peers {
 
     async fn get<R: RuntimePoll, C: ConnectorSend>(
         &self,
-        client: &HttpEngineSend<R, C>,
+        client: &HttpEngine<R, C>,
         path: &str,
     ) -> aioduct::Response {
         client

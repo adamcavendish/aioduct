@@ -12,7 +12,7 @@ enum Budget {
 impl Budget {
     async fn post<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
         self,
-        client: &crate::HttpEngineSend<R, C>,
+        client: &crate::HttpEngine<R, C>,
         origin: &str,
         polls: Arc<AtomicUsize>,
         duration: Duration,
@@ -243,7 +243,7 @@ async fn parked_recovery_dns_reports_the_earlier_connect_timeout() {
 }
 
 fn shared_endpoint<R, C>(
-    client: &crate::HttpEngineSend<R, C>,
+    client: &crate::HttpEngine<R, C>,
     addr: std::net::SocketAddr,
 ) -> &quinn::Endpoint {
     let Some(crate::h3_transport::Endpoints::Shared(endpoints)) = &client.core.h3_endpoint else {
@@ -262,7 +262,7 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     let calls = lookups.clone();
     let (release, gate) = oneshot::channel();
     let gate = std::sync::Mutex::new(Some(gate));
-    let client = crate::HttpEngineSend::<R, C>::builder()
+    let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

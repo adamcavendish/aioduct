@@ -59,21 +59,15 @@ fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let store = LoggingCacheStore::new();
         let cache = HttpCache::with_store(store);
-        let client = CompioClient::builder().cache(cache).build_local().unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
 
         // First request — hits the server, stores in the custom cache
-        let resp = client
-            .get_local("https://httpbin.org/cache/60")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/cache/60")?.send().await?;
         println!("First request: {}", resp.status());
         let body1 = resp.text().await?;
 
         // Second request — served from the custom cache (no network round-trip)
-        let resp = client
-            .get_local("https://httpbin.org/cache/60")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/cache/60")?.send().await?;
         println!("Second request: {}", resp.status());
         let body2 = resp.text().await?;
 

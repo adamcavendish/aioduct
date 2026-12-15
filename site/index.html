@@ -51,10 +51,10 @@
 <b>let</b> client = <i data-client>TokioClient</i>::builder()
     .timeout(<i>Duration</i>::from_secs(<em>5</em>))
     .retry(<i>RetryConfig</i>::default())
-    .<span id="build-method">build</span>()?;
+    .build()?;
 
 <b>let</b> response = client
-    .<span id="get-method">get</span>(<em>"http://localhost:8080"</em>)?
+    .get(<em>"http://localhost:8080"</em>)?
     .send().<b>await</b>?;
 println!(<em>"{}"</em>, response.status());</code></pre>
                     <div class="install">

@@ -17,7 +17,7 @@ struct PostResponse {
 
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         let payload = CreatePost {
             title: "Hello from aioduct".into(),
@@ -26,7 +26,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         };
 
         let resp: PostResponse = client
-            .post_local("https://jsonplaceholder.typicode.com/posts")?
+            .post("https://jsonplaceholder.typicode.com/posts")?
             .json(&payload)?
             .send()
             .await?
@@ -36,7 +36,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         println!("Created post: {resp:?}");
 
         let resp: serde_json::Value = client
-            .get_local("https://jsonplaceholder.typicode.com/posts/1")?
+            .get("https://jsonplaceholder.typicode.com/posts/1")?
             .send()
             .await?
             .json()

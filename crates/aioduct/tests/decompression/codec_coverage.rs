@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(any(feature = "gzip", feature = "deflate", feature = "brotli"))]
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -19,7 +19,7 @@ use hyper::Response;
 #[cfg(feature = "gzip")]
 mod gzip_tests {
     use super::{
-        Arc, AtomicU32, Bytes, Full, HttpEngineSend, Infallible, Ordering, Response, TcpConnector,
+        Arc, AtomicU32, Bytes, Full, HttpEngine, Infallible, Ordering, Response, TcpConnector,
         TokioRuntime, h1_server_with,
     };
     use flate2::Compression;
@@ -51,7 +51,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -76,7 +76,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .head(&format!("http://{addr}/"))
             .unwrap()
@@ -104,7 +104,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -127,7 +127,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -163,7 +163,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
         for _ in 0..3 {
             let resp = client
@@ -196,7 +196,7 @@ mod gzip_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .no_decompression()
             .build()
             .unwrap();
@@ -217,8 +217,7 @@ mod gzip_tests {
 #[cfg(feature = "deflate")]
 mod deflate_tests {
     use super::{
-        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-        h1_server_with,
+        Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
     };
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
@@ -243,7 +242,7 @@ mod deflate_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let text = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -273,7 +272,7 @@ mod deflate_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -286,8 +285,7 @@ mod deflate_tests {
 #[cfg(feature = "brotli")]
 mod brotli_tests {
     use super::{
-        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-        h1_server_with,
+        Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
     };
     use std::io::Write;
 
@@ -316,7 +314,7 @@ mod brotli_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let text = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -348,7 +346,7 @@ mod brotli_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let text = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -378,7 +376,7 @@ mod brotli_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -391,8 +389,7 @@ mod brotli_tests {
 #[cfg(feature = "zstd")]
 mod zstd_tests {
     use super::{
-        Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime,
-        h1_server_with,
+        Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
     };
 
     #[tokio::test]
@@ -412,7 +409,7 @@ mod zstd_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let text = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -444,7 +441,7 @@ mod zstd_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let text = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -474,7 +471,7 @@ mod zstd_tests {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -486,7 +483,7 @@ mod zstd_tests {
 
 #[cfg(feature = "gzip")]
 mod fragmented_gzip {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime, raw_streaming_server};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -529,7 +526,7 @@ mod fragmented_gzip {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -543,7 +540,7 @@ mod fragmented_gzip {
 
 #[cfg(feature = "deflate")]
 mod fragmented_deflate {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime, raw_streaming_server};
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
@@ -585,7 +582,7 @@ mod fragmented_deflate {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()
@@ -599,7 +596,7 @@ mod fragmented_deflate {
 
 #[cfg(feature = "brotli")]
 mod fragmented_brotli {
-    use super::{Duration, HttpEngineSend, TcpConnector, TokioRuntime, raw_streaming_server};
+    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime, raw_streaming_server};
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -644,7 +641,7 @@ mod fragmented_brotli {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let resp = client
             .get(&format!("http://{addr}/"))
             .unwrap()

@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 #[cfg(feature = "tokio")]
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 #[cfg(feature = "tokio")]
 use aioduct::runtime::TokioRuntime;
 #[cfg(feature = "tokio")]
@@ -99,7 +99,7 @@ async fn redirect_should_preserve_fragment_when_location_has_none() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -153,7 +153,7 @@ async fn redirect_location_fragment_overrides_original() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -203,7 +203,7 @@ async fn configured_retry_preserves_fragment_selected_by_redirect() {
     .await;
 
     let observer = RetryTargetObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(observer.clone())
         .build()
         .unwrap();
@@ -378,7 +378,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let server = spawn_fragment_redirect_server("/target#");
                     let response = aioduct::CompioClient::new()
-                        .get_local(&format!("http://{}/start#orig", server.addr))
+                        .get(&format!("http://{}/start#orig", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -393,7 +393,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let server = spawn_fragment_redirect_server("/target");
                     let response = aioduct::CompioClient::new()
-                        .get_local(&format!("http://{}/start#", server.addr))
+                        .get(&format!("http://{}/start#", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -408,7 +408,7 @@ mod contract {
                 aioduct::runtime::CompioRuntime::block_on(async {
                     let server = spawn_two_hop_empty_fragment_server();
                     let response = aioduct::CompioClient::new()
-                        .get_local(&format!("http://{}/start#orig", server.addr))
+                        .get(&format!("http://{}/start#orig", server.addr))
                         .unwrap()
                         .send()
                         .await

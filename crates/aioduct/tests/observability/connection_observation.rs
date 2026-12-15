@@ -3,9 +3,6 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "compio")]
-use aioduct::{HttpClient, RequestBuilderExt};
-
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 use aioduct::{
     ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, ConnectionObservation,
@@ -169,9 +166,8 @@ async fn local_proxy_deadline_and_user_cancellation_have_distinct_terminals() {
                     #[cfg(feature = "rustls")]
                     let builder =
                         builder.tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs());
-                    let client = builder.build_local().unwrap();
-                    let mut send =
-                        Box::pin(client.get_local("http://origin.test/").unwrap().send());
+                    let client = builder.build().unwrap();
+                    let mut send = Box::pin(client.get("http://origin.test/").unwrap().send());
                     if cancelled {
                         let mut started = Box::pin(started.notified());
                         match futures_util::future::select(&mut send, &mut started).await {
@@ -184,8 +180,8 @@ async fn local_proxy_deadline_and_user_cancellation_have_distinct_terminals() {
                     } else {
                         assert!(
                             matches!(
-                                send.await.unwrap_err(),
-                                aioduct::AioductError::ConnectTimeout
+                                send.await.unwrap_err().inner(),
+                                Some(aioduct::AioductError::ConnectTimeout)
                             ),
                             "{proxy:?}"
                         );
@@ -289,7 +285,7 @@ async fn local_adaptive_probe_terminal_precedes_any_association() {
                 let client = aioduct::CompioClient::builder()
                     .observer(TestObserver(local_records))
                     .connect_timeout(std::time::Duration::from_millis(80))
-                    .build_local()
+                    .build()
                     .unwrap();
                 let mut send = Box::pin(
                     client
@@ -418,7 +414,7 @@ async fn local_rejected_adaptive_candidate_has_no_established_or_closed_event() 
             let client = aioduct::CompioClient::builder()
                 .pool_max_connections_per_key(1)
                 .observer(TestObserver(local_records))
-                .build_local()
+                .build()
                 .unwrap();
             let response = client
                 .forward_local(forward_request())
@@ -534,14 +530,9 @@ async fn local_origin_tls_timeout_and_cancellation_have_the_actual_phase() {
                     .observer(TestObserver(local_records))
                     .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
                     .connect_timeout(std::time::Duration::from_millis(80))
-                    .build_local()
+                    .build()
                     .unwrap();
-                let mut send = Box::pin(
-                    client
-                        .get_local(&format!("https://{address}/"))
-                        .unwrap()
-                        .send(),
-                );
+                let mut send = Box::pin(client.get(&format!("https://{address}/")).unwrap().send());
                 if cancelled {
                     let mut started = Box::pin(started.notified());
                     assert!(matches!(
@@ -551,8 +542,8 @@ async fn local_origin_tls_timeout_and_cancellation_have_the_actual_phase() {
                     drop(send);
                 } else {
                     assert!(matches!(
-                        send.await.unwrap_err(),
-                        aioduct::AioductError::ConnectTimeout
+                        send.await.unwrap_err().inner(),
+                        Some(aioduct::AioductError::ConnectTimeout)
                     ));
                 }
             });
@@ -750,14 +741,13 @@ async fn establishment_timeout_and_cancellation_are_distinct_terminals() {
     for cancelled in [false, true] {
         let records = Arc::new(Records::default());
         let connector = PausedConnector::default();
-        let client =
-            aioduct::HttpEngineSend::<TokioRuntime, PausedConnector>::builder_with_connector(
-                connector.clone(),
-            )
-            .observer(TestObserver(records.clone()))
-            .connect_timeout(std::time::Duration::from_millis(60))
-            .build()
-            .unwrap();
+        let client = aioduct::HttpEngine::<TokioRuntime, PausedConnector>::builder_with_connector(
+            connector.clone(),
+        )
+        .observer(TestObserver(records.clone()))
+        .connect_timeout(std::time::Duration::from_millis(60))
+        .build()
+        .unwrap();
         let mut send = Box::pin(client.get("http://127.0.0.1:9/").unwrap().send());
         if cancelled {
             tokio::select! {
@@ -793,15 +783,17 @@ async fn local_establishment_timeout_and_cancellation_are_distinct_terminals() {
         tokio::task::spawn_blocking(move || {
             compio_runtime::Runtime::new().unwrap().block_on(async {
                 let connector = PausedConnector::default();
-                let client = aioduct::HttpEngineLocal::<
+                let client = aioduct::HttpEngine::<
                     aioduct::runtime::compio_rt::CompioRuntime,
                     PausedConnector,
+                    aioduct::NoopObserver,
+                    aioduct::LocalMode,
                 >::builder_with_connector(connector.clone())
                 .observer(TestObserver(local_records))
                 .connect_timeout(std::time::Duration::from_millis(60))
-                .build_local()
+                .build()
                 .unwrap();
-                let mut send = Box::pin(client.get_local("http://127.0.0.1:9/").unwrap().send());
+                let mut send = Box::pin(client.get("http://127.0.0.1:9/").unwrap().send());
                 if cancelled {
                     let mut started = Box::pin(connector.0.notified());
                     match futures_util::future::select(&mut send, &mut started).await {
@@ -811,8 +803,8 @@ async fn local_establishment_timeout_and_cancellation_are_distinct_terminals() {
                     drop(send);
                 } else {
                     assert!(matches!(
-                        send.await.unwrap_err(),
-                        aioduct::AioductError::ConnectTimeout
+                        send.await.unwrap_err().inner(),
+                        Some(aioduct::AioductError::ConnectTimeout)
                     ));
                 }
             });
@@ -837,7 +829,7 @@ async fn fresh_connection_creates_one_owner_and_reuse_keeps_one_association() {
         Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(b"ok"))))
     });
     let records = Arc::new(Records::default());
-    let client = aioduct::HttpEngineSend::<TokioRuntime, TcpConnector, _>::builder()
+    let client = aioduct::HttpEngine::<TokioRuntime, TcpConnector, _>::builder()
         .observer(TestObserver(records.clone()))
         .build()
         .unwrap();
@@ -929,7 +921,7 @@ fn local_establishment_only_state_is_not_retained_in_the_registry() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = aioduct::CompioClient::builder()
             .observer(EstablishmentOnly(drops.clone()))
-            .build_local()
+            .build()
             .unwrap();
         let response = client
             .get(&format!("http://{address}/"))

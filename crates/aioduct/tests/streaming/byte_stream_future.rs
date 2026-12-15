@@ -76,7 +76,7 @@ fn generic_byte_reader_runs_on_compio_without_send_bound() {
     let url = server_url();
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let response = aioduct::CompioClient::new()
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .send()
             .await

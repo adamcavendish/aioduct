@@ -1,9 +1,9 @@
-use super::{Bytes, Duration, HttpEngineSend, TcpConnector, TokioRuntime};
+use super::{Bytes, Duration, HttpEngine, TcpConnector, TokioRuntime};
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
-fn client(addrs: &[SocketAddr], limit: usize) -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn client(addrs: &[SocketAddr], limit: usize) -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .local_address("127.0.0.1".parse().unwrap())
         .http3_config(super::loopback_quic_config())
         .resolve_to_addrs("candidates.test", addrs)

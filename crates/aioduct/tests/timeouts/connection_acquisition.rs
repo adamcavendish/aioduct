@@ -8,7 +8,7 @@ use std::time::Duration;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 use aioduct::{
-    AioductError, HttpEngineSend, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
+    AioductError, HttpEngine, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
 };
 use bytes::Bytes;
 use http_body_util::Full;

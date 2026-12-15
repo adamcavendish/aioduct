@@ -1,4 +1,4 @@
-use super::{CompioRuntime, Duration, HttpEngineLocal, TcpConnector};
+use super::{CompioClient, Duration};
 
 // ── HTTP CONNECT tunnel proxy for HTTPS via local engine (connect_tunnel_local) ─
 
@@ -44,15 +44,15 @@ fn test_compio_http_connect_tunnel_proxy_local() {
     let proxy_addr = rx.recv().unwrap();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         // HTTPS request triggers CONNECT tunnel through the proxy
         let result = client
-            .get_local("https://example.com/secure")
+            .get("https://example.com/secure")
             .unwrap()
             .send()
             .await;
@@ -120,18 +120,18 @@ fn test_compio_http_connect_tunnel_with_auth_local() {
     let proxy_addr = rx.recv().unwrap();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .proxy(
                 aioduct::proxy::ProxyConfig::http(&format!("http://{proxy_addr}"))
                     .unwrap()
                     .basic_auth("Aladdin", "open sesame"),
             )
             .timeout(Duration::from_secs(2))
-            .build_local()
+            .build()
             .unwrap();
 
         let result = client
-            .get_local("https://example.com/auth-tunnel")
+            .get("https://example.com/auth-tunnel")
             .unwrap()
             .send()
             .await;

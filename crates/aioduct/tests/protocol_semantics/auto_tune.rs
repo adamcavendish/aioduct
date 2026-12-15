@@ -1,11 +1,11 @@
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{AutoTuneConfig, HttpEngineSend};
+use aioduct::{AutoTuneConfig, HttpEngine};
 
 #[tokio::test]
 async fn large_known_body_uses_h1_pool_key() {
     let (addr, _) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .auto_tune(AutoTuneConfig::default().large_body_threshold(4))
         .build()
         .expect("client should build");
@@ -34,7 +34,7 @@ async fn large_known_body_uses_h1_pool_key() {
 #[tokio::test]
 async fn auto_tune_disabled_keeps_auto_pool_key() {
     let (addr, _) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .post(&format!("http://{addr}/upload"))
@@ -66,7 +66,7 @@ async fn explicit_version_is_preserved_over_auto_tune() {
             )))
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::new(
             aioduct_test_server::tls::make_client_config(&cert),
         ))

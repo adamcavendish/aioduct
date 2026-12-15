@@ -44,6 +44,141 @@ pub struct SendMode;
 ///     assert_send(resp.upgrade());
 /// }
 /// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::HttpEngine<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::RequestBuilder<'static, (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<aioduct::OwnedRequestBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+/// ```
+///
+/// `SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
+/// and [`HttpEngine`](crate::HttpEngine) are rejected at compile time for `LocalMode`:
+///
+/// ```compile_fail,E0599
+/// fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+///     let _ = b.connection_coalescing(true);
+/// }
+/// ```
+#[cfg_attr(
+    unix,
+    doc = r#"
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.unix_socket("/tmp/test.sock");
+}
+```
+"#
+)]
+#[cfg_attr(
+    all(feature = "http3", feature = "rustls"),
+    doc = r#"
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.http3(true);
+}
+```
+
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.alt_svc_h3(true);
+}
+```
+
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.h3_zero_rtt(false);
+}
+```
+
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.http3_config(aioduct::Http3Config::default());
+}
+```
+
+```compile_fail,E0599
+fn check(
+    b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>,
+    factory: std::sync::Arc<dyn aioduct::H3UdpSocketFactory>,
+) {
+    let _ = b.h3_udp_socket_factory(factory);
+}
+```
+"#
+)]
+#[cfg_attr(
+    all(feature = "tokio", feature = "http3", feature = "rustls"),
+    doc = r#"
+```compile_fail,E0599
+fn check() {
+    let _ = aioduct::HttpEngine::<
+        aioduct::runtime::tokio_rt::TokioRuntime,
+        aioduct::runtime::tokio_rt::TcpConnector,
+        aioduct::NoopObserver,
+        aioduct::LocalMode,
+    >::with_http3();
+}
+```
+
+```compile_fail,E0599
+fn check() {
+    let _ = aioduct::HttpEngine::<
+        aioduct::runtime::tokio_rt::TokioRuntime,
+        aioduct::runtime::tokio_rt::TcpConnector,
+        aioduct::NoopObserver,
+        aioduct::LocalMode,
+    >::with_alt_svc_h3();
+}
+```
+
+```compile_fail,E0599
+fn check() {
+    let _ = aioduct::HttpEngine::<
+        aioduct::runtime::tokio_rt::TokioRuntime,
+        aioduct::runtime::tokio_rt::TcpConnector,
+        aioduct::NoopObserver,
+        aioduct::LocalMode,
+    >::with_http3_connector(aioduct::runtime::tokio_rt::TcpConnector::default());
+}
+```
+
+```compile_fail,E0599
+fn check() {
+    let _ = aioduct::HttpEngine::<
+        aioduct::runtime::tokio_rt::TokioRuntime,
+        aioduct::runtime::tokio_rt::TcpConnector,
+        aioduct::NoopObserver,
+        aioduct::LocalMode,
+    >::with_alt_svc_h3_connector(aioduct::runtime::tokio_rt::TcpConnector::default());
+}
+```
+"#
+)]
+#[cfg_attr(
+    feature = "compio",
+    doc = r#"
+```compile_fail,E0277
+fn assert_send<T: Send>(_: T) {}
+fn check(client: aioduct::CompioClient) {
+    assert_send(client.get("http://example.com").unwrap().send());
+}
+```
+"#
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LocalMode;
 
@@ -431,6 +566,15 @@ pub(crate) mod sealed {
 
     #[allow(async_fn_in_trait)]
     pub trait Sealed: Copy + 'static {
+        type PoolBody: 'static;
+        type DiscoveryAnswers: futures_core::Stream<Item = Result<crate::runtime::EndpointAnswer, AioductError>>
+            + Unpin
+            + 'static;
+        type H1Returns: Clone + Default;
+        type ObserverHandle<O>: Clone;
+        #[cfg(feature = "tower")]
+        type TowerConnectorSlot: Clone;
+
         type ResponseBodyInner: http_body::Body<Data = Bytes, Error = AioductError>
             + Unpin
             + 'static;
@@ -450,6 +594,13 @@ pub(crate) mod sealed {
     }
 
     impl Sealed for super::SendMode {
+        type PoolBody = crate::body::RequestBodySend;
+        type DiscoveryAnswers = crate::runtime::EndpointAnswers;
+        type H1Returns = crate::client::SendH1Returns;
+        type ObserverHandle<O> = std::sync::Arc<O>;
+        #[cfg(feature = "tower")]
+        type TowerConnectorSlot = crate::connector::TowerConnectorSendSlot;
+
         type ResponseBodyInner = SendResponseInner;
         type BodyOwner = SendBodyOwner;
         type SseContinuation = SendSseSlot;
@@ -471,6 +622,13 @@ pub(crate) mod sealed {
     }
 
     impl Sealed for super::LocalMode {
+        type PoolBody = crate::body::RequestBodyLocal;
+        type DiscoveryAnswers = crate::runtime::LocalEndpointAnswers;
+        type H1Returns = crate::client::LocalH1Returns;
+        type ObserverHandle<O> = std::rc::Rc<O>;
+        #[cfg(feature = "tower")]
+        type TowerConnectorSlot = crate::connector::TowerConnectorLocalSlot;
+
         type ResponseBodyInner = LocalResponseInner;
         type BodyOwner = LocalBodyOwner;
         type SseContinuation = LocalSseSlot;
@@ -490,6 +648,117 @@ pub(crate) mod sealed {
             crate::upgrade::on_upgrade_local(&mut response, pending).await
         }
     }
+
+    pub trait EngineModeSealed<R, C, O>: super::ExecutionMode {
+        fn build_engine(
+            builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
+        ) -> Result<crate::client::HttpEngine<R, C, O, Self>, AioductError>;
+
+        fn send_request<'a>(
+            request: crate::request::RequestBuilder<'a, R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<
+                crate::response::Response<crate::response::ResponseBody<Self>>,
+                AioductError,
+            >,
+        >
+        where
+            O: crate::observer::Observer;
+    }
+
+    impl<R, C, O> EngineModeSealed<R, C, O> for super::SendMode
+    where
+        R: crate::runtime::RuntimePoll,
+        C: crate::runtime::ConnectorSend,
+        O: crate::observer::Observer + Send + Sync,
+        O::Context: Send,
+        O::Observation: Send + Sync,
+        O::ConnectionObservation: Send + Sync,
+    {
+        #[inline]
+        fn build_engine(
+            builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
+        ) -> Result<crate::client::HttpEngine<R, C, O, Self>, AioductError> {
+            builder.build_send_inner()
+        }
+
+        #[inline]
+        fn send_request<'a>(
+            request: crate::request::RequestBuilder<'a, R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<
+                crate::response::Response<crate::response::ResponseBody<Self>>,
+                AioductError,
+            >,
+        > {
+            request.send_send_inner()
+        }
+    }
+
+    impl<R, C, O> EngineModeSealed<R, C, O> for super::LocalMode
+    where
+        R: crate::runtime::RuntimeLocal,
+        C: crate::runtime::ConnectorLocal + Clone,
+        O: crate::observer::Observer,
+    {
+        #[inline]
+        fn build_engine(
+            builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
+        ) -> Result<crate::client::HttpEngine<R, C, O, Self>, AioductError> {
+            builder.build_local_inner()
+        }
+
+        #[inline]
+        fn send_request<'a>(
+            request: crate::request::RequestBuilder<'a, R, C, O, Self>,
+        ) -> impl std::future::Future<
+            Output = Result<
+                crate::response::Response<crate::response::ResponseBody<Self>>,
+                AioductError,
+            >,
+        > {
+            request.send_local_inner()
+        }
+    }
+}
+
+/// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
+/// runtime, connector, and observer for building [`HttpEngine`](crate::HttpEngine)
+/// and sending [`RequestBuilder`](crate::RequestBuilder) requests.
+///
+/// Implemented only for:
+/// - [`SendMode`] with `R: RuntimePoll`, `C: ConnectorSend`, and `Send + Sync` observers
+/// - [`LocalMode`] with `R: RuntimeLocal`, `C: ConnectorLocal + Clone`, and any `Observer`
+///
+/// Downstream crates cannot implement this trait:
+///
+/// ```compile_fail,E0277
+/// #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// struct CustomMode;
+/// impl aioduct::EngineMode<(), (), aioduct::NoopObserver> for CustomMode {}
+/// ```
+pub trait EngineMode<R, C, O = crate::observer::NoopObserver>:
+    ExecutionMode + sealed::EngineModeSealed<R, C, O>
+{
+}
+
+impl<R, C, O> EngineMode<R, C, O> for SendMode
+where
+    R: crate::runtime::RuntimePoll,
+    C: crate::runtime::ConnectorSend,
+    O: crate::observer::Observer + Send + Sync,
+    O::Context: Send,
+    O::Observation: Send + Sync,
+    O::ConnectionObservation: Send + Sync,
+{
+}
+
+impl<R, C, O> EngineMode<R, C, O> for LocalMode
+where
+    R: crate::runtime::RuntimeLocal,
+    C: crate::runtime::ConnectorLocal + Clone,
+    O: crate::observer::Observer,
+{
 }
 
 /// Sealed execution mode implemented only for [`SendMode`] and [`LocalMode`].
@@ -590,5 +859,139 @@ mod tests {
         assert_unpin::<SseNext<'static, LocalMode>>();
         assert_unpin::<Upgraded<LocalMode>>();
         assert_unpin::<RawUpgraded<LocalMode>>();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn send_mode_engine_and_request_builder_are_send_and_infer_mode() {
+        fn build_inferred() -> crate::TokioClient {
+            crate::HttpEngine::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap()
+        }
+
+        fn new_inferred() -> crate::TokioClient {
+            crate::HttpEngine::new()
+        }
+
+        assert_send::<crate::TokioClient>();
+        assert_send::<
+            crate::RequestBuilder<
+                'static,
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+        assert_send::<
+            crate::OwnedRequestBuilder<
+                crate::runtime::tokio_rt::TokioRuntime,
+                crate::runtime::tokio_rt::TcpConnector,
+            >,
+        >();
+
+        let client = build_inferred();
+        let _ = new_inferred();
+        let fut = client.get("http://example.com").unwrap().send();
+        assert_send_val(&fut);
+        let owned_fut = crate::RequestBuilderExt::send(
+            crate::HttpClient::get(&client, "http://example.com").unwrap(),
+        );
+        assert_send_val(&owned_fut);
+        let resolve_fut = client.resolve_all("127.0.0.1", 80);
+        assert_send_val(&resolve_fut);
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn local_mode_engine_infers_mode_on_builder_and_new() {
+        fn build_inferred() -> crate::CompioClient {
+            crate::HttpEngine::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap()
+        }
+
+        fn new_inferred() -> crate::CompioClient {
+            crate::HttpEngine::new()
+        }
+
+        let _client = build_inferred();
+        let _ = new_inferred();
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn local_mode_accepts_non_send_observer() {
+        struct LocalRcObserver(std::rc::Rc<std::cell::Cell<u32>>);
+
+        impl crate::Observer for LocalRcObserver {
+            type Context = std::rc::Rc<str>;
+            type Observation = crate::NoopRequestObservation;
+            type ConnectionObservation = crate::NoopConnectionObservation;
+
+            fn begin(
+                &self,
+                _info: crate::RequestInfo<'_>,
+                _context: Option<Self::Context>,
+            ) -> (crate::Interest, Self::Observation) {
+                self.0.set(self.0.get() + 1);
+                (crate::Interest::EMPTY, crate::NoopRequestObservation)
+            }
+
+            fn begin_connection(&self) -> (crate::Interest, Self::ConnectionObservation) {
+                (crate::Interest::EMPTY, crate::NoopConnectionObservation)
+            }
+        }
+
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let client = crate::CompioClient::builder()
+            .observer(LocalRcObserver(hits))
+            .build()
+            .unwrap();
+        let _req = client
+            .get("http://example.com")
+            .unwrap()
+            .observation_context(std::rc::Rc::from("ctx"));
+    }
+
+    #[test]
+    fn send_mode_builder_is_send_and_exposes_send_only_setters_without_runtime_bounds() {
+        assert_send::<crate::HttpEngineBuilder<(), (), crate::NoopObserver, SendMode>>();
+
+        // Positive counterpart to the `LocalMode` `compile_fail,E0599` doctests,
+        // ensuring those tests prove mode rejection rather than missing `R`/`C` bounds.
+        let check = |b: crate::HttpEngineBuilder<(), (), crate::NoopObserver, SendMode>| {
+            let b = b.connection_coalescing(true);
+            #[cfg(unix)]
+            let b = b.unix_socket("/tmp/test.sock");
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            let b = {
+                let b = b
+                    .h3_zero_rtt(false)
+                    .http3_config(crate::Http3Config::default());
+                let _ = b.http3(true);
+                let _ =
+                    |b: crate::HttpEngineBuilder<(), (), crate::NoopObserver, SendMode>,
+                     factory: std::sync::Arc<dyn crate::H3UdpSocketFactory>| {
+                        b.h3_udp_socket_factory(factory)
+                    };
+                crate::HttpEngineBuilder::<(), (), crate::NoopObserver, SendMode>::new(())
+                    .alt_svc_h3(true)
+            };
+            #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+            let _ = || {
+                let _ = crate::TokioClient::with_http3();
+                let _ = crate::TokioClient::with_alt_svc_h3();
+                let _ = crate::TokioClient::with_http3_connector(
+                    crate::runtime::tokio_rt::TcpConnector,
+                );
+                let _ = crate::TokioClient::with_alt_svc_h3_connector(
+                    crate::runtime::tokio_rt::TcpConnector,
+                );
+            };
+            let _ = b;
+        };
+        let _ = check;
     }
 }

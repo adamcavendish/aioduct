@@ -6,7 +6,7 @@ use std::time::Duration;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
-    AioductError, CONTENT_DIGEST, HttpCache, HttpEngineSend, MessageSignatureBase,
+    AioductError, CONTENT_DIGEST, HttpCache, HttpEngine, MessageSignatureBase,
     MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError,
     sha256_content_digest_value_from_digest,
 };
@@ -70,7 +70,7 @@ async fn automatic_signing_covers_configured_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-final"),
             http::HeaderValue::from_static("configured"),
@@ -132,7 +132,7 @@ async fn async_automatic_signing_covers_configured_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-final"),
             http::HeaderValue::from_static("configured"),
@@ -176,7 +176,7 @@ async fn manual_signature_headers_are_preserved_without_automatic_signing() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -212,7 +212,7 @@ async fn automatic_signing_merges_existing_signature_headers_by_label() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(basic_config(), sign_new)
         .build()
         .unwrap();
@@ -237,7 +237,7 @@ async fn automatic_signing_merges_existing_signature_headers_by_label() {
 
 #[tokio::test]
 async fn signer_error_aborts_request() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(basic_config(), fail_signing)
         .build()
         .unwrap();
@@ -272,7 +272,7 @@ async fn async_signer_error_aborts_request_before_dispatch() {
             "async failed".to_owned(),
         )))
     };
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature_async(basic_config(), signer)
         .build()
         .unwrap();
@@ -326,7 +326,7 @@ async fn digest_retry_signature_covers_retry_authorization() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .message_signature(config, signer)
         .build()
@@ -382,7 +382,7 @@ async fn automatic_content_digest_is_inserted_before_signing() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
         .message_signature(config, signer)
         .build()
@@ -442,7 +442,7 @@ async fn automatic_content_digest_preserves_manual_header() {
     .await;
 
     let manual = "sha-256=:bWFudWFs:";
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
         .message_signature(config, signer)
         .build()
@@ -492,7 +492,7 @@ async fn automatic_content_digest_participates_in_cache_vary() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
         .cache(HttpCache::new())
         .build()
@@ -538,7 +538,7 @@ async fn automatic_content_digest_rejects_streaming_body_without_manual_digest()
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
         .build()
         .unwrap();
@@ -598,7 +598,7 @@ async fn automatic_content_digest_accepts_streaming_body_with_explicit_helper_va
         .map_err(|never| match never {})
         .boxed_unsync();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
         .message_signature(config, signer)
         .build()
@@ -658,7 +658,7 @@ async fn forwarding_signature_covers_rewritten_upstream_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(config, signer)
         .build()
         .unwrap();
@@ -711,7 +711,7 @@ async fn forwarding_async_signing_is_included_in_timeout() {
         tokio::time::sleep(Duration::from_secs(10)).await;
         Ok::<_, AioductError>(b"late".to_vec())
     };
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature_async(basic_config(), signer)
         .build()
         .unwrap();
@@ -740,7 +740,7 @@ async fn forwarding_stale_retry_preserves_signed_headers() {
     let config = basic_config().component(MessageSignatureComponent::header(
         HeaderName::from_static("x-forward-final"),
     ));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(config, sign_new)
         .build()
         .unwrap();
@@ -778,7 +778,7 @@ async fn stale_connection_replay_is_resigned() {
         Ok(format!("signed-{count}").into_bytes())
     };
     let (addr, _counter) = aioduct_test_server::stale::h1_rst_on_reuse().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .message_signature(basic_config(), signer)
         .build()
         .unwrap();
@@ -808,7 +808,7 @@ async fn signing_covers_netrc_credentials_and_application_trace_headers() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .netrc(aioduct::Netrc::parse(
             "machine 127.0.0.1 login user password pass",
         ))

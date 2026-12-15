@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TestObserver, TokioRuntime, h1_server_with, h2_server_with,
 };
 // ── 19. H2c prior knowledge ──────────────────────────────────────────────────
@@ -11,7 +11,7 @@ async fn h2c_prior_knowledge_works() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -48,7 +48,7 @@ async fn reset_before_first_h2_response_removes_the_published_sender() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -88,7 +88,7 @@ async fn no_connection_reuse_opens_new_connections() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -130,7 +130,7 @@ async fn h2_pool_hit_reuses_connection() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -180,7 +180,7 @@ async fn h2_concurrent_requests_multiplex_single_connection() {
     .await;
 
     let client = Arc::new(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .unwrap(),
@@ -220,7 +220,7 @@ async fn stale_connection_retry_on_rst() {
     // open a fresh connection and succeed.
     let (addr, counter) = aioduct_test_server::stale::h1_rst_on_reuse().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -263,7 +263,7 @@ async fn stale_connection_retry_on_rst() {
 async fn stale_connection_retry_on_fin() {
     let (addr, counter) = aioduct_test_server::stale::h1_fin_on_reuse().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -307,7 +307,7 @@ async fn tls_connection_exercises_tls_path() {
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -344,7 +344,7 @@ async fn tls_h1_connection_path() {
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -378,7 +378,7 @@ async fn tls_h2_multiplex_checkin_path() {
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
     let client = Arc::new(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(connector)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(5))
@@ -463,7 +463,7 @@ async fn http_proxy_injects_proxy_authorization() {
         .unwrap()
         .basic_auth("user", "secret");
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
         .build()
@@ -499,7 +499,7 @@ async fn h2_pool_hit_observer_reports_hit() {
 
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .observer(obs.clone())
         .build()
@@ -545,7 +545,7 @@ async fn no_connection_reuse_prevents_pool_checkin_h2() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -581,7 +581,7 @@ async fn h1_pool_hit_reuses_connection() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
@@ -628,7 +628,7 @@ async fn tls_no_alpn_falls_to_h1() {
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .timeout(Duration::from_secs(5))
         .build()
@@ -656,7 +656,7 @@ async fn tls_h2_sequential_reuses_connection() {
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
@@ -688,7 +688,7 @@ async fn h2_goaway_triggers_fresh_connection() {
     // Server sends GOAWAY after 2 requests
     let (addr, counter) = aioduct_test_server::h2::h2_goaway_after(2).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -781,7 +781,7 @@ async fn proxy_settings_injects_authorization_on_http() {
 
     let settings = aioduct::ProxySettings::all(proxy);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .timeout(Duration::from_secs(5))
         .build()
@@ -814,7 +814,7 @@ async fn stale_retry_rst_every_n_succeeds() {
     // request attempts reuse and hits a stale (RST'd) connection, triggering retry.
     let (addr, counter) = aioduct_test_server::stale::h1_rst_every_n(2).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -866,7 +866,7 @@ async fn h2_pool_hit_after_concurrent_establishment() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();

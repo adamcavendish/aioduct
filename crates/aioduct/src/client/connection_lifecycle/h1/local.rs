@@ -19,7 +19,7 @@ use crate::runtime::RuntimeLocal;
 /// hooks. Only a terminal message crosses that boundary. The pool and sender
 /// stay on their establishing runtime.
 #[derive(Clone, Default)]
-pub(in crate::client) struct LocalH1Returns(Rc<RefCell<Option<ActiveLocalReturns>>>);
+pub struct LocalH1Returns(Rc<RefCell<Option<ActiveLocalReturns>>>);
 
 struct ActiveLocalReturns {
     returns: Rc<Returns>,

@@ -260,8 +260,8 @@ runtime_host_test!(
 runtime_host_test!(
     compio_omits_automatic_host_on_h2,
     aioduct::CompioClient,
-    build_local,
-    get_local,
+    build,
+    get,
     |future| { compio_runtime::Runtime::new().unwrap().block_on(future) }
 );
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
 use aioduct_test_server::TokioExec;
@@ -185,7 +185,7 @@ async fn forward_h1_upgrade_restores_host_after_connection_option_sanitization()
         .header(http::header::UPGRADE, "websocket")
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -206,7 +206,7 @@ async fn forward_h1_upgrade_restores_host_after_connection_option_sanitization()
 #[tokio::test]
 async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() {
     let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, ForbiddenIoConnector>::builder_with_connector(
+    let client = HttpEngine::<TokioRuntime, ForbiddenIoConnector>::builder_with_connector(
         ForbiddenIoConnector {
             attempts: attempt_tx,
         },
@@ -257,7 +257,7 @@ async fn forward_forced_h1_upgrade_rejects_missing_required_headers_before_io() 
 #[tokio::test]
 async fn forward_h1_upgrade_rejects_hook_created_or_disjoint_offers_before_io() {
     let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, ForbiddenIoConnector>::builder_with_connector(
+    let client = HttpEngine::<TokioRuntime, ForbiddenIoConnector>::builder_with_connector(
         ForbiddenIoConnector {
             attempts: attempt_tx,
         },
@@ -343,7 +343,7 @@ async fn forward_extended_connect_rejects_invalid_or_hook_mutated_protocol_befor
                 });
         }
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -421,7 +421,7 @@ async fn forward_h1_upgrade_constrains_an_expanded_hook_offer() {
         .header(http::header::UPGRADE, "websocket")
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
@@ -484,7 +484,7 @@ async fn forward_h1_upgrade_survives_response_hook_extension_clear() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/ws")
@@ -536,7 +536,7 @@ async fn forward_h1_upgrade_accepts_and_preserves_multiple_protocol_layers() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -573,7 +573,7 @@ async fn forward_h1_upgrade_rejects_an_unoffered_protocol_layer() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -608,7 +608,7 @@ async fn forward_rejects_unsolicited_incomplete_and_mismatched_h1_switches() {
         }
         let request = request.body(Full::new(Bytes::new())).unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(crate::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -637,7 +637,7 @@ async fn forward_validates_switch_against_the_constrained_upstream_offer() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| {
@@ -669,7 +669,7 @@ async fn forward_response_hook_cannot_change_selected_upgrade_protocol() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_response(|response| {
@@ -718,7 +718,7 @@ async fn forward_h1_upgrade_preserves_headers() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/ws")
@@ -760,7 +760,7 @@ async fn forward_h2c_upgrade_preserves_http2_settings_handshake() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let request = Request::builder()
         .method(http::Method::GET)
         .uri("/h2c")
@@ -812,7 +812,7 @@ async fn forward_upgrade_field_without_connection_upgrade_token_strips_upgrade_f
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/h2c-probe")
@@ -858,7 +858,7 @@ async fn forward_non_upgrade_still_strips_connection() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -896,7 +896,7 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
         .extensions_mut()
         .insert(h3::ext::Protocol::CONNECT_UDP);
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(
             format!("http://{upstream_addr}")
@@ -987,7 +987,7 @@ async fn forward_h2_extended_connect_survives_response_hook_extension_clear() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_http2_expand_to(2)
         .pool_max_in_flight_requests_per_connection(1)
         .build()
@@ -1095,7 +1095,7 @@ async fn forward_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_in_flight_requests_per_connection(2)
         .build()
         .unwrap();
@@ -1158,7 +1158,7 @@ async fn converting_the_last_h2_connect_response_retires_its_transport() {
         },
     )
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_in_flight_requests_per_connection(1)
         .build()
         .unwrap();
@@ -1233,7 +1233,7 @@ async fn no_connection_reuse_keeps_h2_connect_tunnel_alive() {
             .await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .build()
         .unwrap();
@@ -1295,7 +1295,7 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     // Rejecting the malformed CONNECT abandons a submitted exchange. Its
     // local charge may remain visible until the retiring transport is disposed.
     let disposed = async || {

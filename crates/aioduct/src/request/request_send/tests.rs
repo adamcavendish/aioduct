@@ -1,10 +1,12 @@
 use super::*;
+use crate::HttpEngine;
 use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-use http::StatusCode;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::{Method, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
-fn test_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::new()
+fn test_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::new()
 }
 
 #[tokio::test]
@@ -320,7 +322,7 @@ async fn debug_request_builder() {
     let client = test_client();
     let rb = client.get("http://example.com/path").unwrap();
     let dbg = format!("{rb:?}");
-    assert!(dbg.contains("RequestBuilderSend"));
+    assert!(dbg.contains("RequestBuilder"));
     assert!(dbg.contains("GET"));
     // No body set → body: None
     assert!(dbg.contains("body: None"), "no body set, got: {dbg}");
@@ -641,7 +643,7 @@ async fn configured_retry_preserves_configured_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-finalized-request"),
             http::HeaderValue::from_static("first"),
@@ -706,7 +708,7 @@ async fn digest_retry_preserves_configured_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-finalized-request"),
@@ -742,7 +744,7 @@ async fn unsupported_digest_challenge_does_not_mutate_finalized_retry_state() {
 
     let classified_method = Arc::new(Mutex::new(None));
     let observed_method = classified_method.clone();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -782,7 +784,7 @@ async fn digest_retry_respects_configured_retry_count() {
             .unwrap())
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -813,7 +815,7 @@ async fn digest_retry_respects_configured_retry_budget() {
     })
     .await;
     let budget = crate::retry::RetryBudget::new(0, 0);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -862,7 +864,7 @@ async fn force_addr_setter() {
 async fn build_constructs_valid_request() {
     let client = test_client();
     let uri: Uri = "http://example.com/path?q=1".parse().unwrap();
-    let req = RequestBuilderSend::new(&client, Method::POST, uri, None)
+    let req = RequestBuilder::new(&client, Method::POST, uri, None)
         .header(
             HeaderName::from_static("x-custom"),
             HeaderValue::from_static("value"),
@@ -1001,7 +1003,7 @@ async fn build_with_streaming_body() {
 async fn new_owned_creates_valid_request() {
     let client = test_client();
     let uri: Uri = "http://example.com/path".parse().unwrap();
-    let req = RequestBuilderSend::new_owned(client, Method::GET, uri, None)
+    let req = RequestBuilder::new_owned(client, Method::GET, uri, None)
         .header_str("x-custom", "value")
         .unwrap()
         .build()

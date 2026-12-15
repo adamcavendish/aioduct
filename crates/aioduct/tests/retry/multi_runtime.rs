@@ -372,7 +372,7 @@ mod contract {
                         b"recovered",
                     );
                     let response = Client::new()
-                        .get_local(&recorder.url())
+                        .get(&recorder.url())
                         .unwrap()
                         .retry(fast_retry(3))
                         .send()
@@ -393,7 +393,7 @@ mod contract {
                         b"unavailable",
                     );
                     let response = Client::new()
-                        .post_local(&recorder.url())
+                        .post(&recorder.url())
                         .unwrap()
                         .body("payload")
                         .retry(fast_retry(2))
@@ -413,7 +413,7 @@ mod contract {
                         b"unavailable",
                     );
                     let response = Client::new()
-                        .get_local(&recorder.url())
+                        .get(&recorder.url())
                         .unwrap()
                         .retry(fast_retry(2))
                         .send()
@@ -431,7 +431,7 @@ mod contract {
                     let recorder = RetryRecorder::spawn_retry_after_then_ok("0", b"after-zero");
                     let started = Instant::now();
                     let response = Client::new()
-                        .get_local(&recorder.url())
+                        .get(&recorder.url())
                         .unwrap()
                         .retry(
                             RetryConfig::default()
@@ -462,7 +462,7 @@ mod contract {
                         b"post-ok",
                     );
                     let response = Client::new()
-                        .post_local(&recorder.url())
+                        .post(&recorder.url())
                         .unwrap()
                         .body("replay-me")
                         .retry(retry_503_classifier())
@@ -484,7 +484,7 @@ mod contract {
                         b"unavailable",
                     );
                     let response = Client::new()
-                        .get_local(&recorder.url())
+                        .get(&recorder.url())
                         .unwrap()
                         .retry(suppress_503_classifier())
                         .send()
@@ -504,16 +504,8 @@ mod contract {
                         StatusCode::SERVICE_UNAVAILABLE,
                         b"client-default",
                     );
-                    let client = Client::builder()
-                        .retry(fast_retry(2))
-                        .build_local()
-                        .unwrap();
-                    let response = client
-                        .get_local(&recorder.url())
-                        .unwrap()
-                        .send()
-                        .await
-                        .unwrap();
+                    let client = Client::builder().retry(fast_retry(2)).build().unwrap();
+                    let response = client.get(&recorder.url()).unwrap().send().await.unwrap();
                     recorder
                         .assert_ok_after_get_attempts(response, "client-default", 2)
                         .await;

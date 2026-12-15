@@ -1,7 +1,4 @@
-use super::{
-    BodyExt, Bytes, CompioRuntime, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    start_server_with_tokio,
-};
+use super::{BodyExt, Bytes, CompioClient, Full, Infallible, Response, start_server_with_tokio};
 
 #[test]
 fn test_compio_streaming_body_request() {
@@ -16,7 +13,7 @@ fn test_compio_streaming_body_request() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
 
         // Create a streaming body (non-buffered) -- this exercises the
         // RequestBody::Streaming branch at execute_local.rs line 58
@@ -26,7 +23,7 @@ fn test_compio_streaming_body_request() {
                 .boxed_unsync();
 
         let resp = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .body_stream(stream_body)
             .send()
@@ -63,7 +60,7 @@ fn test_compio_streaming_body_not_replayable_on_redirect() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
 
         let stream_body: aioduct::body::RequestBodySend =
             http_body_util::Full::new(Bytes::from("stream-data"))
@@ -71,7 +68,7 @@ fn test_compio_streaming_body_not_replayable_on_redirect() {
                 .boxed_unsync();
 
         let resp = client
-            .post_local(&format!("http://{redirect_addr}/"))
+            .post(&format!("http://{redirect_addr}/"))
             .unwrap()
             .body_stream(stream_body)
             .send()
@@ -108,9 +105,9 @@ fn test_compio_bytes_stream_exposes_trailers() {
     let addr = rx.recv().unwrap();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await

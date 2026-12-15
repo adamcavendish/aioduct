@@ -11,8 +11,7 @@ use tokio::net::TcpListener;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
-    HttpEngineSend, Interest, NoopConnectionObservation, NoopRequestObservation, Observer,
-    RequestInfo,
+    HttpEngine, Interest, NoopConnectionObservation, NoopRequestObservation, Observer, RequestInfo,
 };
 
 struct LifecycleObserver;
@@ -80,7 +79,7 @@ async fn test_upgrade_websocket() {
         conn.await.unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -145,7 +144,7 @@ async fn test_upgrade_flush_and_shutdown() {
             .await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/ws"))
         .unwrap()
@@ -194,7 +193,7 @@ async fn upgrade_into_inner_preserves_buffered_io_with_lifecycle_observation() {
         assert_eq!(socket.read_u8().await.unwrap(), b'b');
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector, _>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector, _>::builder()
         .observer(LifecycleObserver)
         .build()
         .unwrap();

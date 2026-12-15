@@ -5,13 +5,13 @@
 
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use tokio::io::AsyncWriteExt;
 
-fn client_with_read_timeout() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn client_with_read_timeout() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .timeout(Duration::from_secs(3))
         .read_timeout(Duration::from_secs(2))
         .build()
@@ -54,7 +54,7 @@ async fn chunked_takes_priority_over_content_length() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()

@@ -109,7 +109,7 @@ where
     R: crate::runtime::RuntimePoll,
     C: crate::runtime::ConnectorSend + Default,
 {
-    let client = crate::HttpEngineSend::<R, C>::new();
+    let client = crate::HttpEngine::<R, C>::new();
     let stream = client
         .dial_tcp(
             &http::Uri::from_static("http://localhost/"),
@@ -178,7 +178,7 @@ where
     R: crate::runtime::RuntimeLocal,
     C: crate::runtime::ConnectorLocal + Clone + Default,
 {
-    let client = crate::HttpEngineLocal::<R, C>::new();
+    let client = crate::HttpEngine::<R, C, crate::NoopObserver, crate::LocalMode>::new();
     let stream = client
         .dial_tcp(
             &http::Uri::from_static("http://localhost/"),

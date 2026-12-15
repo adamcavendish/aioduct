@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(feature = "gzip")]
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -37,7 +37,7 @@ async fn test_gzip_decompression() {
         Ok::<_, Infallible>(resp)
     };
     let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -61,7 +61,7 @@ async fn test_gzip_accept_encoding_header() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(accept))))
     };
     let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let text = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -93,7 +93,7 @@ async fn test_no_decompression_passthrough() {
         Ok::<_, Infallible>(resp)
     };
     let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_decompression()
         .build()
         .unwrap();
@@ -128,7 +128,7 @@ async fn test_deflate_decompression() {
         Ok::<_, Infallible>(resp)
     };
     let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let text = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -161,7 +161,7 @@ async fn test_get_no_content_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -184,7 +184,7 @@ async fn test_gzip_empty_body_head_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .head(&format!("http://{addr}/gzip"))
         .unwrap()
@@ -208,7 +208,7 @@ async fn test_custom_accept_encoding_preserved() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -244,7 +244,7 @@ async fn malformed_gzip_body_returns_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -312,7 +312,7 @@ async fn content_length_mismatch_too_long_poisons_reuse() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -374,7 +374,7 @@ async fn content_length_removed_after_decompression() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -417,7 +417,7 @@ async fn decompressed_body_empty_is_ok() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -461,7 +461,7 @@ async fn decompress_gzip_round_trip_with_large_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -511,7 +511,7 @@ async fn trailer_frame_passes_through_decompress() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -569,7 +569,7 @@ async fn decompress_brotli_round_trip() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -601,7 +601,7 @@ async fn decompress_zstd_round_trip() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -675,7 +675,7 @@ async fn corrupt_gzip_body_propagates_decode_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Request 1: corrupt body → must error.
     let resp = client
@@ -730,7 +730,7 @@ async fn content_encoding_brotli_with_gzip_body_errors() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -776,7 +776,7 @@ async fn gzip_bomb_rejected_by_max_decoded_size() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_decoded_size(Some(1_000_000)) // 1 MB limit
         .timeout(Duration::from_secs(10))
         .build()

@@ -8,7 +8,7 @@ use std::time::Duration;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 use aioduct::{
     AttemptEvent, ConnectionAcquisitionEvent, ConnectionAcquisitionPhase,
-    ConnectionAcquisitionResource, ConnectionAssociation, HttpEngineSend, Interest, Observer,
+    ConnectionAcquisitionResource, ConnectionAssociation, HttpEngine, Interest, Observer,
     PoolLookupResult, RequestFinish, RequestFinishReason, RequestInfo, RequestObservation,
     RequestStart, ResponseHeaders, ResponseInfo, ResponseSource,
 };
@@ -246,8 +246,8 @@ fn interests() -> Interest {
 fn client(
     records: &Arc<Records>,
     interest: Interest,
-) -> HttpEngineSend<TokioRuntime, TcpConnector, Recorder> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+) -> HttpEngine<TokioRuntime, TcpConnector, Recorder> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest,
@@ -443,7 +443,7 @@ async fn selected_body_failures_bypass_retry_with_and_without_cache_or_observati
             let records = Arc::new(Records::default());
             let errors = Arc::new(AtomicUsize::new(0));
             let statuses = Arc::new(AtomicUsize::new(0));
-            let mut builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            let mut builder = HttpEngine::<TokioRuntime, TcpConnector>::builder()
                 .retry(retry_body_errors(&errors, &statuses))
                 .timeout(Duration::from_secs(5));
             if cache {
@@ -513,12 +513,9 @@ async fn local_selected_body_failures_bypass_retry_with_and_without_cache_or_obs
             let retry = retry_body_errors(&errors, &statuses);
             let error = tokio::task::spawn_blocking(move || {
                 compio_runtime::Runtime::new().unwrap().block_on(async {
-                    let mut builder = aioduct::HttpEngineLocal::<
-                        aioduct::runtime::compio_rt::CompioRuntime,
-                        aioduct::runtime::compio_rt::TcpConnector,
-                    >::builder()
-                    .retry(retry)
-                    .timeout(Duration::from_secs(5));
+                    let mut builder = aioduct::CompioClient::builder()
+                        .retry(retry)
+                        .timeout(Duration::from_secs(5));
                     if cache {
                         builder = builder.cache(aioduct::HttpCache::new());
                     }
@@ -529,13 +526,7 @@ async fn local_selected_body_failures_bypass_retry_with_and_without_cache_or_obs
                         builder = builder.timeout(Duration::from_millis(200));
                     }
                     if matches!(mode, ObservationMode::Noop) {
-                        let result = builder
-                            .build_local()
-                            .unwrap()
-                            .get_local(&url)
-                            .unwrap()
-                            .send()
-                            .await;
+                        let result = builder.build().unwrap().get(&url).unwrap().send().await;
                         if cache {
                             result.unwrap_err()
                         } else {
@@ -547,9 +538,9 @@ async fn local_selected_body_failures_bypass_retry_with_and_without_cache_or_obs
                                 records: local_records,
                                 interest: interests(),
                             })
-                            .build_local()
+                            .build()
                             .unwrap();
-                        let mut request = client.get_local(&url).unwrap();
+                        let mut request = client.get(&url).unwrap();
                         if matches!(mode, ObservationMode::Disabled) {
                             request = request.disable_observation();
                         }
@@ -936,9 +927,9 @@ async fn local_rate_limit_cancellation_does_not_invent_pool_work() {
                     records: local_records.clone(),
                     interest: interests() | Interest::CONNECTION_ACQUISITION,
                 })
-                .build_local()
+                .build()
                 .unwrap();
-            let mut send = Box::pin(client.get_local("http://127.0.0.1:9/").unwrap().send());
+            let mut send = Box::pin(client.get("http://127.0.0.1:9/").unwrap().send());
             let mut waiting = Box::pin(local_records.rate_limit_started.notified());
             assert!(matches!(
                 futures_util::future::select(&mut send, &mut waiting).await,
@@ -984,24 +975,21 @@ async fn local_configured_retry_has_cleanup_and_actual_backoff() {
     let local_records = records.clone();
     tokio::task::spawn_blocking(move || {
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let client = aioduct::HttpEngineLocal::<
-                aioduct::runtime::compio_rt::CompioRuntime,
-                aioduct::runtime::compio_rt::TcpConnector,
-            >::builder()
-            .retry(
-                aioduct::RetryConfig::default()
-                    .max_retries(1)
-                    .initial_backoff(Duration::ZERO),
-            )
-            .observer(Recorder {
-                records: local_records,
-                interest: interests(),
-            })
-            .build_local()
-            .unwrap();
+            let client = aioduct::CompioClient::builder()
+                .retry(
+                    aioduct::RetryConfig::default()
+                        .max_retries(1)
+                        .initial_backoff(Duration::ZERO),
+                )
+                .observer(Recorder {
+                    records: local_records,
+                    interest: interests(),
+                })
+                .build()
+                .unwrap();
             assert_eq!(
                 client
-                    .get_local(&format!("http://{addr}/"))
+                    .get(&format!("http://{addr}/"))
                     .unwrap()
                     .send()
                     .await
@@ -1131,7 +1119,7 @@ async fn cache_preread_ends_before_replay_drop_and_fresh_hit_has_zero_attempts()
     .await;
     let url = format!("http://{addr}/");
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: interests(),
@@ -1365,15 +1353,12 @@ fn local_observation_accepts_non_send_state_and_fixed_response() {
     });
     let records = Rc::new(RefCell::new(Vec::new()));
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = aioduct::HttpEngineLocal::<
-            aioduct::runtime::compio_rt::CompioRuntime,
-            aioduct::runtime::compio_rt::TcpConnector,
-        >::builder()
-        .observer(LocalObserver(records.clone()))
-        .build_local()
-        .unwrap();
+        let client = aioduct::CompioClient::builder()
+            .observer(LocalObserver(records.clone()))
+            .build()
+            .unwrap();
         let response: aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>> = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .observation_context(Rc::new(()))
             .send()
@@ -1452,7 +1437,7 @@ async fn cache_revalidation_and_stale_fallback_keep_selected_identity_and_attemp
         })
         .await;
         let records = Arc::new(Records::default());
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .observer(Recorder {
                 records: records.clone(),
                 interest: interests(),
@@ -1622,7 +1607,7 @@ async fn cache_preread_decode_failure_keeps_headers_and_is_not_ended() {
     })
     .await;
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: interests(),
@@ -1666,7 +1651,7 @@ async fn request_timeout_still_covers_internal_cache_preread() {
         std::future::pending::<()>().await;
     });
     let records = Arc::new(Records::default());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(Recorder {
             records: records.clone(),
             interest: interests(),

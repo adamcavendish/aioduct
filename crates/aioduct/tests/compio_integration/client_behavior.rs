@@ -1,16 +1,7 @@
 use super::{
-    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    service_fn, start_server_tokio, start_server_with_tokio,
+    Bytes, CompioClient, Duration, Full, Infallible, Response, service_fn, start_server_tokio,
+    start_server_with_tokio,
 };
-
-#[cfg(unix)]
-#[test]
-fn fixed_unix_socket_is_rejected_by_the_local_builder() {
-    let client = aioduct::CompioClient::builder()
-        .unix_socket("http.sock")
-        .build_local();
-    assert!(matches!(client, Err(aioduct::AioductError::Unsupported(_))));
-}
 
 #[test]
 fn test_compio_timeout_triggers() {
@@ -20,9 +11,9 @@ fn test_compio_timeout_triggers() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let result = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .timeout(Duration::from_millis(50))
             .send()
@@ -45,9 +36,9 @@ fn test_compio_custom_header() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .header_str("x-custom", "compio-value")
             .unwrap()
@@ -107,11 +98,9 @@ fn test_compio_h2_prior_knowledge() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().build().unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -133,10 +122,10 @@ fn test_compio_large_body() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let payload = "x".repeat(1024 * 1024);
         let resp = client
-            .post_local(&format!("http://{addr}/"))
+            .post(&format!("http://{addr}/"))
             .unwrap()
             .body(payload)
             .send()
@@ -156,9 +145,9 @@ fn test_compio_large_response_body() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -182,9 +171,9 @@ fn test_compio_head_request() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .request_local(http::Method::HEAD, &format!("http://{addr}/"))
+            .request(http::Method::HEAD, &format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -207,12 +196,12 @@ fn test_compio_default_headers() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .user_agent("compio-test/1.0")
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -229,11 +218,11 @@ fn test_compio_pool_reuse_after_body_consumed() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let url = format!("http://{addr}/");
 
         for _ in 0..5 {
-            let resp = client.get_local(&url).unwrap().send().await.unwrap();
+            let resp = client.get(&url).unwrap().send().await.unwrap();
             assert_eq!(resp.status(), http::StatusCode::OK);
             assert_eq!(resp.text().await.unwrap(), "pool test");
         }
@@ -252,9 +241,9 @@ fn test_compio_bearer_auth() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .bearer_auth("my-token")
             .send()
@@ -272,11 +261,10 @@ fn test_compio_http_client_trait() {
     let addr = start_server_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let engine = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let engine = CompioClient::new();
         let client = engine;
 
-        let resp = client
-            .get(&format!("http://{addr}/"))
+        let resp = HttpClient::get(&client, &format!("http://{addr}/"))
             .unwrap()
             .send()
             .await

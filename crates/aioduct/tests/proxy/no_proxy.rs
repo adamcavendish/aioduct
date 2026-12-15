@@ -1,5 +1,5 @@
 use super::{
-    Bytes, Full, HttpEngineSend, Infallible, Response, TcpConnector, TokioRuntime, connect_proxy,
+    Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, connect_proxy,
     h1_server, h1_server_with,
 };
 
@@ -19,7 +19,7 @@ async fn test_proxy_settings_no_proxy_bypass() {
     )
     .no_proxy(aioduct::NoProxy::new(&format!("{}", target_addr.ip())));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -53,7 +53,7 @@ async fn test_no_proxy_wildcard_bypasses_all() {
         aioduct::ProxySettings::all(aioduct::ProxyConfig::http("http://127.0.0.1:9999").unwrap())
             .no_proxy(aioduct::NoProxy::new("*"));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();

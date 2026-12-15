@@ -7,11 +7,12 @@ reviewing a PR. For general Rust rules, see
 
 ## Multi-runtime and feature-gate isolation
 
-- **Do not unify `Send` and `Local` behind a fake wrapper.** `TokioClient` /
-  `SmolClient` (`HttpEngineSend`) and `CompioClient` (`HttpEngineLocal`) are
-  intentionally distinct. Share fixtures and protocol assertions across
-  runtimes, and keep tests calling the real `build()`/`post()` vs
-  `build_local()`/`post_local()` APIs.
+- **Preserve the `SendMode` vs `LocalMode` boundary without fake wrappers.**
+  `TokioClient` / `SmolClient` (`HttpEngine<..., SendMode>`) and `CompioClient`
+  (`HttpEngine<..., LocalMode>`) share the unified `build()`/`post()` public
+  API via sealed `ExecutionMode` / `EngineMode` while keeping compile-time
+  `Send` vs `!Send` separation intact. Share fixtures and protocol assertions
+  across runtimes without adding `+ Send` bounds to local code.
 - **Never let Tokio's ambient runtime leak into `smol` or `compio`.** Enabling
   `tokio` in a combined build must not make `smol`/`compio` default DNS
   lookups, timers (such as Hyper HTTP/2 keep-alive PINGs), or test helpers

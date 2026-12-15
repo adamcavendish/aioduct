@@ -9,7 +9,7 @@ use hyper::Response;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -38,7 +38,7 @@ async fn test_retry_on_server_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -76,7 +76,7 @@ async fn retry_uses_configured_method() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
     let response = client
@@ -114,7 +114,7 @@ async fn test_retry_exhausted() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -150,7 +150,7 @@ async fn test_retry_disabled_on_status() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -191,7 +191,7 @@ async fn test_client_default_retry() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .retry(
             aioduct::RetryConfig::default()
                 .max_retries(2)
@@ -234,7 +234,7 @@ async fn test_retry_429_too_many_requests() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -271,7 +271,7 @@ async fn test_retry_with_budget_exhaustion() {
     .await;
 
     let budget = aioduct::RetryBudget::new(1, 1);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -306,7 +306,7 @@ async fn test_retry_with_timeout_succeeds_on_retry() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -349,7 +349,7 @@ async fn test_retry_budget_deposit_on_success() {
     let budget = aioduct::RetryBudget::new(5, 2);
     assert_eq!(budget.available(), 5);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -386,7 +386,7 @@ async fn test_retry_exhaustion_returns_last_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -427,7 +427,7 @@ async fn test_retry_with_retry_after_header() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -493,7 +493,7 @@ async fn retryable_final_response_replays_finalized_request() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(aioduct::CookieJar::new())
         .build()
         .unwrap();
@@ -533,7 +533,7 @@ async fn test_retry_on_status_disabled_no_retry() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -572,7 +572,7 @@ async fn test_client_default_retry_with_recovery() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .retry(
             aioduct::RetryConfig::default()
                 .max_retries(3)
@@ -621,7 +621,7 @@ async fn classifier_forces_retry_on_non_default_status() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -664,7 +664,7 @@ async fn classifier_suppresses_default_retry() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -714,7 +714,7 @@ async fn classifier_retries_non_idempotent_post() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -766,7 +766,7 @@ async fn classifier_use_default_preserves_builtin_behavior() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -805,7 +805,7 @@ async fn classifier_retry_bounded_by_max_retries() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -848,7 +848,7 @@ async fn streaming_body_status_is_not_retried_as_empty() {
     let body = Full::new(Bytes::from_static(b"streaming payload"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -921,7 +921,7 @@ async fn consumed_streaming_body_error_is_not_retried_as_empty() {
     let body = Full::new(Bytes::from_static(b"streaming payload"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .get(&format!("http://{addr}/"))
         .unwrap()

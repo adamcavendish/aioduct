@@ -35,7 +35,7 @@ async fn parked_after_upload<R: RuntimePoll, C: crate::runtime::ConnectorSend + 
 ) {
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
-    let client = crate::HttpEngineSend::<R, C>::builder()
+    let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -114,8 +114,8 @@ async fn forwarded_post_keeps_first_byte_deadline_on_replacement() {
 
 fn capped_client<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     pool_wait: Duration,
-) -> crate::HttpEngineSend<R, C> {
-    crate::HttpEngineSend::<R, C>::builder()
+) -> crate::HttpEngine<R, C> {
+    crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

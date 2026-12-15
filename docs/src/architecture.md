@@ -7,7 +7,7 @@ src/
   lib.rs                  # Public exports, feature gates, client aliases
   client/                 # Engines, builders, request flow, dispatch, replay,
                           # connection deadlines, and proxy establishment
-  request/                # RequestBuilderSend and RequestBuilderLocal
+  request/                # RequestBuilder (SendMode and LocalMode dispatch)
   response/               # Response and body transforms/consumption
   body/                   # Buffered and streaming request/response bodies
   forward/                # Forward builders, dispatch plans, targets, headers,
@@ -20,7 +20,7 @@ src/
   tls/                    # TLS traits plus the rustls connector state machine
   h3/                     # HTTP/3 request lifecycle and Quinn adapter
   message_signatures/     # RFC 9421 parsing, signing, and verification
-  mode.rs                 # ExecutionMode, SendMode, and LocalMode markers
+  mode.rs                 # ExecutionMode, EngineMode, SendMode, and LocalMode
   upgrade/                # Upgraded<M> and RawUpgraded<M>
   chunk_download/         # Send/local parallel range downloaders
   cache/ cookie/ sse/     # Higher-level HTTP facilities
@@ -39,8 +39,8 @@ A request in aioduct goes through these stages:
 
 ```text
 client.get("http://example.com/path")?
-  -> RequestBuilderSend (method, URI, headers, body, protocol, timeouts)
-  -> RequestBuilderSend::send()
+  -> RequestBuilder (method, URI, headers, body, protocol, timeouts)
+  -> RequestBuilder::send()
     -> apply HSTS, default headers, cookies, netrc, and cache validators
     -> classify body replayability and finalize digest/signature metadata
     -> capture the finalized request state used by eligible retries
@@ -57,7 +57,7 @@ client.get("http://example.com/path")?
   -> Response<ResponseBody>
 ```
 
-The Local engine follows the same policy with `RequestBuilderLocal`, local
+The `LocalMode` engine follows the same policy with `RequestBuilder<..., LocalMode>`, local
 futures, and local connector/transport implementations. Forwarding bypasses
 ordinary client response processing but enters the same dispatch layer after its
 upstream target, protocol, and hop-field policy have been finalized. See
@@ -77,12 +77,12 @@ hyper 1.x provides raw connection-level primitives. hyper-util wraps them in a l
   the executor type does not inherit unnecessary ownership or auto-trait bounds
   from the runtime marker.
 
-### Split Engine Types: Send vs Local
+### Mode-Parameterized Engine: SendMode vs LocalMode
 
-The v0.2 architecture splits the client into two engine types to cleanly support both poll-based and completion-based runtimes:
+Native clients share one mode-parameterized engine type (`HttpEngine<R, C, O, M>`, paired with the sealed `ExecutionMode` and `EngineMode` traits) to support both poll-based and completion-based runtimes without runtime indirection:
 
-- **`HttpEngineSend<R: RuntimePoll, C: ConnectorSend>`** — for runtimes where futures are `Send` (tokio, smol). The connector produces streams that are `Send`, enabling work-stealing schedulers.
-- **`HttpEngineLocal<R: RuntimeLocal, C: ConnectorLocal>`** — for thread-per-core runtimes (compio) where futures are `!Send`. The connector produces streams that stay on the local thread.
+- **`HttpEngine<R, C, O, SendMode>`** — for runtimes where futures are `Send` (tokio, smol, with `R: RuntimePoll` and `C: ConnectorSend`). The connector produces streams that are `Send`, enabling work-stealing schedulers.
+- **`HttpEngine<R, C, O, LocalMode>`** — for thread-per-core runtimes (compio, with `R: RuntimeLocal` and `C: ConnectorLocal`) where futures are `!Send`. The connector produces streams that stay on the local thread.
 
 Both share `HttpEngineCore<B>` for configuration state (pool settings, timeouts, netrc, TLS, etc.), minimizing code duplication. Response, byte-stream, SSE-stream, and upgrade carriers (`ResponseBody<M>`, `BodyStream<M>`, `SseStream<M>`, `Upgraded<M>`, `RawUpgraded<M>`) are unified across both engines via the sealed `ExecutionMode` marker (`mode.rs`).
 
@@ -97,7 +97,7 @@ Each runtime module provides a default `TcpConnector` that implements the approp
 
 ### Generic over Runtime
 
-`HttpEngineSend<R, C>` and `HttpEngineLocal<R, C>` carry the runtime and connector as type parameters rather than using dynamic dispatch. This means:
+`HttpEngine<R, C, O, M>` carries the runtime, connector, observer, and execution mode as type parameters rather than using dynamic dispatch. This means:
 
 - Zero-cost abstraction — no vtable overhead
 - All runtime-specific code is monomorphized away

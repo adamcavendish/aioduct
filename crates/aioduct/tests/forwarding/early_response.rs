@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
 use aioduct_test_server::ConnectionCounter;
@@ -112,7 +112,7 @@ enum UpstreamProtocol {
 }
 
 async fn start_broker(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
     protocol: UpstreamProtocol,
 ) -> SocketAddr {
@@ -262,7 +262,7 @@ async fn exercise_h1(downstream_version: http::Version) {
     })
     .await;
     let broker = start_broker(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream}").parse().unwrap(),
         UpstreamProtocol::Automatic,
     )
@@ -290,7 +290,7 @@ async fn forward_real_incoming_early_response_h2c_is_prompt_and_stream_isolated(
     })
     .await;
     let broker = start_broker(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream}").parse().unwrap(),
         UpstreamProtocol::H2c,
     )
@@ -310,7 +310,7 @@ async fn forward_real_incoming_early_response_https_h2_is_prompt_and_stream_isol
         })
         .await;
     let client_config = aioduct_test_server::tls::make_client_config(&certificate);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::new(client_config))
         .build()
         .unwrap();
@@ -372,7 +372,7 @@ async fn forward_real_incoming_early_response_h3_is_prompt_and_retires_the_aband
             }
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

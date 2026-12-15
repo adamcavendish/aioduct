@@ -3,10 +3,10 @@ fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Enable gzip, brotli, zstd, and deflate decompression
         // The client automatically sends Accept-Encoding and decompresses responses
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         // Request with gzip encoding
-        let resp = client.get_local("https://httpbin.org/gzip")?.send().await?;
+        let resp = client.get("https://httpbin.org/gzip")?.send().await?;
 
         println!("gzip — Status: {}", resp.status());
         println!(
@@ -20,10 +20,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         );
 
         // Request with deflate encoding
-        let resp = client
-            .get_local("https://httpbin.org/deflate")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/deflate")?.send().await?;
 
         println!("\ndeflate — Status: {}", resp.status());
         let body = resp.text().await?;
@@ -31,7 +28,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // You can also disable decompression by removing Accept-Encoding
         let resp = client
-            .get_local("https://httpbin.org/gzip")?
+            .get("https://httpbin.org/gzip")?
             .header(
                 http::header::ACCEPT_ENCODING,
                 http::HeaderValue::from_static("identity"),

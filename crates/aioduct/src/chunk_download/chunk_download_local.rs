@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::Method;
 use http::header::{IF_RANGE, RANGE};
 
 use crate::client::HttpEngineLocal;
@@ -45,11 +44,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         Box::pin(async move {
             // Omit automatic Accept-Encoding on HEAD so it negotiates the same
             // representation as ranged GETs (RFC 9110 §14.1.2).
-            let mut req = self
-                .client
-                .request_local(Method::HEAD, url)?
-                .no_decompression()
-                .bypass_cache();
+            let mut req = self.client.head(url)?.no_decompression().bypass_cache();
             if let Some(cfg) = retry {
                 req = req.retry(cfg.clone());
             }
@@ -65,7 +60,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         attempt: &'a mut u32,
     ) -> Self::RequestFut<'a> {
         Box::pin(async move {
-            let mut req = self.client.get_local(url)?.bypass_cache();
+            let mut req = self.client.get(url)?.bypass_cache();
             if opts.no_decompression {
                 req = req.no_decompression();
             }

@@ -122,9 +122,9 @@ fn start_peer(max_streams: u32) -> (tokio::runtime::Runtime, Peer) {
     (server, peer)
 }
 
-fn settings<R, C>(
-    builder: crate::HttpEngineBuilder<R, C>,
-) -> crate::HttpEngineBuilder<R, C, ObserveAcquisition> {
+fn settings<R, C, M: crate::ExecutionMode>(
+    builder: crate::HttpEngineBuilder<R, C, crate::NoopObserver, M>,
+) -> crate::HttpEngineBuilder<R, C, ObserveAcquisition, M> {
     builder
         .observer(ObserveAcquisition)
         .pool_max_connections_per_key(1)
@@ -347,7 +347,7 @@ macro_rules! peer_credit_case {
             let (_server, mut peer) = start_peer(1);
             $rt::block_on(async {
                 let work = async {
-                    let client = settings(crate::$client::<$rt, TcpConnector>::builder())
+                    let client = settings(crate::client::$client::<$rt, TcpConnector>::builder())
                         .$build()
                         .unwrap();
                     let url = |path: &str| format!("http://{}{path}", peer.addr);
@@ -486,7 +486,7 @@ macro_rules! peer_credit_case {
             for finish_upload in [true, false] {
                 let (_server, peer) = start_peer(if finish_upload { 2 } else { 3 });
                 $rt::block_on(async {
-                    let client = settings(crate::$client::<$rt, TcpConnector>::builder()).$build().unwrap();
+                    let client = settings(crate::client::$client::<$rt, TcpConnector>::builder()).$build().unwrap();
                     let addr = peer.addr;
                     let get = async |path: &str| client.$get(&format!("http://{addr}{path}")).unwrap()
                         .h2c_prior_knowledge().send().await.unwrap();
@@ -505,7 +505,7 @@ macro_rules! peer_credit_case {
             for cause in [spare::Drain::GoAway, spare::Drain::Lifetime] {
                 let (_server, peer) = start_peer(3);
                 $rt::block_on(async {
-                    let mut builder = settings(crate::$client::<$rt, TcpConnector>::builder());
+                    let mut builder = settings(crate::client::$client::<$rt, TcpConnector>::builder());
                     if cause == spare::Drain::Lifetime {
                         builder = builder.pool_max_lifetime(Duration::from_millis(500));
                     }
@@ -529,7 +529,7 @@ macro_rules! peer_credit_case {
             for (queued, cap) in [(true, 0), (false, 0), (true, 1)] {
                 let (_server, mut peer) = start_peer(8);
                 $rt::block_on(async {
-                    let client = crate::$client::<$rt, TcpConnector>::builder()
+                    let client = crate::client::$client::<$rt, TcpConnector>::builder()
                         .pool_max_connections_per_key(cap)
                         .pool_max_in_flight_requests_per_connection(1)
                         .$build().unwrap();
@@ -587,7 +587,7 @@ macro_rules! peer_credit_case {
             use crate::runtime::{$rt, $module::TcpConnector};
             let (_server, peer) = start_peer(2);
             $rt::block_on(async {
-                let client = settings(crate::$client::<$rt, TcpConnector>::builder())
+                let client = settings(crate::client::$client::<$rt, TcpConnector>::builder())
                     .pool_max_in_flight_requests_per_connection(5)
                     .pool_max_waiters(6)
                     .retry(crate::RetryConfig::default().max_retries(0))
@@ -614,7 +614,7 @@ macro_rules! peer_credit_case {
             use crate::runtime::{$rt, $module::TcpConnector};
             let (_server, peer) = start_peer(1);
             $rt::block_on(async {
-                let client = settings(crate::$client::<$rt, TcpConnector>::builder())
+                let client = settings(crate::client::$client::<$rt, TcpConnector>::builder())
                     .pool_max_connections_per_key(2)
                     .pool_max_lifetime(Duration::from_millis(500))
                     .$build().unwrap();
@@ -673,9 +673,9 @@ peer_credit_case!(
     CompioRuntime,
     compio_rt,
     HttpEngineLocal,
-    build_local,
-    get_local,
-    post_local,
+    build,
+    get,
+    post,
     forward_local
 );
 

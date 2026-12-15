@@ -14,10 +14,10 @@ mod tests {
     }
 
     #[test]
-    fn compio_rejects_zero_exchange_limit_at_build_local() {
+    fn compio_rejects_zero_exchange_limit_at_build() {
         let err = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .pool_max_in_flight_requests_per_connection(0)
-            .build_local()
+            .build()
             .unwrap_err();
         assert!(matches!(
             err,
@@ -32,26 +32,26 @@ mod tests {
         let builder =
             || HttpEngineLocal::<CompioRuntime, TcpConnector>::builder().pool_http2_expand_to(0);
         assert!(matches!(
-            builder().build_local(),
+            builder().build(),
             Err(crate::AioductError::ZeroLimit {
                 field: "pool_http2_expand_to"
             })
         ));
-        builder().pool_http2_expand_to(2).build_local().unwrap();
+        builder().pool_http2_expand_to(2).build().unwrap();
     }
 
     #[test]
-    fn get_local_valid_url() {
+    fn local_get_valid_url() {
         let client = test_client();
-        assert!(client.get_local("http://example.com").is_ok());
+        assert!(client.get("http://example.com").is_ok());
     }
 
     #[test]
-    fn get_local_invalid_url() {
+    fn local_get_invalid_url() {
         let client = test_client();
         assert!(
             client
-                .get_local(
+                .get(
                     "not a url
 "
                 )
@@ -60,27 +60,46 @@ mod tests {
     }
 
     #[test]
-    fn post_local_valid_url() {
+    fn local_post_valid_url() {
         let client = test_client();
-        assert!(client.post_local("http://example.com").is_ok());
+        assert!(client.post("http://example.com").is_ok());
     }
 
     #[test]
-    fn request_local_valid_url() {
+    fn local_all_http_verb_helpers_and_convenience_methods() {
+        let client = test_client();
+        assert!(client.head("http://example.com").is_ok());
+        assert!(client.put("http://example.com").is_ok());
+        assert!(client.patch("http://example.com").is_ok());
+        assert!(client.delete("http://example.com").is_ok());
+        assert!(client.bandwidth_limiter().is_none());
+
+        #[cfg(feature = "rustls-native-roots")]
+        {
+            install_crypto();
+            let _ = HttpEngineLocal::<CompioRuntime, TcpConnector>::with_native_roots();
+            let _ = HttpEngineLocal::<CompioRuntime, TcpConnector>::with_native_roots_connector(
+                TcpConnector,
+            );
+        }
+    }
+
+    #[test]
+    fn local_request_valid_url() {
         let client = test_client();
         assert!(
             client
-                .request_local(http::Method::PUT, "http://example.com")
+                .request(http::Method::PUT, "http://example.com")
                 .is_ok()
         );
     }
 
     #[test]
-    fn request_local_invalid_url() {
+    fn local_request_invalid_url() {
         let client = test_client();
         assert!(
             client
-                .request_local(
+                .request(
                     http::Method::PUT,
                     "not valid
 "
@@ -89,15 +108,15 @@ mod tests {
         );
     }
 
-    // ── build_local() TLS path coverage ──────────────────────────────────
+    // ── build() TLS path coverage ────────────────────────────────────────
 
     #[cfg(feature = "rustls")]
     #[test]
-    fn build_local_tls_explicit_passthrough() {
+    fn local_build_tls_explicit_passthrough() {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::with_webpki_roots())
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -108,7 +127,7 @@ mod tests {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .min_tls_version(crate::tls::TlsVersion::Tls1_2)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -119,7 +138,7 @@ mod tests {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .max_tls_version(crate::tls::TlsVersion::Tls1_3)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -131,7 +150,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .min_tls_version(crate::tls::TlsVersion::Tls1_2)
             .max_tls_version(crate::tls::TlsVersion::Tls1_3)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -144,7 +163,7 @@ mod tests {
         let cert = crate::tls::Certificate::from_der(ca.cert.der().to_vec());
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .add_root_certificates(&[cert])
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -158,7 +177,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .add_root_certificates(&[cert])
             .min_tls_version(crate::tls::TlsVersion::Tls1_3)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -173,7 +192,7 @@ mod tests {
         let id = crate::tls::Identity::from_pem(pem.as_bytes()).unwrap();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .identity(id)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -189,7 +208,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .identity(id)
             .min_tls_version(crate::tls::TlsVersion::Tls1_3)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -200,7 +219,7 @@ mod tests {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .danger_accept_invalid_hostnames(true)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -216,7 +235,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .identity(id)
             .danger_accept_invalid_hostnames(true)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -230,7 +249,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .add_root_certificates(&[cert])
             .danger_accept_invalid_hostnames(true)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -241,7 +260,7 @@ mod tests {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .tls_sni(false)
-            .build_local()
+            .build()
             .unwrap();
         let tls = client.core.tls.as_ref().unwrap();
         assert!(!tls.config().enable_sni);
@@ -253,7 +272,7 @@ mod tests {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .danger_accept_invalid_certs()
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -263,7 +282,7 @@ mod tests {
     fn build_local_tls_no_config_uses_default_webpki() {
         install_crypto();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.tls.is_some());
     }
@@ -275,7 +294,7 @@ mod tests {
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .resolve("example.com", addr)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.resolver.is_some());
     }
@@ -287,7 +306,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .resolve("example.com", addr1)
             .resolve("other.com", addr2)
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.resolver.is_some());
     }
@@ -296,7 +315,7 @@ mod tests {
     fn build_local_no_connection_reuse() {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .no_connection_reuse()
-            .build_local()
+            .build()
             .unwrap();
         assert!(client.core.no_connection_reuse);
     }

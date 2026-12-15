@@ -1,6 +1,6 @@
 use std::io;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::address_family::AddressFamily;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
@@ -34,8 +34,8 @@ impl Resolve for FailingResolver {
     }
 }
 
-fn client_with(family: AddressFamily) -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn client_with(family: AddressFamily) -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(MixedResolver)
         .address_family(family)
         .build()
@@ -112,7 +112,7 @@ async fn ip_literal_bypasses_address_family() {
 
 #[tokio::test]
 async fn ipv4_literal_bypasses_custom_resolver() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(FailingResolver)
         .build()
         .unwrap();
@@ -124,7 +124,7 @@ async fn ipv4_literal_bypasses_custom_resolver() {
 
 #[tokio::test]
 async fn bare_ipv6_literal_bypasses_custom_resolver() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(FailingResolver)
         .address_family(AddressFamily::Ipv4Only)
         .build()
@@ -148,7 +148,7 @@ async fn address_family_only_with_no_match_errors() {
         }
     }
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolver(V6Only)
         .address_family(AddressFamily::Ipv4Only)
         .build()

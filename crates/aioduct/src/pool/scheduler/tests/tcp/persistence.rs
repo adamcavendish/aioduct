@@ -245,7 +245,7 @@ macro_rules! cases {
                 $runtime::block_on(async {
                     let peer = peer(case, warm);
                     let addr = peer.addr;
-                    let builder = crate::$client::<$runtime, TcpConnector>::builder()
+                    let builder = crate::client::$client::<$runtime, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
                         .pool_connection_wait_timeout(Duration::from_secs(7));
                     let builder = if case == Case::FreshOnly {
@@ -325,11 +325,4 @@ cases!(tokio_rt, TokioRuntime, HttpEngineSend, build, get, post);
 #[cfg(feature = "smol")]
 cases!(smol_rt, SmolRuntime, HttpEngineSend, build, get, post);
 #[cfg(feature = "compio")]
-cases!(
-    compio_rt,
-    CompioRuntime,
-    HttpEngineLocal,
-    build_local,
-    get_local,
-    post_local
-);
+cases!(compio_rt, CompioRuntime, HttpEngineLocal, build, get, post);

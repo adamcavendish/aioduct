@@ -49,6 +49,7 @@ pub type CompioTransportBuilder<O = crate::observer::NoopObserver> =
         crate::runtime::compio_rt::CompioRuntime,
         crate::runtime::compio_rt::TcpConnector,
         O,
+        crate::mode::LocalMode,
     >;
 
 /// Boxed future returned by host transports.
@@ -96,7 +97,7 @@ pub struct HostForwardOptions {
 ///
 /// This trait is public so the host type can name its transport boundary, but
 /// it is sealed because aioduct still owns the compatibility contract for the
-/// bridge. Built-in implementations cover `HttpEngineSend<R, C, O>` for
+/// bridge. Built-in implementations cover `HttpEngine<R, C, O, SendMode>` for
 /// `RuntimePoll` runtimes such as Tokio and smol, plus `CompioHostTransport`
 /// when the `compio` feature is enabled.
 pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
@@ -109,7 +110,7 @@ pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
 }
 
-impl<R, C, O> WasiHostTransport for crate::HttpEngineSend<R, C, O>
+impl<R, C, O> WasiHostTransport for crate::HttpEngine<R, C, O, crate::SendMode>
 where
     R: crate::RuntimePoll,
     C: crate::ConnectorSend,
@@ -162,7 +163,7 @@ type BodyFrameReceiver = mpsc::Receiver<Result<Frame<Bytes>, crate::AioductError
 
 /// Host transport wrapper for compio's thread-local native runtime.
 ///
-/// `CompioClient` uses `HttpEngineLocal`, so it cannot implement
+/// `CompioClient` uses `HttpEngine<..., LocalMode>`, so it cannot implement
 /// [`crate::wasmtime::WasiHostTransport`] directly. This wrapper owns a dedicated compio worker
 /// thread and moves request and response body frames across bounded channels.
 #[cfg(feature = "compio")]
@@ -267,7 +268,7 @@ where
             let transport = transport();
             let ready_sender_for_task = ready_sender.clone();
             let result = <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::block_on(async move {
-                let transport = match transport.build_local() {
+                let transport = match transport.build() {
                     Ok(transport) => transport,
                     Err(error) => {
                         let _ = ready_sender_for_task.send(Err(error));

@@ -2,10 +2,10 @@ use aioduct::CompioClient;
 
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder().build_local().unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         let resp = client
-            .get_local("wss://echo.websocket.org")?
+            .get("wss://echo.websocket.org")?
             .upgrade()
             .header(
                 http::header::HeaderName::from_static("sec-websocket-key"),

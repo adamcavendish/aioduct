@@ -1,6 +1,5 @@
 use super::{
-    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Response, TcpConnector,
-    service_fn, start_server_with_tokio,
+    Bytes, CompioClient, Duration, Full, Infallible, Response, service_fn, start_server_with_tokio,
 };
 
 #[test]
@@ -16,16 +15,13 @@ fn test_compio_cache_basic() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::cache::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cache(cache)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
         let url = format!("http://{addr}/");
 
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.text().await.unwrap(), "cached response");
 
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.text().await.unwrap(), "cached response");
     });
 }
@@ -67,14 +63,11 @@ fn test_compio_cache_stale_if_error_on_5xx() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::cache::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cache(cache)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
         let url = format!("http://{addr}/");
 
         // First request: populates cache
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         assert_eq!(resp1.text().await.unwrap(), "fresh data");
 
@@ -82,7 +75,7 @@ fn test_compio_cache_stale_if_error_on_5xx() {
         std::thread::sleep(Duration::from_millis(10));
 
         // Second request: server returns 500, stale-if-error should serve cached
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.status(), http::StatusCode::OK);
         assert_eq!(resp2.text().await.unwrap(), "fresh data");
     });
@@ -140,15 +133,15 @@ fn test_compio_cache_stale_if_error_on_network_error() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::cache::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .cache(cache)
             .timeout(Duration::from_millis(500))
-            .build_local()
+            .build()
             .unwrap();
         let url = format!("http://{addr}/");
 
         // First request: populates cache
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         assert_eq!(resp1.text().await.unwrap(), "cached from server");
 
@@ -160,7 +153,7 @@ fn test_compio_cache_stale_if_error_on_network_error() {
         std::thread::sleep(Duration::from_millis(50));
 
         // Second request: server is down, stale-if-error should serve cached
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.status(), http::StatusCode::OK);
         assert_eq!(resp2.text().await.unwrap(), "cached from server");
     });
@@ -217,14 +210,11 @@ fn test_compio_cache_304_revalidation() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::cache::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cache(cache)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
         let url = format!("http://{addr}/");
 
         // First request: populates cache
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         assert_eq!(resp1.text().await.unwrap(), "original content");
 
@@ -232,7 +222,7 @@ fn test_compio_cache_304_revalidation() {
         std::thread::sleep(Duration::from_millis(10));
 
         // Second request: should revalidate with If-None-Match, get 304, serve cached
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.status(), http::StatusCode::OK);
         assert_eq!(resp2.text().await.unwrap(), "original content");
     });
@@ -275,20 +265,20 @@ fn compio_configured_retry_preserves_cache_revalidation_state() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .cache(aioduct::cache::HttpCache::new())
             .retry(
                 aioduct::RetryConfig::default()
                     .max_retries(1)
                     .initial_backoff(Duration::ZERO),
             )
-            .build_local()
+            .build()
             .unwrap();
         let url = format!("http://{addr}/retry-revalidation");
 
         assert_eq!(
             client
-                .get_local(&url)
+                .get(&url)
                 .unwrap()
                 .send()
                 .await
@@ -298,7 +288,7 @@ fn compio_configured_retry_preserves_cache_revalidation_state() {
                 .unwrap(),
             "compio cached"
         );
-        let response = client.get_local(&url).unwrap().send().await.unwrap();
+        let response = client.get(&url).unwrap().send().await.unwrap();
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "compio cached");
@@ -340,25 +330,22 @@ fn test_compio_cache_invalidation_on_post() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::cache::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cache(cache)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
         let url = format!("http://{addr}/resource");
 
         // GET request: populates cache
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         let body1 = resp1.text().await.unwrap();
         assert!(body1.contains("get response"), "body: {body1}");
 
         // GET again: should be cached (same content)
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.text().await.unwrap(), body1);
 
         // POST: should invalidate cache
         let resp3 = client
-            .post_local(&url)
+            .post(&url)
             .unwrap()
             .body("data")
             .send()
@@ -368,7 +355,7 @@ fn test_compio_cache_invalidation_on_post() {
         let _ = resp3.text().await.unwrap();
 
         // GET again: cache was invalidated, should get fresh response
-        let resp4 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp4 = client.get(&url).unwrap().send().await.unwrap();
         let body4 = resp4.text().await.unwrap();
         assert_ne!(body4, body1, "cache should have been invalidated by POST");
     });

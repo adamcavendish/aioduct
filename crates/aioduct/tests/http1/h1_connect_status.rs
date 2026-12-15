@@ -208,10 +208,4 @@ connect_cases!(on_tokio, TokioRuntime, TokioClient, build, forward);
 #[cfg(feature = "smol")]
 connect_cases!(on_smol, SmolRuntime, SmolClient, build, forward);
 #[cfg(feature = "compio")]
-connect_cases!(
-    on_compio,
-    CompioRuntime,
-    CompioClient,
-    build_local,
-    forward_local
-);
+connect_cases!(on_compio, CompioRuntime, CompioClient, build, forward_local);

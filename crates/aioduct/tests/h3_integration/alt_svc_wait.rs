@@ -9,7 +9,7 @@ use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt};
 #[cfg(feature = "smol")]
 use aioduct::runtime::{SmolRuntime, smol_rt};
 use aioduct::tls::{Certificate, RustlsConnector};
-use aioduct::{HttpEngineBuilder, HttpEngineSend, RetryConfig};
+use aioduct::{HttpEngine, HttpEngineBuilder, RetryConfig};
 use aioduct_test_server::ConnectionCounter;
 use aioduct_test_server::h3::h3_server_streaming;
 use aioduct_test_server::tls::tls_server_with;
@@ -146,7 +146,7 @@ impl Peers {
     }
 
     fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
-        HttpEngineSend::<R, C>::builder()
+        HttpEngine::<R, C>::builder()
             .tls(RustlsConnector::with_extra_roots(&self.roots))
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
@@ -556,7 +556,7 @@ async fn change_between_quic_candidates(limit: usize, change: CandidateChange) {
     } else {
         std::slice::from_ref(&origin_addr)
     };
-    let client = HttpEngineSend::<TokioRuntime, tokio_rt::TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, tokio_rt::TcpConnector>::builder()
         .local_address([127, 0, 0, 1].into())
         .http3_config(super::loopback_quic_config())
         .resolve_to_addrs("old.test", &addrs)
@@ -706,7 +706,7 @@ async fn stale_dns_at_the_same_port_cannot_fail_an_explicit_h3_request() {
         let (release_dns, wait) = tokio::sync::watch::channel(false);
         let started = Arc::new(Notify::new());
         let dns_started = started.clone();
-        let client = HttpEngineSend::<TokioRuntime, tokio_rt::TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, tokio_rt::TcpConnector>::builder()
             .local_address([127, 0, 0, 1].into())
             .tls(RustlsConnector::danger_accept_invalid_certs())
             .alt_svc_h3(true)

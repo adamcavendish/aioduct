@@ -1,7 +1,7 @@
 mod chunk_download;
 mod retry_errors;
 use super::{
-    Arc, AtomicU32, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response,
+    Arc, AtomicU32, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response,
     TcpConnector, TestObserver, TokioRuntime, h1_server, h1_server_with, h2_server_with,
 };
 // ── 73. Forward strip_prefix exercises path rewriting ────────────────────────
@@ -16,7 +16,7 @@ async fn forward_strip_prefix_rewrites_path() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -53,7 +53,7 @@ async fn pool_idle_timeout_evicts_old_connection() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_millis(30))
         .timeout(Duration::from_secs(5))
         .build()
@@ -102,7 +102,7 @@ async fn forward_on_request_and_on_response_hooks() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -150,7 +150,7 @@ async fn forward_on_request_and_on_response_hooks() {
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn builder_min_tls_version_builds_successfully() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .min_tls_version(aioduct::TlsVersion::Tls1_3)
         .build()
         .unwrap();
@@ -166,7 +166,7 @@ async fn builder_min_tls_version_builds_successfully() {
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn builder_max_tls_version_builds_successfully() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_tls_version(aioduct::TlsVersion::Tls1_2)
         .build()
         .unwrap();
@@ -180,7 +180,7 @@ async fn builder_max_tls_version_builds_successfully() {
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn builder_tls_sni_disabled_builds_successfully() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls_sni(false)
         .build()
         .unwrap();
@@ -207,7 +207,7 @@ async fn forward_uses_client_timeout_when_no_explicit_timeout() {
         tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -244,7 +244,7 @@ async fn forward_preserve_host_with_upstream_base_path() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -301,7 +301,7 @@ async fn forward_remove_and_forward_header_combined() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let incoming = http::Request::builder()
         .method(http::Method::GET)
@@ -339,7 +339,7 @@ async fn observer_receives_connection_metrics() {
     let (addr, _counter) = h1_server().await;
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -379,7 +379,7 @@ async fn forward_adaptive_h2c_exercises_path() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -425,7 +425,7 @@ async fn finalize_response_caches_cacheable_response() {
 
     // Client with cache + read_timeout + bandwidth limiter (exercises finalize_response fully)
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .read_timeout(Duration::from_secs(30))
         .max_download_speed(1024 * 1024)
@@ -469,7 +469,7 @@ async fn finalize_response_applies_read_timeout_and_bandwidth_without_cache() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_secs(30))
         .max_download_speed(1024 * 1024)
         .build()
@@ -500,7 +500,7 @@ async fn not_modified_304_is_not_treated_as_redirect() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -539,7 +539,7 @@ async fn cache_invalidation_on_post_variant() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -587,7 +587,7 @@ async fn hsts_upgrade_http_to_https() {
     );
     hsts.store_from_response("localhost", &hsts_headers);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .hsts(hsts)
         .timeout(Duration::from_secs(5))
@@ -616,7 +616,7 @@ async fn streaming_body_prevents_stale_retry() {
     // The stale retry is disabled for streaming bodies (can_stale_retry is false)
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -654,7 +654,7 @@ async fn user_agent_default_does_not_override_explicit() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .user_agent("default-agent/1.0")
         .build()
         .unwrap();
@@ -704,7 +704,7 @@ async fn referer_header_set_on_redirect() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .referer(true)
         .timeout(Duration::from_secs(5))
         .build()
@@ -775,7 +775,7 @@ async fn sensitive_headers_stripped_on_cross_origin_redirect() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .sensitive_header(http::header::HeaderName::from_static("x-secret"))
         .timeout(Duration::from_secs(5))
         .build()
@@ -826,7 +826,7 @@ async fn host_header_auto_injected() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -846,7 +846,7 @@ async fn host_header_auto_injected() {
 
 #[tokio::test]
 async fn chunk_download_debug_includes_url() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let dl = client.chunk_download("http://example.com/large.bin");
     let debug = format!("{dl:?}");
     assert!(debug.contains("ChunkDownloadSend"));
@@ -863,7 +863,7 @@ async fn h2_multiplex_concurrent_requests_dedup() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -910,7 +910,7 @@ async fn stale_if_error_serves_cached_on_network_failure() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
         .timeout(Duration::from_secs(2))
         .build()
@@ -933,7 +933,7 @@ async fn stale_if_error_serves_cached_on_network_failure() {
         port
     };
 
-    let client2 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client2 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_millis(500))
         .resolver(move |_request: aioduct::ResolveRequest| {
@@ -991,7 +991,7 @@ async fn adaptive_h2c_probe_error_connects_h1_fallback() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1042,7 +1042,7 @@ async fn cache_staleness_with_expired_max_age() {
     .await;
 
     let cache = aioduct::HttpCache::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -1084,7 +1084,7 @@ async fn retry_on_status_budget_exhaustion() {
 
     // Budget of 1: allows one retry, then exhausted
     let budget = aioduct::RetryBudget::new(1, 0);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
 

@@ -42,7 +42,7 @@ mod sealed {
     /// Marker trait sealing [`WasiHostTransport`](crate::wasmtime::WasiHostTransport).
     pub trait Sealed {}
 
-    impl<R, C, O> Sealed for crate::HttpEngineSend<R, C, O>
+    impl<R, C, O> Sealed for crate::HttpEngine<R, C, O, crate::SendMode>
     where
         R: crate::RuntimePoll,
         C: crate::ConnectorSend,

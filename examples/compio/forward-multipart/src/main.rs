@@ -47,7 +47,7 @@ async fn start_upstream() -> SocketAddr {
 async fn start_broker(upstream: SocketAddr) -> SocketAddr {
     let listener = compio_net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let client = CompioClient::builder().build_local().unwrap();
+    let client = CompioClient::builder().build().unwrap();
     let upstream: http::Uri = format!("http://{upstream}").parse().unwrap();
     compio_runtime::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -107,7 +107,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let broker_url = format!("http://{broker}/api/v2/ocr/jobs");
         let response = CompioClient::new()
-            .post_local(&broker_url)?
+            .post(&broker_url)?
             .multipart(multipart)
             .send()
             .await?;

@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -19,7 +19,7 @@ async fn test_read_timeout_does_not_apply_to_headers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -57,7 +57,7 @@ async fn test_read_timeout_applies_to_body() {
         let _ = stream.write_all(b"world").await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(100))
         .build()
         .unwrap();
@@ -113,7 +113,7 @@ async fn read_timeout_waits_until_slow_upload_finishes() {
     let stream_body: aioduct::body::RequestBodySend =
         http_body_util::StreamBody::new(stream).boxed_unsync();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(50))
         .timeout(Duration::from_secs(5))
         .build()
@@ -168,7 +168,7 @@ async fn compressed_body_read_timeout_is_not_reported_as_decode_error() {
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(5))
         .build()
@@ -217,7 +217,7 @@ async fn test_read_timeout_allows_slow_but_steady_body() {
         stream.flush().await.unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(200))
         .build()
         .unwrap();
@@ -245,7 +245,7 @@ async fn test_content_length_preserved_through_timeout() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()

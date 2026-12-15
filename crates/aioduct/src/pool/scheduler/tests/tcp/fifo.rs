@@ -271,7 +271,7 @@ macro_rules! client_fifo {
                         mode,
                         AfterAssignment::CancelToIdle | AfterAssignment::Timeout
                     );
-                    let client = crate::$client::<$rt, TcpConnector>::builder()
+                    let client = crate::client::$client::<$rt, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
                         .pool_max_idle_connections_per_key(usize::from(retain_idle))
                         .pool_connection_wait_timeout(if mode == AfterAssignment::Timeout {
@@ -310,7 +310,7 @@ macro_rules! client_fifo {
             for (h2, force_h1) in [(false, false), (true, false), (false, true)] {
                 let (addr, tls, counter, stop, server) = tls_peer(h2);
                 $rt::block_on(async {
-                    let builder = crate::$client::<$rt, TcpConnector>::builder()
+                    let builder = crate::client::$client::<$rt, TcpConnector>::builder()
                         .resolve_to_addrs("localhost", &[addr])
                         .tls(tls)
                         .pool_max_connections_per_key(1)
@@ -385,7 +385,7 @@ macro_rules! client_fifo {
                 let (addr, peer, server) = disposal_peer();
                 let (send, failed) = oneshot::channel();
                 let calls = Arc::new(AtomicUsize::new(0));
-                let client = crate::$client::<$rt, _>::builder_with_connector(DelayedFailure {
+                let client = crate::client::$client::<$rt, _>::builder_with_connector(DelayedFailure {
                     inner: TcpConnector,
                     first: addr,
                     wait_for_cancel: false,
@@ -417,7 +417,7 @@ macro_rules! client_fifo {
             $rt::block_on(async {
                 let (addr, server) = peer(&["a"]);
                 let url = format!("http://{addr}/a");
-                let client = crate::$client::<$rt, TcpConnector>::builder()
+                let client = crate::client::$client::<$rt, TcpConnector>::builder()
                     .pool_max_connections_per_key(1)
                     .pool_max_idle_connections_per_key(0)
                     .pool_connection_wait_timeout(Duration::from_secs(4))
@@ -467,7 +467,7 @@ macro_rules! client_fifo {
                         &bytes::Bytes::from_static(b"stale"),
                         &http::HeaderMap::new(),
                     );
-                    let client = crate::$client::<$rt, TcpConnector>::builder()
+                    let client = crate::client::$client::<$rt, TcpConnector>::builder()
                         .cache(cache)
                         .pool_max_connections_per_key(1)
                         .pool_max_idle_connections_per_key(0)
@@ -552,8 +552,8 @@ client_fifo!(
     compio_rt,
     CompioRuntime,
     HttpEngineLocal,
-    build_local,
-    get_local,
+    build,
+    get,
     forward_local
 );
 
@@ -636,7 +636,7 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
                     });
                 }
             });
-            let client = crate::HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            let client = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
                 .pool_max_connections_per_key(2)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .pool_connection_wait_timeout(Duration::from_secs(3))

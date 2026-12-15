@@ -300,11 +300,11 @@ fn compio_handoff_counts_prefetched_bytes_once_when_delivered() {
         );
         let client = aioduct::CompioClient::builder()
             .observer(recorder.clone())
-            .build_local()
+            .build()
             .unwrap();
         let (url, server) = server(false);
         let response = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .header_str("connection", "upgrade")
             .unwrap()
@@ -365,12 +365,12 @@ fn local_into_inner_detaches_channel_observation_while_io_continues() {
     );
     let client = aioduct::CompioClient::builder()
         .observer(recorder.clone())
-        .build_local()
+        .build()
         .unwrap();
     let (url, server) = server(false);
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let response = client
-            .get_local(&url)
+            .get(&url)
             .unwrap()
             .header_str("connection", "upgrade")
             .unwrap()

@@ -9,7 +9,7 @@ use hyper::Response;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -64,7 +64,7 @@ async fn test_bearer_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -88,7 +88,7 @@ async fn test_basic_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -138,7 +138,7 @@ async fn test_digest_auth_flow() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .build()
         .unwrap();
@@ -185,7 +185,7 @@ async fn digest_response_drain_failure_does_not_commit_retry_state() {
 
     let budget = aioduct::RetryBudget::new(1, 0);
     let observer = DigestRetryObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "password")
         .observer(observer.clone())
         .retry(
@@ -251,7 +251,7 @@ async fn test_digest_auth_post_replays_buffered_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .build()
         .unwrap();
@@ -306,7 +306,7 @@ async fn digest_auth_does_not_retry_a_one_shot_body_as_empty() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .build()
         .unwrap();
@@ -329,7 +329,7 @@ async fn digest_auth_does_not_retry_a_one_shot_body_as_empty() {
 async fn test_digest_auth_no_challenge() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -405,7 +405,7 @@ async fn digest_auth_sha256_should_not_use_md5() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .timeout(Duration::from_secs(5))
         .build()
@@ -473,7 +473,7 @@ async fn digest_auth_qop_auth_int_not_confused_with_auth() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .digest_auth("testuser", "testpass")
         .timeout(Duration::from_secs(5))
         .build()

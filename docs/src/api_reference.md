@@ -8,9 +8,9 @@ aioduct provides ergonomic type aliases for the most common configurations:
 
 | Type Alias     | Expands To                                          | Runtime   |
 |----------------|-----------------------------------------------------|-----------|
-| `TokioClient`  | `HttpEngineSend<TokioRuntime, tokio_rt::TcpConnector>` | tokio     |
-| `SmolClient`   | `HttpEngineSend<SmolRuntime, smol_rt::TcpConnector>`   | smol      |
-| `CompioClient` | `HttpEngineLocal<CompioRuntime, compio_rt::TcpConnector>` | compio |
+| `TokioClient`  | `HttpEngine<TokioRuntime, tokio_rt::TcpConnector, NoopObserver, SendMode>` | tokio     |
+| `SmolClient`   | `HttpEngine<SmolRuntime, smol_rt::TcpConnector, NoopObserver, SendMode>`   | smol      |
+| `CompioClient` | `HttpEngine<CompioRuntime, compio_rt::TcpConnector, NoopObserver, LocalMode>` | compio |
 
 ### Construction
 
@@ -38,7 +38,9 @@ let client = TokioClient::builder()
     .build()?;
 ```
 
-Tokio, smol, and compio share the same native client builder surface. Blocking
+Tokio, smol, and compio share the same native client builder surface, with
+`SendMode`-only capabilities (`unix_socket`, `connection_coalescing`, and
+HTTP/3 options) restricted to `SendMode` builders at compile time. Blocking
 clients wrap an already-configured async or local client, so pool, timeout,
 TLS, proxy, retry, and HTTP/2 keep-alive settings are preserved by the wrapper.
 The [WASI guest](wasi_p2.md) delegates pooling, DNS, proxy routing, and TLS
@@ -56,11 +58,11 @@ to the host.
 | `delete(url)` | Start a DELETE request       |
 | `request(method, url)` | Start a request with any HTTP method |
 
-All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>` for `HttpEngineLocal`) — the URL is parsed immediately and invalid URLs produce an error.
+All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parsed immediately and invalid URLs produce an error.
 
 ### HttpEngineBuilder Options
 
-`HttpEngineBuilder<R, C>` is returned by `TokioClient::builder(connector)` (and similarly for other client types).
+`HttpEngineBuilder<R, C, O, M>` is returned by `TokioClient::builder()` / `TokioClient::builder_with_connector(connector)` (and similarly for `SmolClient` in `SendMode` and `CompioClient` in `LocalMode`).
 
 | Method                  | Default      | Description                          |
 |-------------------------|-------------|--------------------------------------|
@@ -96,8 +98,7 @@ All methods return `Result<RequestBuilderSend>` (or `Result<RequestBuilderLocal>
 | `auto_tune(AutoTuneConfig)` | Off | Use HTTP/1.1 for known request bodies at or above the configured threshold |
 | `automatic_content_digest(bool)` | false | Insert SHA-256 `Content-Digest` for buffered native request bodies before automatic signing |
 | `message_signature(config, signer)` | None | Sync automatic RFC 9421 request signing for finalized native requests |
-| `message_signature_async(config, signer)` | None | Send-runtime async automatic RFC 9421 request signing |
-| `message_signature_async_local(config, signer)` | None | Local-runtime async automatic RFC 9421 request signing |
+| `message_signature_async(config, signer)` | None | Async automatic RFC 9421 request signing (`MessageSignatureAsyncSigner` on `SendMode`, `MessageSignatureLocalAsyncSigner` on `LocalMode`) |
 | `retry(RetryConfig)`    | None        | Default retry policy for all requests |
 | `cookie_jar(CookieJar)` | None       | Enable automatic cookie management   |
 | `rate_limiter(RateLimiter)` | None   | Token-bucket rate limiter for outgoing requests |
@@ -164,9 +165,9 @@ this timeout applies per attempt; it does not cap total wall-clock time across
 backoff sleeps and later attempts. Use `read_timeout()` to bound stalled response
 body reads after `send()` returns.
 
-## RequestBuilderSend / RequestBuilderLocal
+## RequestBuilder
 
-Fluent builder for configuring a single request. `RequestBuilderSend` is returned by `HttpEngineSend` methods; `RequestBuilderLocal` is returned by `HttpEngineLocal` methods. Both implement `RequestBuilderExt`. Fluent setters that cannot fail immediately record the error and return it from `build()` or `send()`.
+Fluent builder for configuring a single request (`RequestBuilder<'a, R, C, O = NoopObserver, M = SendMode>`), returned by `HttpEngine` methods across both `SendMode` and `LocalMode`. Owned builders returned by `HttpClient::request()` use `OwnedRequestBuilder<R, C, O, M>` and implement `RequestBuilderExt`. Fluent setters that cannot fail immediately record the error and return it from `build()` or `send()`.
 
 ### Headers
 
@@ -288,8 +289,8 @@ assert_eq!(rb.url().to_string(), "http://example.com/api");
 assert!(rb.headers_ref().contains_key(http::header::ACCEPT));
 ```
 
-The builders are `#[must_use]`: a `RequestBuilderSend` or
-`RequestBuilderLocal` that is never sent or built, or an `HttpEngineBuilder`
+The builders are `#[must_use]`: a `RequestBuilder` that is never sent or built,
+or an `HttpEngineBuilder`
 that is never built, produces a compiler warning.
 
 ### HTTP Message Signatures
@@ -388,7 +389,7 @@ cleanup. When configured, it replaces only its configured label in
 `Signature-Input` and `Signature` on every native dispatch attempt.
 
 Use `message_signature_async(...)` for send-runtime signers that return `Send`
-futures, or `message_signature_async_local(...)` for local-runtime signers whose
+futures on `SendMode` or `MessageSignatureLocalAsyncSigner` on `LocalMode` whose
 future does not need to be `Send`. Async signers receive an owned
 `MessageSignatureBase`, so request/header borrows are not held across the signer
 await point.
@@ -628,7 +629,7 @@ response (no implicit buffering), matching reqwest's and aiohttp's model.
 
 ## Response / ResponseBody
 
-The response type returned after sending a request. `HttpEngineSend` returns `Response` (`Response<ResponseBody<SendMode>>`); `HttpEngineLocal` returns `Response<ResponseBody<LocalMode>>`. Both implement `ResponseExt` and `SseResponseExt`.
+The response type returned after sending a request. `SendMode` engines return `Response` (`Response<ResponseBody<SendMode>>`); `LocalMode` engines return `Response<ResponseBody<LocalMode>>`. Both implement `ResponseExt` and `SseResponseExt`.
 
 Native streaming and upgrade carriers share a sealed `ExecutionMode` type parameter that defaults to `SendMode` (`Send + Unpin`, used by Tokio and smol) and accepts `LocalMode` (`!Send + Unpin`, used by Compio): `ResponseBody<M>`, `BodyStream<M>`, `BodyNext<'a, M>`, `SseStream<M>`, `SseNext<'a, M>`, `Upgraded<M>`, and `RawUpgraded<M>`.
 

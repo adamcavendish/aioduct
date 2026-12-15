@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt::TcpConnector};
-use aioduct::{HttpEngineBuilder, HttpEngineSend, RetryConfig, RetryDecision, RetryOutcome};
+use aioduct::{HttpEngine, HttpEngineBuilder, RetryConfig, RetryDecision, RetryOutcome};
 use aioduct_test_server::ConnectionCounter;
 use bytes::Bytes;
 use http::{StatusCode, Version, header::ALT_SVC};
@@ -84,7 +84,7 @@ async fn peers(scenario: Advertisement) -> Peers {
 }
 
 fn builder<R: RuntimePoll, C: ConnectorSend + Default>() -> HttpEngineBuilder<R, C> {
-    HttpEngineSend::<R, C>::builder()
+    HttpEngine::<R, C>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()

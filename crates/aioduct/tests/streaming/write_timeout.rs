@@ -125,4 +125,4 @@ cases!(tokio_client, TokioRuntime, TokioClient, post);
 #[cfg(feature = "smol")]
 cases!(smol_client, SmolRuntime, SmolClient, post);
 #[cfg(feature = "compio")]
-cases!(compio_client, CompioRuntime, CompioClient, post_local);
+cases!(compio_client, CompioRuntime, CompioClient, post);

@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::net::TcpListener;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -72,7 +72,7 @@ async fn forward_basic_get_to_upstream() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/hello/world")
@@ -114,7 +114,7 @@ async fn forward_strip_prefix() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/api/v1/users")
@@ -156,7 +156,7 @@ async fn forward_preserves_query_string() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/search?q=rust&page=2")
@@ -202,7 +202,7 @@ async fn forward_strips_hop_by_hop_headers() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -261,7 +261,7 @@ async fn forward_adds_extra_headers() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -314,7 +314,7 @@ async fn forward_preserve_host() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -361,7 +361,7 @@ async fn forward_rewrites_host_by_default() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -414,7 +414,7 @@ async fn forward_post_with_body() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("POST")
         .uri("/submit")
@@ -460,7 +460,7 @@ async fn forward_on_request_hook() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -506,7 +506,7 @@ async fn forward_on_response_hook() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -556,7 +556,7 @@ async fn forward_timeout() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/slow")
@@ -605,7 +605,7 @@ async fn forward_remove_header() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -649,7 +649,7 @@ async fn forward_upstream_base_path() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let incoming_req = http::Request::builder()
         .method("GET")
         .uri("/users/123")

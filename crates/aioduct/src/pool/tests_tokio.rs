@@ -104,7 +104,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
     };
     let reuse = TcpReuse::Http1Fallback(&auto);
     for wait in [Duration::ZERO, Duration::from_secs(1)] {
-        let client = crate::HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(wait)

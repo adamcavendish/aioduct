@@ -1,4 +1,4 @@
-use super::{Duration, HttpEngineSend, RecordingObserver, TcpConnector, TokioRuntime};
+use super::{Duration, HttpEngine, RecordingObserver, TcpConnector, TokioRuntime};
 
 #[cfg(feature = "rustls")]
 #[tokio::test]
@@ -6,7 +6,7 @@ async fn observer_fires_tls_timing_on_https() {
     aioduct_test_server::tls::install_crypto_provider();
     let (addr, cert_der, _) = aioduct_test_server::tls::tls_h2_server().await;
     let obs = RecordingObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
         .danger_accept_invalid_hostnames(true)
         .observer(obs.clone())
@@ -46,7 +46,7 @@ async fn observer_tls_h1_protocol() {
     aioduct_test_server::tls::install_crypto_provider();
     let (addr, cert_der, _) = aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
     let obs = RecordingObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
         .danger_accept_invalid_hostnames(true)
         .observer(obs.clone())
@@ -74,7 +74,7 @@ async fn observer_tls_h1_protocol() {
 async fn observer_plain_http_no_tls_event() {
     let (addr, _) = aioduct_test_server::h1::h1_server().await;
     let obs = RecordingObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .timeout(Duration::from_secs(5))
         .build()

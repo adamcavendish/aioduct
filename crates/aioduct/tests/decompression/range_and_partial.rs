@@ -5,7 +5,7 @@ use std::sync::Mutex;
 #[cfg(feature = "gzip")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
@@ -80,7 +80,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let control = client
@@ -154,7 +154,7 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let result = client
@@ -213,7 +213,7 @@ async fn chunk_download_decodes_content_encoded_206_zstd() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let result = client
@@ -302,7 +302,7 @@ async fn chunk_download_negotiates_identity_on_dynamic_gzip_origin() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let result = client
@@ -368,7 +368,7 @@ async fn chunk_download_per_download_no_decompression_returns_raw_bytes() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let expected_raw = gzip_encode(&plain);
 
     // Ranged path with per-download no_decompression: returns raw gzip bytes.
@@ -441,7 +441,7 @@ async fn chunk_download_client_no_decompression_returns_raw_bytes() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_decompression()
         .build()
         .unwrap();
@@ -495,7 +495,7 @@ async fn chunk_download_enforces_max_decoded_size() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_decoded_size(Some(100))
         .build()
         .unwrap();
@@ -553,7 +553,7 @@ async fn chunk_download_rejects_mismatched_chunk_content_encoding() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunks(2)
@@ -614,7 +614,7 @@ async fn manual_range_request_omits_accept_encoding_and_preserves_206_fragment()
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let expected_encoded = gzip_encode(&plain);
     let mid = expected_encoded.len() / 2;
 
@@ -684,7 +684,7 @@ async fn head_response_preserves_content_encoding_and_content_length() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .head(&format!("http://{addr}/file"))
         .unwrap()
@@ -746,7 +746,7 @@ async fn chunk_download_treats_x_gzip_and_gzip_as_equivalent() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunks(2)
@@ -788,7 +788,7 @@ async fn chunk_download_head_403_fallback_respects_decompression_settings() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let decoded = client.chunk_download(&url).download().await.unwrap();
@@ -843,7 +843,7 @@ async fn chunk_download_content_encoded_rejects_mismatched_content_range() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
     let err = client
         .chunk_download(&url)

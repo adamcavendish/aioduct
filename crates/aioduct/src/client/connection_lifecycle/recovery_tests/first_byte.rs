@@ -221,7 +221,7 @@ async fn local_exact_h1_recovery_keeps_the_first_byte_deadline() {
                 .observer(observer)
                 .resolver(resolver)
                 .pool_max_connections_per_key(1)
-                .build_local()
+                .build()
                 .unwrap();
             let uri: Uri = "http://origin.test".parse().unwrap();
             engine.core.pool.checkin(

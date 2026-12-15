@@ -1,6 +1,6 @@
 use crate::common::{
-    Arc, AtomicOrdering, AtomicUsize, Duration, HttpEngineSend, SocketAddr, TcpConnector,
-    TcpListener, TokioRuntime, h1_server,
+    Arc, AtomicOrdering, AtomicUsize, Duration, HttpEngine, SocketAddr, TcpConnector, TcpListener,
+    TokioRuntime, h1_server,
 };
 #[cfg(feature = "rustls")]
 use crate::common::{io, socks5_proxy, tls_connect_proxy};
@@ -55,7 +55,7 @@ async fn test_socks5_proxy() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .build()
         .unwrap();
@@ -105,7 +105,7 @@ async fn force_addr_bypasses_remote_dns_for_socks5h() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -171,7 +171,7 @@ async fn locally_resolved_socks5_falls_back_to_next_target_address() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .resolve_to_addrs("socks-target.test", &[unavailable, target_addr])
         .build()
@@ -221,7 +221,7 @@ async fn socks5_auth_negotiation_failure_does_not_retry_target_addresses() {
 
     let first = SocketAddr::from(([127, 0, 0, 2], 8080));
     let second = SocketAddr::from(([127, 0, 0, 1], 8080));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .resolve_to_addrs("auth-target.test", &[first, second])
         .build()
@@ -301,7 +301,7 @@ async fn test_socks5_proxy_with_auth() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}"))
                 .unwrap()
@@ -365,7 +365,7 @@ async fn test_socks5h_proxy() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
         .build()
         .unwrap();
@@ -403,7 +403,7 @@ async fn socks5_auth_failure_is_error() {
         client.write_all(&[0x01, 0x01]).await.unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}"))
                 .unwrap()
@@ -442,7 +442,7 @@ async fn socks5_no_acceptable_auth_methods_is_error() {
         client.write_all(&[0x05, 0xff]).await.unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .observer(observer.clone())
         .build()
@@ -490,7 +490,7 @@ async fn socks5_reply_failure_code_is_error() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .resolve(
             "socks-reply.test",
@@ -533,7 +533,7 @@ async fn socks5_nonzero_reply_reserved_byte_is_error() {
             .unwrap();
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .resolve("reserved-byte.test", SocketAddr::from(([127, 0, 0, 1], 80)))
         .build()
@@ -568,7 +568,7 @@ async fn https_proxy_observer_reports_completed_phases_before_origin_tls_failure
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
     let observer = crate::ProxyPhaseObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -638,7 +638,7 @@ async fn socks5h_preserves_remote_dns_hostname() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
         .build()
         .unwrap();
@@ -686,7 +686,7 @@ async fn socks5h_encodes_ip_literal_with_ip_address_type() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
         .build()
         .unwrap();
@@ -711,7 +711,7 @@ async fn socks5h_https_does_not_resolve_origin_locally() {
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
         .connection_coalescing(true)
@@ -785,7 +785,7 @@ async fn socks4a_proxy_sends_userid_and_domain() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::socks4(&format!("socks4a://proxyuser:ignored@{socks_addr}"))
                 .unwrap(),
@@ -842,7 +842,7 @@ async fn socks4_proxy_sends_locally_resolved_ipv4_without_domain() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::socks4(&format!("socks4://proxyuser:ignored@{socks_addr}"))
                 .unwrap(),
@@ -872,7 +872,7 @@ async fn socks5_connect_headers_error_at_send_time() {
     let socks_addr = socks_listener.local_addr().unwrap();
     drop(socks_listener);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}"))
                 .unwrap()
@@ -968,7 +968,7 @@ async fn socks5_proxy_routes_to_ipv6_target() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5(&format!("socks5://{socks_addr}")).unwrap())
         .timeout(Duration::from_secs(10))
         .build()

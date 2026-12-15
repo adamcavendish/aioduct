@@ -11,7 +11,7 @@ use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use super::ConnectInfo;
 
 /// Type-erased local tower connector slot (`!Send`).
-pub(crate) struct TowerConnectorLocalSlot {
+pub struct TowerConnectorLocalSlot {
     inner: std::rc::Rc<dyn std::any::Any>,
 }
 

@@ -25,9 +25,9 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use aioduct::runtime::compio_rt::{CompioRuntime, TcpConnector};
+use aioduct::runtime::compio_rt::CompioRuntime;
 use aioduct::{
-    CONTENT_DIGEST, HttpEngineLocal, MessageSignatureBase, MessageSignatureComponent,
+    CONTENT_DIGEST, CompioClient, HttpEngine, MessageSignatureBase, MessageSignatureComponent,
     MessageSignatureConfig, sha256_content_digest_value,
 };
 
@@ -138,13 +138,13 @@ fn test_compio_base_url_resolves_relative_path() {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(path))))
     });
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .base_url(&format!("http://{addr}/v1/"))
             .unwrap()
-            .build_local()
+            .build()
             .unwrap();
 
-        let resp = client.get_local("users").unwrap().send().await.unwrap();
+        let resp = client.get("users").unwrap().send().await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "/v1/users");
     });
@@ -172,13 +172,13 @@ fn test_compio_automatic_message_signature() {
             .unwrap()
             .component(MessageSignatureComponent::method())
             .component(MessageSignatureComponent::request_target());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .message_signature(config, compio_signature)
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/signed"))
+            .get(&format!("http://{addr}/signed"))
             .unwrap()
             .send()
             .await
@@ -220,13 +220,13 @@ fn test_compio_async_local_message_signature() {
             assert!(signature.as_ref().0);
             Ok::<_, aioduct::AioductError>(signature.as_ref().1.clone())
         };
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .message_signature_async_local(config, signer)
-            .build_local()
+        let client = CompioClient::builder()
+            .message_signature_async(config, signer)
+            .build()
             .unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/signed"))
+            .get(&format!("http://{addr}/signed"))
             .unwrap()
             .send()
             .await
@@ -258,14 +258,14 @@ fn test_compio_automatic_content_digest_before_signature() {
             .component(MessageSignatureComponent::header(
                 http::HeaderName::from_static("content-digest"),
             ));
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .automatic_content_digest(true)
             .message_signature(config, compio_signature)
-            .build_local()
+            .build()
             .unwrap();
 
         let resp = client
-            .post_local(&format!("http://{addr}/digest"))
+            .post(&format!("http://{addr}/digest"))
             .unwrap()
             .body("hello")
             .send()
@@ -300,9 +300,9 @@ fn test_compio_per_request_no_decompression() {
         )
     });
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .no_decompression()
             .send()
@@ -326,17 +326,17 @@ mod compio_tls_tests;
 fn test_compio_no_connection_reuse() {
     let addr = start_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .no_connection_reuse()
-            .build_local()
+            .build()
             .unwrap();
         let url = format!("http://{addr}/");
 
-        let resp1 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp1 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp1.status(), http::StatusCode::OK);
         let _ = resp1.text().await.unwrap();
 
-        let resp2 = client.get_local(&url).unwrap().send().await.unwrap();
+        let resp2 = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(resp2.status(), http::StatusCode::OK);
         let _ = resp2.text().await.unwrap();
     });
@@ -348,9 +348,9 @@ fn compio_adaptive_h2c_caches_direct_h1_endpoint_without_pool_reuse() {
 
     let (addr, connections) = start_counting_h1_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .no_connection_reuse()
-            .build_local()
+            .build()
             .unwrap();
         let upstream = format!("http://{addr}");
 
@@ -401,13 +401,10 @@ fn test_compio_cookie_jar() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let jar = aioduct::cookie::CookieJar::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cookie_jar(jar)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cookie_jar(jar).build().unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/set"))
+            .get(&format!("http://{addr}/set"))
             .unwrap()
             .send()
             .await
@@ -416,7 +413,7 @@ fn test_compio_cookie_jar() {
         let _ = resp.text().await.unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/check"))
+            .get(&format!("http://{addr}/check"))
             .unwrap()
             .send()
             .await
@@ -441,12 +438,12 @@ fn test_compio_read_timeout_fires() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .read_timeout(Duration::from_millis(50))
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -462,12 +459,12 @@ fn test_compio_bandwidth_limiter() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .max_download_speed(1024 * 1024)
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -480,12 +477,12 @@ fn test_compio_bandwidth_limiter() {
 fn test_compio_rate_limiter() {
     let addr = start_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .max_requests_per_sec(100)
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -506,12 +503,9 @@ fn test_compio_decompression_disabled() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .no_decompression()
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().no_decompression().build().unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -525,12 +519,12 @@ fn test_compio_decompression_disabled() {
 fn test_compio_tcp_keepalive() {
     let addr = start_server_tokio();
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .tcp_keepalive(Duration::from_secs(60))
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -547,9 +541,9 @@ fn test_compio_request_local_with_delete() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let resp = client
-            .request_local(http::Method::DELETE, &format!("http://{addr}/"))
+            .request(http::Method::DELETE, &format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -592,12 +586,12 @@ fn test_compio_observer() {
             }
         }
 
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .observer(Obs(phases_clone))
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -613,12 +607,12 @@ fn test_compio_observer() {
 #[test]
 fn test_compio_connect_timeout() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .connect_timeout(Duration::from_millis(1))
-            .build_local()
+            .build()
             .unwrap();
         let result = client
-            .get_local("http://192.0.2.1:1/")
+            .get("http://192.0.2.1:1/")
             .unwrap()
             .timeout(Duration::from_secs(2))
             .send()
@@ -635,12 +629,9 @@ fn test_compio_hsts_store() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let hsts = aioduct::hsts::HstsStore::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .hsts(hsts)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().hsts(hsts).build().unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -675,14 +666,11 @@ fn test_compio_cookie_store_from_response() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let jar = aioduct::cookie::CookieJar::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cookie_jar(jar)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cookie_jar(jar).build().unwrap();
 
         // Login: sets cookies
         let resp = client
-            .get_local(&format!("http://{addr}/login"))
+            .get(&format!("http://{addr}/login"))
             .unwrap()
             .send()
             .await
@@ -692,7 +680,7 @@ fn test_compio_cookie_store_from_response() {
 
         // Verify cookies are sent on subsequent requests
         let resp = client
-            .get_local(&format!("http://{addr}/dashboard"))
+            .get(&format!("http://{addr}/dashboard"))
             .unwrap()
             .send()
             .await
@@ -763,12 +751,12 @@ fn test_compio_digest_auth_retry() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("admin", "secret123")
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/protected"))
+            .get(&format!("http://{addr}/protected"))
             .unwrap()
             .send()
             .await
@@ -825,12 +813,12 @@ fn test_compio_digest_auth_retry_with_body() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .digest_auth("user", "pass")
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .post_local(&format!("http://{addr}/submit"))
+            .post(&format!("http://{addr}/submit"))
             .unwrap()
             .body("my payload")
             .send()
@@ -854,13 +842,13 @@ fn test_compio_finalize_response_with_read_timeout_and_bandwidth() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .read_timeout(Duration::from_secs(5))
             .max_download_speed(1024 * 1024)
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -895,12 +883,12 @@ fn test_compio_read_timeout_with_slow_body() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .read_timeout(Duration::from_millis(50))
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -941,12 +929,12 @@ fn test_compio_per_request_read_timeout_overrides_default() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         // Generous client default; per-request override is the tight one.
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .read_timeout(Duration::from_secs(5))
-            .build_local()
+            .build()
             .unwrap();
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .read_timeout(Duration::from_millis(100))
             .send()
@@ -983,13 +971,10 @@ fn test_compio_hsts_store_from_response_header() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let hsts = aioduct::hsts::HstsStore::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .hsts(hsts.clone())
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().hsts(hsts.clone()).build().unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/"))
+            .get(&format!("http://{addr}/"))
             .unwrap()
             .send()
             .await
@@ -1064,13 +1049,11 @@ fn test_compio_h2_multiplexing_reuses_connection() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().build().unwrap();
 
         for i in 0..5 {
             let resp = client
-                .get_local(&format!("http://{addr}/req{i}"))
+                .get(&format!("http://{addr}/req{i}"))
                 .unwrap()
                 .h2c_prior_knowledge()
                 .send()
@@ -1107,14 +1090,14 @@ fn h1_deferred_checkin_reuses_connection() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_idle_timeout(Duration::from_secs(60))
-            .build_local()
+            .build()
             .unwrap();
         let url = format!("http://{addr}/");
 
         for _ in 0..5 {
-            let resp = client.get_local(&url).unwrap().send().await.unwrap();
+            let resp = client.get(&url).unwrap().send().await.unwrap();
             assert_eq!(resp.status(), http::StatusCode::OK);
             let _ = resp.text().await.unwrap();
             // Wait for deferred check-in to complete.

@@ -18,7 +18,7 @@ use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::CloseOnDrop;
 
 mod local;
-pub(in crate::client) use local::LocalH1Returns;
+pub(crate) use local::LocalH1Returns;
 
 /// Shared deferred return path for HTTP/1.1 `Send` responses.
 ///
@@ -28,9 +28,7 @@ pub(in crate::client) use local::LocalH1Returns;
 /// response body ends, avoiding a per-response task spawn and `oneshot`
 /// allocation on the hot path.
 #[derive(Clone, Default)]
-pub(in crate::client) struct SendH1Returns(
-    Arc<OnceLock<mpsc::UnboundedSender<H1Return<RequestBodySend>>>>,
-);
+pub struct SendH1Returns(Arc<OnceLock<mpsc::UnboundedSender<H1Return<RequestBodySend>>>>);
 
 impl SendH1Returns {
     fn sender<R: RuntimePoll>(&self) -> mpsc::UnboundedSender<H1Return<RequestBodySend>> {

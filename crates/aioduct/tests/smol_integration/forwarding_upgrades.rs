@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtomicUsize, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Request,
-    Response, SmolExec, SmolIo, SmolRuntime, SocketAddr, server_http1, service_fn,
+    Arc, AtomicUsize, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Request, Response,
+    SmolExec, SmolIo, SmolRuntime, SocketAddr, server_http1, service_fn,
 };
 
 use aioduct::runtime::smol_rt::TcpConnector as SmolTcpConnector;
@@ -97,7 +97,7 @@ async fn start_upgrade_upstream() -> (SocketAddr, TunnelReport) {
 }
 
 async fn start_upgrade_broker(
-    client: HttpEngineSend<SmolRuntime, SmolTcpConnector>,
+    client: HttpEngine<SmolRuntime, SmolTcpConnector>,
     upstream: http::Uri,
 ) -> (SocketAddr, TunnelReport) {
     let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -302,7 +302,7 @@ fn h2_connect_request(expected_protocol: Option<&'static str>) -> Request<Full<B
 }
 
 async fn start_h2_connect_broker(
-    client: HttpEngineSend<SmolRuntime, SmolTcpConnector>,
+    client: HttpEngine<SmolRuntime, SmolTcpConnector>,
     upstream: http::Uri,
 ) -> (SocketAddr, TunnelReport) {
     use hyper::server::conn::http2 as server_http2;
@@ -398,7 +398,7 @@ async fn assert_real_incoming_h2_connect_round_trips(expected_protocol: Option<&
     use hyper::client::conn::http2 as client_http2;
 
     let server = start_h2_connect_echo_server(expected_protocol).await;
-    let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
+    let client = HttpEngine::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
         .build()
         .unwrap();
@@ -462,7 +462,7 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
 ) {
     let server = start_h2_connect_echo_server(expected_protocol).await;
     let upstream = server.address;
-    let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
+    let client = HttpEngine::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
         .pool_max_in_flight_requests_per_connection(2)
         .build()
@@ -512,7 +512,7 @@ async fn assert_h2_connect_round_trips_and_reuses_transport(
 async fn assert_converted_h2_response_closes_tunnel(expected_protocol: Option<&'static str>) {
     let server = start_h2_connect_echo_server(expected_protocol).await;
     let upstream = server.address;
-    let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
+    let client = HttpEngine::<SmolRuntime, SmolTcpConnector>::builder()
         .timeout(TEST_TIMEOUT)
         .pool_http2_expand_to(2)
         .pool_max_in_flight_requests_per_connection(1)
@@ -599,7 +599,7 @@ async fn open_raw_upgrade(address: SocketAddr) -> smol::net::TcpStream {
 fn smol_forward_real_incoming_h1_upgrade_round_trips_tunnel_bytes() {
     smol::block_on(async {
         let (upstream, upstream_report) = start_upgrade_upstream().await;
-        let client = HttpEngineSend::<SmolRuntime, SmolTcpConnector>::builder()
+        let client = HttpEngine::<SmolRuntime, SmolTcpConnector>::builder()
             .timeout(TEST_TIMEOUT)
             .build()
             .unwrap();

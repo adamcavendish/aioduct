@@ -1,7 +1,7 @@
 #[cfg(feature = "rustls")]
 use super::TestObserver;
 use super::{
-    Arc, Bytes, Duration, Full, HttpEngineSend, Infallible, Ordering, Response, TcpConnector,
+    Arc, Bytes, Duration, Full, HttpEngine, Infallible, Ordering, Response, TcpConnector,
     TokioRuntime, h1_server, h1_server_with, h2_server_with,
 };
 // ── 56. Unix socket connection path (dispatch_send lines 593-634) ───────────
@@ -34,7 +34,7 @@ async fn unix_socket_connection_path() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .unix_socket(&sock_path)
         .timeout(Duration::from_secs(5))
         .build()
@@ -81,7 +81,7 @@ async fn unix_socket_with_connect_timeout() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .unix_socket(&sock_path)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
@@ -108,7 +108,7 @@ async fn adaptive_h2c_probe_succeeds_on_h2_server() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -169,7 +169,7 @@ async fn adaptive_h2c_probe_falls_back_to_h1() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
         .build()
@@ -326,7 +326,7 @@ async fn connection_coalescing_reuses_h2_tls_connection() {
     let first_dns_calls = Arc::new(AtomicU32::new(0));
     let second_dns_calls = Arc::new(AtomicU32::new(0));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .connection_coalescing(true)
         .resolver(CoalescingResolver {
@@ -440,7 +440,7 @@ async fn connection_coalescing_disabled_opens_separate() {
     client_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(std::sync::Arc::new(client_config));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .connection_coalescing(false)
         .resolve("no-coal-a.local", addr)
@@ -495,7 +495,7 @@ async fn h2_multiplex_wait_spin_loop_many_concurrent() {
     .await;
 
     let client = Arc::new(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(10))
             .build()
@@ -536,7 +536,7 @@ async fn forward_h2c_prior_knowledge_exercises_force_h2c() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -570,7 +570,7 @@ async fn h2c_probe_cache_ttl_forces_re_probe() {
     .await;
 
     // Very short TTL forces re-probe
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .h2c_probe_ttl(Duration::from_millis(1))
         .timeout(Duration::from_secs(5))
         .build()
@@ -627,7 +627,7 @@ async fn h2c_probe_cache_ttl_forces_re_probe() {
 async fn tcp_fast_open_exercises_path() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tcp_fast_open(true)
         .timeout(Duration::from_secs(5))
         .build()
@@ -650,7 +650,7 @@ async fn tcp_fast_open_exercises_path() {
 async fn local_address_binding_exercises_connect_bound() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         .timeout(Duration::from_secs(5))
         .build()
@@ -673,7 +673,7 @@ async fn local_address_binding_exercises_connect_bound() {
 async fn tcp_keepalive_interval_and_retries() {
     let (addr, _counter) = h1_server().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tcp_keepalive(Duration::from_secs(60))
         .tcp_keepalive_interval(Duration::from_secs(30))
         .tcp_keepalive_retries(5)
@@ -715,7 +715,7 @@ async fn switching_protocols_skips_pool_checkin() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()
@@ -744,7 +744,7 @@ async fn observer_tls_handshake_complete_event() {
 
     let obs = TestObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .observer(obs.clone())
         .timeout(Duration::from_secs(5))
@@ -782,7 +782,7 @@ async fn h2_discards_redundant_connection_on_race() {
     .await;
 
     let client = Arc::new(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(10))
             .build()
@@ -821,7 +821,7 @@ async fn rate_limiter_wait_loop_exercises_sleep() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_requests_per_sec(2)
         .timeout(Duration::from_secs(10))
         .build()
@@ -884,7 +884,7 @@ async fn pool_hit_non_retryable_streaming_body_uses_fresh_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(5))
         .build()

@@ -1,7 +1,5 @@
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +9,7 @@ use crate::auto_tune::AutoTuneConfig;
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::error::BuilderError;
 use crate::http2::Http2Config;
+use crate::mode::ExecutionMode;
 use crate::proxy::{ProxyConfig, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
@@ -20,7 +19,7 @@ use crate::tls::TlsVersion;
 
 use super::builder::HttpEngineBuilder;
 
-impl<R, C, O> HttpEngineBuilder<R, C, O> {
+impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Set a base URL that relative request URLs resolve against.
     ///
     /// When set, request URLs are resolved against this base per RFC 3986:
@@ -53,8 +52,8 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
 
     /// Opt in to client-side load balancing for all HTTP(S) origins addressed by name.
     ///
-    /// Disabled by default. The last call replaces the entire policy. Both
-    /// `build()` and `build_local()` validate the final refresh intervals and
+    /// Disabled by default. The last call replaces the entire policy.
+    /// `build()` validates the final refresh intervals and
     /// bind settings. Building the client starts no discovery work.
     ///
     /// **Endpoint selection is not yet available.** Requests that need it return
@@ -130,7 +129,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// existing connections have exhausted their local exchange budgets.
     /// Waiting for peer stream credit alone does not trigger expansion.
     /// The physical connection cap still applies. A final value of zero makes
-    /// `build()` or `build_local()` return
+    /// `build()` return
     /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
     pub fn pool_http2_expand_to(mut self, max: usize) -> Self {
         self.pool_http2_expand_to = max;
@@ -167,7 +166,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// Once this budget is exhausted and all exchanges end, H3 retires the
     /// connection. A limit of one requires a new handshake for each request.
     ///
-    /// A final value of zero makes `build()` or `build_local()` return
+    /// A final value of zero makes `build()` return
     /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
     pub fn pool_max_in_flight_requests_per_connection(mut self, max: usize) -> Self {
         self.pool_max_in_flight_requests_per_connection = Some(max);
@@ -206,7 +205,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// request fails with [`AioductError::ReadTimeout`](crate::AioductError::ReadTimeout).
     ///
     /// This is the client default and can be overridden per request with
-    /// [`RequestBuilderSend::read_timeout`](crate::request::RequestBuilderSend::read_timeout).
+    /// [`RequestBuilder::read_timeout`](crate::request::RequestBuilder::read_timeout).
     ///
     /// Use [`timeout()`](Self::timeout) to bound one request attempt until
     /// `send()` returns, or [`connect_timeout()`](Self::connect_timeout) for
@@ -262,7 +261,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// variants drop the other family (the connection fails if none remain);
     /// the `Prefer*` variants reorder so the preferred family is tried first
     /// while keeping the other as fallback. IP-literal request URLs and
-    /// [`force_addr`](crate::request::RequestBuilderSend::force_addr) bypass
+    /// [`force_addr`](crate::request::RequestBuilder::force_addr) bypass
     /// this filter (the address is the caller's deliberate choice). Defaults to
     /// [`AddressFamily::Any`](crate::AddressFamily::Any).
     ///
@@ -278,17 +277,6 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// Bind outgoing connections to a specific network interface (Linux only).
     pub fn interface(mut self, name: impl Into<String>) -> Self {
         self.interface = Some(name.into());
-        self
-    }
-
-    #[cfg(unix)]
-    /// Route all requests through a Unix domain socket (e.g. Docker socket).
-    ///
-    /// The URI host is still sent in the `Host` header but the TCP connection
-    /// is replaced by a connection to the given socket path. Tokio and smol Send
-    /// clients support this option. Local clients return an error at build time.
-    pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
-        self.unix_socket = Some(path.into());
         self
     }
 
@@ -419,9 +407,9 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// ```no_run
     /// # #[cfg(feature = "tokio")]
     /// # {
-    /// # use aioduct::{HttpEngineSend, runtime::TokioRuntime};
+    /// # use aioduct::{HttpEngine, runtime::TokioRuntime};
     /// # use aioduct::runtime::tokio_rt::TcpConnector;
-    /// let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    /// let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
     ///     .resolve("example.com", "127.0.0.1:8080".parse().unwrap())
     ///     .build().unwrap();
     /// # }
@@ -598,17 +586,6 @@ impl<R, C, O> HttpEngineBuilder<R, C, O> {
     /// Set the TTL for adaptive h2c probe results (default: 5 minutes).
     pub fn h2c_probe_ttl(mut self, ttl: Duration) -> Self {
         self.h2c_probe_ttl = Some(ttl);
-        self
-    }
-
-    /// Enable or disable HTTP/2 and HTTP/3 connection coalescing (default: enabled).
-    ///
-    /// A direct native Send connection can serve another HTTPS origin after
-    /// its peer certificate chain validates for that origin and its remote
-    /// address matches DNS. HTTP/3 also checks the selected alternative service.
-    /// A coalesced 421 excludes the rejected origin on that connection.
-    pub fn connection_coalescing(mut self, enabled: bool) -> Self {
-        self.connection_coalescing = enabled;
         self
     }
 

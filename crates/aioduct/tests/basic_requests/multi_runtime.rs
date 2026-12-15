@@ -150,7 +150,7 @@ fn assert_https_only_error(error: &AioductError, server: &H1Server) {
     assert_eq!(server.counter.connections(), 0);
 }
 
-// These cases exercise concrete HttpEngineSend request methods and native response metadata.
+// These cases exercise concrete HttpEngine request methods and native response metadata.
 #[cfg(any(feature = "tokio", feature = "smol"))]
 macro_rules! send_basic_request_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -383,7 +383,7 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let server = spawn_post_echo_server();
                     let response = Client::new()
-                        .post_local(&format!("http://{}/", server.addr))
+                        .post(&format!("http://{}/", server.addr))
                         .unwrap()
                         .body("echo me")
                         .send()
@@ -401,12 +401,9 @@ mod contract {
                     let server = echo_header(HeaderName::from_static("x-default"));
                     let mut headers = HeaderMap::new();
                     headers.insert("x-default", HeaderValue::from_static("from-client"));
-                    let client = Client::builder()
-                        .default_headers(headers)
-                        .build_local()
-                        .unwrap();
+                    let client = Client::builder().default_headers(headers).build().unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -422,12 +419,9 @@ mod contract {
                     let server = echo_header(AUTHORIZATION);
                     let mut headers = HeaderMap::new();
                     headers.insert(AUTHORIZATION, HeaderValue::from_static("default-token"));
-                    let client = Client::builder()
-                        .default_headers(headers)
-                        .build_local()
-                        .unwrap();
+                    let client = Client::builder().default_headers(headers).build().unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .header(AUTHORIZATION, HeaderValue::from_static("override-token"))
                         .send()
@@ -443,7 +437,7 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let server = echo_header(HeaderName::from_static("x-custom"));
                     let response = Client::new()
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .header_str("x-custom", "test-value")
                         .unwrap()
@@ -461,10 +455,10 @@ mod contract {
                     let server = echo_header(USER_AGENT);
                     let client = Client::builder()
                         .user_agent("aioduct-test-agent")
-                        .build_local()
+                        .build()
                         .unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -478,9 +472,9 @@ mod contract {
             fn https_only_rejects_http_before_connecting() {
                 CompioRuntime::block_on(async {
                     let server = H1Server::spawn(hello);
-                    let client = Client::builder().https_only(true).build_local().unwrap();
+                    let client = Client::builder().https_only(true).build().unwrap();
                     let error = client
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -494,9 +488,9 @@ mod contract {
             fn proxy_auth_for_plain_http() {
                 CompioRuntime::block_on(async {
                     let (target, proxy, config) = spawn_proxy_auth_fixture();
-                    let client = Client::builder().proxy(config).build_local().unwrap();
+                    let client = Client::builder().proxy(config).build().unwrap();
                     let response = client
-                        .get_local(&format!("http://{}/test", target.addr))
+                        .get(&format!("http://{}/test", target.addr))
                         .unwrap()
                         .send()
                         .await
@@ -513,7 +507,7 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let server = spawn_fixed_length_server(42);
                     let response = Client::new()
-                        .get_local(&format!("http://{}/", server.addr))
+                        .get(&format!("http://{}/", server.addr))
                         .unwrap()
                         .send()
                         .await
@@ -529,7 +523,7 @@ mod contract {
                 CompioRuntime::block_on(async {
                     let server = spawn_not_found_server();
                     let response = Client::new()
-                        .get_local(&format!("http://{}/missing", server.addr))
+                        .get(&format!("http://{}/missing", server.addr))
                         .unwrap()
                         .send()
                         .await

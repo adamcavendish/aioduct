@@ -1,7 +1,7 @@
 use super::{
-    BodyExt, Bytes, CONTENT_DIGEST, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible,
-    MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig, Request, Response,
-    SocketAddr, TcpConnector, compio_signature, read_raw_request_headers, server_http1, service_fn,
+    BodyExt, Bytes, CONTENT_DIGEST, CompioClient, Duration, Full, Infallible, MessageSignatureBase,
+    MessageSignatureComponent, MessageSignatureConfig, Request, Response, SocketAddr,
+    compio_signature, read_raw_request_headers, server_http1, service_fn,
     sha256_content_digest_value, start_server_with_tokio, valid_forward_request,
 };
 
@@ -294,7 +294,7 @@ fn test_compio_forward_h2c_options_asterisk() {
             .uri("*")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let response = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+        let response = CompioClient::new()
             .forward_local(valid_forward_request(request))
             .upstream(
                 format!("http://{upstream_addr}")
@@ -324,9 +324,9 @@ fn test_compio_forward_local_https_options_uses_h1_and_rejects_exact_h2() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector =
             aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-        let client: HttpEngineLocal<CompioRuntime, TcpConnector> = HttpEngineLocal::builder()
+        let client: CompioClient = CompioClient::builder()
             .tls(connector)
-            .build_local()
+            .build()
             .unwrap();
         let request = http::Request::builder()
             .method(http::Method::OPTIONS)
@@ -387,9 +387,9 @@ fn test_compio_forward_h2c_options_signature_uses_asterisk_semantics() {
                 .push(std::str::from_utf8(base).unwrap().to_owned());
             Ok(b"compio-options".to_vec())
         };
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .message_signature(config, signer)
-            .build_local()
+            .build()
             .unwrap();
         let request = http::Request::builder()
             .method(http::Method::OPTIONS)
@@ -434,7 +434,7 @@ fn test_compio_forward_on_request_hook() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -474,7 +474,7 @@ fn test_compio_forward_finalizes_hook_uri_and_ingress_version() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/ingress")
@@ -507,7 +507,7 @@ fn test_compio_forward_rejects_exact_http3_before_io() {
     let addr = listener.local_addr().unwrap();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/ingress")
@@ -545,7 +545,7 @@ fn test_compio_forward_local_rejects_connect_host_without_port_before_io() {
             .header(http::header::HOST, "target.example")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let error = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+        let error = CompioClient::new()
             .forward_local(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -584,7 +584,7 @@ fn test_compio_forward_uses_shared_header_sanitizer() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let mut incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -669,7 +669,7 @@ fn test_compio_forward_local_restores_canonical_host_after_sanitization() {
             .header(http::header::UPGRADE, "websocket")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let response = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+        let response = CompioClient::new()
             .forward_local(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -714,7 +714,7 @@ fn test_compio_forward_strips_forbidden_trailer_fields() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let mut trailers = http::HeaderMap::new();
         trailers.insert("x-upload-checksum", "local".parse().unwrap());
         trailers.insert(
@@ -778,9 +778,9 @@ fn test_compio_forward_automatic_message_signature() {
             .unwrap()
             .component(MessageSignatureComponent::method())
             .component(MessageSignatureComponent::request_target());
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .message_signature(config, compio_signature)
-            .build_local()
+            .build()
             .unwrap();
         let incoming = http::Request::builder()
             .method("GET")
@@ -809,14 +809,14 @@ fn test_compio_forward_local_non_replayable_multipart_skips_stale_pool() {
     let (upstream_addr, counter) = start_stale_multipart_server_with_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_idle_timeout(Duration::from_secs(60))
-            .build_local()
+            .build()
             .unwrap();
         let upstream = format!("http://127.0.0.1:{}", upstream_addr.port());
 
         let warm = client
-            .get_local(&format!("{upstream}/warm"))
+            .get(&format!("{upstream}/warm"))
             .unwrap()
             .send()
             .await
@@ -880,7 +880,7 @@ fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
     });
     let replacement_runtime = tokio::runtime::Runtime::new().unwrap();
     let replacement = replacement_runtime.block_on(async {
-        aioduct::HttpEngineSend::<
+        aioduct::HttpEngine::<
             aioduct::runtime::TokioRuntime,
             aioduct::runtime::tokio_rt::TcpConnector,
         >::new()
@@ -900,7 +900,7 @@ fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+        let error = CompioClient::new()
             .forward_local(request)
             .upstream(
                 format!("http://{upstream_addr}")
@@ -926,7 +926,7 @@ fn test_compio_forward_on_response_hook() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -987,7 +987,7 @@ fn test_compio_forward_response_message_signature() {
             .component(MessageSignatureComponent::header(
                 http::header::HeaderName::from_static("x-local"),
             ));
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -1047,7 +1047,7 @@ fn test_compio_forward_response_content_digest_is_signed() {
             .component(MessageSignatureComponent::header(
                 http::header::HeaderName::from_static(CONTENT_DIGEST),
             ));
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/digest")
@@ -1099,7 +1099,7 @@ fn test_compio_forward_response_content_digest_skips_not_modified_response() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/cached")
@@ -1152,7 +1152,7 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
                 std::future::pending::<Result<Vec<u8>, aioduct::AioductError>>().await
             }
         };
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/slow-response-sign")
@@ -1199,7 +1199,7 @@ fn test_compio_forward_remove_header() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -1238,7 +1238,7 @@ fn test_compio_forward_forward_header() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -1275,7 +1275,7 @@ fn test_compio_forward_upgrade_field_without_connection_upgrade_token_strips_upg
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/h2c-probe")
@@ -1309,7 +1309,7 @@ fn test_compio_forward_timeout() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -1356,9 +1356,9 @@ fn test_compio_forward_async_signing_is_included_in_timeout() {
             std::future::pending::<()>().await;
             Ok::<_, aioduct::AioductError>(b"late".to_vec())
         };
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .message_signature_async_local(config, signer)
-            .build_local()
+        let client = CompioClient::builder()
+            .message_signature_async(config, signer)
+            .build()
             .unwrap();
         let incoming = http::Request::builder()
             .method("GET")
@@ -1392,7 +1392,7 @@ fn test_compio_forward_upstream_base_path() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/resource/123")
@@ -1425,7 +1425,7 @@ fn test_compio_forward_query_string_preserved() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/search?q=hello&page=1")
@@ -1458,7 +1458,7 @@ fn test_compio_forward_query_string_preserved() {
 #[test]
 fn test_compio_forward_no_upstream_errors() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -1490,7 +1490,7 @@ fn test_compio_forward_local_preserve_host_with_base_path() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/users/123")
@@ -1527,10 +1527,7 @@ fn test_compio_forward_local_preserve_host_sets_negotiated_h2_authority() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector =
             aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-        let client: HttpEngineLocal<CompioRuntime, TcpConnector> = HttpEngineLocal::builder()
-            .tls(connector)
-            .build_local()
-            .unwrap();
+        let client: CompioClient = CompioClient::builder().tls(connector).build().unwrap();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/resource")
@@ -1561,10 +1558,7 @@ fn test_compio_forward_local_rejects_invalid_te_after_h2_negotiation() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector =
             aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-        let client: HttpEngineLocal<CompioRuntime, TcpConnector> = HttpEngineLocal::builder()
-            .tls(connector)
-            .build_local()
-            .unwrap();
+        let client: CompioClient = CompioClient::builder().tls(connector).build().unwrap();
         let incoming = http::Request::builder()
             .uri("/resource")
             .header(http::header::TE, "gzip")
@@ -1591,10 +1585,7 @@ fn test_compio_forward_local_rejects_invalid_header_value_after_h2_negotiation()
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector =
             aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-        let client: HttpEngineLocal<CompioRuntime, TcpConnector> = HttpEngineLocal::builder()
-            .tls(connector)
-            .build_local()
-            .unwrap();
+        let client: CompioClient = CompioClient::builder().tls(connector).build().unwrap();
         let incoming = http::Request::builder()
             .uri("/resource")
             .body(Full::new(Bytes::new()))
@@ -1629,10 +1620,7 @@ fn test_compio_forward_local_rejects_post_hook_content_length_mismatch() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let connector =
             aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-        let client: HttpEngineLocal<CompioRuntime, TcpConnector> = HttpEngineLocal::builder()
-            .tls(connector)
-            .build_local()
-            .unwrap();
+        let client: CompioClient = CompioClient::builder().tls(connector).build().unwrap();
         let incoming = http::Request::builder()
             .method(http::Method::POST)
             .uri("/upload")
@@ -1664,7 +1652,7 @@ fn test_compio_forward_local_translates_h2_trailers_for_http10() {
     let addr = start_h2_trailer_server_with_tokio();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method(http::Method::GET)
             .uri("/result")
@@ -1704,7 +1692,7 @@ fn test_compio_forward_local_rejects_h2_204_and_304_trailers_before_handoff() {
     for status in [http::StatusCode::NO_CONTENT, http::StatusCode::NOT_MODIFIED] {
         let addr = start_h2_bodyless_trailer_server_with_tokio(status);
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+            let client = CompioClient::new();
             let incoming = http::Request::builder()
                 .method(http::Method::GET)
                 .uri("/bodyless-trailers")
@@ -1743,7 +1731,7 @@ fn test_compio_forward_local_rejects_h2_head_and_205_payloads_before_handoff() {
                 .header(http::header::HOST, "downstream.test")
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            let error = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+            let error = CompioClient::new()
                 .forward_local(request)
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
@@ -1773,7 +1761,7 @@ fn test_compio_forward_local_strip_prefix() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let incoming = http::Request::builder()
             .method("GET")
             .uri("/api/users/456")
@@ -1815,9 +1803,9 @@ fn test_compio_forward_local_client_timeout() {
     };
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .timeout(Duration::from_millis(100))
-            .build_local()
+            .build()
             .unwrap();
 
         let incoming = http::Request::builder()
@@ -1860,13 +1848,10 @@ fn test_compio_finalize_response_local_caches() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let cache = aioduct::HttpCache::new();
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .cache(cache)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
 
         let resp = client
-            .get_local(&format!("http://{addr}/resource"))
+            .get(&format!("http://{addr}/resource"))
             .unwrap()
             .send()
             .await
@@ -1876,7 +1861,7 @@ fn test_compio_finalize_response_local_caches() {
 
         // Second request should be from cache
         let resp = client
-            .get_local(&format!("http://{addr}/resource"))
+            .get(&format!("http://{addr}/resource"))
             .unwrap()
             .send()
             .await

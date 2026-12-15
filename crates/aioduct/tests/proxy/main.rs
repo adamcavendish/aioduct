@@ -10,8 +10,8 @@ mod socks;
 
 use common::{
     Arc, AtomicBool, AtomicOrdering, AtomicUsize, Bytes, Duration, EXPECTED_PROXY_AUTH, Full,
-    HttpEngineSend, Infallible, ProxyKeepaliveCountingConnector, Response, SocketAddr,
-    TcpConnector, TcpListener, TokioRuntime, assert_connect_for_target_has_auth, captured_connects,
+    HttpEngine, Infallible, ProxyKeepaliveCountingConnector, Response, SocketAddr, TcpConnector,
+    TcpListener, TokioRuntime, assert_connect_for_target_has_auth, captured_connects,
     closing_proxy_endpoint, connect_proxy, connect_proxy_with_capture, connect_target, h1_server,
     h1_server_with,
 };
@@ -224,7 +224,7 @@ async fn proxy_tcp_observer_phase_fires_while_connect_is_stalled() {
     });
 
     let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(LiveProxyPhaseObserver(phase_tx))
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -264,7 +264,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
             http::header::HeaderName::from_static("x-binary"),
             http::HeaderValue::from_bytes(&[0x80]).unwrap(),
         );
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(invalid_header)
         .build()
         .unwrap()
@@ -281,7 +281,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
             http::header::CONTENT_LENGTH,
             http::HeaderValue::from_static("1"),
         );
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(framing_header)
         .build()
         .unwrap()
@@ -299,7 +299,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
             http::header::PROXY_AUTHORIZATION,
             http::HeaderValue::from_static("Bearer token"),
         );
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(conflicting_auth)
         .build()
         .unwrap()
@@ -311,7 +311,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
     assert!(error.to_string().contains("one Proxy-Authorization source"));
 
     let socks4a = aioduct::ProxyConfig::socks4(&format!("socks4a://{proxy_addr}")).unwrap();
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(socks4a)
         .build()
         .unwrap()
@@ -325,7 +325,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
 
     let nul_user =
         aioduct::ProxyConfig::socks4(&format!("socks4://user%00name@{proxy_addr}")).unwrap();
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(nul_user)
         .build()
         .unwrap()
@@ -340,7 +340,7 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
     let long_credentials = aioduct::ProxyConfig::socks5(&format!("socks5://{proxy_addr}"))
         .unwrap()
         .basic_auth(&long_user, "password");
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(long_credentials)
         .build()
         .unwrap()
@@ -377,18 +377,17 @@ async fn ech_https_proxy_hops_fail_before_dns_or_connector_io() {
                 aioduct::ProxyConfig::https("https://second-proxy.test:8443").unwrap(),
             ]
         };
-        let client =
-            HttpEngineSend::<TokioRuntime, EchPreflightSendConnector>::builder_with_connector(
-                connector.clone(),
-            )
-            .tls(ech_grease_connector())
-            .proxy_chain(aioduct::ProxyChain::new(proxies))
-            .resolver(move |_request: aioduct::ResolveRequest| {
-                resolver_counter.fetch_add(1, AtomicOrdering::SeqCst);
-                async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
-            })
-            .build()
-            .unwrap();
+        let client = HttpEngine::<TokioRuntime, EchPreflightSendConnector>::builder_with_connector(
+            connector.clone(),
+        )
+        .tls(ech_grease_connector())
+        .proxy_chain(aioduct::ProxyChain::new(proxies))
+        .resolver(move |_request: aioduct::ResolveRequest| {
+            resolver_counter.fetch_add(1, AtomicOrdering::SeqCst);
+            async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
+        })
+        .build()
+        .unwrap();
 
         let error = client
             .get("http://origin.test/ech-preflight")
@@ -414,7 +413,7 @@ async fn overlong_socks5h_targets_fail_before_one_or_two_hop_proxy_io() {
     let first_addr = listener.local_addr().unwrap();
     let long_host = format!("{}.test", "a".repeat(256));
 
-    let one_hop = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let one_hop = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap())
         .build()
         .unwrap();
@@ -427,7 +426,7 @@ async fn overlong_socks5h_targets_fail_before_one_or_two_hop_proxy_io() {
     assert!(error.to_string().contains("255 bytes"), "{error}");
 
     let remote_second = aioduct::ProxyConfig::http(&format!("http://{long_host}:8080")).unwrap();
-    let two_hop = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let two_hop = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(aioduct::ProxyChain::new(vec![
             aioduct::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap(),
             remote_second,
@@ -465,7 +464,7 @@ async fn https_proxy_tcp_observer_fires_before_proxy_tls_stalls() {
     });
 
     let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://127.0.0.1:{}", proxy_addr.port()))
@@ -525,7 +524,7 @@ async fn proxy_tls_observer_phase_fires_while_connect_is_stalled() {
     });
 
     let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -572,7 +571,7 @@ async fn test_http_proxy() {
     let (target_addr, _counter) = h1_server().await;
     let (proxy_addr, _conns) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -595,7 +594,7 @@ async fn force_addr_overrides_http_proxy_tunnel_destination() {
     let (proxy_addr, _connections) =
         connect_proxy_with_capture(Some(captured_connects.clone())).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -619,7 +618,7 @@ async fn proxy_establishment_reports_dns_and_tcp_observer_phases() {
     let (proxy_addr, _conns) = connect_proxy().await;
     let observer = ProxyPhaseObserver::default();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http(&format!(
                 "http://observer-proxy.test:{}",
@@ -665,7 +664,7 @@ async fn proxy_establishment_reports_origin_tls_observer_phase() {
     let observer = ProxyPhaseObserver::default();
     let certificate = aioduct::tls::Certificate::from_der(cert_der.to_vec());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[certificate])
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
@@ -705,7 +704,7 @@ async fn proxied_origin_tls_observer_preserves_missing_alpn() {
     let (target_addr, cert_der, _) = aioduct_test_server::tls::tls_h1_server(&[]).await;
     let (proxy_addr, _) = connect_proxy().await;
     let observer = TlsCompletionObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
@@ -751,7 +750,7 @@ async fn proxied_origin_tls_observer_fires_before_http_handshake_failure() {
 
     let (proxy_addr, _) = connect_proxy().await;
     let observer = TlsCompletionObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
@@ -784,7 +783,7 @@ async fn https_proxy_establishment_reports_proxy_tls_observer_phase() {
     let observer = ProxyPhaseObserver::default();
     let certificate = aioduct::tls::Certificate::from_der(proxy_cert.to_vec());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[certificate])
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -825,7 +824,7 @@ async fn proxy_endpoint_falls_back_to_second_resolved_address() {
     let unavailable_addr = unavailable_listener.local_addr().unwrap();
     drop(unavailable_listener);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
         .resolve_to_addrs("proxy.test", &[unavailable_addr, proxy_addr])
         .build()
@@ -848,7 +847,7 @@ async fn http_proxy_endpoint_falls_back_after_connect_transport_failure() {
     let (closing_addr, closing_connections) = closing_proxy_endpoint().await;
     let (proxy_addr, proxy_connections) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
         .resolve_to_addrs("proxy.test", &[closing_addr, proxy_addr])
         .timeout(Duration::from_secs(5))
@@ -877,7 +876,7 @@ async fn https_proxy_endpoint_falls_back_after_tls_transport_failure() {
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::https("https://localhost:8443").unwrap())
         .resolve_to_addrs("localhost", &[closing_addr, proxy_addr])
@@ -903,7 +902,7 @@ async fn test_http_proxy_basic_auth() {
     let captured_connects = captured_connects();
     let (proxy_addr, _conns) = connect_proxy_with_capture(Some(captured_connects.clone())).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
                 .unwrap()
@@ -930,7 +929,7 @@ async fn http_proxy_uri_auth_reaches_connect_tunnel() {
     let captured_connects = captured_connects();
     let (proxy_addr, _conns) = connect_proxy_with_capture(Some(captured_connects.clone())).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://Aladdin:open%20sesame@{proxy_addr}"))
                 .unwrap(),
@@ -966,7 +965,7 @@ async fn test_http_proxy_preserves_host_header() {
     .await;
     let (proxy_addr, _conns) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1013,7 +1012,7 @@ const CONNECT_TARGETS: &[(&str, &str)] = &[
 #[tokio::test]
 async fn connect_tunnel_sends_target_authority_and_proxy_auth() {
     let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
                 .unwrap()
@@ -1037,7 +1036,7 @@ async fn connect_tunnel_sends_target_authority_and_proxy_auth() {
 #[tokio::test]
 async fn test_connect_tunnel_detects_auth_required() {
     let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1053,7 +1052,7 @@ async fn test_connect_tunnel_detects_auth_required() {
 #[tokio::test]
 async fn https_without_tls_fails_before_dialing_the_proxy() {
     let (proxy_addr, counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1092,7 +1091,7 @@ async fn test_proxy_settings_routes_http_and_https_separately() {
         aioduct_test_server::tls::make_client_config(&https_cert),
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy_settings(settings)
         .timeout(std::time::Duration::from_secs(5))
@@ -1202,7 +1201,7 @@ async fn system_proxy_integration() {
     // process-wide variables concurrently, even while this test holds a lock.
     const CHILD: &str = "AIODUCT_TEST_SYSTEM_PROXY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .system_proxy()
             .build()
             .unwrap();
@@ -1250,7 +1249,7 @@ async fn proxy_chain_integration() {
         aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap(),
     );
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .build()
         .unwrap();
@@ -1285,7 +1284,7 @@ async fn two_http_proxy_hops_each_connect_before_origin_bytes() {
         aioduct::ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
         aioduct::ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .build()
         .unwrap();
@@ -1325,7 +1324,7 @@ async fn force_addr_only_overrides_origin_in_two_hop_proxy_chain() {
         aioduct::ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
         aioduct::ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .build()
         .unwrap();
@@ -1363,7 +1362,7 @@ async fn two_https_proxy_hops_negotiate_h1_and_connect_plain_origin() {
         aioduct::ProxyConfig::https(&format!("https://localhost:{}", first_addr.port())).unwrap(),
         aioduct::ProxyConfig::https(&format!("https://localhost:{}", second_addr.port())).unwrap(),
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy_chain(chain)
         .timeout(Duration::from_secs(5))
@@ -1407,7 +1406,7 @@ async fn assert_https_then_socks_chain(second: aioduct::ProxyConfig, expected_se
         aioduct::ProxyConfig::https(&format!("https://localhost:{}", first_addr.port())).unwrap(),
         second,
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy_chain(chain)
         .timeout(Duration::from_secs(5))
@@ -1465,7 +1464,7 @@ async fn assert_mixed_chain_send(
     let connector = aioduct::tls::RustlsConnector::new(mixed_chain::client_config_trusting(
         fixture.certificates(),
     ));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy_chain(aioduct::ProxyChain::new(vec![
             fixture.first_proxy(),
@@ -1528,7 +1527,7 @@ async fn invalid_proxy_chain_fails_before_first_network_io() {
         aioduct::ProxyConfig::http("http://127.0.0.1:9").unwrap(),
         aioduct::ProxyConfig::http("http://127.0.0.1:10").unwrap(),
     ]);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .build()
         .unwrap();
@@ -1554,7 +1553,7 @@ async fn invalid_proxy_chain_fails_before_first_network_io() {
 async fn exact_h3_proxy_route_fails_before_first_network_io() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -1593,7 +1592,7 @@ async fn h2c_prior_knowledge_survives_connect_tunnel() {
     let (target_addr, _) = aioduct_test_server::h2::h2_server().await;
     let (proxy_addr, _) = connect_proxy().await;
     let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(LiveProxyPhaseObserver(phase_tx))
         .build()
@@ -1617,7 +1616,7 @@ async fn h2c_prior_knowledge_survives_connect_tunnel() {
 async fn adaptive_h2c_probes_h2_through_connect_tunnel_and_caches_route() {
     let (target_addr, _) = aioduct_test_server::h2::h2_server().await;
     let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1653,7 +1652,7 @@ async fn adaptive_h2c_probes_h2_through_connect_tunnel_and_caches_route() {
 async fn adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
     let (target_addr, _) = h1_server().await;
     let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_connections_per_key(1)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
@@ -1690,7 +1689,7 @@ async fn adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
 async fn adaptive_h2c_times_out_silent_settings_through_proxy() {
     let target_addr = silent_h2c_then_h1_origin().await;
     let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1754,7 +1753,7 @@ async fn unknown_origin_alpn_is_rejected_inside_connect_tunnel_before_http_bytes
     let mut client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     Arc::get_mut(&mut client_config).unwrap().alpn_protocols = vec![b"custom-proto".to_vec()];
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .timeout(Duration::from_secs(5))
@@ -1790,7 +1789,7 @@ async fn adaptive_h2c_uses_normal_alpn_for_proxied_https_h1_origin() {
     let connector = aioduct::tls::RustlsConnector::new(
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
@@ -1832,7 +1831,7 @@ async fn adaptive_h2c_uses_normal_alpn_for_proxied_https_h2_origin() {
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
     let observer = TlsCompletionObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
@@ -1871,7 +1870,7 @@ async fn required_h2_alpn_survives_https_origin_tunnel() {
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
     let observer = TlsCompletionObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .observer(observer.clone())
@@ -1902,7 +1901,7 @@ async fn forwarded_exact_h1_and_h2_survive_https_origin_tunnel() {
     let connector = aioduct::tls::RustlsConnector::new(
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
@@ -1967,7 +1966,7 @@ async fn no_proxy_cidr_integration() {
     )
     .no_proxy(aioduct::NoProxy::new("127.0.0.0/8"));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -2006,7 +2005,7 @@ async fn no_proxy_port_specific() {
     )
     .no_proxy(aioduct::NoProxy::new(&no_proxy_rule));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -2037,7 +2036,7 @@ async fn no_proxy_port_specific() {
         target_addr.port()
     )));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -2060,7 +2059,7 @@ async fn no_proxy_port_specific() {
 #[tokio::test]
 async fn proxy_failure_dns() {
     // Use a hostname that will never resolve to trigger DNS failure
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(
             aioduct::ProxyConfig::http("http://this.hostname.does.not.exist.invalid:80").unwrap(),
         )
@@ -2088,7 +2087,7 @@ async fn proxy_failure_connection_refused() {
     let addr = listener.local_addr().unwrap();
     drop(listener);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{addr}")).unwrap())
         .build()
         .unwrap();
@@ -2129,7 +2128,7 @@ async fn proxy_settings_custom_with_no_proxy_precedence() {
         })
         .no_proxy(aioduct::NoProxy::new("127.0.0.1"));
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -2158,7 +2157,7 @@ async fn custom_proxy_is_resolved_once_per_dispatch_attempt() {
         observed_resolutions.fetch_add(1, AtomicOrdering::SeqCst);
         Some(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
     });
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .build()
         .unwrap();
@@ -2209,7 +2208,7 @@ async fn rotating_proxy_selection_binds_credentials_pool_and_transport() {
             })
         })
         .proxy_credential_resolver(CountingResolver(resolver_calls.clone()));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -2257,7 +2256,7 @@ async fn canonical_proxy_routes_share_pool_identity() {
             second.clone()
         })
     });
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_settings(settings)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
@@ -2290,11 +2289,11 @@ async fn proxy_pool_diagnostics_use_engine_scoped_opaque_route_labels() {
             http::HeaderValue::from_static("diagnostic-secret"),
         );
 
-    let first = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let first = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(proxy.clone())
         .build()
         .unwrap();
-    let second = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let second = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(proxy)
         .build()
         .unwrap();
@@ -2371,7 +2370,7 @@ async fn proxy_with_redirect_routing() {
     });
 
     // Client configured with the proxy.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -2437,7 +2436,7 @@ async fn proxy_connection_pooling_with_counter() {
     let (target_addr, _counter) = h1_server().await;
     let (proxy_addr, conn_count) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
@@ -2471,7 +2470,7 @@ async fn proxy_connection_pooling_keeps_targets_separate() {
     .await;
     let (proxy_addr, conn_count) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
@@ -2510,7 +2509,7 @@ async fn proxy_failure_reset_deterministic() {
         drop(stream);
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{addr}")).unwrap())
         .build()
         .unwrap();
@@ -2529,7 +2528,7 @@ async fn http_proxy_uses_connect_tunnel() {
     let (target_addr, _counter) = h1_server().await;
     let (proxy_addr, conns) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -2554,7 +2553,7 @@ async fn http_proxy_tunnel_applies_tcp_keepalive_to_proxy_connection() {
     let connector_ref = connector.clone();
 
     let client =
-        HttpEngineSend::<TokioRuntime, ProxyKeepaliveCountingConnector>::builder_with_connector(
+        HttpEngine::<TokioRuntime, ProxyKeepaliveCountingConnector>::builder_with_connector(
             connector,
         )
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
@@ -2584,7 +2583,7 @@ async fn connect_tunnel_pooled_reuse() {
     let (target_addr, _counter) = h1_server().await;
     let (proxy_addr, conns) = connect_proxy().await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
@@ -2620,7 +2619,7 @@ async fn https_proxy_tls_to_proxy_reaches_http_target() {
     let client_config = aioduct_test_server::tls::make_client_config(&proxy_cert);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2660,7 +2659,7 @@ async fn https_proxy_tls_uses_configured_client_identity() {
     let (proxy_addr, proxy_certificate, client_certificate_seen) =
         tls_connect_proxy_observing_client_certificate(client_certificate_der).await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .add_root_certificates(&[aioduct::tls::Certificate::from_der(
             proxy_certificate.to_vec(),
         )])
@@ -2694,7 +2693,7 @@ async fn https_proxy_without_alpn_defaults_to_http1_connect() {
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2723,7 +2722,7 @@ async fn https_proxy_rejects_h2_only_endpoint_before_connect_bytes() {
     let connector = aioduct::tls::RustlsConnector::new(
         aioduct_test_server::tls::make_client_config(&proxy_cert),
     );
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2758,7 +2757,7 @@ async fn https_proxy_http_target_connect_includes_proxy_auth() {
     let client_config = aioduct_test_server::tls::make_client_config(&proxy_cert);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2794,7 +2793,7 @@ async fn https_proxy_https_target_connect_includes_proxy_auth() {
     let client_config = client_config_trusting(&[proxy_cert, origin_cert]);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2844,7 +2843,7 @@ async fn http_proxy_auth_survives_http_to_https_redirect() {
         aioduct_test_server::tls::make_client_config(&target_cert),
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
@@ -2895,7 +2894,7 @@ async fn http_proxy_auth_survives_https_to_http_redirect() {
         aioduct_test_server::tls::make_client_config(&redirect_cert),
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
@@ -2937,7 +2936,7 @@ async fn https_proxy_tls_to_proxy_reaches_https_target() {
     let client_config = client_config_trusting(&[proxy_cert, origin_cert]);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .proxy(
             aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
@@ -2981,7 +2980,7 @@ async fn http3_with_proxy_uses_connect_tunnel() {
         aioduct_test_server::tls::make_client_config(&origin_cert),
     );
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .http3(true)
         .unwrap()
@@ -3049,7 +3048,7 @@ async fn proxy_chain_socks_then_http_connect() {
         aioduct::ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
     ]);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .proxy_chain(chain)
         .timeout(Duration::from_secs(10))
         .build()

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::body::RequestBodySend;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
@@ -30,7 +30,7 @@ enum ForwardProtocol {
 }
 
 async fn start_h1_forwarder(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
     protocol: ForwardProtocol,
 ) -> SocketAddr {
@@ -89,7 +89,7 @@ async fn start_h1_forwarder(
 }
 
 async fn start_h2_forwarder(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,7 +197,7 @@ async fn successful_h1_connect_ignores_framing_without_losing_tunnel_bytes() {
         .uri("target.example:443")
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
@@ -259,7 +259,7 @@ async fn h2_request_identical_content_lengths_normalize_before_h1_forwarding() {
     })
     .await;
     let broker = start_h2_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
     )
     .await;
@@ -289,7 +289,7 @@ async fn h2_request_comma_separated_content_length_is_rejected_before_forwarding
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
     let broker = start_h2_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{}", upstream.local_addr().unwrap())
             .parse()
             .unwrap(),
@@ -336,7 +336,7 @@ async fn invalid_h2_content_length_is_rejected_before_upstream_io() {
             );
         }
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
@@ -367,7 +367,7 @@ async fn post_hook_content_length_mismatch_is_rejected_before_h1_request_io() {
         .body(Full::new(Bytes::from_static(b"data")))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
@@ -403,7 +403,7 @@ async fn post_hook_content_length_mismatch_is_rejected_before_h2_request_io() {
         .body(Full::new(Bytes::from_static(b"data")))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(
             format!("http://{upstream_addr}")
@@ -452,7 +452,7 @@ async fn forwarded_h2_stream_enforces_post_hook_content_length_at_body_end() {
             .body(body)
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
@@ -501,7 +501,7 @@ async fn response_hook_content_length_is_enforced_while_streaming_h2_body() {
             .version(http::Version::HTTP_2)
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
@@ -538,7 +538,7 @@ async fn h2_response_identical_content_lengths_normalize_before_h1_forwarding() 
     })
     .await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -567,7 +567,7 @@ async fn h2_response_comma_separated_content_length_is_rejected_before_forwardin
     })
     .await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -594,7 +594,7 @@ async fn h1_request_rejects_non_chunked_transfer_codings_before_io() {
             .body(Full::new(Bytes::from_static(b"data")))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
@@ -637,7 +637,7 @@ async fn end_stream_forward_removes_trailer_declaration_on_h1_and_h2_wire() {
     .await;
 
     for (upstream_addr, h2c) in [(h1_addr, false), (h2_addr, true)] {
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let request = Request::builder()
             .method(http::Method::POST)
             .uri("/empty-with-trailer-declaration")
@@ -689,7 +689,7 @@ async fn h1_response_rejects_non_chunked_transfer_codings_before_handoff() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -731,7 +731,7 @@ async fn h1_chunked_response_ignores_removed_content_length_while_streaming() {
         .body(Full::new(Bytes::new()))
         .unwrap();
 
-    let response = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(crate::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
@@ -764,7 +764,7 @@ async fn forwarded_incoming_chunked_get_preserves_data_and_safe_trailers() {
     })
     .await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::Auto,
     )
@@ -861,7 +861,7 @@ async fn forward_h2_rejects_head_and_205_payloads_before_handoff() {
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
@@ -889,7 +889,7 @@ async fn forward_h2_rejects_204_and_304_trailers_for_every_downstream_version() 
         let mut trailers = HeaderMap::new();
         trailers.insert("x-result", http::HeaderValue::from_static("must-reject"));
         let upstream_addr = start_h2_trailer_only_upstream(status, trailers).await;
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
         for downstream_version in [
             http::Version::HTTP_10,
@@ -947,7 +947,7 @@ async fn forward_h2_204_and_304_trailers_fail_before_h1_response_handoff() {
         trailers.insert("x-result", http::HeaderValue::from_static("must-reject"));
         let upstream_addr = start_h2_trailer_only_upstream(status, trailers).await;
         let broker = start_h1_forwarder(
-            HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+            HttpEngine::<TokioRuntime, TcpConnector>::new(),
             format!("http://{upstream_addr}").parse().unwrap(),
             ForwardProtocol::H2c,
         )
@@ -978,7 +978,7 @@ async fn forward_h2_rejects_te_in_response_trailers_for_every_downstream_version
         http::HeaderValue::from_static("must-not-reach-client"),
     );
     let upstream_addr = start_h2_trailer_only_upstream(http::StatusCode::OK, trailers).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for downstream_version in [
         http::Version::HTTP_10,
@@ -1055,7 +1055,7 @@ async fn forward_h2_rejects_forbidden_response_content_lengths_before_handoff() 
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = HttpEngineSend::<TokioRuntime, TcpConnector>::new()
+        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
             .forward(request)
             .upstream(
                 format!("http://{upstream_addr}")
@@ -1134,7 +1134,7 @@ async fn start_h2_undeclared_trailer_upstream(known_length: bool) -> SocketAddr 
 async fn h2_response_forwarded_to_h1(version: &str, accept_trailers: bool) -> String {
     let upstream_addr = start_h2_trailer_upstream().await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -1186,7 +1186,7 @@ async fn h2_response_trailers_are_removed_for_h10() {
 async fn unknown_length_h2_response_is_close_delimited_for_h10() {
     let upstream_addr = start_h2_undeclared_trailer_upstream(false).await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -1226,7 +1226,7 @@ async fn h2_response_trailers_are_removed_when_h11_client_did_not_accept_them() 
 async fn undeclared_h2_trailers_are_not_forwarded_to_h11_with_fixed_length() {
     let upstream_addr = start_h2_undeclared_trailer_upstream(true).await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -1247,7 +1247,7 @@ async fn undeclared_h2_trailers_are_not_forwarded_to_h11_with_fixed_length() {
 async fn undeclared_h2_trailers_are_not_forwarded_to_h11_chunked_response() {
     let upstream_addr = start_h2_undeclared_trailer_upstream(false).await;
     let broker = start_h1_forwarder(
-        HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+        HttpEngine::<TokioRuntime, TcpConnector>::new(),
         format!("http://{upstream_addr}").parse().unwrap(),
         ForwardProtocol::H2c,
     )
@@ -1277,7 +1277,7 @@ async fn h3_response_is_translated_to_h11_before_downstream_dispatch() {
         (http::StatusCode::OK, Bytes::from_static(b"h3-data"))
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -1323,7 +1323,7 @@ async fn forward_h3_rejects_head_and_205_payloads_before_handoff() {
                 stream.finish().await.unwrap();
             })
             .await;
-        let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
             .unwrap()
@@ -1368,7 +1368,7 @@ async fn unknown_length_h3_response_is_close_delimited_for_h10() {
         (http::StatusCode::OK, Bytes::from_static(b"h3-data"))
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -1419,7 +1419,7 @@ async fn h3_trailers_fail_before_h11_response_handoff() {
             stream.send_trailers(trailers).await.unwrap();
         })
         .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

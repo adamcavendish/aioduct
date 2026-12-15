@@ -200,7 +200,7 @@ macro_rules! churn_case {
                 .unwrap();
             let (addr, tls, release, closed) = server.block_on(peer());
             $rt::block_on(async {
-                let mut builder = crate::$client::<$rt, TcpConnector>::builder()
+                let mut builder = crate::client::$client::<$rt, TcpConnector>::builder()
                     .tls(tls)
                     .pool_max_connections_per_key(1)
                     .pool_max_in_flight_requests_per_connection(1)
@@ -255,7 +255,7 @@ churn_case!(
     CompioRuntime,
     compio_rt,
     HttpEngineLocal,
-    build_local,
-    get_local,
+    build,
+    get,
     false
 );

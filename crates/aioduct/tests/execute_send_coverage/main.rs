@@ -15,7 +15,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_support::observation::TestObserver;
@@ -43,7 +43,7 @@ async fn connection_pool_reuse_exercises_hit_path() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -101,7 +101,7 @@ async fn no_connection_reuse_opens_new_connection_each_time() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
         .build()
@@ -138,7 +138,7 @@ async fn h2_connection_reuse_multiplexes() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -178,7 +178,7 @@ async fn rate_limiter_sleep_path_in_dispatch() {
     .await;
 
     // Set a very low rate limit so the second request must wait
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .rate_limiter(aioduct::RateLimiter::new(1, Duration::from_millis(100)))
         .timeout(Duration::from_secs(5))
         .build()
@@ -229,7 +229,7 @@ async fn observer_receives_connection_metrics() {
     .await;
 
     let obs = TestObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .timeout(Duration::from_secs(5))
         .build()
@@ -274,7 +274,7 @@ async fn get_request_with_no_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -317,7 +317,7 @@ async fn streaming_body_exercises_streaming_arm() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -400,7 +400,7 @@ async fn stale_connection_retry_succeeds_on_fresh_connection() {
         }
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -448,7 +448,7 @@ async fn observer_reports_pool_hit_and_miss() {
     .await;
 
     let obs = TestObserver::default();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .observer(obs.clone())
         .timeout(Duration::from_secs(5))
         .build()

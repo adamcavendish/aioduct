@@ -1,6 +1,6 @@
 use super::{
-    Bytes, CompioRuntime, Duration, Full, HttpEngineLocal, Infallible, Request, Response,
-    SocketAddr, TcpConnector, server_http1, service_fn,
+    Bytes, CompioClient, CompioRuntime, Duration, Full, Infallible, Request, Response, SocketAddr,
+    server_http1, service_fn,
 };
 use aioduct_test_server::upgrade::{hyper_read, hyper_write_all};
 
@@ -137,7 +137,7 @@ fn local_forward_rejects_invalid_or_hook_mutated_connect_protocol_before_io() {
                     });
             }
 
-            let error = HttpEngineLocal::<CompioRuntime, TcpConnector>::new()
+            let error = CompioClient::new()
                 .forward_local(request)
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
@@ -332,10 +332,7 @@ fn assert_local_tls_h2_connect(expected_protocol: Option<&'static str>, payload:
     );
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
-            .tls(connector)
-            .build_local()
-            .unwrap();
+        let client = CompioClient::builder().tls(connector).build().unwrap();
         let target = if expected_protocol.is_some() {
             "https://downstream.test/tunnel"
         } else {
@@ -406,7 +403,7 @@ fn local_h1_upgrade_survives_response_hook_extension_clear() {
     let (upstream_addr, connections) = start_reusable_upgrade_server();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let upstream = format!("http://{upstream_addr}")
             .parse::<http::Uri>()
             .unwrap();
@@ -496,7 +493,7 @@ fn local_forward_response_hook_cannot_change_selected_upgrade_protocol() {
     let (upstream_addr, _connections) = start_reusable_upgrade_server();
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let request = Request::builder()
             .method(http::Method::GET)
             .uri("/upgrade")
@@ -535,10 +532,10 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
     let (upstream_addr, connections) = start_h2_connect_echo_server(Some("websocket"));
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_http2_expand_to(2)
             .pool_max_in_flight_requests_per_connection(1)
-            .build_local()
+            .build()
             .unwrap();
         let mut request = Request::builder()
             .method(http::Method::CONNECT)
@@ -569,7 +566,7 @@ fn local_h2_connect_survives_response_hook_extension_clear_and_retains_capacity(
         let raw = upgraded.into_inner();
 
         let ordinary = client
-            .get_local(&format!("http://{upstream_addr}/ordinary"))
+            .get(&format!("http://{upstream_addr}/ordinary"))
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -590,9 +587,9 @@ fn local_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
     let (upstream_addr, connections) = start_h2_connect_echo_server(None);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_max_in_flight_requests_per_connection(2)
-            .build_local()
+            .build()
             .unwrap();
         let request = Request::builder()
             .method(http::Method::CONNECT)
@@ -618,7 +615,7 @@ fn local_h2_ordinary_connect_reuses_transport_while_tunnel_is_open() {
         assert_local_upgrade_echo(&mut upgraded, b"local ordinary h2 tunnel").await;
 
         let ordinary = client
-            .get_local(&format!("http://{upstream_addr}/ordinary"))
+            .get(&format!("http://{upstream_addr}/ordinary"))
             .unwrap()
             .h2c_prior_knowledge()
             .send()
@@ -638,9 +635,9 @@ fn no_connection_reuse_keeps_local_h2_ordinary_connect_tunnel_alive() {
     let (upstream_addr, connections) = start_h2_connect_echo_server(None);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .no_connection_reuse()
-            .build_local()
+            .build()
             .unwrap();
         let request = Request::builder()
             .method(http::Method::CONNECT)

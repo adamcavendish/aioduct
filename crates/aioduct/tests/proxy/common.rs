@@ -8,7 +8,7 @@ pub(crate) use std::sync::atomic::{
 };
 pub(crate) use std::time::Duration;
 
-pub(crate) use aioduct::HttpEngineSend;
+pub(crate) use aioduct::HttpEngine;
 pub(crate) use aioduct::runtime::TokioRuntime;
 pub(crate) use aioduct::runtime::tokio_rt::TcpConnector;
 pub(crate) use aioduct::runtime::{ConnectorSend, SocketConfig};

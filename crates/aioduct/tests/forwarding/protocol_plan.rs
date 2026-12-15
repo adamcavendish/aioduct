@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(feature = "rustls")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use bytes::Bytes;
@@ -56,7 +56,7 @@ fn empty_request(version: http::Version) -> Request<Full<Bytes>> {
 async fn forward_all_ingress_versions_canonicalize_to_http11() {
     let addr = start_h1_version_server().await;
     let upstream = format!("http://{addr}").parse::<http::Uri>().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for ingress in [
         http::Version::HTTP_10,
@@ -77,7 +77,7 @@ async fn forward_all_ingress_versions_canonicalize_to_http11() {
 #[tokio::test]
 async fn forward_unrelated_hook_does_not_pin_the_ingress_protocol() {
     let addr = start_h1_version_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request(
@@ -105,7 +105,7 @@ async fn forward_http3_ingress_canonicalizes_to_h2c() {
         )))))
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request(
@@ -139,7 +139,7 @@ async fn forward_hook_uri_is_finalized_after_upstream_rewrite() {
             .await;
     });
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let response = client
         .forward(crate::valid_forward_request(empty_request(
             http::Version::HTTP_11,
@@ -161,7 +161,7 @@ async fn invalid_post_hook_protocol_metadata_fails_before_io() {
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let error = client
         .forward(crate::valid_forward_request(empty_request(
             http::Version::HTTP_11,
@@ -245,8 +245,8 @@ async fn forward_exact_tls_protocols_reuse_only_compatible_negotiated_connection
     let (addr, cert, connections) = start_negotiated_tls_server().await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
     let upstream = format!("https://localhost:{}", addr.port())
         .parse::<http::Uri>()
         .unwrap();
@@ -306,8 +306,8 @@ async fn forward_negotiated_https_h2_uses_https_scheme() {
     .await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request(
@@ -342,7 +342,7 @@ async fn forward_hook_authority_rewrites_host_to_final_authority() {
     let final_uri = format!("http://127.0.0.1:{}/hooked", addr.port())
         .parse::<http::Uri>()
         .unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
         .forward(crate::valid_forward_request(empty_request(
@@ -367,7 +367,7 @@ async fn forward_h2c_to_https_fails_before_io() {
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .build()
         .unwrap();
@@ -400,8 +400,8 @@ async fn forward_exact_http2_rejects_http11_only_tls_upstream() {
     let (addr, cert, _) = aioduct_test_server::tls::tls_h1_server(&[]).await;
     let connector =
         aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> =
-        HttpEngineSend::builder().tls(connector).build().unwrap();
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
 
     let error = client
         .forward(crate::valid_forward_request(empty_request(
@@ -435,7 +435,7 @@ async fn forward_hook_can_select_exact_http3() {
         )
     })
     .await;
-    let client: HttpEngineSend<TokioRuntime, TcpConnector> = HttpEngineSend::builder()
+    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()

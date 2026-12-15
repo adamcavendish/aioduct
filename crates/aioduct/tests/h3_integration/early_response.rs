@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt as _;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -37,8 +37,8 @@ impl Drop for PendingBody {
     }
 }
 
-fn client(write_timeout: Option<Duration>) -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    let mut builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn client(write_timeout: Option<Duration>) -> HttpEngine<TokioRuntime, TcpConnector> {
+    let mut builder = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -49,8 +49,8 @@ fn client(write_timeout: Option<Duration>) -> HttpEngineSend<TokioRuntime, TcpCo
     builder.build().unwrap()
 }
 
-fn no_reuse_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+fn no_reuse_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -256,7 +256,7 @@ async fn h3_request_timeout_cancels_pending_upload() {
         dropped: dropped.clone(),
     }
     .boxed_unsync();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
@@ -414,7 +414,7 @@ async fn informational_heads_precede_the_final_h3_response() {
             stream.finish().await.unwrap();
         })
         .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .resolve("localhost", addr)
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -481,7 +481,7 @@ async fn informational_h3_heads_leave_the_first_byte_deadline_armed() {
         }
     })
     .await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
             aioduct::tls::Certificate::from_der(cert.to_vec()),
         ]))

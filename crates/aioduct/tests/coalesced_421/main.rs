@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
 use aioduct::{
-    ConnectorSend, HttpEngineBuilder, HttpEngineSend, RetryConfig, RetryDecision, RetryOutcome,
+    ConnectorSend, HttpEngine, HttpEngineBuilder, RetryConfig, RetryDecision, RetryOutcome,
     RuntimePoll,
 };
 use bytes::Bytes;
@@ -49,7 +49,7 @@ impl Drop for Peer {
 impl Peer {
     fn builder<R: RuntimePoll, C: ConnectorSend + Default>(&self) -> HttpEngineBuilder<R, C> {
         let addr = self.addr;
-        let builder = HttpEngineSend::<R, C>::builder()
+        let builder = HttpEngine::<R, C>::builder()
             .tls(aioduct::tls::RustlsConnector::with_extra_roots(
                 std::slice::from_ref(&self.root),
             ))
@@ -232,7 +232,7 @@ async fn h2_peer_responding(
 
 async fn get<R: RuntimePoll, C: ConnectorSend>(
     peer: &Peer,
-    client: &HttpEngineSend<R, C>,
+    client: &HttpEngine<R, C>,
     host: &str,
     path: &str,
 ) -> StatusCode {

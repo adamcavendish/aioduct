@@ -72,7 +72,7 @@ impl H2Recovery {
 }
 
 mod h1;
-pub(super) use h1::{LocalH1Returns, SendH1Returns};
+pub(crate) use h1::{LocalH1Returns, SendH1Returns};
 
 // A request recovered before serialization can be retried on another protocol.
 // Track only whether this attempt synthesized an HTTP/1 Host header so

@@ -4,14 +4,14 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use http_body::Body;
 use tokio::time::timeout;
 
-fn client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-    HttpEngineSend::builder()
+fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
+    HttpEngine::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -76,7 +76,7 @@ async fn h1_concurrent_50_requests() {
 #[tokio::test]
 async fn h2_concurrent_100_requests() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -116,7 +116,7 @@ async fn h2_concurrent_100_requests() {
 #[tokio::test]
 async fn h1_pool_saturation_and_recovery() {
     let (addr, _counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_max_idle_connections_per_key(2)
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
@@ -279,11 +279,11 @@ async fn h1_large_body_concurrent() {
 // ── Rate Limiter Feature Gap ──────────────────────────────────────────
 
 // BUG: RateLimiter is applied in execute_local.rs:338 but completely absent from
-// execute_send.rs. The Send-capable client (HttpEngineSend) ignores rate_limiter entirely.
+// execute_send.rs. The Send-capable client (HttpEngine) ignores rate_limiter entirely.
 #[tokio::test]
 async fn rate_limiter_should_throttle_send_client() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .rate_limiter(aioduct::RateLimiter::new(5, Duration::from_secs(1)))
         .timeout(Duration::from_secs(10))
         .build()
@@ -301,7 +301,7 @@ async fn rate_limiter_should_throttle_send_client() {
     // At 5 requests/second, 10 requests should take at least ~1 second
     assert!(
         elapsed >= Duration::from_millis(800),
-        "BUG: RateLimiter is not applied on HttpEngineSend (execute_send.rs has no rate_limiter code). \
+        "BUG: RateLimiter is not applied on HttpEngine (execute_send.rs has no rate_limiter code). \
          10 requests at rate_per_second(5) should take >= 1s, but took {:?}. \
          Requests sent: {}",
         elapsed,
@@ -346,7 +346,7 @@ async fn rate_limiter_large_max_tokens_truncation() {
 #[tokio::test]
 async fn h2_sequential_50_requests() {
     let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(10))
         .build()
@@ -378,7 +378,7 @@ async fn bandwidth_limiter_should_not_busy_loop() {
     // The first full bucket covers 4 KiB. The last KiB needs a refill,
     // even when the entire response arrives in a single frame.
     let (addr, _) = aioduct_test_server::h1::h1_large_body_server(5 * 1024).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_download_speed(4 * 1024)
         .build()
         .unwrap();
@@ -421,7 +421,7 @@ async fn bandwidth_limiter_should_not_busy_loop() {
 async fn concurrent_downloads_share_one_bandwidth_limit() {
     // Each response fits by itself. Together they need another 250 ms of credit.
     let (addr, _) = aioduct_test_server::h1::h1_large_body_server(5 * 1024).await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .max_download_speed(8 * 1024)
         .build()
         .unwrap();

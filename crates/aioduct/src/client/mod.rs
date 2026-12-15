@@ -31,6 +31,7 @@ mod resolve;
 
 pub use builder::HttpEngineBuilder;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
+pub(crate) use connection_lifecycle::{LocalH1Returns, SendH1Returns};
 
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.
@@ -110,30 +111,29 @@ pub(crate) use replay::{
     RequestReplayPolicy, RetryDispatch,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::body::RequestBodyLocal;
 use crate::body::RequestBodySend;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
 use crate::http2::Http2Config;
+use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::pool::ConnectionPool;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
-use crate::runtime::{EndpointAnswers, LocalEndpointAnswers, Resolve};
+use crate::runtime::{Resolve, RuntimeCompletion};
 
 const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 
 /// Shared configuration for HTTP engines.
 ///
 /// Contains connection pooling, TLS, timeouts, headers, proxy, authentication, and
-/// other settings shared between [`HttpEngineSend`] and [`HttpEngineLocal`].
+/// other settings shared across [`HttpEngine`] execution modes.
 ///
 /// Generic over `B`, the body type stored in the connection pool:
-/// - Send path uses `B = RequestBodySend` (inner body is `Send`)
-/// - Local path uses `B = RequestBodyLocal` (inner body may be `!Send`)
+/// - `SendMode` uses `B = RequestBodySend` (inner body is `Send`)
+/// - `LocalMode` uses `B = RequestBodyLocal` (inner body may be `!Send`)
 pub struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) base_url: Option<Arc<url::Url>>,
@@ -248,21 +248,24 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
     }
 }
 
-/// HTTP client for poll-based runtimes (tokio, smol).
+/// HTTP client engine parameterized by runtime, connector, observer, and execution mode.
 ///
-/// Wraps [`HttpEngineCore`] with a `Send`-capable connector and optional tower layer.
-pub struct HttpEngineSend<R, C, O = crate::observer::NoopObserver> {
-    pub(crate) core: HttpEngineCore<RequestBodySend>,
-    discovery: Option<Arc<discovery::Discovery<RequestBodySend, EndpointAnswers>>>,
-    h1_returns: connection_lifecycle::SendH1Returns,
+/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), keeping
+/// the client and its request futures `Send`. Completion-based runtimes (`compio`)
+/// use [`LocalMode`], which avoids `+ Send` bounds while sharing the same
+/// unified request and builder API.
+pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
+    pub(crate) core: HttpEngineCore<M::PoolBody>,
+    discovery: Option<Arc<discovery::Discovery<M::PoolBody, M::DiscoveryAnswers>>>,
+    h1_returns: M::H1Returns,
     pub(crate) connector: C,
-    pub(crate) observer: Arc<O>,
+    pub(crate) observer: M::ObserverHandle<O>,
     #[cfg(feature = "tower")]
-    pub(crate) tower_connector: Option<crate::connector::TowerConnectorSendSlot>,
+    pub(crate) tower_connector: Option<M::TowerConnectorSlot>,
     pub(crate) _phantom: PhantomData<R>,
 }
 
-impl<R, C: Clone, O> Clone for HttpEngineSend<R, C, O> {
+impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
@@ -277,48 +280,13 @@ impl<R, C: Clone, O> Clone for HttpEngineSend<R, C, O> {
     }
 }
 
-impl<R, C, O> std::fmt::Debug for HttpEngineSend<R, C, O> {
+impl<R, C, O, M: ExecutionMode> std::fmt::Debug for HttpEngine<R, C, O, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpEngineSend").finish()
+        f.debug_struct("HttpEngine").finish()
     }
 }
 
-/// HTTP client for completion-based runtimes (compio).
-///
-/// Wraps [`HttpEngineCore`] with a `!Send`-capable connector.
-pub struct HttpEngineLocal<R, C, O = crate::observer::NoopObserver> {
-    pub(crate) core: HttpEngineCore<RequestBodyLocal>,
-    discovery: Option<Arc<discovery::Discovery<RequestBodyLocal, LocalEndpointAnswers>>>,
-    h1_returns: connection_lifecycle::LocalH1Returns,
-    pub(crate) connector: C,
-    pub(crate) observer: std::rc::Rc<O>,
-    #[cfg(feature = "tower")]
-    pub(crate) tower_connector_local: Option<crate::connector::TowerConnectorLocalSlot>,
-    pub(crate) _phantom: PhantomData<R>,
-}
-
-impl<R, C: Clone, O> Clone for HttpEngineLocal<R, C, O> {
-    fn clone(&self) -> Self {
-        Self {
-            core: self.core.clone(),
-            discovery: self.discovery.clone(),
-            h1_returns: self.h1_returns.clone(),
-            connector: self.connector.clone(),
-            observer: self.observer.clone(),
-            #[cfg(feature = "tower")]
-            tower_connector_local: self.tower_connector_local.clone(),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<R, C, O> std::fmt::Debug for HttpEngineLocal<R, C, O> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpEngineLocal").finish()
-    }
-}
-
-// ── Pool diagnostics ──────────────────────────────────────────────────────────
+// ── Pool diagnostics and unified engine methods ───────────────────────────────
 
 impl<B: 'static> HttpEngineCore<B> {
     /// Take a snapshot of connection pool statistics.
@@ -327,19 +295,252 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-impl<R, C, O> HttpEngineSend<R, C, O> {
-    /// Take a snapshot of connection pool statistics.
-    pub fn pool_stats(&self) -> crate::pool::PoolStats {
-        self.core.pool_stats()
+impl<R, C: Default, M: EngineMode<R, C, crate::observer::NoopObserver>> Default
+    for HttpEngine<R, C, crate::observer::NoopObserver, M>
+{
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-impl<R, C, O> HttpEngineLocal<R, C, O> {
+impl<R, C: Default, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> {
+    /// Create a new [`HttpEngineBuilder`] with default settings and the default connector.
+    pub fn builder() -> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
+        Self::builder_with_connector(C::default())
+    }
+
+    /// Create a new client with default settings and the default connector.
+    pub fn new() -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::with_connector(C::default())
+    }
+
+    #[cfg(feature = "rustls")]
+    /// Create a client with rustls TLS using WebPKI root certificates.
+    pub fn with_rustls() -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::with_rustls_connector(C::default())
+    }
+
+    #[cfg(feature = "rustls-native-roots")]
+    /// Create a client with rustls TLS using the system's native root certificates.
+    pub fn with_native_roots() -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::with_native_roots_connector(C::default())
+    }
+}
+
+impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> {
+    /// Create a new [`HttpEngineBuilder`] with a specific connector.
+    pub fn builder_with_connector(
+        connector: C,
+    ) -> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
+        HttpEngineBuilder::new(connector)
+    }
+
+    /// Create a new client with default settings and a specific connector.
+    #[allow(clippy::expect_used)]
+    pub fn with_connector(connector: C) -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::builder_with_connector(connector)
+            .build()
+            .expect("default build")
+    }
+
+    #[cfg(feature = "rustls")]
+    #[allow(clippy::expect_used)]
+    /// Create a client with rustls TLS using WebPKI root certificates and a specific connector.
+    pub fn with_rustls_connector(connector: C) -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::builder_with_connector(connector)
+            .tls(crate::tls::RustlsConnector::with_webpki_roots())
+            .build()
+            .expect("rustls build")
+    }
+
+    #[cfg(feature = "rustls-native-roots")]
+    #[allow(clippy::expect_used)]
+    /// Create a client with rustls TLS using native root certificates and a specific connector.
+    pub fn with_native_roots_connector(connector: C) -> Self
+    where
+        M: EngineMode<R, C, crate::observer::NoopObserver>,
+    {
+        Self::builder_with_connector(connector)
+            .tls(crate::tls::RustlsConnector::with_native_roots())
+            .build()
+            .expect("native-roots build")
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     /// Take a snapshot of connection pool statistics.
     pub fn pool_stats(&self) -> crate::pool::PoolStats {
         self.core.pool_stats()
     }
+
+    /// Returns the bandwidth limiter if one was configured.
+    pub fn bandwidth_limiter(&self) -> Option<&crate::bandwidth::BandwidthLimiter> {
+        self.core.bandwidth_limiter.as_ref()
+    }
+
+    pub(crate) fn default_timeout(&self) -> Option<Duration> {
+        self.core.timeout
+    }
+
+    pub(crate) fn default_connect_timeout(&self) -> Option<Duration> {
+        self.core.connect_timeout
+    }
+
+    pub(crate) fn default_write_timeout(&self) -> Option<Duration> {
+        self.core.write_timeout
+    }
+
+    pub(crate) fn default_read_timeout(&self) -> Option<Duration> {
+        self.core.read_timeout
+    }
+
+    pub(crate) fn default_retry(&self) -> Option<&RetryConfig> {
+        self.core.retry.as_ref()
+    }
+
+    fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), AioductError> {
+        resolve_request_url(self.core.base_url.as_deref(), uri)
+    }
 }
+
+impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    /// Resolve a hostname to all socket addresses using the configured DNS resolver.
+    ///
+    /// Returns every address the resolver provides. This enables service discovery
+    /// and custom load-balancing: resolve once, select an address with your
+    /// strategy (round-robin, least-connections, consistent hashing), then send the
+    /// request to the chosen address via
+    /// [`crate::RequestBuilder::force_addr`].
+    ///
+    /// For a host that is already an IP literal, this returns a single-element vec
+    /// without consulting any resolver.
+    pub async fn resolve_all(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
+        self.core.resolve_all_authority_raw::<R>(host, port).await
+    }
+}
+
+impl<R, C, O: crate::observer::Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    /// Start a GET request to the given URL.
+    pub fn get(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::GET,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a HEAD request to the given URL.
+    pub fn head(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::HEAD,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a POST request to the given URL.
+    pub fn post(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::POST,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a PUT request to the given URL.
+    pub fn put(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::PUT,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a PATCH request to the given URL.
+    pub fn patch(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::PATCH,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a DELETE request to the given URL.
+    pub fn delete(
+        &self,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self,
+            http::Method::DELETE,
+            uri,
+            fragment,
+        ))
+    }
+
+    /// Start a request with the given method and URL.
+    pub fn request(
+        &self,
+        method: http::Method,
+        uri: &str,
+    ) -> Result<crate::request::RequestBuilder<'_, R, C, O, M>, AioductError> {
+        let (uri, fragment) = self.resolve_url(uri)?;
+        Ok(crate::request::RequestBuilder::new(
+            self, method, uri, fragment,
+        ))
+    }
+}
+
+/// Internal type aliases preserving concise signatures across internal Send/Local modules.
+pub(crate) type HttpEngineSend<R, C, O = crate::observer::NoopObserver> =
+    HttpEngine<R, C, O, SendMode>;
+pub(crate) type HttpEngineLocal<R, C, O = crate::observer::NoopObserver> =
+    HttpEngine<R, C, O, LocalMode>;
 
 // ── Shared free functions ────────────────────────────────────────────────────
 

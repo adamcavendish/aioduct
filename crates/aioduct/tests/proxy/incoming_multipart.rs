@@ -8,14 +8,14 @@ use hyper::{Request, Response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{
-    AtomicOrdering, Duration, HttpEngineSend, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
+    AtomicOrdering, Duration, HttpEngine, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
     connect_proxy,
 };
 
 use aioduct_test_support::proxy_incoming_multipart as support;
 
 async fn start_forwarding_broker(
-    client: HttpEngineSend<TokioRuntime, TcpConnector>,
+    client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -116,7 +116,7 @@ async fn assert_forward_real_incoming_multipart_reuses_fresh_tunnel<ProxyConnect
     certificates.extend(proxy_certificate);
     let connector =
         aioduct::tls::RustlsConnector::new(support::client_config_trusting(&certificates));
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
         .proxy(proxy)
         .pool_idle_timeout(Duration::from_secs(60))

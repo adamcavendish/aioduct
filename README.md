@@ -51,7 +51,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 - **Blocking client** — synchronous wrapper for non-async contexts (`BlockingTokioClient`, `BlockingSmolClient`, `BlockingCompioClient`)
 - **Custom DNS** — pluggable resolver via the `Resolve` trait; hickory-dns integration; DNS-over-HTTPS (`doh` feature) and DNS-over-TLS (`dot` feature)
 - **HTTP/2 tuning** — configurable window sizes, frame size, adaptive window, keepalive PINGs
-- **Per-request h2c** — `RequestBuilderSend` and `RequestBuilderLocal` expose `h2c_prior_knowledge()`, while adaptive h2c probes and caches by effective route and endpoint so one client can mix h1 and h2c targets
+- **Per-request h2c** — `RequestBuilder` exposes `h2c_prior_knowledge()`, while adaptive h2c probes and caches by effective route and endpoint so one client can mix h1 and h2c targets
 - **Connection coalescing** — reuses h2/h3 connections whose TLS certificate SANs cover the target domain (RFC 7540 §9.1.1), matching browser behavior
 - **TCP keepalive** — configurable keepalive interval for long-lived connections
 - **TCP Fast Open** — reduced connection latency on Linux via TCP_FASTOPEN_CONNECT
@@ -433,10 +433,10 @@ Both tools are workspace members (`publish = false`) and serve as real-world int
 ## Architecture
 
 ```
-HttpEngineSend<R: RuntimePoll, C: ConnectorSend>  ← tokio, smol (Send futures)
-HttpEngineLocal<R: RuntimeLocal, C: ConnectorLocal>  ← compio (completion-based, !Send)
+HttpEngine<R, C, O, SendMode>   ← tokio, smol (R: RuntimePoll, C: ConnectorSend, Send futures)
+HttpEngine<R, C, O, LocalMode>  ← compio (R: RuntimeLocal, C: ConnectorLocal, !Send)
   ├── HttpEngineCore<B>       ← shared config (pool, timeouts, netrc, etc.)
-  ├── RequestBuilderSend / RequestBuilderLocal
+  ├── RequestBuilder<'a, R, C, O, M>
   │                           ← fluent APIs (headers, body, auth, query, timeout)
   ├── ConnectionPool          ← keyed by origin, protocol, route, address, H3 endpoint
   ├── TLS (rustls)            ← async handshake, ALPN → h1/h2; Quinn for h3
@@ -447,9 +447,9 @@ HttpEngineLocal<R: RuntimeLocal, C: ConnectorLocal>  ← compio (completion-base
        └── RuntimeLocal       ← !Send spawn (compio)
 
 Type aliases:
-  TokioClient  = HttpEngineSend<TokioRuntime, tokio_rt::TcpConnector>
-  SmolClient   = HttpEngineSend<SmolRuntime, smol_rt::TcpConnector>
-  CompioClient = HttpEngineLocal<CompioRuntime, compio_rt::TcpConnector>
+  TokioClient  = HttpEngine<TokioRuntime, tokio_rt::TcpConnector, NoopObserver, SendMode>
+  SmolClient   = HttpEngine<SmolRuntime, smol_rt::TcpConnector, NoopObserver, SendMode>
+  CompioClient = HttpEngine<CompioRuntime, compio_rt::TcpConnector, NoopObserver, LocalMode>
 ```
 
 The runtime handles scheduling. Each native TCP connector receives one

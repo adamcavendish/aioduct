@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::{h1_server, h1_server_with};
@@ -17,7 +17,7 @@ async fn test_request_timeout_triggers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -33,7 +33,7 @@ async fn test_request_timeout_triggers() {
 #[tokio::test]
 async fn test_request_timeout_completes_in_time() {
     let (addr, _counter) = h1_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -56,7 +56,7 @@ async fn test_client_default_timeout_triggers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(50))
         .build()
         .unwrap();
@@ -75,7 +75,7 @@ async fn test_request_timeout_overrides_client_timeout() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(Duration::from_millis(10))
         .build()
         .unwrap();

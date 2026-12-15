@@ -240,13 +240,7 @@ pub use body::{BodyNext, BodyStream};
 #[cfg(not(target_arch = "wasm32"))]
 pub use chunk_download::{ChunkDownloadLocal, ChunkDownloadSend, Probe, Validator};
 #[cfg(not(target_arch = "wasm32"))]
-pub use client::HttpEngineBuilder;
-#[cfg(not(target_arch = "wasm32"))]
-pub use client::HttpEngineCore;
-#[cfg(not(target_arch = "wasm32"))]
-pub use client::HttpEngineLocal;
-#[cfg(not(target_arch = "wasm32"))]
-pub use client::HttpEngineSend;
+pub use client::{HttpEngine, HttpEngineBuilder, HttpEngineCore};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilderSend;
@@ -255,11 +249,9 @@ pub use forward::forward_local::ForwardBuilderLocal;
 #[cfg(feature = "hickory-dns")]
 pub use hickory::HickoryResolver;
 #[cfg(not(target_arch = "wasm32"))]
-pub use mode::{ExecutionMode, LocalMode, SendMode};
+pub use mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 #[cfg(not(target_arch = "wasm32"))]
-pub use request::RequestBuilderLocal;
-#[cfg(not(target_arch = "wasm32"))]
-pub use request::RequestBuilderSend;
+pub use request::RequestBuilder;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use response::{Response, ResponseBody};
@@ -275,36 +267,36 @@ pub use runtime::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse::{SseNext, SseStream};
+#[cfg(not(target_arch = "wasm32"))]
+pub use traits::OwnedRequestBuilder;
 #[cfg(feature = "wasi-p2")]
 pub use traits::OwnedWasiRequestBuilder;
-#[cfg(not(target_arch = "wasm32"))]
-pub use traits::{OwnedRequestBuilderLocal, OwnedRequestBuilderSend};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use upgrade::{RawUpgraded, Upgraded};
 
-/// Convenience alias for [`HttpEngineSend`] using the Tokio runtime.
+/// Convenience alias for [`HttpEngine`] using the Tokio runtime in [`SendMode`].
 #[cfg(feature = "tokio")]
 pub type TokioClient<O = NoopObserver> =
-    HttpEngineSend<runtime::tokio_rt::TokioRuntime, runtime::tokio_rt::TcpConnector, O>;
+    HttpEngine<runtime::tokio_rt::TokioRuntime, runtime::tokio_rt::TcpConnector, O, SendMode>;
 
 /// Alias for [`TokioClient`].
 #[cfg(feature = "tokio")]
 pub type TokioEngine<O = NoopObserver> = TokioClient<O>;
 
-/// Convenience alias for [`HttpEngineSend`] using the smol runtime.
+/// Convenience alias for [`HttpEngine`] using the smol runtime in [`SendMode`].
 #[cfg(feature = "smol")]
 pub type SmolClient<O = NoopObserver> =
-    HttpEngineSend<runtime::smol_rt::SmolRuntime, runtime::smol_rt::TcpConnector, O>;
+    HttpEngine<runtime::smol_rt::SmolRuntime, runtime::smol_rt::TcpConnector, O, SendMode>;
 
 /// Alias for [`SmolClient`].
 #[cfg(feature = "smol")]
 pub type SmolEngine<O = NoopObserver> = SmolClient<O>;
 
-/// Convenience alias for [`HttpEngineLocal`] using the compio runtime.
+/// Convenience alias for [`HttpEngine`] using the compio runtime in [`LocalMode`].
 #[cfg(feature = "compio")]
 pub type CompioClient<O = NoopObserver> =
-    HttpEngineLocal<runtime::compio_rt::CompioRuntime, runtime::compio_rt::TcpConnector, O>;
+    HttpEngine<runtime::compio_rt::CompioRuntime, runtime::compio_rt::TcpConnector, O, LocalMode>;
 
 /// Alias for [`CompioClient`].
 #[cfg(feature = "compio")]

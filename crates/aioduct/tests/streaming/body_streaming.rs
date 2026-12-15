@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
-use aioduct::HttpEngineSend;
+use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
@@ -50,7 +50,7 @@ async fn test_json_request_and_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let input = Payload {
         name: "test".into(),
         value: 42,
@@ -96,7 +96,7 @@ async fn test_form_data() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -133,7 +133,7 @@ async fn test_sse_stream() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -184,7 +184,7 @@ async fn test_sse_multiline_data() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -215,7 +215,7 @@ async fn test_sse_comments_and_retry() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -250,7 +250,7 @@ async fn test_multipart_text_fields() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let form = aioduct::Multipart::new()
         .text("field1", "value1")
         .text("field2", "value2");
@@ -290,7 +290,7 @@ async fn test_multipart_file_upload() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let form = aioduct::Multipart::new()
         .text("description", "test upload")
         .file("file", "hello.txt", "text/plain", "file contents here");
@@ -328,7 +328,7 @@ async fn test_bytes_stream() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -351,7 +351,7 @@ async fn test_bytes_stream_empty() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -382,7 +382,7 @@ async fn test_streaming_body_upload() {
     let stream_body: aioduct::body::RequestBodySend =
         http_body_util::StreamBody::new(stream).boxed_unsync();
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -406,7 +406,7 @@ async fn test_streaming_body_from_request_body() {
     .await;
 
     let data = "buffered body content";
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
@@ -453,7 +453,7 @@ async fn test_chunk_download() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
         .chunks(4)
@@ -474,7 +474,7 @@ async fn test_chunk_download_fallback_no_range() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/"))
         .chunks(4)
@@ -498,7 +498,7 @@ async fn test_large_body() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -516,7 +516,7 @@ async fn test_empty_body_response() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -543,7 +543,7 @@ async fn test_chunk_download_head_rejected_falls_back_to_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .download()
@@ -572,7 +572,7 @@ async fn test_chunk_download_head_403_405_501_falls_back_to_get() {
         })
         .await;
 
-        let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
         let url = format!("http://{addr}/file");
 
         let control = client
@@ -613,7 +613,7 @@ async fn test_chunk_download_fallback_get_non_2xx_returns_status_error() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url_404 = format!("http://{addr_404}/missing");
     let err = client
         .chunk_download(&url_404)
@@ -658,7 +658,7 @@ async fn test_chunk_download_head_transport_error_does_not_fall_back_to_get() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Invalid URL fails immediately.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download("not a valid url")
         .download()
@@ -721,7 +721,7 @@ async fn test_chunk_download_redirect_disabled_3xx_behavior() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .redirect_policy(aioduct::RedirectPolicy::none())
         .build()
         .unwrap();
@@ -762,7 +762,7 @@ async fn test_chunk_download_fallback_to_get() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .download()
@@ -772,7 +772,7 @@ async fn test_chunk_download_fallback_to_get() {
 }
 #[tokio::test]
 async fn test_chunk_download_debug() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let dl = client.chunk_download("http://example.com/file.bin");
     let dbg = format!("{dl:?}");
     assert!(dbg.contains("ChunkDownloadSend"));
@@ -818,7 +818,7 @@ async fn test_chunk_download_with_custom_chunks() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunks(2)
@@ -851,7 +851,7 @@ async fn test_chunk_download_range_request_fails() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let err = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunks(2)
@@ -885,7 +885,7 @@ async fn test_chunk_download_consumes_200_to_range_request_once() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/file"))
         .chunks(2)
@@ -931,7 +931,7 @@ async fn test_chunk_download_rejects_mismatched_content_range() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let url = format!("http://{addr}/file");
 
     let control = client
@@ -1027,7 +1027,7 @@ async fn test_chunk_download_rejects_missing_wrong_total_and_multipart_206() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     for (path, expected_msg) in [
         ("/missing-cr", "missing required Content-Range"),
@@ -1084,7 +1084,7 @@ async fn test_chunk_download_accepts_unknown_complete_length_content_range() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .chunk_download(&format!("http://{addr}/wildcard-total"))
         .chunks(3)
@@ -1122,7 +1122,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
         .await
     }
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     // Short chunked body (2 bytes instead of 4, no Content-Length)
     let short_addr = start_chunked_206_server(b"AA").await;
@@ -1159,7 +1159,7 @@ async fn test_chunk_download_rejects_chunk_body_length_mismatch_without_content_
 #[tokio::test]
 async fn upload_echo_small() {
     let (addr, _) = aioduct_test_server::h1::h1_echo_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1185,7 +1185,7 @@ async fn upload_echo_small() {
 #[tokio::test]
 async fn upload_echo_large() {
     let (addr, _) = aioduct_test_server::h1::h1_echo_server().await;
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap();
@@ -1230,7 +1230,7 @@ async fn bytes_stream_exposes_trailers() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
@@ -1257,7 +1257,7 @@ async fn bytes_stream_without_trailers_is_none() {
     })
     .await;
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()

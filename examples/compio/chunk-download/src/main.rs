@@ -6,7 +6,7 @@ fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = CompioClient::builder()
             .timeout(Duration::from_secs(30))
-            .build_local()
+            .build()
             .unwrap();
 
         // httpbin /range/{n} supports Accept-Ranges: bytes, ideal for chunk download demo

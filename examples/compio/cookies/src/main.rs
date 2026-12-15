@@ -6,12 +6,12 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         let client = CompioClient::builder()
             .cookie_jar(jar.clone())
-            .build_local()
+            .build()
             .unwrap();
 
         // First request — server sets cookies
         let resp = client
-            .get_local("https://httpbin.org/cookies/set/session_id/abc123")?
+            .get("https://httpbin.org/cookies/set/session_id/abc123")?
             .send()
             .await?;
 
@@ -23,16 +23,13 @@ fn main() -> Result<(), aioduct::AioductError> {
         }
 
         // Second request — cookies are automatically sent
-        let resp = client
-            .get_local("https://httpbin.org/cookies")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/cookies")?.send().await?;
 
         println!("\nCookies echoed back:\n{}", resp.text().await?);
 
         // Manual cookie on a per-request basis
         let resp = client
-            .get_local("https://httpbin.org/cookies")?
+            .get("https://httpbin.org/cookies")?
             .header(http::header::COOKIE, "manual_cookie=hello".parse().unwrap())
             .send()
             .await?;

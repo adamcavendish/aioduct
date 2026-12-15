@@ -211,10 +211,10 @@ admission on the new route. It joins the tail if that route is full and
 keeps its original deadlines. A streaming upload can follow this path
 before any of its body is sent.
 
-Tokio and smol Send clients configured with a Unix socket use that socket
+Tokio and smol `SendMode` clients configured with a Unix socket use that socket
 across same-origin redirects, including when HTTP/3 discovery or preference
-is enabled. A Local client with this option returns `AioductError::Unsupported`
-from `build_local()`.
+is enabled. `unix_socket(...)` is restricted to `SendMode` builders at compile
+time.
 
 An established connection offered to the waiting request can still serve
 it after the advertisement expires. A QUIC handshake started while the

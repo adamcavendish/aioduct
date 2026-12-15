@@ -135,11 +135,11 @@ mod contract {
                         .http2_keep_alive_while_idle(true)
                         .http2_keep_alive_timeout(Duration::from_secs(1))
                         .timeout(Duration::from_secs(2))
-                        .build_local()
+                        .build()
                         .unwrap();
                     let get = async || {
                         let response = client
-                            .get_local(&url)
+                            .get(&url)
                             .unwrap()
                             .h2c_prior_knowledge()
                             .send()

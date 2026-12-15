@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use aioduct::HttpEngineLocal;
+use aioduct::CompioClient;
 use aioduct::runtime::RuntimeCompletion as _;
-use aioduct::runtime::compio_rt::{CompioRuntime, TcpConnector};
+use aioduct::runtime::compio_rt::CompioRuntime;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, Response};
@@ -194,7 +194,7 @@ async fn wait_for_cleanup(cleaned_up: &AtomicBool, description: &str) {
 
 fn bad_gateway_replacement(addr: SocketAddr) -> aioduct::Response {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        aioduct::HttpEngineSend::<
+        aioduct::HttpEngine::<
             aioduct::runtime::TokioRuntime,
             aioduct::runtime::tokio_rt::TcpConnector,
         >::new()
@@ -220,7 +220,7 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
     let replacement = bad_gateway_replacement(replacement_addr);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::new();
+        let client = CompioClient::new();
         let request = Request::builder()
             .method(http::Method::CONNECT)
             .uri("target.example:443")
@@ -249,7 +249,7 @@ fn forward_local_on_response_cannot_demote_h1_connect_and_closes_tunnel() {
         let follow_up = compio_runtime::time::timeout(
             CLEANUP_TIMEOUT,
             client
-                .get_local(&format!("http://{addr}/after"))
+                .get(&format!("http://{addr}/after"))
                 .unwrap()
                 .send(),
         )
@@ -276,13 +276,13 @@ fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
     let replacement = bad_gateway_replacement(replacement_addr);
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
+        let client = CompioClient::builder()
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(CLEANUP_TIMEOUT)
             .pool_max_in_flight_requests_per_connection(2)
-            .build_local()
+            .build()
             .unwrap();
-        let sibling = client.get_local(&format!("http://{addr}/sibling")).unwrap()
+        let sibling = client.get(&format!("http://{addr}/sibling")).unwrap()
             .h2c_prior_knowledge().send().await.unwrap();
         let request = Request::builder()
             .method(http::Method::CONNECT)
@@ -313,7 +313,7 @@ fn forward_local_on_response_cannot_demote_h2_connect_or_interrupt_a_sibling() {
         let follow_up = compio_runtime::time::timeout(
             CLEANUP_TIMEOUT,
             client
-                .get_local(&format!("http://{addr}/after"))
+                .get(&format!("http://{addr}/after"))
                 .unwrap()
                 .h2c_prior_knowledge()
                 .send(),

@@ -5,22 +5,16 @@ fn main() -> Result<(), aioduct::AioductError> {
         // Create an in-memory HTTP cache
         let cache = HttpCache::new();
 
-        let client = CompioClient::builder().cache(cache).build_local().unwrap();
+        let client = CompioClient::builder().cache(cache).build().unwrap();
 
         // First request — fetches from server, stores in cache
-        let resp = client
-            .get_local("https://httpbin.org/cache/60")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/cache/60")?.send().await?;
 
         println!("First request: {} (from server)", resp.status());
         let body1 = resp.text().await?;
 
         // Second request — served from cache (no network round-trip)
-        let resp = client
-            .get_local("https://httpbin.org/cache/60")?
-            .send()
-            .await?;
+        let resp = client.get("https://httpbin.org/cache/60")?.send().await?;
 
         println!("Second request: {} (from cache)", resp.status());
         let body2 = resp.text().await?;
@@ -31,7 +25,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Conditional request with ETag
         let resp = client
-            .get_local("https://httpbin.org/etag/abc123")?
+            .get("https://httpbin.org/etag/abc123")?
             .send()
             .await?;
 
@@ -42,7 +36,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // POST invalidates the cache for that URL
         let _ = client
-            .post_local("https://httpbin.org/cache/60")?
+            .post("https://httpbin.org/cache/60")?
             .body("invalidate")
             .send()
             .await?;
