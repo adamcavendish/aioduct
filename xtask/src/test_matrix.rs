@@ -12,6 +12,7 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "cache",
     "decompression",
     "headers",
+    "proxy",
     "redirects",
     "retry",
     "timeouts",
@@ -645,10 +646,22 @@ fn verify_matrix(
     }
 
     if Capability::Tls.is_enabled(&config.features) {
+        let tls_suite_key = config.suite_key("tls");
+        let has_tls_suite = list.rust_suites.contains_key(&tls_suite_key);
+        if !has_tls_suite {
+            violations.push(format!(
+                "missing required TLS test binary `{tls_suite_key}` in nextest discovery output while `rustls` is enabled"
+            ));
+        }
         for runtime in &enabled_runtimes {
             if index.count_capability(*runtime, Capability::Tls) == 0 {
                 violations.push(format!(
                     "no runnable `contract::{runtime}::tls::*` tests discovered while `rustls` is enabled"
+                ));
+            }
+            if has_tls_suite && index.count_for(&tls_suite_key, *runtime, Capability::Tls) == 0 {
+                violations.push(format!(
+                    "{tls_suite_key}: no runnable `contract::{runtime}::tls::*` tests discovered while `rustls` is enabled"
                 ));
             }
         }
@@ -858,6 +871,23 @@ mod tests {
                     ]),
                 ),
                 (
+                    "aioduct::tls".to_owned(),
+                    suite(&[
+                        (
+                            "multi_runtime::contract::tokio::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "multi_runtime::contract::compio::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                    ]),
+                ),
+                (
                     "aioduct::transport".to_owned(),
                     suite(&[
                         ("dns_tests::contract::tokio::core::localhost", false),
@@ -905,12 +935,38 @@ mod tests {
     fn accepts_symmetric_full_matrix() {
         let config = all_runtimes_config();
         let (_, summary) = verify_matrix(&valid_full_list(), &config).unwrap();
-        assert_eq!(summary.total_contract_tests, 12);
-        assert_eq!(summary.groups, 4);
+        assert_eq!(summary.total_contract_tests, 15);
+        assert_eq!(summary.groups, 5);
         assert_eq!(
             summary.runtimes,
             vec![Runtime::Tokio, Runtime::Smol, Runtime::Compio]
         );
+    }
+
+    #[test]
+    fn catches_missing_tls_suite_contract_tests() {
+        let mut missing_binary = valid_full_list();
+        missing_binary.rust_suites.remove("aioduct::tls");
+        let violations = verify_matrix(&missing_binary, &all_runtimes_config()).unwrap_err();
+        assert!(
+            violations
+                .iter()
+                .any(|msg| msg.contains("missing required TLS test binary `aioduct::tls`")),
+            "unexpected violations: {violations:?}"
+        );
+
+        let mut empty_tls_suite = valid_full_list();
+        empty_tls_suite
+            .rust_suites
+            .insert("aioduct::tls".to_owned(), suite(&[("tokio_only", false)]));
+        let violations = verify_matrix(&empty_tls_suite, &all_runtimes_config()).unwrap_err();
+        for runtime in ["tokio", "smol", "compio"] {
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::tls:")
+                    && msg.contains(&format!("contract::{runtime}::tls::*"))),
+                "missing violation for `{runtime}` in {violations:?}"
+            );
+        }
     }
 
     #[test]
@@ -977,6 +1033,13 @@ mod tests {
                     ]),
                 ),
                 (
+                    "aioduct::tls".to_owned(),
+                    suite(&[(
+                        "multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
+                        false,
+                    )]),
+                ),
+                (
                     "aioduct::transport".to_owned(),
                     suite(&[("dns_tests::contract::smol::core::localhost", false)]),
                 ),
@@ -1025,6 +1088,13 @@ mod tests {
                             false,
                         ),
                     ]),
+                ),
+                (
+                    "aioduct::tls".to_owned(),
+                    suite(&[(
+                        "multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
+                        false,
+                    )]),
                 ),
                 (
                     "aioduct::transport".to_owned(),
