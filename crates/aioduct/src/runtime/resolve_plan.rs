@@ -507,7 +507,15 @@ impl<R: RuntimeCompletion> Stream for EndpointPlanStream<R> {
 }
 
 pub(super) struct EndpointStream<Cl: Clock> {
-    inner: Pin<Box<EndpointStreamNode<Cl>>>,
+    inner: EndpointStreamInner<Cl>,
+}
+
+// Keep the feature-gated `ClientScoped` branch outside `pin_project!` because
+// `pin-project-lite` does not support `#[cfg]` on individual enum variants.
+enum EndpointStreamInner<Cl: Clock> {
+    Node(Pin<Box<EndpointStreamNode<Cl>>>),
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    ClientScoped(Pin<Box<ClientScopedStream<Cl>>>),
 }
 
 pin_project! {
@@ -526,11 +534,6 @@ pin_project! {
             #[pin]
             limited: LimitedStream<Cl, EndpointStream<Cl>>,
         },
-        #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-        ClientScoped {
-            #[pin]
-            scoped: ClientScopedStream<Cl>,
-        },
         Fallback {
             #[pin]
             fallback: FallbackStream<Cl>,
@@ -540,38 +543,40 @@ pin_project! {
 
 impl<Cl: Clock> EndpointStream<Cl> {
     pub(super) fn new(kind: EndpointPlanKind, clock: Cl) -> Self {
-        let node = match kind {
-            EndpointPlanKind::Stream(answers) => EndpointStreamNode::Stream { answers },
-            EndpointPlanKind::Delegate { resolver, query } => EndpointStreamNode::Delegate {
-                resolver: Some(resolver),
-                query: Some(query),
-                clock,
-                inner: None,
-            },
+        let inner = match kind {
+            EndpointPlanKind::Stream(answers) => {
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream { answers }))
+            }
+            EndpointPlanKind::Delegate { resolver, query } => {
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Delegate {
+                    resolver: Some(resolver),
+                    query: Some(query),
+                    clock,
+                    inner: None,
+                }))
+            }
             EndpointPlanKind::WithDeadline { deadline, inner } => {
-                EndpointStreamNode::WithDeadline {
+                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::WithDeadline {
                     limited: LimitedStream::new(clock, deadline, Self::new(*inner, clock)),
-                }
+                }))
             }
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
             EndpointPlanKind::ClientScoped {
                 client,
                 inner,
                 query,
-            } => EndpointStreamNode::ClientScoped {
-                scoped: ClientScopedStream::new(client, inner, query, clock),
-            },
+            } => EndpointStreamInner::ClientScoped(Box::pin(ClientScopedStream::new(
+                client, inner, query, clock,
+            ))),
             EndpointPlanKind::Fallback {
                 primary,
                 fallback,
                 query,
-            } => EndpointStreamNode::Fallback {
+            } => EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
                 fallback: FallbackStream::new(primary, fallback, query, clock),
-            },
+            })),
         };
-        Self {
-            inner: Box::pin(node),
-        }
+        Self { inner }
     }
 }
 
@@ -579,28 +584,30 @@ impl<Cl: Clock> Stream for EndpointStream<Cl> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.as_mut().project() {
-            EndpointStreamNodeProj::Stream { answers } => answers.as_mut().poll_next(cx),
-            EndpointStreamNodeProj::Delegate {
-                resolver,
-                query,
-                clock,
-                inner,
-            } => {
-                if inner.is_none()
-                    && let (Some(resolver), Some(query)) = (resolver.take(), query.take())
-                {
-                    *inner = Some(Self::new(resolver.resolve_endpoints(query).kind, *clock));
+        match &mut self.inner {
+            EndpointStreamInner::Node(node) => match node.as_mut().project() {
+                EndpointStreamNodeProj::Stream { answers } => answers.as_mut().poll_next(cx),
+                EndpointStreamNodeProj::Delegate {
+                    resolver,
+                    query,
+                    clock,
+                    inner,
+                } => {
+                    if inner.is_none()
+                        && let (Some(resolver), Some(query)) = (resolver.take(), query.take())
+                    {
+                        *inner = Some(Self::new(resolver.resolve_endpoints(query).kind, *clock));
+                    }
+                    match inner.as_mut() {
+                        Some(stream) => Pin::new(stream).poll_next(cx),
+                        None => Poll::Ready(None),
+                    }
                 }
-                match inner.as_mut() {
-                    Some(stream) => Pin::new(stream).poll_next(cx),
-                    None => Poll::Ready(None),
-                }
-            }
-            EndpointStreamNodeProj::WithDeadline { limited } => limited.poll_next(cx),
+                EndpointStreamNodeProj::WithDeadline { limited } => limited.poll_next(cx),
+                EndpointStreamNodeProj::Fallback { fallback } => fallback.poll_next(cx),
+            },
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-            EndpointStreamNodeProj::ClientScoped { scoped } => scoped.poll_next(cx),
-            EndpointStreamNodeProj::Fallback { fallback } => fallback.poll_next(cx),
+            EndpointStreamInner::ClientScoped(scoped) => scoped.as_mut().poll_next(cx),
         }
     }
 }
