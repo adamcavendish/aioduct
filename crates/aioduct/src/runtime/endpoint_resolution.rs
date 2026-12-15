@@ -3,9 +3,8 @@ pub(crate) mod evidence;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -14,7 +13,13 @@ use futures_util::stream;
 use pin_project_lite::pin_project;
 
 use super::{EndpointPlan, RuntimeCompletion};
-use crate::{AddressFamily, AioductError};
+use crate::AioductError;
+
+pub(super) use crate::endpoint_discovery::types::ResolutionBranch;
+pub use crate::endpoint_discovery::types::{
+    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
+    EndpointSelection, EndpointView,
+};
 
 /// Results from a single endpoint discovery query.
 ///
@@ -28,244 +33,6 @@ use crate::{AddressFamily, AioductError};
 /// must track the actual completion separately when limiting outstanding work.
 pub type EndpointAnswers =
     Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static>>;
-
-/// The origin and known DNS scope for one endpoint discovery query.
-#[derive(Clone, Debug)]
-pub struct EndpointQuery {
-    /// The original service hostname, which may use a resolver search list.
-    pub host: String,
-    /// The port to use for resolved addresses.
-    pub port: u16,
-    /// The requested address families and preference. A refresh may ask for
-    /// just one family without changing the scope of an existing view.
-    pub address_family: AddressFamily,
-    /// How the resolver may use the current scope.
-    pub selection: EndpointSelection,
-    /// Absolute monotonic deadline shared by every branch of this lookup.
-    /// `None` leaves the lookup unbounded. Switching views never restarts it.
-    ///
-    /// If the deadline elapses before any answer is delivered, the stream yields
-    /// [`AioductError::Timeout`] and terminates. If at least one answer has
-    /// already been delivered, expiry terminates the stream without an error so
-    /// already-delivered answers remain valid and omitted families stay unknown.
-    pub deadline: Option<Instant>,
-}
-
-/// Which DNS views may supply answers when a lookup starts.
-///
-/// Before publishing a replacement, the consumer must still check the
-/// current scope. For example, a confirmed empty set can pin the current
-/// view while a query to another source is in flight.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EndpointSelection {
-    /// Select an initial view. The first family can be used as it arrives.
-    Initial,
-    /// Refresh this scope. Another view can replace it as a whole only
-    /// with complete coverage and at least one eligible address.
-    Refresh(EndpointScope),
-    /// Only query this scope, including after a confirmed empty set.
-    Pinned(EndpointScope),
-}
-
-impl EndpointSelection {
-    pub(crate) fn scope(&self) -> Option<&EndpointScope> {
-        match self {
-            Self::Initial => None,
-            Self::Refresh(scope) | Self::Pinned(scope) => Some(scope),
-        }
-    }
-
-    pub(crate) fn is_pinned(&self) -> bool {
-        matches!(self, Self::Pinned(_))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ResolutionBranch {
-    Primary,
-    Fallback,
-}
-
-/// An opaque identity for a DNS view within a configured resolver.
-#[derive(Clone, Debug, Default)]
-pub struct EndpointView {
-    identity: Option<Arc<()>>,
-    branches: Vec<ResolutionBranch>,
-    // Routing context, not part of view identity. Every nested fallback
-    // sees the same service policy even during a one-family refresh.
-    service_families: Option<EndpointFamilies>,
-}
-
-impl EndpointView {
-    /// Allocate an identity for a distinct view. Clone it across lookups made
-    /// with the same configuration. A single-view resolver can use the
-    /// implicit, stable `default()` identity.
-    pub fn new() -> Self {
-        Self {
-            identity: Some(Arc::new(())),
-            branches: Vec::new(),
-            service_families: None,
-        }
-    }
-
-    pub(super) fn prepend_branch(&mut self, branch: ResolutionBranch, policy: EndpointFamilies) {
-        self.branches.insert(0, branch);
-        self.service_families = Some(policy);
-    }
-
-    pub(super) fn service_families(&self) -> Option<EndpointFamilies> {
-        self.service_families
-    }
-
-    pub(super) fn starts_with_fallback(&self) -> bool {
-        self.branches.first() == Some(&ResolutionBranch::Fallback)
-    }
-
-    pub(super) fn remove_branch(&mut self, branch: ResolutionBranch) -> bool {
-        if self.branches.first() == Some(&branch) {
-            self.branches.remove(0);
-            if self.branches.is_empty() {
-                self.service_families = None;
-            }
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl PartialEq for EndpointView {
-    fn eq(&self, other: &Self) -> bool {
-        self.branches == other.branches
-            && match (&self.identity, &other.identity) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
-impl Eq for EndpointView {}
-
-/// The DNS name and view to which an answer applies.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EndpointScope {
-    /// The actual queried absolute name when available. System and static
-    /// resolvers can leave this unset. Use a canonical spelling with a final dot.
-    pub fqdn: Option<String>,
-    /// An identity supplied by the resolver, independent of the DNS payload.
-    pub view: EndpointView,
-    /// Full coverage of this source for the configured service. Keep this
-    /// stable when refreshing just one family of a dual-stack scope.
-    pub families: EndpointFamilies,
-}
-
-/// Address families covered by a discovery scope or one of its answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndpointFamilies {
-    /// IPv4 addresses or queries for A records.
-    Ipv4,
-    /// IPv6 addresses or queries for AAAA records.
-    Ipv6,
-    /// The result covers both families.
-    Both,
-}
-
-impl EndpointFamilies {
-    pub(crate) fn contains(self, other: Self) -> bool {
-        self == Self::Both || self == other
-    }
-
-    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
-        match (self, other) {
-            (Self::Both, family) | (family, Self::Both) => Some(family),
-            _ if self == other => Some(self),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn from_policy(policy: AddressFamily) -> Self {
-        match policy {
-            AddressFamily::Ipv4Only => Self::Ipv4,
-            AddressFamily::Ipv6Only => Self::Ipv6,
-            AddressFamily::Any | AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => {
-                Self::Both
-            }
-        }
-    }
-
-    pub(crate) fn for_client(
-        family: AddressFamily,
-        local: Option<IpAddr>,
-    ) -> Result<Self, AioductError> {
-        let allowed = Self::from_policy(family);
-        let Some(local) = local else {
-            return Ok(allowed);
-        };
-        let bound = if local.is_ipv4() {
-            Self::Ipv4
-        } else {
-            Self::Ipv6
-        };
-        allowed
-            .intersection(bound)
-            .ok_or(AioductError::IncompatibleAddressFamily)
-    }
-
-    // A mapped AAAA record is evidence from IPv6 DNS but dials IPv4.
-    // Preserve its provenance on a partial refresh of a dual-stack service.
-    fn filter_addresses(self, addresses: &mut Vec<SocketAddr>, policy: Self, reported: Self) {
-        match self {
-            Self::Both => {}
-            Self::Ipv4 if policy == Self::Both && reported == Self::Both => {
-                addresses.retain(SocketAddr::is_ipv4);
-            }
-            Self::Ipv4 => addresses.retain_mut(|addr| {
-                if addr.is_ipv6() {
-                    addr.set_ip(addr.ip().to_canonical());
-                }
-                addr.is_ipv4()
-            }),
-            Self::Ipv6 => addresses.retain(|addr| {
-                addr.is_ipv6() && (policy != Self::Ipv6 || addr.ip().to_canonical().is_ipv6())
-            }),
-        }
-    }
-}
-
-/// One scoped observation about the requested endpoints.
-#[derive(Debug)]
-pub struct EndpointAnswer {
-    /// The name and view to which the outcome applies.
-    pub scope: EndpointScope,
-    /// The families covered by this answer, a subset of the scope's families.
-    pub families: EndpointFamilies,
-    /// The observed result for this scope and coverage.
-    pub outcome: EndpointOutcome,
-    /// Absolute monotonic expiry if known. A zero TTL expires on receipt.
-    pub valid_until: Option<Instant>,
-}
-
-/// Endpoint discovery evidence. Errors and omitted results leave the last
-/// confirmed address set eligible for the caller's stale-data policy.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum EndpointOutcome {
-    /// A complete address set for the indicated families. A resolver may
-    /// explicitly supply an empty set, for example from a static override.
-    Addresses(Vec<SocketAddr>),
-    /// The final name after any verified CNAME chain exists but has no
-    /// records of the indicated type.
-    NoData,
-    /// The final name after any verified CNAME chain does not exist. The
-    /// alias can still exist. The indicated families describe the queries
-    /// that observed the error. The caller reconciles this evidence
-    /// with other answers for the same name and view before removing addresses.
-    NxDomain,
-    /// A failed query for the indicated families, with no membership evidence.
-    Failed(AioductError),
-}
 
 pin_project! {
     pub(super) struct LimitedStream<Cl: Clock, S> {

@@ -24,49 +24,7 @@ type ResolveFuture =
 pub(crate) type LocalEndpointAnswers =
     Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + 'static>>;
 
-/// Parameters for a hostname resolution lookup.
-///
-/// Construct a request with [`ResolveRequest::new`] and optionally refine its
-/// [`address_family`](Self::with_address_family) or
-/// [`deadline`](Self::with_deadline).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ResolveRequest {
-    /// Target hostname (not an IP literal when called from the HTTP client).
-    pub host: String,
-    /// Target port to attach to resolved addresses.
-    pub port: u16,
-    /// Requested address-family policy.
-    pub address_family: AddressFamily,
-    /// Optional absolute monotonic deadline for the lookup.
-    pub deadline: Option<Instant>,
-}
-
-impl ResolveRequest {
-    /// Create a resolution request with [`AddressFamily::Any`] and no deadline.
-    pub fn new(host: impl Into<String>, port: u16) -> Self {
-        Self {
-            host: host.into(),
-            port,
-            address_family: AddressFamily::Any,
-            deadline: None,
-        }
-    }
-
-    /// Set the address-family preference for this request.
-    #[must_use = "returns the modified ResolveRequest without mutating in place"]
-    pub fn with_address_family(mut self, address_family: AddressFamily) -> Self {
-        self.address_family = address_family;
-        self
-    }
-
-    /// Set an absolute monotonic deadline for this request.
-    #[must_use = "returns the modified ResolveRequest without mutating in place"]
-    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
-        self.deadline = deadline;
-        self
-    }
-}
+pub use crate::endpoint_discovery::types::ResolveRequest;
 
 /// Execution plan produced by [`Resolve::resolve`].
 ///

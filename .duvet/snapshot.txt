@@ -1,3 +1,13 @@
+SPECIFICATION: references/rfc/rfc1034.txt
+  SECTION: [Aliases and canonical names](#section-3.6.2)
+    TEXT[!SHOULD,implementation,test]: If a CNAME RR is present at a node, no other data should be
+    TEXT[!SHOULD,implementation,test]: present; this ensures that the data for a canonical name and its aliases
+    TEXT[!SHOULD,implementation,test]: cannot be different.
+    TEXT[!SHOULD,implementation,test]: Of course, by the robustness
+    TEXT[!SHOULD,implementation,test]: principle, domain software should not fail when presented with CNAME
+    TEXT[!SHOULD,implementation,test]: chains or loops; CNAME chains should be followed and CNAME loops
+    TEXT[!SHOULD,implementation,test]: signalled as an error.
+
 SPECIFICATION: references/rfc/rfc1035.txt
   SECTION: [Name space definitions](#section-3.1)
     TEXT[!MUST,implementation,test]: The
@@ -21,6 +31,16 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!SHOULD,implementation,test]:    - The client should try other servers and server addresses
     TEXT[!SHOULD,implementation,test]:      before repeating a query to a specific address of a server.
 
+  SECTION: [Transforming a user request into a query](#section-7.1)
+    TEXT[!SHOULD,implementation,test]: Where possible, the QTYPE and QCLASS should correspond to a single type
+    TEXT[!SHOULD,implementation,test]: and a single class, because this makes the use of cached data much
+    TEXT[!SHOULD,implementation,test]: simpler.
+    TEXT[!SHOULD,implementation,test]: While
+    TEXT[!SHOULD,implementation,test]:      local limits on the number of times a resolver will retransmit
+    TEXT[!SHOULD,implementation,test]:      a particular query to a particular name server address are
+    TEXT[!SHOULD,implementation,test]:      essential, the resolver should have a global per-request
+    TEXT[!SHOULD,implementation,test]:      counter to limit work on a single request.
+
 SPECIFICATION: references/rfc/rfc2181.txt
   SECTION: [TTLs of RRs in an RRSet](#section-5.2)
     TEXT[!MUST,implementation,test]:    Consequently the use of differing TTLs in an RRSet is hereby
@@ -39,6 +59,21 @@ SPECIFICATION: references/rfc/rfc2181.txt
     TEXT[implementation,test]:    time to live.
 
 SPECIFICATION: references/rfc/rfc2308.txt
+  SECTION: [- Name Error](#section-2.1)
+    TEXT[implementation,test]:    Where no CNAME records appear, the NXDOMAIN response refers to the
+    TEXT[implementation,test]:    name in the label of the RR in the question section.
+
+  SECTION: [- No Data](#section-2.2)
+    TEXT[implementation,test]:    NODATA is indicated by an answer with the RCODE set to NOERROR and no
+    TEXT[implementation,test]:    relevant answers in the answer section.  The authority section will
+    TEXT[implementation,test]:    contain an SOA record, or there will be no NS records there.
+
+  SECTION: [- Negative Answers from Authoritative Servers](#section-3)
+    TEXT[!MUST,implementation,test]:    Name servers authoritative for a zone MUST include the SOA record of
+    TEXT[!MUST,implementation,test]:    the zone in the authority section of the response when reporting an
+    TEXT[!MUST,implementation,test]:    NXDOMAIN or indicating that no data of the requested type exists.
+    TEXT[!MUST,implementation,test]:    This is required so that the response may be cached.
+
   SECTION: [- Caching Negative Answers](#section-5)
     TEXT[implementation,test]: This is done by
     TEXT[implementation,test]:    including the SOA record from the zone in the authority section of
@@ -244,6 +279,14 @@ SPECIFICATION: references/rfc/rfc6265.txt
     TEXT[!MUST,implementation,test]:        2.  If there is an unprocessed cookie in the cookie-list, output
     TEXT[!MUST,implementation,test]:            the characters %x3B and %x20 ("; ").
 
+SPECIFICATION: references/rfc/rfc6761.txt
+  SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
+    TEXT[!SHOULD,implementation,test]: Name resolution APIs and libraries SHOULD recognize localhost
+    TEXT[!SHOULD,implementation,test]:        names as special and SHOULD always return the IP loopback address
+    TEXT[!SHOULD,implementation,test]:        for address queries and negative responses for all other query
+    TEXT[!SHOULD,implementation,test]:        types.  Name resolution APIs SHOULD NOT send queries for
+    TEXT[!SHOULD,implementation,test]:        localhost names to their configured caching DNS server(s).
+
 SPECIFICATION: references/rfc/rfc6797.txt
   SECTION: [Strict-Transport-Security HTTP Response Header Field](#section-6.1)
     TEXT[!MUST,implementation,test]:    2.  All directives MUST appear only once in an STS header field.
@@ -393,6 +436,12 @@ SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [Internationalization Considerations](#section-4)
     TEXT[implementation,test]:    The only allowed value is "UTF-8", to be matched case-insensitively
     TEXT[implementation,test]:    (see Section 2.3 in [RFC2978]).
+
+SPECIFICATION: references/rfc/rfc7686.txt
+  SECTION: [The ".onion" Special-Use Domain Name](#section-2)
+    TEXT[!SHOULD,implementation,test]: Applications that do not implement the Tor
+    TEXT[!SHOULD,implementation,test]:        protocol SHOULD generate an error upon the use of .onion and
+    TEXT[!SHOULD,implementation,test]:        SHOULD NOT perform a DNS lookup.
 
 SPECIFICATION: references/rfc/rfc7766.txt
   SECTION: [Discussion](#section-4)

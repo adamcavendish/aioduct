@@ -1,0 +1,1147 @@
+//! Pure synchronous, deterministic, zero-I/O Sans-IO DNS lookup and endpoint
+//! discovery state machine.
+//!
+//! Strictly internal (`pub(crate)`), `#![forbid(unsafe_code)]`, `Send + 'static`,
+//! and portable across all targets including `wasm32-unknown-unknown`,
+//! `wasm32-wasip2`, and `__internal-no-runtime`. Every time-dependent operation
+//! accepts an explicit `now: Instant` with zero hidden clock reads.
+//!
+//! Serves both ordinary address resolution (`ResolveRequest`) and streaming
+//! endpoint discovery (`EndpointQuery`) from one unified state machine:
+//! - IP literal short-circuiting respecting `AddressFamily` and `Pinned` views
+//! - RFC 7686 §2 `.onion.` zero-wire-leak rejection (direct, search, and CNAME)
+//! - RFC 6761 §6.3 `.localhost.` hosts-override and local loopback resolution
+//! - `LookupOptions::lookup_order` (`Files` / `Dns`) and `HostsTable` support
+//! - Search list + `ndots` expansion matching ordinary and discovery selection
+//! - `EndpointSelection::{Initial, Refresh, Pinned}` and `options.no_aaaa`
+//! - Split-DNS `DomainRoute` routing (servers, timeout, and `CacheScope`)
+//! - Concurrent `AAAA` + `A` sub-exchanges multiplexed by monotonic `ExchangeId`
+//! - Immediate streaming on unambiguous/locked scopes and search-candidate buffering
+//! - RFC 1034 §3.6.2 CNAME chain chasing (`MAX_CNAME_HOPS = 8`), loop & exclusivity checks
+//! - RFC 2308 verified negative evidence (`trust_negative_responses` + enclosing `IN` SOA)
+//! - `DnsCache` positive/negative lookup, insertion, topology sync, and RFC 8767 serve-stale
+//! - Extension seams for future DNSSEC (`DnssecPolicy`) and RFC 6724 sorting (`AddressSorter`)
+
+#![forbid(unsafe_code)]
+
+mod family;
+mod plan;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+use self::family::{FamilyProgress, FamilySettlement, FamilyTask, StepContext};
+use self::plan::{
+    finalize_addresses, incompatible_family_error, is_localhost, is_onion,
+    localhost_loopback_addrs, lookup_hosts_candidates, no_addresses_error, normalize_lookup_order,
+    onion_forbidden_error, parse_ip_literal, plan_candidates, plan_families, push_unique_addr,
+    query_types_for_families, record_family, unavailable_pinned_scope_error,
+};
+use crate::dns::cache::DnsCache;
+use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
+use crate::dns::machine::exchange::{
+    DnsRng, ExchangeConfig, ExchangeEvent, ExchangeTransportError, QueryTransport,
+    QueryTransportKind,
+};
+use crate::dns::servers::ServerTracker;
+use crate::dns::wire::{Name, RecordType};
+use crate::endpoint_discovery::types::{
+    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
+    EndpointSelection, ResolveRequest,
+};
+use crate::{AddressFamily, AioductError};
+
+/// Maximum cumulative CNAME links permitted in a single family resolution
+/// chain (`8` links succeed; a `9`th fails).
+pub(crate) const MAX_CNAME_HOPS: usize = 8;
+
+/// Unique monotonic identifier correlating an in-flight sub-exchange between
+/// [`LookupAction::SendQuery`], [`LookupAction::CancelExchange`], and
+/// [`LookupEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ExchangeId(pub(super) u64);
+
+impl ExchangeId {
+    /// Returns the raw numeric identifier.
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Extension seam for future Sans-IO DNSSEC validation (RFC 4033/4034/4035).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum DnssecPolicy {
+    /// Do not perform DNSSEC cryptographic verification (default).
+    ///
+    /// Preserves upstream `AD` bits in cache metadata and permits DNSSEC RR
+    /// types (`RRSIG`, `NSEC`, `NSEC3`, `DS`, `DNSKEY`) alongside `CNAME`.
+    #[default]
+    Unchecked,
+}
+
+/// Extension seam for destination address ordering (for example RFC 6724 §6
+/// `ProbeRoutes` source-address selection).
+pub(crate) trait AddressSorter: Send + Sync + 'static {
+    /// Sorts resolved destination socket addresses in place.
+    fn sort(&self, addrs: &mut [SocketAddr]);
+}
+
+/// Zero-cost default [`AddressSorter`] preserving resolved order unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdentityAddressSorter;
+
+impl AddressSorter for IdentityAddressSorter {
+    fn sort(&self, _addrs: &mut [SocketAddr]) {}
+}
+
+/// Configuration for [`LookupMachine`].
+#[derive(Clone, Default)]
+pub(crate) struct LookupMachineConfig {
+    /// Default exchange wire parameters (`use_0x20`, `dnssec_ok`, `wire_mode`,
+    /// `edns_udp_payload_size`). Per-lookup resolver options (`timeout`,
+    /// `attempts`, `rotate`, `edns0`, `use_vc`, `trust_ad`, `ndots`, `no_aaaa`,
+    /// `lookup_order`) come from [`CurrentSystemConfig::snapshot`].
+    pub(crate) exchange: ExchangeConfig,
+    /// DNSSEC policy seam (default [`DnssecPolicy::Unchecked`]).
+    pub(crate) dnssec_policy: DnssecPolicy,
+    /// Optional destination address sorter (default `None`, equivalent to
+    /// [`IdentityAddressSorter`]).
+    pub(crate) address_sorter: Option<Arc<dyn AddressSorter>>,
+}
+
+impl fmt::Debug for LookupMachineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LookupMachineConfig")
+            .field("exchange", &self.exchange)
+            .field("dnssec_policy", &self.dnssec_policy)
+            .field("has_address_sorter", &self.address_sorter.is_some())
+            .finish()
+    }
+}
+
+impl LookupMachineConfig {
+    /// Overrides the base [`ExchangeConfig`] defaults.
+    pub(crate) fn with_exchange(mut self, exchange: ExchangeConfig) -> Self {
+        self.exchange = exchange;
+        self
+    }
+
+    /// Overrides the [`DnssecPolicy`] seam.
+    pub(crate) const fn with_dnssec_policy(mut self, policy: DnssecPolicy) -> Self {
+        self.dnssec_policy = policy;
+        self
+    }
+
+    /// Attaches a custom destination [`AddressSorter`].
+    pub(crate) fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
+        self.address_sorter = Some(sorter);
+        self
+    }
+}
+
+/// Terminal outcome emitted via [`LookupAction::Finish`].
+#[derive(Debug)]
+pub(crate) enum LookupResult {
+    /// Result of an ordinary address resolution ([`ResolveRequest`]).
+    Addresses(Result<Vec<SocketAddr>, AioductError>),
+    /// Result of a streaming endpoint discovery lookup ([`EndpointQuery`]).
+    ///
+    /// Scoped family answers were delivered via [`LookupAction::EmitAnswer`].
+    /// `Ok(())` indicates clean stream termination (including deadline expiry
+    /// after at least one answer was delivered); `Err(err)` reports an
+    /// unscoped failure or deadline expiry before any answer was delivered.
+    Endpoints(Result<(), AioductError>),
+}
+
+/// Action emitted by [`LookupMachine`] for the runtime I/O driver to execute.
+#[derive(Debug)]
+pub(crate) enum LookupAction {
+    /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
+    /// TCP length framing) to `server` via `transport`, waiting until
+    /// `deadline`.
+    SendQuery {
+        id: ExchangeId,
+        server: NameServer,
+        transport: QueryTransport,
+        packet: Vec<u8>,
+        deadline: Instant,
+    },
+    /// Abandon an active sub-exchange so the driver releases its socket/task
+    /// immediately.
+    CancelExchange { id: ExchangeId },
+    /// Deliver a settled per-family endpoint discovery observation immediately.
+    EmitAnswer(EndpointAnswer),
+    /// The lookup reached its terminal outcome.
+    Finish(LookupResult),
+}
+
+/// I/O or timer event fed into [`LookupMachine::handle_event`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LookupEvent<'a> {
+    /// Raw DNS wire response (deframed for stream transports) arrived for `id`.
+    ExchangeResponse {
+        id: ExchangeId,
+        from: SocketAddr,
+        transport: QueryTransportKind,
+        packet: &'a [u8],
+        now: Instant,
+    },
+    /// Per-attempt timeout elapsed for `id` at `now`.
+    ExchangeTimeout { id: ExchangeId, now: Instant },
+    /// Transport-layer failure occurred for `id` at `now`.
+    ExchangeTransportError {
+        id: ExchangeId,
+        server: SocketAddr,
+        transport: QueryTransportKind,
+        error: ExchangeTransportError,
+        now: Instant,
+    },
+    /// Overall lookup deadline elapsed at `now`.
+    DeadlineExpired { now: Instant },
+}
+
+#[derive(Debug)]
+enum LookupMode {
+    Resolve(ResolveRequest),
+    Endpoints(EndpointQuery),
+}
+
+impl LookupMode {
+    const fn is_endpoints(&self) -> bool {
+        matches!(self, Self::Endpoints(_))
+    }
+
+    fn host(&self) -> &str {
+        match self {
+            Self::Resolve(req) => &req.host,
+            Self::Endpoints(query) => &query.host,
+        }
+    }
+
+    const fn port(&self) -> u16 {
+        match self {
+            Self::Resolve(req) => req.port,
+            Self::Endpoints(query) => query.port,
+        }
+    }
+
+    const fn address_family(&self) -> AddressFamily {
+        match self {
+            Self::Resolve(req) => req.address_family,
+            Self::Endpoints(query) => query.address_family,
+        }
+    }
+
+    fn selection(&self) -> Option<&EndpointSelection> {
+        match self {
+            Self::Resolve(_) => None,
+            Self::Endpoints(query) => Some(&query.selection),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CandidateMode {
+    Ordinary {
+        /// Collected positive addresses per family slot (preserving family order
+        /// regardless of network arrival order).
+        addrs_by_slot: Vec<Option<Vec<SocketAddr>>>,
+        /// Last hard failure observed on this candidate.
+        failure: Option<AioductError>,
+    },
+    Endpoints {
+        /// Whether this candidate's scope is unambiguous or already locked by
+        /// a positive `Addresses` answer.
+        locked: bool,
+        /// Non-address answers buffered before locking on a multi-candidate
+        /// search or when a `[Dns, Files]` fallback is available.
+        buffered: Vec<EndpointAnswer>,
+    },
+}
+
+#[derive(Debug)]
+struct CandidateState {
+    name: Name,
+    tasks: Vec<FamilyTask>,
+    mode: CandidateMode,
+}
+
+#[derive(Debug)]
+struct RunningState {
+    address_family: AddressFamily,
+    port: u16,
+    scope_families: EndpointFamilies,
+    query_families: EndpointFamilies,
+    query_types: Vec<RecordType>,
+    raw_name: Name,
+    candidates: Vec<Name>,
+    candidate_index: usize,
+    files_fallback_after_dns: bool,
+    has_matching_files_fallback: bool,
+    current_candidate: Option<CandidateState>,
+    last_error: Option<AioductError>,
+    any_answer_emitted: bool,
+}
+
+#[derive(Debug)]
+enum MachinePhase {
+    Idle,
+    Running(Box<RunningState>),
+    Completed,
+}
+
+/// Unified pure Sans-IO DNS lookup and endpoint discovery state machine.
+///
+/// Always `Send + 'static` so both `Send` (`tokio`, `smol`) and `!Send`
+/// (`compio`) runtime drivers can host the same machine without trait splits.
+#[derive(Debug)]
+pub(crate) struct LookupMachine {
+    mode: LookupMode,
+    current: CurrentSystemConfig,
+    config: LookupMachineConfig,
+    deadline: Option<Instant>,
+    phase: MachinePhase,
+    actions: VecDeque<LookupAction>,
+    next_exchange_id: u64,
+}
+
+impl LookupMachine {
+    /// Creates an idle [`LookupMachine`] for an ordinary address resolution
+    /// (`ResolveRequest` -> `Vec<SocketAddr>`).
+    pub(crate) fn new_resolve(
+        request: ResolveRequest,
+        current: CurrentSystemConfig,
+        config: LookupMachineConfig,
+    ) -> Self {
+        let deadline = request.deadline;
+        Self {
+            mode: LookupMode::Resolve(request),
+            current,
+            config,
+            deadline,
+            phase: MachinePhase::Idle,
+            actions: VecDeque::new(),
+            next_exchange_id: 1,
+        }
+    }
+
+    /// Creates an idle [`LookupMachine`] for streaming endpoint discovery
+    /// (`EndpointQuery` -> per-family [`EndpointAnswer`]s).
+    pub(crate) fn new_endpoints(
+        query: EndpointQuery,
+        current: CurrentSystemConfig,
+        config: LookupMachineConfig,
+    ) -> Self {
+        let deadline = query.deadline;
+        Self {
+            mode: LookupMode::Endpoints(query),
+            current,
+            config,
+            deadline,
+            phase: MachinePhase::Idle,
+            actions: VecDeque::new(),
+            next_exchange_id: 1,
+        }
+    }
+
+    /// Returns `true` once the machine has reached its terminal state.
+    ///
+    /// Callers should continue draining [`Self::poll_action`] until it returns
+    /// `None` to observe any queued `CancelExchange`, `EmitAnswer`, and `Finish`
+    /// actions.
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(self.phase, MachinePhase::Completed)
+    }
+
+    /// Returns the overall lookup deadline, if configured.
+    pub(crate) const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns the earliest pending timer deadline across the overall lookup
+    /// deadline and all active in-flight sub-exchanges.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let MachinePhase::Running(running) = &self.phase else {
+            return None;
+        };
+        let mut earliest = self.deadline;
+        if let Some(candidate) = &running.current_candidate {
+            for task in &candidate.tasks {
+                if let Some(d) = task.active_deadline() {
+                    earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        earliest
+    }
+
+    /// Returns `true` if `id` corresponds to an active in-flight sub-exchange.
+    pub(crate) fn is_exchange_active(&self, id: ExchangeId) -> bool {
+        let MachinePhase::Running(running) = &self.phase else {
+            return false;
+        };
+        running
+            .current_candidate
+            .as_ref()
+            .is_some_and(|cand| cand.tasks.iter().any(|task| task.active_id() == Some(id)))
+    }
+
+    /// Pulls the next queued [`LookupAction`] in FIFO order.
+    pub(crate) fn poll_action(&mut self) -> Option<LookupAction> {
+        self.actions.pop_front()
+    }
+
+    /// Starts the lookup at `now`, synchronizing cache and server-health
+    /// topology generations and enqueueing initial actions.
+    ///
+    /// Calling `start` more than once is a safe no-op.
+    pub(crate) fn start(
+        &mut self,
+        cache: &mut DnsCache,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) {
+        if !matches!(self.phase, MachinePhase::Idle) {
+            return;
+        }
+
+        cache.sync_generation(self.current.generation);
+        tracker.sync_generation(self.current.generation);
+
+        if self.deadline.is_some_and(|end| now >= end) {
+            self.finish_err(AioductError::Timeout);
+            return;
+        }
+
+        let host = self.mode.host().to_owned();
+        let port = self.mode.port();
+        let address_family = self.mode.address_family();
+        let is_endpoints = self.mode.is_endpoints();
+
+        // 1. Short-circuit IP literals without DNS queries.
+        if let Some(ip) = parse_ip_literal(&host) {
+            self.resolve_ip_literal(ip, port, address_family);
+            return;
+        }
+
+        // 2. Plan allowed families & validate EndpointSelection view/family compatibility.
+        let snapshot = &self.current.snapshot;
+        let (query_families, scope_families) = match plan_families(
+            address_family,
+            snapshot.config.options.no_aaaa,
+            self.mode.selection(),
+            &self.current.view,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.finish_err(err);
+                return;
+            }
+        };
+
+        // 3. Validate hostname and expand search candidates.
+        let (raw_name, candidates) = match plan_candidates(
+            &host,
+            &snapshot.config,
+            self.mode.selection(),
+            &self.current.view,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.finish_err(err);
+                return;
+            }
+        };
+
+        // 4. RFC 7686 §2: never leak `.onion.` or `*.onion.` onto the wire.
+        if is_onion(&raw_name) {
+            self.finish_err(onion_forbidden_error());
+            return;
+        }
+
+        let lookup_order = normalize_lookup_order(&snapshot.config.options.lookup_order);
+        let sorter = self.config.address_sorter.as_deref();
+
+        // 5. RFC 6761 §6.3: honor `HostsTable` first for `.localhost.` when
+        //    `Files` is configured; otherwise resolve locally to loopback.
+        if is_localhost(&raw_name) {
+            if lookup_order.contains(&LookupSource::Files)
+                && let Some((matched_name, addrs)) = lookup_hosts_candidates(
+                    &snapshot.hosts,
+                    &raw_name,
+                    &candidates,
+                    port,
+                    address_family,
+                    query_families,
+                    sorter,
+                )
+            {
+                self.finish_local_addresses(
+                    Some(matched_name.to_fqdn()),
+                    scope_families,
+                    query_families,
+                    addrs,
+                );
+                return;
+            }
+
+            let loopback = localhost_loopback_addrs(port, address_family, query_families, sorter);
+            if loopback.is_empty() {
+                self.finish_err(incompatible_family_error());
+            } else {
+                self.finish_local_addresses(
+                    Some(raw_name.to_fqdn()),
+                    scope_families,
+                    query_families,
+                    loopback,
+                );
+            }
+            return;
+        }
+
+        // 6. Honor configured `lookup_order` (`Files` vs `Dns`).
+        if lookup_order.is_empty() {
+            self.finish_err(no_addresses_error("no DNS lookup sources configured"));
+            return;
+        }
+
+        if lookup_order.first() == Some(&LookupSource::Files) {
+            if let Some((matched_name, addrs)) = lookup_hosts_candidates(
+                &snapshot.hosts,
+                &raw_name,
+                &candidates,
+                port,
+                address_family,
+                query_families,
+                sorter,
+            ) {
+                self.finish_local_addresses(
+                    Some(matched_name.to_fqdn()),
+                    scope_families,
+                    query_families,
+                    addrs,
+                );
+                return;
+            }
+
+            if !lookup_order.contains(&LookupSource::Dns) {
+                self.finish_err(no_addresses_error(
+                    "hostname not found in static hosts table",
+                ));
+                return;
+            }
+        }
+
+        // 7. Begin DNS lookup (with optional post-DNS `Files` fallback for `[Dns, Files]`).
+        let files_fallback_after_dns = lookup_order.first() == Some(&LookupSource::Dns)
+            && lookup_order.contains(&LookupSource::Files);
+        let has_matching_files_fallback = files_fallback_after_dns
+            && is_endpoints
+            && lookup_hosts_candidates(
+                &snapshot.hosts,
+                &raw_name,
+                &candidates,
+                port,
+                address_family,
+                query_families,
+                sorter,
+            )
+            .is_some();
+
+        let query_types = query_types_for_families(query_families);
+        self.phase = MachinePhase::Running(Box::new(RunningState {
+            address_family,
+            port,
+            scope_families,
+            query_families,
+            query_types,
+            raw_name,
+            candidates,
+            candidate_index: 0,
+            files_fallback_after_dns,
+            has_matching_files_fallback,
+            current_candidate: None,
+            last_error: None,
+            any_answer_emitted: false,
+        }));
+
+        self.advance_candidates(cache, tracker, rng, now);
+    }
+
+    /// Processes an incoming I/O or timer [`LookupEvent`], queueing any
+    /// resulting [`LookupAction`]s.
+    ///
+    /// Events arriving before [`Self::start`], after completion, or for stale /
+    /// cancelled [`ExchangeId`]s are safely ignored with zero panics.
+    pub(crate) fn handle_event(
+        &mut self,
+        event: LookupEvent<'_>,
+        cache: &mut DnsCache,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+    ) {
+        if !matches!(self.phase, MachinePhase::Running(_)) {
+            return;
+        }
+
+        match event {
+            LookupEvent::DeadlineExpired { now } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                }
+            }
+            LookupEvent::ExchangeResponse {
+                id,
+                from,
+                transport,
+                packet,
+                now,
+            } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::Response {
+                        from,
+                        transport,
+                        packet,
+                        now,
+                    },
+                    now,
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+            LookupEvent::ExchangeTimeout { id, now } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::Timeout { now },
+                    now,
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+            LookupEvent::ExchangeTransportError {
+                id,
+                server,
+                transport,
+                error,
+                now,
+            } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::TransportError {
+                        server,
+                        transport,
+                        error,
+                        now,
+                    },
+                    now,
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+        }
+    }
+
+    fn resolve_ip_literal(&mut self, ip: IpAddr, port: u16, address_family: AddressFamily) {
+        let mut filtered = address_family.apply(vec![SocketAddr::new(ip, port)]);
+        if !self.mode.is_endpoints() {
+            if filtered.is_empty() {
+                self.finish_err(incompatible_family_error());
+            } else {
+                self.phase = MachinePhase::Completed;
+                self.actions
+                    .push_back(LookupAction::Finish(LookupResult::Addresses(Ok(filtered))));
+            }
+            return;
+        }
+
+        let requested = EndpointFamilies::from_policy(address_family);
+        let mut scope_families = requested;
+        if let Some(selection) = self.mode.selection()
+            && let Some(prev) = selection.scope()
+        {
+            if prev.view == self.current.view && prev.fqdn.is_none() {
+                scope_families = prev.families;
+            } else if selection.is_pinned() {
+                self.finish_err(unavailable_pinned_scope_error());
+                return;
+            }
+        }
+
+        let Some(answer_families) = requested.intersection(scope_families) else {
+            self.finish_err(incompatible_family_error());
+            return;
+        };
+
+        answer_families.filter_addresses(&mut filtered, scope_families, EndpointFamilies::Both);
+        if filtered.is_empty() {
+            self.finish_err(incompatible_family_error());
+            return;
+        }
+
+        self.finish_local_addresses(None, scope_families, answer_families, filtered);
+    }
+
+    fn finish_local_addresses(
+        &mut self,
+        fqdn: Option<String>,
+        scope_families: EndpointFamilies,
+        answer_families: EndpointFamilies,
+        addrs: Vec<SocketAddr>,
+    ) {
+        self.phase = MachinePhase::Completed;
+        if self.mode.is_endpoints() {
+            let scope = EndpointScope {
+                fqdn,
+                view: self.current.view.clone(),
+                families: scope_families,
+            };
+            self.actions
+                .push_back(LookupAction::EmitAnswer(EndpointAnswer {
+                    scope,
+                    families: answer_families,
+                    outcome: EndpointOutcome::Addresses(addrs),
+                    valid_until: None,
+                }));
+            self.actions
+                .push_back(LookupAction::Finish(LookupResult::Endpoints(Ok(()))));
+        } else {
+            self.actions
+                .push_back(LookupAction::Finish(LookupResult::Addresses(Ok(addrs))));
+        }
+    }
+
+    fn finish_err(&mut self, err: AioductError) {
+        self.phase = MachinePhase::Completed;
+        let result = if self.mode.is_endpoints() {
+            LookupResult::Endpoints(Err(err))
+        } else {
+            LookupResult::Addresses(Err(err))
+        };
+        self.actions.push_back(LookupAction::Finish(result));
+    }
+
+    fn expire_deadline(&mut self) {
+        let is_endpoints = self.mode.is_endpoints();
+        let any_delivered = if let MachinePhase::Running(running) = &mut self.phase {
+            if let Some(candidate) = &mut running.current_candidate {
+                let mut active_ids = Vec::new();
+                for task in &mut candidate.tasks {
+                    if let Some(id) = task.cancel_active() {
+                        active_ids.push(id);
+                    }
+                }
+                active_ids.sort_unstable();
+                for id in active_ids {
+                    self.actions.push_back(LookupAction::CancelExchange { id });
+                }
+            }
+            running.any_answer_emitted
+        } else {
+            false
+        };
+
+        self.phase = MachinePhase::Completed;
+        let result = if is_endpoints {
+            if any_delivered {
+                LookupResult::Endpoints(Ok(()))
+            } else {
+                LookupResult::Endpoints(Err(AioductError::Timeout))
+            }
+        } else {
+            LookupResult::Addresses(Err(AioductError::Timeout))
+        };
+        self.actions.push_back(LookupAction::Finish(result));
+    }
+
+    fn dispatch_exchange_event(
+        &mut self,
+        id: ExchangeId,
+        event: ExchangeEvent<'_>,
+        now: Instant,
+        cache: &mut DnsCache,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+    ) {
+        let allow_stale_fallback = !self.mode.is_endpoints();
+        let progress_and_slot = {
+            let MachinePhase::Running(running) = &mut self.phase else {
+                return;
+            };
+            let Some(candidate) = &mut running.current_candidate else {
+                return;
+            };
+            let Some(slot) = candidate
+                .tasks
+                .iter()
+                .position(|task| task.active_id() == Some(id))
+            else {
+                return;
+            };
+
+            let mut ctx = StepContext {
+                dns_config: &self.current.snapshot.config,
+                machine_config: &self.config,
+                deadline: self.deadline,
+                allow_stale_fallback,
+                cache,
+                tracker,
+                rng,
+                next_exchange_id: &mut self.next_exchange_id,
+            };
+            let progress = candidate.tasks[slot].handle_exchange_event(event, now, &mut ctx);
+            progress.map(|p| (slot, p))
+        };
+
+        let Some((slot, progress)) = progress_and_slot else {
+            return;
+        };
+
+        match progress {
+            FamilyProgress::SendQuery {
+                id,
+                server,
+                transport,
+                packet,
+                deadline,
+            } => {
+                self.actions.push_back(LookupAction::SendQuery {
+                    id,
+                    server,
+                    transport,
+                    packet,
+                    deadline,
+                });
+            }
+            FamilyProgress::Settled(settlement) => {
+                self.record_settlement(slot, settlement);
+                self.advance_candidates(cache, tracker, rng, now);
+            }
+        }
+    }
+
+    /// Iteratively completes settled candidates and starts subsequent search
+    /// candidates without recursion (safe for arbitrarily long search lists).
+    fn advance_candidates(
+        &mut self,
+        cache: &mut DnsCache,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) {
+        let is_endpoints = self.mode.is_endpoints();
+
+        loop {
+            // 1. Check whether the active candidate has finished all family tasks.
+            let should_finalize = {
+                let MachinePhase::Running(running) = &self.phase else {
+                    return;
+                };
+                match &running.current_candidate {
+                    Some(candidate) => candidate.tasks.iter().all(FamilyTask::is_settled),
+                    None => false,
+                }
+            };
+
+            if should_finalize {
+                if self.finalize_current_candidate() {
+                    return;
+                }
+            } else {
+                let has_active_candidate = matches!(
+                    &self.phase,
+                    MachinePhase::Running(running) if running.current_candidate.is_some()
+                );
+                if has_active_candidate {
+                    return;
+                }
+            }
+
+            // 2. Start the next search candidate (or exhaust DNS and try post-DNS fallback).
+            let next_candidate = {
+                let MachinePhase::Running(running) = &mut self.phase else {
+                    return;
+                };
+                if running.candidate_index >= running.candidates.len() {
+                    None
+                } else {
+                    let name = running.candidates[running.candidate_index].clone();
+                    running.candidate_index += 1;
+                    let tasks: Vec<FamilyTask> = running
+                        .query_types
+                        .iter()
+                        .map(|&qtype| FamilyTask::new(name.clone(), qtype, running.port))
+                        .collect();
+                    let unambiguous = running.candidates.len() == 1;
+                    let mode = if is_endpoints {
+                        CandidateMode::Endpoints {
+                            locked: unambiguous && !running.has_matching_files_fallback,
+                            buffered: Vec::new(),
+                        }
+                    } else {
+                        CandidateMode::Ordinary {
+                            addrs_by_slot: vec![None; tasks.len()],
+                            failure: None,
+                        }
+                    };
+                    running.current_candidate = Some(CandidateState { name, tasks, mode });
+                    Some(running.query_types.len())
+                }
+            };
+
+            let Some(task_count) = next_candidate else {
+                self.finish_dns_exhausted();
+                return;
+            };
+
+            // 3. Kick off all family tasks for this candidate concurrently.
+            for slot in 0..task_count {
+                let progress = {
+                    let MachinePhase::Running(running) = &mut self.phase else {
+                        return;
+                    };
+                    let Some(candidate) = &mut running.current_candidate else {
+                        return;
+                    };
+                    let mut ctx = StepContext {
+                        dns_config: &self.current.snapshot.config,
+                        machine_config: &self.config,
+                        deadline: self.deadline,
+                        allow_stale_fallback: !is_endpoints,
+                        cache,
+                        tracker,
+                        rng,
+                        next_exchange_id: &mut self.next_exchange_id,
+                    };
+                    candidate.tasks[slot].start_or_continue(&mut ctx, now)
+                };
+
+                match progress {
+                    FamilyProgress::SendQuery {
+                        id,
+                        server,
+                        transport,
+                        packet,
+                        deadline,
+                    } => {
+                        self.actions.push_back(LookupAction::SendQuery {
+                            id,
+                            server,
+                            transport,
+                            packet,
+                            deadline,
+                        });
+                    }
+                    FamilyProgress::Settled(settlement) => {
+                        self.record_settlement(slot, settlement);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_settlement(&mut self, slot: usize, settlement: FamilySettlement) {
+        let MachinePhase::Running(running) = &mut self.phase else {
+            return;
+        };
+        let Some(candidate) = &mut running.current_candidate else {
+            return;
+        };
+
+        match &mut candidate.mode {
+            CandidateMode::Ordinary {
+                addrs_by_slot,
+                failure,
+            } => match settlement {
+                FamilySettlement::Addresses { addrs, .. } => {
+                    if let Some(cell) = addrs_by_slot.get_mut(slot) {
+                        *cell = Some(addrs);
+                    }
+                }
+                FamilySettlement::NoData { .. }
+                | FamilySettlement::NxDomain { .. }
+                | FamilySettlement::UnverifiedNegative(_) => {}
+                FamilySettlement::Failed(err) => {
+                    *failure = Some(err);
+                }
+            },
+            CandidateMode::Endpoints { locked, buffered } => {
+                let qtype = candidate.tasks[slot].qtype();
+                let families = record_family(qtype);
+                let scope = EndpointScope {
+                    fqdn: Some(candidate.name.to_fqdn()),
+                    view: self.current.view.clone(),
+                    families: running.scope_families,
+                };
+                let (outcome, valid_until) = match settlement {
+                    FamilySettlement::Addresses {
+                        mut addrs,
+                        valid_until,
+                    } => {
+                        if let Some(sorter) = self.config.address_sorter.as_deref() {
+                            sorter.sort(&mut addrs);
+                        }
+                        (EndpointOutcome::Addresses(addrs), valid_until)
+                    }
+                    FamilySettlement::NoData { valid_until } => {
+                        (EndpointOutcome::NoData, valid_until)
+                    }
+                    FamilySettlement::NxDomain { valid_until } => {
+                        (EndpointOutcome::NxDomain, valid_until)
+                    }
+                    FamilySettlement::UnverifiedNegative(err) | FamilySettlement::Failed(err) => {
+                        (EndpointOutcome::Failed(err), None)
+                    }
+                };
+                let is_positive =
+                    matches!(&outcome, EndpointOutcome::Addresses(addrs) if !addrs.is_empty());
+                let answer = EndpointAnswer {
+                    scope,
+                    families,
+                    outcome,
+                    valid_until,
+                };
+
+                if *locked {
+                    running.any_answer_emitted = true;
+                    self.actions.push_back(LookupAction::EmitAnswer(answer));
+                } else if is_positive {
+                    *locked = true;
+                    running.any_answer_emitted = true;
+                    self.actions.push_back(LookupAction::EmitAnswer(answer));
+                    for early in buffered.drain(..) {
+                        self.actions.push_back(LookupAction::EmitAnswer(early));
+                    }
+                } else {
+                    buffered.push(answer);
+                }
+            }
+        }
+    }
+
+    /// Finalizes a candidate whose family tasks have all settled.
+    ///
+    /// Returns `true` if the entire [`LookupMachine`] completed.
+    fn finalize_current_candidate(&mut self) -> bool {
+        let MachinePhase::Running(running) = &mut self.phase else {
+            return true;
+        };
+        let Some(candidate) = running.current_candidate.take() else {
+            return false;
+        };
+
+        match candidate.mode {
+            CandidateMode::Ordinary {
+                addrs_by_slot,
+                failure,
+            } => {
+                let mut merged = Vec::new();
+                for slot_addrs in addrs_by_slot.into_iter().flatten() {
+                    for addr in slot_addrs {
+                        push_unique_addr(&mut merged, addr);
+                    }
+                }
+                let final_addrs = finalize_addresses(
+                    merged,
+                    running.address_family,
+                    self.config.address_sorter.as_deref(),
+                );
+                if !final_addrs.is_empty() {
+                    self.phase = MachinePhase::Completed;
+                    self.actions
+                        .push_back(LookupAction::Finish(LookupResult::Addresses(Ok(
+                            final_addrs,
+                        ))));
+                    return true;
+                }
+                if let Some(err) = failure {
+                    running.last_error = Some(err);
+                }
+                false
+            }
+            CandidateMode::Endpoints { locked, buffered } => {
+                if locked {
+                    self.phase = MachinePhase::Completed;
+                    self.actions
+                        .push_back(LookupAction::Finish(LookupResult::Endpoints(Ok(()))));
+                    return true;
+                }
+                // Non-winning candidate: remember any hard failure for final
+                // reporting if every candidate fails, and discard buffered
+                // non-address outcomes so candidate failures never leak into a
+                // subsequently selected scope.
+                for answer in buffered {
+                    if let EndpointOutcome::Failed(err) = answer.outcome {
+                        running.last_error = Some(err);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn finish_dns_exhausted(&mut self) {
+        let (fallback_hit, last_error) = {
+            let MachinePhase::Running(running) = &mut self.phase else {
+                return;
+            };
+            let hit = if running.files_fallback_after_dns {
+                lookup_hosts_candidates(
+                    &self.current.snapshot.hosts,
+                    &running.raw_name,
+                    &running.candidates,
+                    running.port,
+                    running.address_family,
+                    running.query_families,
+                    self.config.address_sorter.as_deref(),
+                )
+                .map(|(matched_name, addrs)| {
+                    (
+                        matched_name.to_fqdn(),
+                        running.scope_families,
+                        running.query_families,
+                        addrs,
+                    )
+                })
+            } else {
+                None
+            };
+            (hit, running.last_error.take())
+        };
+
+        if let Some((fqdn, scope_families, query_families, addrs)) = fallback_hit {
+            self.finish_local_addresses(Some(fqdn), scope_families, query_families, addrs);
+            return;
+        }
+
+        let err = last_error.unwrap_or_else(|| {
+            if self.mode.is_endpoints() {
+                no_addresses_error("no endpoint search name resolved")
+            } else {
+                no_addresses_error("no addresses found for hostname")
+            }
+        });
+        self.finish_err(err);
+    }
+}

@@ -4,9 +4,11 @@
 
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::hosts::HostsTable;
+use crate::endpoint_discovery::types::EndpointView;
 
 /// Default DNS UDP/TCP port (RFC 1035 §4.2).
 pub(crate) const DEFAULT_DNS_PORT: u16 = 53;
@@ -366,6 +368,20 @@ impl SystemConfigSnapshot {
     pub(crate) fn topology_fingerprint(&self) -> TopologyFingerprint {
         self.config.topology_fingerprint()
     }
+}
+
+/// Atomic point-in-time snapshot of active system DNS configuration paired with
+/// its topology generation and [`EndpointView`].
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentSystemConfig {
+    /// Active parsed system DNS configuration, hosts table, and OS policy notes.
+    pub(crate) snapshot: Arc<SystemConfigSnapshot>,
+    /// Stable view identity rotated whenever upstream `name_servers` or
+    /// `domain_routes` change across a reload.
+    pub(crate) view: EndpointView,
+    /// Monotonically increasing topology generation incremented in lockstep
+    /// with [`Self::view`] rotation.
+    pub(crate) generation: u64,
 }
 
 /// Canonicalizes a DNS domain name or hostname according to RFC 4343 §3 (ASCII
