@@ -181,13 +181,16 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "http-body",
  "http-body-util",
+ "hyper",
  "parking_lot 0.13.0",
  "quinn",
  "rcgen",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

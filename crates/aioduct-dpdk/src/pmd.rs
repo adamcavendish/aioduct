@@ -806,6 +806,7 @@ mod native {
                         rx_ipv4_cksum_bad: (f & AIODUCT_RX_FLAG_IPV4_CKSUM_BAD) != 0,
                         rx_udp_cksum_good: (f & AIODUCT_RX_FLAG_UDP_CKSUM_GOOD) != 0,
                         rx_udp_cksum_bad: (f & AIODUCT_RX_FLAG_UDP_CKSUM_BAD) != 0,
+                        ..RxFrameMeta::default()
                     },
                 };
                 if let Some(steering) = &self.port.steering {

@@ -3,7 +3,8 @@ use std::net::Ipv4Addr;
 use quinn::udp::EcnCodepoint;
 
 use crate::checksum::{
-    ipv4_header_checksum, ipv4_pseudo_header_sum, ipv4_udp_checksum, verify_ipv4_udp_checksum,
+    ipv4_header_checksum, ipv4_pseudo_header_sum, ipv4_tcp_checksum, ipv4_udp_checksum,
+    verify_ipv4_tcp_checksum, verify_ipv4_udp_checksum,
 };
 use crate::device::{MacAddr, OffloadCaps, RxFrameMeta, TxFrameMeta, TxPacket};
 use crate::error::NetError;
@@ -17,6 +18,8 @@ pub const ETHERTYPE_VLAN: u16 = 0x8100;
 
 /// IPv4 protocol number for ICMP (RFC 792).
 pub const IP_PROTO_ICMP: u8 = 1;
+/// IPv4 protocol number for TCP (RFC 9293).
+pub const IP_PROTO_TCP: u8 = 6;
 /// IPv4 protocol number for UDP (RFC 768).
 pub const IP_PROTO_UDP: u8 = 17;
 
@@ -28,8 +31,29 @@ pub const ETH_HDR_LEN: usize = 14;
 pub const VLAN_TAG_LEN: usize = 4;
 /// IPv4 header length without options.
 pub const IPV4_MIN_HDR_LEN: usize = 20;
+/// Minimum TCP header length without options (RFC 9293).
+pub const TCP_MIN_HDR_LEN: usize = 20;
+/// Maximum TCP header length including options (RFC 9293).
+pub const TCP_MAX_HDR_LEN: usize = 60;
 /// UDP header length.
 pub const UDP_HDR_LEN: usize = 8;
+
+/// TCP FIN flag (RFC 9293).
+pub const TCP_FIN: u8 = 0x01;
+/// TCP SYN flag (RFC 9293).
+pub const TCP_SYN: u8 = 0x02;
+/// TCP RST flag (RFC 9293).
+pub const TCP_RST: u8 = 0x04;
+/// TCP PSH flag (RFC 9293).
+pub const TCP_PSH: u8 = 0x08;
+/// TCP ACK flag (RFC 9293).
+pub const TCP_ACK: u8 = 0x10;
+/// TCP URG flag (RFC 9293).
+pub const TCP_URG: u8 = 0x20;
+/// TCP ECE flag (RFC 3168).
+pub const TCP_ECE: u8 = 0x40;
+/// TCP CWR flag (RFC 3168).
+pub const TCP_CWR: u8 = 0x80;
 /// ARP packet length for Ethernet/IPv4.
 pub const ARP_PKT_LEN: usize = 28;
 /// ICMPv4 header length.
@@ -211,6 +235,230 @@ impl<'a> Ipv4Packet<'a> {
     }
 }
 
+/// Parsed TCP header options (RFC 9293, RFC 7323, RFC 2018, RFC 2883).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpOptions {
+    /// Maximum Segment Size option (kind 2).
+    pub mss: Option<u16>,
+    /// Window Scale shift count clamped to `0..=14` (kind 3, RFC 7323 §2.3).
+    pub window_scale: Option<u8>,
+    /// SACK Permitted option (kind 4, RFC 2018).
+    pub sack_permitted: bool,
+    /// TCP Timestamps `(ts_val, ts_ecr)` (kind 8, RFC 7323).
+    pub timestamps: Option<(u32, u32)>,
+    /// Up to 4 SACK/D-SACK `(left_edge, right_edge)` blocks (kind 5).
+    pub sack_blocks: [(u32, u32); 4],
+    /// Number of valid entries in `sack_blocks` (`0..=4`).
+    pub sack_block_count: u8,
+}
+
+impl TcpOptions {
+    /// Borrow the active SACK/D-SACK blocks slice.
+    #[must_use]
+    pub fn sack_slice(&self) -> &[(u32, u32)] {
+        &self.sack_blocks[..usize::from(self.sack_block_count).min(4)]
+    }
+
+    /// Push a SACK/D-SACK block if fewer than 4 blocks are already stored.
+    pub fn push_sack_block(&mut self, left: u32, right: u32) {
+        let idx = usize::from(self.sack_block_count);
+        if idx < 4 {
+            self.sack_blocks[idx] = (left, right);
+            self.sack_block_count += 1;
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, NetError> {
+        let mut opts = Self::default();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let kind = bytes[i];
+            match kind {
+                0 => break, // EOL
+                1 => {
+                    i += 1; // NOP
+                }
+                _ => {
+                    if i + 1 >= bytes.len() {
+                        return Err(NetError::MalformedPacket("truncated TCP option length"));
+                    }
+                    let opt_len = usize::from(bytes[i + 1]);
+                    if opt_len < 2 || i + opt_len > bytes.len() {
+                        return Err(NetError::MalformedPacket("invalid TCP option length"));
+                    }
+                    let body = &bytes[i + 2..i + opt_len];
+                    match kind {
+                        2 if opt_len == 4 => {
+                            opts.mss = Some(u16::from_be_bytes([body[0], body[1]]));
+                        }
+                        3 if opt_len == 3 => {
+                            // RFC 7323 §2.3: shift count MUST be limited to 14.
+                            opts.window_scale = Some(body[0].min(14));
+                        }
+                        4 if opt_len == 2 => {
+                            opts.sack_permitted = true;
+                        }
+                        5 if opt_len >= 10 && (opt_len - 2).is_multiple_of(8) => {
+                            let mut off = 0usize;
+                            while off + 8 <= body.len() && opts.sack_block_count < 4 {
+                                let left = u32::from_be_bytes([
+                                    body[off],
+                                    body[off + 1],
+                                    body[off + 2],
+                                    body[off + 3],
+                                ]);
+                                let right = u32::from_be_bytes([
+                                    body[off + 4],
+                                    body[off + 5],
+                                    body[off + 6],
+                                    body[off + 7],
+                                ]);
+                                opts.push_sack_block(left, right);
+                                off += 8;
+                            }
+                        }
+                        8 if opt_len == 10 => {
+                            let ts_val = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                            let ts_ecr = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                            opts.timestamps = Some((ts_val, ts_ecr));
+                        }
+                        _ => {}
+                    }
+                    i += opt_len;
+                }
+            }
+        }
+        Ok(opts)
+    }
+
+    fn encode_stack(&self) -> ([u8; 40], usize) {
+        let mut buf = [0u8; 40];
+        let mut len = 0usize;
+        if let Some(mss) = self.mss {
+            buf[len..len + 4].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
+            len += 4;
+        }
+        if self.sack_permitted {
+            buf[len..len + 2].copy_from_slice(&[4, 2]);
+            len += 2;
+        }
+        if let Some(ws) = self.window_scale {
+            buf[len..len + 3].copy_from_slice(&[3, 3, ws.min(14)]);
+            len += 3;
+        }
+        if let Some((ts_val, ts_ecr)) = self.timestamps {
+            // Pad with NOPs before Timestamps when space allows for 4-byte alignment.
+            while !len.is_multiple_of(4) && len + 12 <= 40 {
+                buf[len] = 1;
+                len += 1;
+            }
+            if len + 10 <= 40 {
+                if len + 12 <= 40 {
+                    buf[len] = 1;
+                    buf[len + 1] = 1;
+                    len += 2;
+                }
+                buf[len] = 8;
+                buf[len + 1] = 10;
+                buf[len + 2..len + 6].copy_from_slice(&ts_val.to_be_bytes());
+                buf[len + 6..len + 10].copy_from_slice(&ts_ecr.to_be_bytes());
+                len += 10;
+            }
+        }
+        let sack = self.sack_slice();
+        if !sack.is_empty() {
+            // Reserve 2 bytes for kind+len; each block consumes 8 bytes.
+            let max_blocks = (40usize.saturating_sub(len).saturating_sub(2)) / 8;
+            let count = sack.len().min(max_blocks);
+            if count > 0 {
+                let opt_len = (2 + count * 8) as u8;
+                buf[len] = 5;
+                buf[len + 1] = opt_len;
+                len += 2;
+                for &(left, right) in &sack[..count] {
+                    buf[len..len + 4].copy_from_slice(&left.to_be_bytes());
+                    buf[len + 4..len + 8].copy_from_slice(&right.to_be_bytes());
+                    len += 8;
+                }
+            }
+        }
+        while !len.is_multiple_of(4) {
+            buf[len] = 1; // NOP pad to 32-bit boundary
+            len += 1;
+        }
+        (buf, len)
+    }
+}
+
+/// Parsed TCP segment (RFC 9293).
+#[derive(Clone, Copy, Debug)]
+pub struct TcpSegment<'a> {
+    /// Source TCP port.
+    pub src_port: u16,
+    /// Destination TCP port.
+    pub dst_port: u16,
+    /// 32-bit sequence number.
+    pub seq: u32,
+    /// 32-bit acknowledgment number.
+    pub ack: u32,
+    /// TCP control flags (`TCP_*`).
+    pub flags: u8,
+    /// Raw 16-bit advertised window field (before window scaling).
+    pub window: u16,
+    /// TCP header length in bytes (`20..=60`).
+    pub header_len: usize,
+    /// Parsed TCP header options.
+    pub options: TcpOptions,
+    /// TCP payload bytes.
+    pub payload: &'a [u8],
+}
+
+impl<'a> TcpSegment<'a> {
+    /// Parse and checksum-verify an IPv4 TCP segment.
+    pub fn parse(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        bytes: &'a [u8],
+        meta: RxFrameMeta,
+    ) -> Result<Self, NetError> {
+        if bytes.len() < TCP_MIN_HDR_LEN {
+            return Err(NetError::MalformedPacket("TCP segment shorter than 20B"));
+        }
+        let header_len = usize::from(bytes[12] >> 4) * 4;
+        if !(TCP_MIN_HDR_LEN..=TCP_MAX_HDR_LEN).contains(&header_len) || header_len > bytes.len() {
+            return Err(NetError::MalformedPacket("invalid TCP data offset"));
+        }
+        if meta.rx_tcp_cksum_bad {
+            return Err(NetError::MalformedPacket("hardware TCP checksum failed"));
+        }
+        if !meta.rx_tcp_cksum_good && !verify_ipv4_tcp_checksum(src_ip, dst_ip, bytes) {
+            return Err(NetError::MalformedPacket("software TCP checksum failed"));
+        }
+        let src_port = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let dst_port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let seq = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let ack = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let flags = bytes[13];
+        let window = u16::from_be_bytes([bytes[14], bytes[15]]);
+        let options = if header_len > TCP_MIN_HDR_LEN {
+            TcpOptions::parse(&bytes[TCP_MIN_HDR_LEN..header_len])?
+        } else {
+            TcpOptions::default()
+        };
+        Ok(Self {
+            src_port,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            header_len,
+            options,
+            payload: &bytes[header_len..],
+        })
+    }
+}
+
 /// Parsed UDP datagram (RFC 768).
 #[derive(Clone, Copy, Debug)]
 pub struct UdpDatagram<'a> {
@@ -363,6 +611,7 @@ pub fn build_arp_frame(
             tx_udp_cksum: false,
             l2_len,
             l3_len: 0,
+            ..TxFrameMeta::default()
         },
     }
 }
@@ -473,6 +722,7 @@ pub fn build_icmp_echo_reply_frame(
             tx_udp_cksum: false,
             l2_len,
             l3_len: IPV4_MIN_HDR_LEN as u8,
+            ..TxFrameMeta::default()
         },
     }
 }
@@ -558,6 +808,132 @@ pub fn build_udp_frame(
             tx_udp_cksum: offloads.tx_udp_cksum,
             l2_len,
             l3_len: IPV4_MIN_HDR_LEN as u8,
+            ..TxFrameMeta::default()
+        },
+    }
+}
+
+/// Parameters for serializing an Ethernet/IPv4/TCP segment (or hardware TSO super-segment).
+#[derive(Clone, Copy, Debug)]
+pub struct TcpFrameParams {
+    /// Destination Ethernet MAC address.
+    pub dst_mac: MacAddr,
+    /// Source Ethernet MAC address.
+    pub src_mac: MacAddr,
+    /// Optional 802.1Q VLAN ID.
+    pub vlan_id: Option<u16>,
+    /// Source IPv4 address.
+    pub src_ip: Ipv4Addr,
+    /// Destination IPv4 address.
+    pub dst_ip: Ipv4Addr,
+    /// Source TCP port.
+    pub src_port: u16,
+    /// Destination TCP port.
+    pub dst_port: u16,
+    /// 32-bit TCP sequence number.
+    pub seq: u32,
+    /// 32-bit TCP acknowledgment number.
+    pub ack: u32,
+    /// TCP control flags (`TCP_*`).
+    pub flags: u8,
+    /// Raw 16-bit advertised window value (already scaled by `rcv_wscale`).
+    pub window: u16,
+    /// IPv4 identification field.
+    pub ip_id: u16,
+    /// Optional RFC 3168 ECN codepoint.
+    pub ecn: Option<EcnCodepoint>,
+    /// Set the IPv4 Don't Fragment flag.
+    pub dont_fragment: bool,
+    /// TCP header options.
+    pub options: TcpOptions,
+    /// Non-zero MSS when requesting hardware TSO segmentation (`payload.len() > tso_segsz`).
+    pub tso_segsz: u16,
+}
+
+/// Serialize an Ethernet/IPv4/TCP frame, honoring hardware checksum and TSO offloads.
+#[must_use]
+pub fn build_tcp_frame(
+    mut buf: Vec<u8>,
+    params: TcpFrameParams,
+    payload: &[u8],
+    offloads: OffloadCaps,
+) -> TxPacket {
+    buf.clear();
+    let l2_len = push_eth_header(
+        &mut buf,
+        params.dst_mac,
+        params.src_mac,
+        params.vlan_id,
+        ETHERTYPE_IPV4,
+    );
+
+    // Encode TCP options into a fixed 40-byte stack array to compute exact L4 header length.
+    let (opt_arr, opt_len) = params.options.encode_stack();
+    let opt_buf = &opt_arr[..opt_len];
+    let tcp_hdr_len = TCP_MIN_HDR_LEN + opt_len;
+    let tcp_total_len = tcp_hdr_len + payload.len();
+
+    let use_tso = offloads.tx_tcp_tso
+        && params.tso_segsz > 0
+        && payload.len() > usize::from(params.tso_segsz);
+    let use_hw_ipv4 = offloads.tx_ipv4_cksum || use_tso;
+    let use_hw_tcp = offloads.tx_tcp_cksum || use_tso;
+
+    let tos = params.ecn.map_or(0u8, |codepoint| codepoint as u8);
+    push_ipv4_header(
+        &mut buf,
+        Ipv4HeaderParams {
+            src_ip: params.src_ip,
+            dst_ip: params.dst_ip,
+            proto: IP_PROTO_TCP,
+            payload_len: tcp_total_len,
+            ip_id: params.ip_id,
+            tos,
+            dont_fragment: params.dont_fragment,
+            offload_cksum: use_hw_ipv4,
+        },
+    );
+
+    let tcp_start = buf.len();
+    let data_offset_byte = ((tcp_hdr_len / 4) as u8) << 4;
+    buf.extend_from_slice(&params.src_port.to_be_bytes());
+    buf.extend_from_slice(&params.dst_port.to_be_bytes());
+    buf.extend_from_slice(&params.seq.to_be_bytes());
+    buf.extend_from_slice(&params.ack.to_be_bytes());
+    buf.push(data_offset_byte);
+    buf.push(params.flags);
+    buf.extend_from_slice(&params.window.to_be_bytes());
+    buf.extend_from_slice(&[0x00, 0x00]); // checksum placeholder
+    buf.extend_from_slice(&[0x00, 0x00]); // urgent pointer
+    buf.extend_from_slice(opt_buf);
+
+    let tcp_cksum = if use_tso {
+        // DPDK RTE_MBUF_F_TX_TCP_SEG expects the IPv4 pseudo-header sum with L4 length = 0.
+        ipv4_pseudo_header_sum(params.src_ip, params.dst_ip, IP_PROTO_TCP, 0)
+    } else if use_hw_tcp {
+        ipv4_pseudo_header_sum(
+            params.src_ip,
+            params.dst_ip,
+            IP_PROTO_TCP,
+            tcp_total_len as u16,
+        )
+    } else {
+        ipv4_tcp_checksum(params.src_ip, params.dst_ip, &buf[tcp_start..], payload)
+    };
+    buf[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_cksum.to_be_bytes());
+    buf.extend_from_slice(payload);
+
+    TxPacket {
+        data: buf,
+        meta: TxFrameMeta {
+            tx_ipv4_cksum: use_hw_ipv4,
+            tx_udp_cksum: false,
+            tx_tcp_cksum: use_hw_tcp,
+            tx_tcp_tso: use_tso,
+            l2_len,
+            l3_len: IPV4_MIN_HDR_LEN as u8,
+            l4_len: tcp_hdr_len as u8,
+            tso_segsz: if use_tso { params.tso_segsz } else { 0 },
         },
     }
 }
@@ -722,5 +1098,102 @@ mod tests {
             IcmpMessage::parse(&full).unwrap(),
             IcmpMessage::FragmentationNeeded { next_hop_mtu: 1400 }
         ));
+    }
+
+    #[test]
+    fn tcp_frame_roundtrip_with_options_and_tso_metadata() {
+        let src_mac = MacAddr::new([0x02, 0, 0, 0, 0, 1]);
+        let dst_mac = MacAddr::new([0x02, 0, 0, 0, 0, 2]);
+        let src_ip = Ipv4Addr::new(10, 20, 0, 1);
+        let dst_ip = Ipv4Addr::new(10, 20, 0, 2);
+
+        let mut opts = TcpOptions {
+            mss: Some(1460),
+            window_scale: Some(7),
+            sack_permitted: true,
+            timestamps: Some((12345, 67890)),
+            ..TcpOptions::default()
+        };
+        opts.push_sack_block(1000, 2460);
+
+        let tx = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac,
+                src_mac,
+                vlan_id: Some(42),
+                src_ip,
+                dst_ip,
+                src_port: 41000,
+                dst_port: 443,
+                seq: 0x1000_0001,
+                ack: 0x2000_0002,
+                flags: TCP_ACK | TCP_PSH,
+                window: 1024,
+                ip_id: 9,
+                ecn: Some(EcnCodepoint::Ect0),
+                dont_fragment: true,
+                options: opts,
+                tso_segsz: 0,
+            },
+            b"tcp-payload-test",
+            OffloadCaps::default(),
+        );
+        assert!(!tx.meta.tx_tcp_tso);
+        let eth = EtherFrame::parse(&tx.data).unwrap();
+        assert_eq!(eth.vlan_id, Some(42));
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(ip.proto, IP_PROTO_TCP);
+        let seg = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(seg.src_port, 41000);
+        assert_eq!(seg.dst_port, 443);
+        assert_eq!(seg.seq, 0x1000_0001);
+        assert_eq!(seg.ack, 0x2000_0002);
+        assert_eq!(seg.flags, TCP_ACK | TCP_PSH);
+        assert_eq!(seg.window, 1024);
+        assert_eq!(seg.options.mss, Some(1460));
+        assert_eq!(seg.options.window_scale, Some(7));
+        assert!(seg.options.sack_permitted);
+        assert_eq!(seg.options.timestamps, Some((12345, 67890)));
+        assert_eq!(seg.options.sack_slice(), &[(1000, 2460)]);
+        assert_eq!(seg.payload, b"tcp-payload-test");
+
+        // Verify hardware TSO offload encoding uses l4_len = 0 pseudo-header sum.
+        let big = vec![0xab; 4000];
+        let tso_caps = OffloadCaps {
+            tx_tcp_tso: true,
+            ..OffloadCaps::default()
+        };
+        let tso_tx = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac,
+                src_mac,
+                vlan_id: None,
+                src_ip,
+                dst_ip,
+                src_port: 41000,
+                dst_port: 443,
+                seq: 500,
+                ack: 1,
+                flags: TCP_ACK | TCP_PSH,
+                window: 2048,
+                ip_id: 10,
+                ecn: None,
+                dont_fragment: true,
+                options: TcpOptions::default(),
+                tso_segsz: 1460,
+            },
+            &big,
+            tso_caps,
+        );
+        assert!(tso_tx.meta.tx_tcp_tso);
+        assert_eq!(tso_tx.meta.tso_segsz, 1460);
+        assert_eq!(tso_tx.meta.l4_len, 20);
+        let expected_phdr = ipv4_pseudo_header_sum(src_ip, dst_ip, IP_PROTO_TCP, 0);
+        assert_eq!(
+            u16::from_be_bytes([tso_tx.data[14 + 20 + 16], tso_tx.data[14 + 20 + 17]]),
+            expected_phdr
+        );
     }
 }

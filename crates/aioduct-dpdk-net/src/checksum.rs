@@ -96,6 +96,45 @@ pub fn verify_ipv4_udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_bytes: &[u8]) 
     finalize_checksum(total) == 0
 }
 
+/// Compute the RFC 9293 IPv4 TCP checksum over header bytes (checksum field zeroed) and payload.
+#[must_use]
+pub fn ipv4_tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp_header: &[u8], payload: &[u8]) -> u16 {
+    let total_len = tcp_header.len().saturating_add(payload.len());
+    let tcp_len = u16::try_from(total_len).unwrap_or(u16::MAX);
+    let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 6, tcp_len));
+    let mut sum = phdr;
+    if tcp_header.len().is_multiple_of(2) {
+        sum += ones_complement_sum(tcp_header);
+        sum += ones_complement_sum(payload);
+    } else {
+        // Handle odd header lengths cleanly by bridging the trailing header byte with payload[0].
+        sum += ones_complement_sum(&tcp_header[..tcp_header.len() - 1]);
+        let bridge = [
+            tcp_header[tcp_header.len() - 1],
+            payload.first().copied().unwrap_or(0),
+        ];
+        sum += u32::from(u16::from_be_bytes(bridge));
+        if payload.len() > 1 {
+            sum += ones_complement_sum(&payload[1..]);
+        }
+    }
+    finalize_checksum(sum)
+}
+
+/// Verify an incoming RFC 9293 IPv4 TCP segment (`tcp_bytes` includes the TCP header and payload).
+#[must_use]
+pub fn verify_ipv4_tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp_bytes: &[u8]) -> bool {
+    if tcp_bytes.len() < 20 {
+        return false;
+    }
+    let Ok(tcp_len) = u16::try_from(tcp_bytes.len()) else {
+        return false;
+    };
+    let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 6, tcp_len));
+    let total = phdr + ones_complement_sum(tcp_bytes);
+    finalize_checksum(total) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +178,31 @@ mod tests {
         let dst = Ipv4Addr::new(10, 0, 0, 2);
         let udp = [0x10, 0x00, 0x20, 0x00, 0x00, 0x09, 0x00, 0x00, 0x42];
         assert!(verify_ipv4_udp_checksum(src, dst, &udp));
+    }
+
+    #[test]
+    fn tcp_checksum_roundtrip_and_corruption_detection() {
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let mut hdr = [0u8; 20];
+        hdr[0..2].copy_from_slice(&45000u16.to_be_bytes());
+        hdr[2..4].copy_from_slice(&443u16.to_be_bytes());
+        hdr[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&0x9abc_def0u32.to_be_bytes());
+        hdr[12] = 0x50; // data offset = 5 (20B)
+        hdr[13] = 0x18; // PSH | ACK
+        hdr[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        let payload = b"hello-dpdk-tcp-odd!";
+
+        let cksum = ipv4_tcp_checksum(src, dst, &hdr, payload);
+        hdr[16..18].copy_from_slice(&cksum.to_be_bytes());
+
+        let mut seg = Vec::with_capacity(hdr.len() + payload.len());
+        seg.extend_from_slice(&hdr);
+        seg.extend_from_slice(payload);
+        assert!(verify_ipv4_tcp_checksum(src, dst, &seg));
+
+        seg[22] ^= 0x80;
+        assert!(!verify_ipv4_tcp_checksum(src, dst, &seg));
     }
 }

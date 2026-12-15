@@ -12,14 +12,18 @@ use crate::arp::{ArpLookup, ArpTable, PendingUdp};
 use crate::checksum::ipv4_header_checksum;
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxPacket};
 use crate::error::NetError;
+use crate::tcp::tcb::{MAX_SAFE_TSO_PAYLOAD, OutboundTcpSegment};
+use crate::tcp::{
+    DpdkTcpConnect, DpdkTcpListener, TcpConfig, TcpPortEvent, TcpState, TcpTable, TcpTuple,
+};
 use crate::udp::{
     DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram, UdpTxDatagram,
 };
 use crate::wire::{
     ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETHERTYPE_ARP, ETHERTYPE_IPV4, EtherFrame,
-    ICMP_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_UDP, IPV4_MIN_HDR_LEN, IcmpEchoReplyParams, IcmpMessage,
-    Ipv4Packet, UDP_HDR_LEN, UdpDatagram, UdpFrameParams, build_arp_frame,
-    build_icmp_echo_reply_frame, build_udp_frame,
+    ICMP_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HDR_LEN, IcmpEchoReplyParams,
+    IcmpMessage, Ipv4Packet, TCP_MIN_HDR_LEN, TcpFrameParams, TcpSegment, UDP_HDR_LEN, UdpDatagram,
+    UdpFrameParams, build_arp_frame, build_icmp_echo_reply_frame, build_tcp_frame, build_udp_frame,
 };
 
 /// Configuration for a per-worker [`NetStack`].
@@ -51,6 +55,8 @@ pub struct NetConfig {
     pub rx_burst_size: usize,
     /// Maximum TX datagrams drained per `poll_once` iteration.
     pub tx_burst_size: usize,
+    /// Per-worker TCP engine configuration.
+    pub tcp: TcpConfig,
 }
 
 impl NetConfig {
@@ -70,6 +76,7 @@ impl NetConfig {
             max_receive_segments: 16,
             rx_burst_size: 64,
             tx_burst_size: 64,
+            tcp: TcpConfig::default(),
         }
     }
 
@@ -88,6 +95,21 @@ impl NetConfig {
         {
             return Err(NetError::InvalidConfig("802.1Q VLAN ID must be <= 4095"));
         }
+        if self.tcp.rx_buffer_bytes == 0 || self.tcp.tx_buffer_bytes == 0 {
+            return Err(NetError::InvalidConfig(
+                "TCP buffer sizes must be greater than zero",
+            ));
+        }
+        if self.tcp.listen_backlog == 0 {
+            return Err(NetError::InvalidConfig(
+                "TCP listen backlog must be greater than zero",
+            ));
+        }
+        if self.tcp.max_tso_payload > MAX_SAFE_TSO_PAYLOAD {
+            return Err(NetError::InvalidConfig(
+                "TCP max_tso_payload exceeds IPv4 u16 frame length limit",
+            ));
+        }
         Ok(())
     }
 }
@@ -101,6 +123,10 @@ pub struct PollStats {
     pub udp_rx_delivered: usize,
     /// Incoming UDP datagrams dropped because no socket was bound or RX ring was full.
     pub udp_rx_dropped: usize,
+    /// Incoming valid TCP segments processed by the TCP engine.
+    pub tcp_rx_segments: usize,
+    /// Incoming TCP segments that did not match an active connection or listener.
+    pub tcp_rx_dropped: usize,
     /// Malformed or bad-checksum frames dropped on RX.
     pub rx_malformed: usize,
     /// Ethernet frames submitted to `PacketDevice::tx_burst`.
@@ -203,12 +229,18 @@ impl PathMtus {
     }
 }
 
-/// Pure safe Rust L2/L3/ARP/ICMP/UDP packet engine driving one [`PacketDevice`].
+/// Maximum pending outbound TCP frames parked per unresolved ARP neighbor.
+const MAX_PENDING_TCP_PER_NEIGHBOR: usize = 32;
+/// Maximum distinct unresolved ARP neighbors with parked outbound TCP frames.
+const MAX_PENDING_TCP_NEIGHBORS: usize = 64;
+
+/// Pure safe Rust L2/L3/ARP/ICMP/UDP/TCP packet engine driving one [`PacketDevice`].
 pub struct NetStack<D: PacketDevice> {
     device: D,
     config: NetConfig,
     arp: ArpTable,
     udp: UdpPortTable,
+    tcp: TcpTable,
     driver_waker: Arc<AtomicWaker>,
     ip_id: u16,
     paths: PathMtus,
@@ -217,6 +249,8 @@ pub struct NetStack<D: PacketDevice> {
     rx_udp_batch: Vec<UdpRxDatagram>,
     rx_recycle_scratch: Vec<Vec<u8>>,
     tx_udp_scratch: Vec<UdpTxDatagram>,
+    tx_tcp_scratch: Vec<OutboundTcpSegment>,
+    pending_tcp: HashMap<Ipv4Addr, VecDeque<TxPacket>>,
     tx_recycle_bufs: Vec<Vec<u8>>,
     tx_queue: Vec<TxPacket>,
 }
@@ -226,11 +260,13 @@ impl<D: PacketDevice> NetStack<D> {
     pub fn new(device: D, config: NetConfig) -> Result<Self, NetError> {
         config.validate()?;
         let mtu = device.mtu();
-        let min_ip_len = (IPV4_MIN_HDR_LEN + UDP_HDR_LEN) as u16;
+        let min_ip_len = (IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16;
         if mtu <= min_ip_len {
-            return Err(NetError::InvalidConfig("device MTU too small for IPv4/UDP"));
+            return Err(NetError::InvalidConfig(
+                "device MTU too small for IPv4/UDP/TCP",
+            ));
         }
-        let max_payload_len = usize::from(mtu - min_ip_len);
+        let max_payload_len = usize::from(mtu - (IPV4_MIN_HDR_LEN + UDP_HDR_LEN) as u16);
         let mut arp = ArpTable::new(config.local_ip, config.prefix_len, config.gateway);
         for &(ip, mac) in &config.static_neighbors {
             arp.insert_static(ip, mac);
@@ -246,6 +282,13 @@ impl<D: PacketDevice> NetStack<D> {
                 max_transmit_segments: config.max_transmit_segments,
                 max_receive_segments: config.max_receive_segments,
             },
+            Arc::clone(&driver_waker),
+        );
+        let tcp = TcpTable::new(
+            config.local_ip,
+            mtu,
+            config.ephemeral_ports.clone(),
+            config.tcp.clone(),
             Arc::clone(&driver_waker),
         );
         if !device.receives_arp() {
@@ -267,12 +310,15 @@ impl<D: PacketDevice> NetStack<D> {
             config,
             arp,
             udp,
+            tcp,
             driver_waker,
             ip_id: 1,
             rx_scratch: Vec::with_capacity(64),
             rx_udp_batch: Vec::with_capacity(64),
             rx_recycle_scratch: Vec::with_capacity(128),
             tx_udp_scratch: Vec::with_capacity(64),
+            tx_tcp_scratch: Vec::with_capacity(64),
+            pending_tcp: HashMap::new(),
             tx_recycle_bufs: Vec::with_capacity(64),
             tx_queue: Vec::with_capacity(128),
         })
@@ -335,6 +381,87 @@ impl<D: PacketDevice> NetStack<D> {
         self.udp.active_ports()
     }
 
+    /// Bind a passive TCP listener (`Some(port)` for fixed port, `None` for ephemeral port).
+    pub fn listen_tcp(&mut self, port: Option<u16>) -> Result<DpdkTcpListener, NetError> {
+        self.tcp.listen(port)
+    }
+
+    /// Initiate an active TCP connection to `remote`, emitting the initial `SYN` segment.
+    pub fn connect_tcp(
+        &mut self,
+        remote: SocketAddrV4,
+        local_port: Option<u16>,
+    ) -> Result<DpdkTcpConnect, NetError> {
+        if !self.device.receives_arp() {
+            let next_hop = self.arp.next_hop(*remote.ip());
+            if self.arp.lookup_pinned(next_hop).is_none() {
+                return Err(NetError::NeighborUnreachable { next_hop });
+            }
+        }
+        let mut scratch = mem::take(&mut self.tx_tcp_scratch);
+        scratch.clear();
+        let res = self
+            .tcp
+            .connect(remote, local_port, self.now_ns, true, &mut scratch);
+        let max_ctrl_tx_queue = self.max_ctrl_tx_queue();
+        for seg in scratch.drain(..) {
+            self.enqueue_tcp_tx(seg, self.now_ns, max_ctrl_tx_queue);
+        }
+        self.tx_tcp_scratch = scratch;
+        res
+    }
+
+    /// Return `true` if the TCP engine still has ready outbound work queued for the next poll.
+    #[must_use]
+    pub fn has_pending_tcp_tx(&self) -> bool {
+        self.tcp.has_ready_tx()
+    }
+
+    /// Drain pending TCP listener and connection bind/release events.
+    pub fn drain_tcp_events(&mut self, out: &mut Vec<TcpPortEvent>) -> usize {
+        self.tcp.drain_events(out)
+    }
+
+    /// Return `true` if there are queued TCP bind/release events.
+    #[must_use]
+    pub fn has_tcp_events(&self) -> bool {
+        self.tcp.has_events()
+    }
+
+    /// Return all TCP listener ports currently bound on this stack.
+    #[must_use]
+    pub fn active_tcp_listeners(&self) -> Vec<u16> {
+        self.tcp.active_listener_ports()
+    }
+
+    /// Return all active TCP connection tuples currently tracked on this stack.
+    #[must_use]
+    pub fn active_tcp_connections(&self) -> Vec<TcpTuple> {
+        self.tcp.active_connections()
+    }
+
+    /// Inspect current [`TcpState`] for `tuple` (including compact `TIME_WAIT`).
+    #[must_use]
+    pub fn tcp_state(&self, tuple: TcpTuple) -> Option<TcpState> {
+        self.tcp.connection_state(tuple)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_mss_and_una(&self, tuple: TcpTuple) -> Option<(u16, u32)> {
+        self.tcp.connection_mss_and_una(tuple)
+    }
+
+    /// Return the earliest armed TCP timer deadline in nanoseconds, if any.
+    #[must_use]
+    pub fn next_tcp_timer_deadline_ns(&self) -> Option<u64> {
+        self.tcp.next_timer_deadline_ns()
+    }
+
+    /// Shut down all active TCP listeners and connections, waking blocked futures with `BrokenPipe`.
+    pub fn shutdown_tcp(&mut self) {
+        self.tcp.shutdown_all();
+    }
+
     /// Seed or update a static ARP neighbor mapping.
     pub fn insert_static_neighbor(&mut self, ip: Ipv4Addr, mac: MacAddr) {
         if mac != MacAddr::ZERO && !mac.is_broadcast() {
@@ -342,6 +469,8 @@ impl<D: PacketDevice> NetStack<D> {
             if let Some(routes) = &self.udp.static_routes {
                 routes.write().insert_static(ip, mac);
             }
+            let max_ctrl_tx_queue = self.max_ctrl_tx_queue();
+            self.flush_pending_tcp(ip, mac, max_ctrl_tx_queue);
         }
     }
 
@@ -373,13 +502,15 @@ impl<D: PacketDevice> NetStack<D> {
         let offloads = self.device.offloads();
 
         let max_tx_queue = self.config.tx_burst_size.max(1).saturating_mul(4);
-        let max_ctrl_tx_queue = max_tx_queue.saturating_add(16);
+        let max_ctrl_tx_queue = self.max_ctrl_tx_queue();
 
         // Drain rx_scratch by taking ownership so we can call self.device methods freely.
         let mut rx_batch = mem::take(&mut self.rx_scratch);
         let mut rx_udp_port: Option<u16> = None;
         let mut rx_udp_batch = mem::take(&mut self.rx_udp_batch);
         rx_udp_batch.clear();
+        let mut tcp_tx_scratch = mem::take(&mut self.tx_tcp_scratch);
+        tcp_tx_scratch.clear();
 
         for pkt in rx_batch.drain(..) {
             let mut moved_to_udp: Option<(
@@ -434,6 +565,11 @@ impl<D: PacketDevice> NetStack<D> {
                                         max_ctrl_tx_queue,
                                     );
                                 }
+                                if !self.pending_tcp.is_empty()
+                                    && let Some(mac) = self.arp.lookup(ip.src, now_ns)
+                                {
+                                    self.flush_pending_tcp(ip.src, mac, max_ctrl_tx_queue);
+                                }
                             }
                             match ip.proto {
                                 IP_PROTO_UDP => {
@@ -452,6 +588,23 @@ impl<D: PacketDevice> NetStack<D> {
                                                     payload_offset,
                                                     udp.payload.len(),
                                                 ));
+                                            }
+                                        }
+                                        Err(_) => stats.rx_malformed += 1,
+                                    }
+                                }
+                                IP_PROTO_TCP => {
+                                    match TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta) {
+                                        Ok(tcp_seg) => {
+                                            stats.tcp_rx_segments += 1;
+                                            let handled = self.tcp.on_rx(
+                                                ip.src,
+                                                &tcp_seg,
+                                                now_ns,
+                                                &mut tcp_tx_scratch,
+                                            );
+                                            if !handled {
+                                                stats.tcp_rx_dropped += 1;
                                             }
                                         }
                                         Err(_) => stats.rx_malformed += 1,
@@ -488,12 +641,14 @@ impl<D: PacketDevice> NetStack<D> {
                                             }
                                         }
                                         Ok(IcmpMessage::FragmentationNeeded { next_hop_mtu }) => {
+                                            let quote = &ip.payload[ICMP_HDR_LEN..];
                                             self.paths.feedback(
                                                 self.config.local_ip,
-                                                &ip.payload[ICMP_HDR_LEN..],
+                                                quote,
                                                 next_hop_mtu,
                                                 now_ns,
                                             );
+                                            self.tcp.on_icmp_frag_needed(quote, next_hop_mtu);
                                         }
                                         Ok(IcmpMessage::Other { .. }) => {}
                                         Err(_) => stats.rx_malformed += 1,
@@ -539,6 +694,11 @@ impl<D: PacketDevice> NetStack<D> {
         self.rx_udp_batch = rx_udp_batch;
         self.rx_scratch = rx_batch;
 
+        // Frame immediate RX-triggered TCP responses (SYN-ACKs, immediate ACKs, RSTs).
+        for seg in tcp_tx_scratch.drain(..) {
+            self.enqueue_tcp_tx(seg, now_ns, max_ctrl_tx_queue);
+        }
+
         // 2. Drain outbound UDP datagrams from bound sockets while respecting tx_queue capacity.
         let tx_budget = max_tx_queue
             .saturating_sub(self.tx_queue.len())
@@ -572,13 +732,27 @@ impl<D: PacketDevice> NetStack<D> {
             self.tx_udp_scratch = udp_batch;
         }
 
-        // 3. Advance ARP timers and retransmit unresolved requests.
+        // 3. Advance TCP timers and drain outbound TCP segments (fairly budgeted alongside UDP).
+        let tcp_tx_budget = max_tx_queue
+            .saturating_sub(self.tx_queue.len())
+            .min(self.config.tx_burst_size);
+        self.tcp
+            .poll_timers_and_tx(now_ns, tcp_tx_budget, offloads, &mut tcp_tx_scratch);
+        for seg in tcp_tx_scratch.drain(..) {
+            self.enqueue_tcp_tx(seg, now_ns, max_ctrl_tx_queue);
+        }
+        self.tx_tcp_scratch = tcp_tx_scratch;
+
+        // 4. Advance ARP timers and retransmit unresolved requests.
         let resend = self.arp.poll_timers(now_ns);
         for target_ip in resend {
             self.enqueue_arp_request(target_ip, max_ctrl_tx_queue);
         }
+        if !self.pending_tcp.is_empty() {
+            self.pending_tcp.retain(|ip, _| self.arp.has_entry(*ip));
+        }
 
-        // 4. Flush pending Ethernet frames to the packet device.
+        // 5. Flush pending Ethernet frames to the packet device.
         if !self.tx_queue.is_empty() {
             stats.tx_frames = self.device.tx_burst(&mut self.tx_queue);
         }
@@ -646,6 +820,11 @@ impl<D: PacketDevice> NetStack<D> {
             let flushed = self.arp.learn(arp.sender_ip, arp.sender_mac, now_ns);
             if !flushed.is_empty() {
                 self.flush_pending_udp(arp.sender_mac, flushed, local_mac, offloads, max_tx_queue);
+            }
+            if !self.pending_tcp.is_empty()
+                && let Some(mac) = self.arp.lookup(arp.sender_ip, now_ns)
+            {
+                self.flush_pending_tcp(arp.sender_ip, mac, max_tx_queue);
             }
         }
         if arp.opcode == ARP_OP_REQUEST
@@ -735,6 +914,107 @@ impl<D: PacketDevice> NetStack<D> {
         Some(dgram.payload)
     }
 
+    fn flush_pending_tcp(&mut self, ip: Ipv4Addr, dst_mac: MacAddr, max_tx_queue: usize) {
+        if self.pending_tcp.is_empty() {
+            return;
+        }
+        if let Some(mut parked) = self.pending_tcp.remove(&ip) {
+            while let Some(mut frame) = parked.pop_front() {
+                if self.tx_queue.len() >= max_tx_queue {
+                    break;
+                }
+                if frame.data.len() >= 6 {
+                    frame.data[0..6].copy_from_slice(dst_mac.as_bytes());
+                    self.tx_queue.push(frame);
+                }
+            }
+        }
+    }
+
+    fn enqueue_tcp_tx(&mut self, seg: OutboundTcpSegment, now_ns: u64, max_ctrl_tx_queue: usize) {
+        if self.tx_queue.len() >= max_ctrl_tx_queue {
+            return;
+        }
+        let next_hop = self.arp.next_hop(seg.dst_ip);
+        let (dst_mac, is_pending) = if !self.device.receives_arp() {
+            let Some(mac) = self.arp.lookup_pinned(next_hop) else {
+                return;
+            };
+            (mac, false)
+        } else {
+            match self.arp.resolve(next_hop, now_ns) {
+                ArpLookup::Resolved(mac) => (mac, false),
+                ArpLookup::Stale { mac, send_probe } => {
+                    if send_probe {
+                        self.enqueue_arp_request(next_hop, max_ctrl_tx_queue);
+                    }
+                    (mac, false)
+                }
+                ArpLookup::Pending { send_request } => {
+                    if send_request {
+                        self.enqueue_arp_request(next_hop, max_ctrl_tx_queue);
+                    }
+                    (MacAddr::ZERO, true)
+                }
+            }
+        };
+
+        let local_mac = self.device.mac_addr();
+        let offloads = self.device.offloads();
+        let ip_id = self.next_ip_id();
+        if seg.tso_segsz > 0 && seg.payload.len() > usize::from(seg.tso_segsz) {
+            let extra = seg
+                .payload
+                .len()
+                .div_ceil(usize::from(seg.tso_segsz))
+                .saturating_sub(1);
+            self.ip_id = self.ip_id.wrapping_add(extra as u16);
+        }
+
+        let buf = self.device.alloc_tx_buf(96 + seg.payload.len());
+        let frame = build_tcp_frame(
+            buf,
+            TcpFrameParams {
+                dst_mac,
+                src_mac: local_mac,
+                vlan_id: self.config.vlan_id,
+                src_ip: self.config.local_ip,
+                dst_ip: seg.dst_ip,
+                src_port: seg.src_port,
+                dst_port: seg.dst_port,
+                ip_id,
+                ecn: None,
+                dont_fragment: true,
+                seq: seg.seq,
+                ack: seg.ack,
+                flags: seg.flags,
+                window: seg.window,
+                options: seg.options,
+                tso_segsz: seg.tso_segsz,
+            },
+            &seg.payload,
+            offloads,
+        );
+
+        if is_pending {
+            if !self.pending_tcp.contains_key(&next_hop)
+                && self.pending_tcp.len() >= MAX_PENDING_TCP_NEIGHBORS
+            {
+                return;
+            }
+            let queue = self
+                .pending_tcp
+                .entry(next_hop)
+                .or_insert_with(|| VecDeque::with_capacity(4));
+            if queue.len() >= MAX_PENDING_TCP_PER_NEIGHBOR {
+                queue.pop_front();
+            }
+            queue.push_back(frame);
+        } else {
+            self.tx_queue.push(frame);
+        }
+    }
+
     fn enqueue_arp_request(&mut self, target_ip: Ipv4Addr, max_tx_queue: usize) {
         if self.tx_queue.len() >= max_tx_queue {
             return;
@@ -755,6 +1035,14 @@ impl<D: PacketDevice> NetStack<D> {
             },
         );
         self.tx_queue.push(frame);
+    }
+
+    fn max_ctrl_tx_queue(&self) -> usize {
+        self.config
+            .tx_burst_size
+            .max(1)
+            .saturating_mul(4)
+            .saturating_add(16)
     }
 
     fn next_ip_id(&mut self) -> u16 {

@@ -1,0 +1,1359 @@
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use atomic_waker::AtomicWaker;
+use hyper::rt::{Read, ReadBuf, Write};
+
+use crate::checksum::ipv4_header_checksum;
+use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxFrameMeta, TxPacket};
+use crate::error::NetError;
+use crate::sim::{LinkProfile, SimNetwork, SimPacketDevice};
+use crate::stack::{NetConfig, NetStack};
+use crate::tcp::{
+    CongestionControl, Cubic, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream, TcpPortEvent,
+    TcpState, TcpTuple,
+};
+use crate::wire::{
+    ETHERTYPE_IPV4, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH, IP_PROTO_ICMP, IP_PROTO_TCP,
+    TCP_ACK, TCP_FIN, TCP_SYN, TcpFrameParams, TcpOptions, build_tcp_frame,
+};
+
+fn noop_cx() -> Context<'static> {
+    Context::from_waker(Waker::noop())
+}
+
+fn poll_stream_write(stream: &mut DpdkTcpStream, data: &[u8]) -> io::Result<Option<usize>> {
+    let mut cx = noop_cx();
+    match Pin::new(stream).poll_write(&mut cx, data) {
+        Poll::Ready(Ok(n)) => Ok(Some(n)),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(None),
+    }
+}
+
+fn poll_stream_shutdown(stream: &mut DpdkTcpStream) -> io::Result<bool> {
+    let mut cx = noop_cx();
+    match Pin::new(stream).poll_shutdown(&mut cx) {
+        Poll::Ready(Ok(())) => Ok(true),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(false),
+    }
+}
+
+fn poll_stream_read(stream: &mut DpdkTcpStream, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut cx = noop_cx();
+    let mut tmp = [0u8; 4096];
+    let mut buf = ReadBuf::new(&mut tmp);
+    match Pin::new(stream).poll_read(&mut cx, buf.unfilled()) {
+        Poll::Ready(Ok(())) => {
+            let filled = buf.filled();
+            out.extend_from_slice(filled);
+            Ok(Some(filled.len()))
+        }
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(None),
+    }
+}
+
+fn poll_connect(fut: &mut DpdkTcpConnect) -> io::Result<Option<DpdkTcpStream>> {
+    let mut cx = noop_cx();
+    match Pin::new(fut).poll(&mut cx) {
+        Poll::Ready(Ok(s)) => Ok(Some(s)),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(None),
+    }
+}
+
+fn poll_accept(listener: &DpdkTcpListener) -> io::Result<Option<(DpdkTcpStream, SocketAddrV4)>> {
+    let mut cx = noop_cx();
+    match listener.poll_accept(&mut cx) {
+        Poll::Ready(Ok(v)) => Ok(Some(v)),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Pending => Ok(None),
+    }
+}
+
+fn build_pair(
+    profile: LinkProfile,
+    client_cfg_fn: impl FnOnce(&mut NetConfig),
+    server_cfg_fn: impl FnOnce(&mut NetConfig),
+) -> (
+    SimNetwork,
+    NetStack<SimPacketDevice>,
+    NetStack<SimPacketDevice>,
+    Ipv4Addr,
+    Ipv4Addr,
+) {
+    let net = SimNetwork::new(profile);
+    let ip1 = Ipv4Addr::new(10, 42, 0, 1);
+    let ip2 = Ipv4Addr::new(10, 42, 0, 2);
+    let dev1 = net.attach_port(
+        MacAddr::new([0x02, 0, 0, 0, 0, 1]),
+        Arc::new(AtomicWaker::new()),
+    );
+    let dev2 = net.attach_port(
+        MacAddr::new([0x02, 0, 0, 0, 0, 2]),
+        Arc::new(AtomicWaker::new()),
+    );
+
+    let mut cfg1 = NetConfig::new(ip1, 24, ip1);
+    let mut cfg2 = NetConfig::new(ip2, 24, ip2);
+    client_cfg_fn(&mut cfg1);
+    server_cfg_fn(&mut cfg2);
+
+    let s1 = NetStack::new(dev1, cfg1).unwrap();
+    let s2 = NetStack::new(dev2, cfg2).unwrap();
+    (net, s1, s2, ip1, ip2)
+}
+
+fn step_pair(
+    net: &SimNetwork,
+    s1: &mut NetStack<SimPacketDevice>,
+    s2: &mut NetStack<SimPacketDevice>,
+    now_ns: u64,
+) {
+    net.advance(now_ns);
+    s1.poll_once(now_ns);
+    net.advance(now_ns);
+    s2.poll_once(now_ns);
+    net.advance(now_ns);
+    s1.poll_once(now_ns);
+}
+
+fn handshake_pair(
+    net: &SimNetwork,
+    client_stack: &mut NetStack<SimPacketDevice>,
+    server_stack: &mut NetStack<SimPacketDevice>,
+    listener: &DpdkTcpListener,
+    connect_fut: &mut DpdkTcpConnect,
+    now_ns: &mut u64,
+    timing: (u64, usize),
+) -> (DpdkTcpStream, DpdkTcpStream, SocketAddrV4) {
+    let (step_ns, max_iters) = timing;
+    let mut c_stream = None;
+    let mut s_accepted = None;
+    for _ in 0..max_iters {
+        *now_ns += step_ns;
+        step_pair(net, client_stack, server_stack, *now_ns);
+        if c_stream.is_none() {
+            c_stream = poll_connect(connect_fut).unwrap();
+        }
+        if s_accepted.is_none() {
+            s_accepted = poll_accept(listener).unwrap();
+        }
+        if c_stream.is_some() && s_accepted.is_some() {
+            break;
+        }
+    }
+    let c = c_stream.expect("client handshake completed");
+    let (s, peer) = s_accepted.expect("server accepted connection");
+    (c, s, peer)
+}
+
+#[test]
+fn tcp_cold_arp_handshake_streaming_and_graceful_four_way_close() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |c| c.tcp.time_wait_ns = 5_000_000,
+        |s| s.tcp.time_wait_ns = 5_000_000,
+    );
+
+    let listener = server_stack.listen_tcp(Some(8080)).unwrap();
+    assert_eq!(server_stack.active_tcp_listeners(), vec![8080]);
+
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8080), Some(40001))
+        .unwrap();
+    let client_tuple = TcpTuple {
+        local_port: 40001,
+        remote: SocketAddrV4::new(ip_s, 8080),
+    };
+    let server_tuple = TcpTuple {
+        local_port: 8080,
+        remote: SocketAddrV4::new(ip_c, 40001),
+    };
+
+    // Cold ARP should resolve and complete 3-way handshake well under 10 ms (no 1s SYN RTO).
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, peer) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+    assert_eq!(peer, SocketAddrV4::new(ip_c, 40001));
+    assert!(now_ns < 10_000_000, "cold-ARP handshake took {now_ns} ns");
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::Established)
+    );
+    assert_eq!(
+        server_stack.tcp_state(server_tuple),
+        Some(TcpState::Established)
+    );
+
+    // Bidirectional 16 KiB streaming.
+    let c_payload: Vec<u8> = (0..16_384).map(|i| ((i * 31) % 251) as u8).collect();
+    let s_payload: Vec<u8> = (0..16_384).map(|i| ((i * 17 + 7) % 241) as u8).collect();
+    let mut c_sent = 0usize;
+    let mut s_sent = 0usize;
+    let mut c_recv = Vec::new();
+    let mut s_recv = Vec::new();
+
+    for _ in 0..200 {
+        if c_sent < c_payload.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &c_payload[c_sent..]).unwrap()
+        {
+            c_sent += n;
+        }
+        if s_sent < s_payload.len()
+            && let Some(n) = poll_stream_write(&mut s_stream, &s_payload[s_sent..]).unwrap()
+        {
+            s_sent += n;
+        }
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut c_stream, &mut c_recv).unwrap();
+        let _ = poll_stream_read(&mut s_stream, &mut s_recv).unwrap();
+        if c_recv.len() == s_payload.len() && s_recv.len() == c_payload.len() {
+            break;
+        }
+    }
+    assert_eq!(s_recv, c_payload);
+    assert_eq!(c_recv, s_payload);
+
+    // Graceful 4-way close: client initiates FIN, server observes EOF then sends FIN.
+    assert!(poll_stream_shutdown(&mut c_stream).unwrap());
+    let mut server_saw_eof = false;
+    for _ in 0..30 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if let Some(0) = poll_stream_read(&mut s_stream, &mut s_recv).unwrap() {
+            server_saw_eof = true;
+            break;
+        }
+    }
+    assert!(server_saw_eof);
+    now_ns += 200_000;
+    step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::FinWait2)
+    );
+    assert_eq!(
+        server_stack.tcp_state(server_tuple),
+        Some(TcpState::CloseWait)
+    );
+
+    assert!(poll_stream_shutdown(&mut s_stream).unwrap());
+    let mut client_saw_eof = false;
+    for _ in 0..30 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if let Some(0) = poll_stream_read(&mut c_stream, &mut c_recv).unwrap() {
+            client_saw_eof = true;
+            break;
+        }
+    }
+    assert!(client_saw_eof);
+    now_ns += 200_000;
+    step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::TimeWait)
+    );
+    assert_eq!(server_stack.tcp_state(server_tuple), None);
+
+    // Advance past 2MSL TIME_WAIT expiry and verify cleanup via TimerWheel.
+    now_ns += 10_000_000;
+    step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    assert_eq!(client_stack.tcp_state(client_tuple), None);
+}
+
+#[test]
+fn tcp_zero_window_pause_window_update_and_persist_probe_recovery() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |_| {},
+        |s| {
+            // Tiny 8 KiB receive buffer to trigger zero-window immediately.
+            s.tcp.rx_buffer_bytes = 8 * 1024;
+        },
+    );
+
+    let listener = server_stack.listen_tcp(Some(9000)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 9000), None)
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    // Push 32 KiB without reading on server -> server RX buffer fills and advertises window 0.
+    let payload: Vec<u8> = (0..32_768).map(|i| (i % 239) as u8).collect();
+    let mut sent = 0usize;
+    for _ in 0..60 {
+        if sent < payload.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &payload[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        now_ns += 500_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+    assert_eq!(sent, payload.len());
+
+    // Now server drains and resumes reading -> window update ACK (or Persist ZWP) unblocks sender.
+    let mut received = Vec::new();
+    for _ in 0..300 {
+        while let Some(n) = poll_stream_read(&mut s_stream, &mut received).unwrap() {
+            if n == 0 {
+                break;
+            }
+        }
+        now_ns += 1_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if received.len() == payload.len() {
+            break;
+        }
+    }
+    assert_eq!(received, payload);
+
+    // Part B: Verify Persist ZWP timer recovers even if the window-update ACK is lost!
+    let payload2: Vec<u8> = (0..24_576).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let mut sent2 = 0usize;
+    for _ in 0..40 {
+        if sent2 < payload2.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &payload2[sent2..]).unwrap()
+        {
+            sent2 += n;
+        }
+        now_ns += 500_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+    assert_eq!(sent2, payload2.len());
+
+    // Drop the immediate window-update ACK by injecting 100% loss while server drains its buffer,
+    // then restore 0% loss and advance past the 100 ms Persist timer.
+    net.set_profile(LinkProfile {
+        latency_ns: 100_000,
+        loss_ppm: 1_000_000,
+        ..LinkProfile::default()
+    });
+    let mut received2 = Vec::new();
+    while let Some(n) = poll_stream_read(&mut s_stream, &mut received2).unwrap() {
+        if n == 0 {
+            break;
+        }
+    }
+    now_ns += 500_000;
+    step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+
+    net.set_profile(LinkProfile::default().with_latency_ns(100_000));
+    for _ in 0..300 {
+        while let Some(n) = poll_stream_read(&mut s_stream, &mut received2).unwrap() {
+            if n == 0 {
+                break;
+            }
+        }
+        now_ns += 2_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if received2.len() == payload2.len() {
+            break;
+        }
+    }
+    assert_eq!(received2, payload2);
+}
+
+#[test]
+fn tcp_strict_write_half_close_preserves_inbound_stream() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |_| {},
+        |_| {},
+    );
+    let listener = server_stack.listen_tcp(Some(8081)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8081), None)
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    // Client sends request and immediately half-closes write side (`SHUT_WR`).
+    let req = vec![0xABu8; 4096];
+    assert_eq!(poll_stream_write(&mut c_stream, &req).unwrap(), Some(4096));
+    assert!(poll_stream_shutdown(&mut c_stream).unwrap());
+    let err = poll_stream_write(&mut c_stream, b"extra").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+    // Server reads entire request + EOF.
+    let mut s_got = Vec::new();
+    let mut s_eof = false;
+    for _ in 0..60 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        while let Some(n) = poll_stream_read(&mut s_stream, &mut s_got).unwrap() {
+            if n == 0 {
+                s_eof = true;
+                break;
+            }
+        }
+        if s_eof {
+            break;
+        }
+    }
+    assert!(s_eof);
+    assert_eq!(s_got, req);
+
+    // Server writes 24 KiB response while client is in FIN_WAIT_2, then closes.
+    let resp: Vec<u8> = (0..24_576).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let mut resp_sent = 0usize;
+    let mut c_got = Vec::new();
+    let mut c_eof = false;
+    let mut s_closed = false;
+    for _ in 0..200 {
+        if resp_sent < resp.len()
+            && let Some(n) = poll_stream_write(&mut s_stream, &resp[resp_sent..]).unwrap()
+        {
+            resp_sent += n;
+        } else if resp_sent == resp.len() && !s_closed {
+            s_closed = poll_stream_shutdown(&mut s_stream).unwrap();
+        }
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        while let Some(n) = poll_stream_read(&mut c_stream, &mut c_got).unwrap() {
+            if n == 0 {
+                c_eof = true;
+                break;
+            }
+        }
+        if c_eof {
+            break;
+        }
+    }
+    assert!(c_eof);
+    assert_eq!(c_got, resp);
+}
+
+#[test]
+fn tcp_recovers_from_loss_reordering_and_duplication_with_and_without_tso() {
+    let tso_caps = OffloadCaps {
+        rx_ipv4_cksum: true,
+        tx_ipv4_cksum: true,
+        rx_tcp_cksum: true,
+        tx_tcp_cksum: true,
+        tx_tcp_tso: true,
+        max_tso_payload: 32 * 1024,
+        ..OffloadCaps::default()
+    };
+
+    for (label, caps) in [("sw-seg", OffloadCaps::default()), ("hw-tso", tso_caps)] {
+        let profile = LinkProfile::default()
+            .with_latency_ns(200_000)
+            .with_loss_ppm(50_000)
+            .with_reorder_ppm(50_000)
+            .with_duplicate_ppm(20_000)
+            .with_seed(0x5EED_7C90)
+            .with_offloads(caps);
+        let (net, mut client_stack, mut server_stack, _ip_c, ip_s) =
+            build_pair(profile, |_| {}, |_| {});
+
+        let listener = server_stack.listen_tcp(Some(7000)).unwrap();
+        let mut connect_fut = client_stack
+            .connect_tcp(SocketAddrV4::new(ip_s, 7000), None)
+            .unwrap();
+
+        let mut now_ns = 0u64;
+        let (mut c_stream, mut s_stream, _) = handshake_pair(
+            &net,
+            &mut client_stack,
+            &mut server_stack,
+            &listener,
+            &mut connect_fut,
+            &mut now_ns,
+            (1_000_000, 2000),
+        );
+
+        let payload: Vec<u8> = (0..65_536).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+        let mut sent = 0usize;
+        let mut received = Vec::with_capacity(payload.len());
+        for _ in 0..4000 {
+            if sent < payload.len()
+                && let Some(n) = poll_stream_write(&mut c_stream, &payload[sent..]).unwrap()
+            {
+                sent += n;
+            }
+            now_ns += 1_000_000;
+            step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+            while let Some(n) = poll_stream_read(&mut s_stream, &mut received).unwrap() {
+                if n == 0 {
+                    break;
+                }
+            }
+            if received.len() == payload.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            received.len(),
+            payload.len(),
+            "{label}: only received {}/{} bytes under impairment",
+            received.len(),
+            payload.len()
+        );
+        assert_eq!(received, payload, "{label}: payload mismatch");
+    }
+}
+
+#[test]
+fn tcp_icmp_frag_needed_clamps_pmtu_and_ignores_forged_quotes() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |_| {},
+        |_| {},
+    );
+    let mac_c = client_stack.device().mac_addr();
+    let mac_r = MacAddr::new([0x02, 0, 0, 0, 0, 99]);
+    let mut router_dev = net.attach_port(mac_r, Arc::new(AtomicWaker::new()));
+    let listener = server_stack.listen_tcp(Some(8082)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8082), Some(42000))
+        .unwrap();
+    let client_tuple = TcpTuple {
+        local_port: 42000,
+        remote: SocketAddrV4::new(ip_s, 8082),
+    };
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    let chunk1 = vec![0x55u8; 4096];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &chunk1).unwrap(),
+        Some(4096)
+    );
+    now_ns += 50_000;
+    client_stack.poll_once(now_ns);
+    let (orig_mss, in_flight_una) = client_stack.tcp_mss_and_una(client_tuple).unwrap();
+    assert_eq!(orig_mss, 1460);
+
+    let build_icmp_ptb = |quoted_seq: u32, next_hop_mtu: u16| -> TxPacket {
+        let mut quoted_ip = [0u8; 28];
+        quoted_ip[0] = 0x45;
+        quoted_ip[2..4].copy_from_slice(&1500u16.to_be_bytes());
+        quoted_ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        quoted_ip[8] = 64;
+        quoted_ip[9] = IP_PROTO_TCP;
+        quoted_ip[12..16].copy_from_slice(&ip_c.octets());
+        quoted_ip[16..20].copy_from_slice(&ip_s.octets());
+        let qck = ipv4_header_checksum(&quoted_ip[..20]);
+        quoted_ip[10..12].copy_from_slice(&qck.to_be_bytes());
+        quoted_ip[20..22].copy_from_slice(&42000u16.to_be_bytes());
+        quoted_ip[22..24].copy_from_slice(&8082u16.to_be_bytes());
+        quoted_ip[24..28].copy_from_slice(&quoted_seq.to_be_bytes());
+
+        let mut icmp = vec![0u8; 8 + quoted_ip.len()];
+        icmp[0] = ICMP_TYPE_DEST_UNREACH;
+        icmp[1] = ICMP_CODE_FRAG_NEEDED;
+        icmp[6..8].copy_from_slice(&next_hop_mtu.to_be_bytes());
+        icmp[8..].copy_from_slice(&quoted_ip);
+        let ick = ipv4_header_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&ick.to_be_bytes());
+
+        let mut frame = vec![0u8; 14 + 20 + icmp.len()];
+        frame[0..6].copy_from_slice(mac_c.as_bytes());
+        frame[6..12].copy_from_slice(mac_r.as_bytes());
+        frame[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        let ip_len = (20 + icmp.len()) as u16;
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = IP_PROTO_ICMP;
+        ip[12..16].copy_from_slice(&Ipv4Addr::new(10, 42, 0, 254).octets());
+        ip[16..20].copy_from_slice(&ip_c.octets());
+        let ip_ck = ipv4_header_checksum(ip);
+        ip[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+        frame[34..].copy_from_slice(&icmp);
+        TxPacket {
+            data: frame,
+            meta: TxFrameMeta::default(),
+        }
+    };
+
+    // 1. Forged PTB with out-of-window sequence number must be ignored.
+    router_dev.tx_burst(&mut vec![build_icmp_ptb(
+        in_flight_una.wrapping_add(0x4000_0000),
+        600,
+    )]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(
+        client_stack.tcp_mss_and_una(client_tuple).unwrap().0,
+        orig_mss
+    );
+
+    // 2. Valid RFC 1191 PTB quoting in-flight seq clamps eff_mss to 1280 - 40 = 1240.
+    router_dev.tx_burst(&mut vec![build_icmp_ptb(in_flight_una, 1280)]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(client_stack.tcp_mss_and_una(client_tuple).unwrap().0, 1240);
+
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut got).unwrap();
+        if got.len() == chunk1.len() {
+            break;
+        }
+    }
+    assert_eq!(got, chunk1);
+
+    let chunk2 = vec![0x77u8; 4096];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &chunk2).unwrap(),
+        Some(4096)
+    );
+    let mut got2 = Vec::new();
+    for _ in 0..60 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut got2).unwrap();
+        if got2.len() == chunk2.len() {
+            break;
+        }
+    }
+    assert_eq!(got2, chunk2);
+}
+
+#[test]
+fn tcp_connection_refused_connect_cancel_and_worker_shutdown() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |_| {},
+        |_| {},
+    );
+
+    // 1. Connecting to a port with no listener fails with ConnectionRefused via RST|ACK.
+    let mut refused_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 9999), Some(41001))
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut connect_err = None;
+    for _ in 0..40 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        match poll_connect(&mut refused_fut) {
+            Err(e) => {
+                connect_err = Some(e.kind());
+                break;
+            }
+            Ok(Some(_)) => panic!("unexpected connection to closed port"),
+            Ok(None) => {}
+        }
+    }
+    assert_eq!(connect_err, Some(io::ErrorKind::ConnectionRefused));
+    assert!(client_stack.active_tcp_connections().is_empty());
+
+    // 2. Dropping DpdkTcpConnect before completion aborts SYN_SENT and emits ConnectionReleased.
+    let mut events = Vec::new();
+    client_stack.drain_tcp_events(&mut events);
+    let pending_fut = client_stack
+        .connect_tcp(
+            SocketAddrV4::new(Ipv4Addr::new(10, 42, 0, 99), 80),
+            Some(41002),
+        )
+        .unwrap();
+    drop(pending_fut);
+    now_ns += 200_000;
+    client_stack.poll_once(now_ns);
+    assert!(client_stack.active_tcp_connections().is_empty());
+    events.clear();
+    client_stack.drain_tcp_events(&mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TcpPortEvent::ConnectionReleased {
+            local_port: 41002,
+            ..
+        }
+    )));
+
+    // 3. shutdown_tcp wakes blocked listener accept and stream read/write with BrokenPipe.
+    let listener = server_stack.listen_tcp(Some(8088)).unwrap();
+    let mut c_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8088), None)
+        .unwrap();
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut c_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    server_stack.shutdown_tcp();
+    client_stack.shutdown_tcp();
+
+    assert_eq!(
+        poll_accept(&listener).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    let mut scratch = Vec::new();
+    assert_eq!(
+        poll_stream_read(&mut c_stream, &mut scratch)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        poll_stream_write(&mut s_stream, b"hello")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn tcp_rto_emits_only_one_smss_and_never_exceeds_mtu_on_retransmit() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |c| c.tcp.min_rto_ns = 50_000_000,
+        |_| {},
+    );
+    let listener = server_stack.listen_tcp(Some(8090)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8090), Some(43001))
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, _s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    // Sever link completely, write 10 MSS worth of data so 10 segments are in flight.
+    net.set_profile(LinkProfile::default().with_loss_ppm(1_000_000));
+    let data = vec![0x42u8; 10 * 1448];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &data).unwrap(),
+        Some(data.len())
+    );
+    now_ns += 200_000;
+    let initial = client_stack.poll_once(now_ns);
+    assert!(initial.tx_frames >= 8);
+
+    // Advance directly to RTO expiry (past TLP) and assert RFC 6298 §5.4 / RFC 6675 §5:
+    // on RTO, cwnd resets to 1 SMSS so client transmits AT MOST 1 segment (NOT a 10-segment burst!).
+    now_ns += 1_500_000_000;
+    let rto_stats = client_stack.poll_once(now_ns);
+    assert_eq!(
+        rto_stats.tx_frames, 1,
+        "RTO must emit strictly 1 SMSS segment, not burst all lost segments"
+    );
+}
+
+#[test]
+fn tcp_time_wait_restarts_2msl_on_fin_ignores_bare_ack_and_enforces_paws() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |c| c.tcp.time_wait_ns = 10_000_000,
+        |s| s.tcp.time_wait_ns = 10_000_000,
+    );
+    let mac_c = client_stack.device().mac_addr();
+    let mac_s = server_stack.device().mac_addr();
+    let listener = server_stack.listen_tcp(Some(8091)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8091), Some(44001))
+        .unwrap();
+    let client_tuple = TcpTuple {
+        local_port: 44001,
+        remote: SocketAddrV4::new(ip_s, 8091),
+    };
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    // Close gracefully so client enters TIME_WAIT.
+    assert!(poll_stream_shutdown(&mut c_stream).unwrap());
+    assert!(poll_stream_shutdown(&mut s_stream).unwrap());
+    for _ in 0..40 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if client_stack.tcp_state(client_tuple) == Some(TcpState::TimeWait) {
+            break;
+        }
+    }
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::TimeWait)
+    );
+
+    let mut injector = net.attach_port(
+        MacAddr::new([0x02, 0, 0, 0, 0, 77]),
+        Arc::new(AtomicWaker::new()),
+    );
+
+    // 1. Bare empty ACK arriving in TIME_WAIT must NOT elicit an ACK reply (prevents ACK loops).
+    let bare_ack = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: mac_c,
+            src_mac: mac_s,
+            vlan_id: None,
+            src_ip: ip_s,
+            dst_ip: ip_c,
+            src_port: 8091,
+            dst_port: 44001,
+            ip_id: 100,
+            ecn: None,
+            dont_fragment: true,
+            seq: 1,
+            ack: 1,
+            flags: TCP_ACK,
+            window: 65535,
+            options: TcpOptions::default(),
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    injector.tx_burst(&mut vec![bare_ack]);
+    now_ns += 500_000;
+    net.advance(now_ns);
+    let ack_stats = client_stack.poll_once(now_ns);
+    assert_eq!(
+        ack_stats.tx_frames, 0,
+        "bare ACK in TIME_WAIT must not reply"
+    );
+
+    // 2. Retransmitted FIN at +8 ms replies with ACK AND restarts the 10 ms 2MSL timer!
+    now_ns += 7_500_000;
+    let dup_fin = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: mac_c,
+            src_mac: mac_s,
+            vlan_id: None,
+            src_ip: ip_s,
+            dst_ip: ip_c,
+            src_port: 8091,
+            dst_port: 44001,
+            ip_id: 101,
+            ecn: None,
+            dont_fragment: true,
+            seq: 1,
+            ack: 1,
+            flags: TCP_FIN | TCP_ACK,
+            window: 65535,
+            options: TcpOptions::default(),
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    injector.tx_burst(&mut vec![dup_fin]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    let fin_stats = client_stack.poll_once(now_ns);
+    assert_eq!(fin_stats.tx_frames, 1);
+
+    // At +4 ms after the retransmitted FIN (12 ms > original 10 ms 2MSL), MUST still be in TIME_WAIT!
+    now_ns += 4_000_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::TimeWait)
+    );
+
+    // 3. Stale-TSval SYN against TIME_WAIT on a listening port must NOT reincarnate (PAWS).
+    let _c_listener = client_stack.listen_tcp(Some(44001)).unwrap();
+    let stale_syn = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: mac_c,
+            src_mac: mac_s,
+            vlan_id: None,
+            src_ip: ip_s,
+            dst_ip: ip_c,
+            src_port: 8091,
+            dst_port: 44001,
+            ip_id: 102,
+            ecn: None,
+            dont_fragment: true,
+            seq: 0x1000_0000,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 65535,
+            options: TcpOptions {
+                // Intentionally behind TS.Recent (wrapping u32::MAX - 5000 < ts_recent).
+                timestamps: Some((u32::MAX - 5000, 0)),
+                ..TcpOptions::default()
+            },
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    injector.tx_burst(&mut vec![stale_syn]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(
+        client_stack.tcp_state(client_tuple),
+        Some(TcpState::TimeWait),
+        "stale-TSval SYN must not bypass PAWS in TIME_WAIT"
+    );
+
+    // After full restarted 10 ms 2MSL elapses, TIME_WAIT expires cleanly.
+    now_ns += 10_000_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(client_stack.tcp_state(client_tuple), None);
+}
+
+#[test]
+fn tcp_simultaneous_open_establishes_and_transfers_data() {
+    let (net, mut stack_a, mut stack_b, ip_a, ip_b) = build_pair(
+        LinkProfile::default().with_latency_ns(200_000),
+        |_| {},
+        |_| {},
+    );
+    let mac_a = stack_a.device().mac_addr();
+    let mac_b = stack_b.device().mac_addr();
+    stack_a.insert_static_neighbor(ip_b, mac_b);
+    stack_b.insert_static_neighbor(ip_a, mac_a);
+
+    // Both endpoints actively connect to each other on the exact same 4-tuple simultaneously!
+    let mut fut_a = stack_a
+        .connect_tcp(SocketAddrV4::new(ip_b, 50002), Some(50001))
+        .unwrap();
+    let mut fut_b = stack_b
+        .connect_tcp(SocketAddrV4::new(ip_a, 50001), Some(50002))
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    // Flush both SYNs into the network before either arrives (true simultaneous crossing).
+    stack_a.poll_once(now_ns);
+    stack_b.poll_once(now_ns);
+
+    let mut stream_a = None;
+    let mut stream_b = None;
+    for _ in 0..40 {
+        now_ns += 250_000;
+        step_pair(&net, &mut stack_a, &mut stack_b, now_ns);
+        if stream_a.is_none() {
+            stream_a = poll_connect(&mut fut_a).unwrap();
+        }
+        if stream_b.is_none() {
+            stream_b = poll_connect(&mut fut_b).unwrap();
+        }
+        if stream_a.is_some() && stream_b.is_some() {
+            break;
+        }
+    }
+    let mut stream_a = stream_a.expect("peer A established via simultaneous open");
+    let mut stream_b = stream_b.expect("peer B established via simultaneous open");
+
+    assert_eq!(
+        poll_stream_write(&mut stream_a, b"ping-sim-open").unwrap(),
+        Some(13)
+    );
+    assert_eq!(
+        poll_stream_write(&mut stream_b, b"pong-sim-open").unwrap(),
+        Some(13)
+    );
+    let mut rx_a = Vec::new();
+    let mut rx_b = Vec::new();
+    for _ in 0..30 {
+        now_ns += 250_000;
+        step_pair(&net, &mut stack_a, &mut stack_b, now_ns);
+        let _ = poll_stream_read(&mut stream_a, &mut rx_a).unwrap();
+        let _ = poll_stream_read(&mut stream_b, &mut rx_b).unwrap();
+        if rx_a.len() == 13 && rx_b.len() == 13 {
+            break;
+        }
+    }
+    assert_eq!(rx_b, b"ping-sim-open");
+    assert_eq!(rx_a, b"pong-sim-open");
+}
+
+#[test]
+fn tcp_pluggable_cc_factory_invokes_custom_controller() {
+    struct CountingCc {
+        inner: Cubic,
+        acks: Arc<AtomicUsize>,
+    }
+
+    impl CongestionControl for CountingCc {
+        fn cwnd(&self) -> u32 {
+            self.inner.cwnd()
+        }
+        fn ssthresh(&self) -> u32 {
+            self.inner.ssthresh()
+        }
+        fn on_ack(&mut self, acked_bytes: u32, rtt_ns: Option<u64>, now_ns: u64) {
+            self.acks.fetch_add(1, Ordering::Relaxed);
+            self.inner.on_ack(acked_bytes, rtt_ns, now_ns);
+        }
+        fn on_congestion_event(&mut self, now_ns: u64) {
+            self.inner.on_congestion_event(now_ns);
+        }
+        fn on_rto(&mut self, now_ns: u64) {
+            self.inner.on_rto(now_ns);
+        }
+        fn on_spurious_retransmit(&mut self) {
+            self.inner.on_spurious_retransmit();
+        }
+        fn on_mss_change(&mut self, new_mss: u32) {
+            self.inner.on_mss_change(new_mss);
+        }
+    }
+
+    let created = Arc::new(AtomicUsize::new(0));
+    let acks = Arc::new(AtomicUsize::new(0));
+    let created_bg = Arc::clone(&created);
+    let acks_bg = Arc::clone(&acks);
+
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |c| {
+            c.tcp = c
+                .tcp
+                .clone()
+                .with_cc_factory(Arc::new(move |mss, max_cwnd| {
+                    created_bg.fetch_add(1, Ordering::Relaxed);
+                    Box::new(CountingCc {
+                        inner: Cubic::new(mss, max_cwnd),
+                        acks: Arc::clone(&acks_bg),
+                    })
+                }));
+        },
+        |_| {},
+    );
+    let listener = server_stack.listen_tcp(Some(8095)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8095), None)
+        .unwrap();
+    assert_eq!(created.load(Ordering::Relaxed), 1);
+
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+
+    let payload = vec![0x33u8; 8192];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &payload).unwrap(),
+        Some(8192)
+    );
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut got).unwrap();
+        if got.len() == payload.len() {
+            break;
+        }
+    }
+    assert_eq!(got, payload);
+    assert!(acks.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn tcp_isolated_port_requires_static_neighbor_for_connect() {
+    struct NoArpDev {
+        mac: MacAddr,
+    }
+
+    impl PacketDevice for NoArpDev {
+        fn mac_addr(&self) -> MacAddr {
+            self.mac
+        }
+        fn mtu(&self) -> u16 {
+            1500
+        }
+        fn offloads(&self) -> OffloadCaps {
+            OffloadCaps::default()
+        }
+        fn receives_arp(&self) -> bool {
+            false
+        }
+        fn rx_burst(&mut self, _out: &mut Vec<RxPacket>, _max: usize) -> usize {
+            0
+        }
+        fn tx_burst(&mut self, pkts: &mut Vec<TxPacket>) -> usize {
+            let n = pkts.len();
+            pkts.clear();
+            n
+        }
+    }
+
+    let ip_local = Ipv4Addr::new(10, 99, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 99, 0, 2);
+    let mut stack = NetStack::new(
+        NoArpDev {
+            mac: MacAddr::new([0x02, 0, 0, 0, 0, 9]),
+        },
+        NetConfig::new(ip_local, 24, ip_local),
+    )
+    .unwrap();
+
+    let err = stack
+        .connect_tcp(SocketAddrV4::new(ip_peer, 443), None)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        NetError::NeighborUnreachable { next_hop } if next_hop == ip_peer
+    ));
+
+    stack.insert_static_neighbor(ip_peer, MacAddr::new([0x02, 0, 0, 0, 0, 8]));
+    let _conn = stack
+        .connect_tcp(SocketAddrV4::new(ip_peer, 443), None)
+        .unwrap();
+}
+
+#[test]
+fn tcp_standalone_fin_accepted_at_zero_receive_window() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |_| {},
+        |c| {
+            c.tcp.rx_buffer_bytes = 4096;
+            c.tcp.delayed_ack_ns = 0;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8096)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8096), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, client_peer) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (200_000, 40),
+    );
+    let server_tuple = TcpTuple {
+        local_port: 8096,
+        remote: client_peer,
+    };
+
+    // Fill the server's entire 4096-byte RX ring so server advertises RCV.WND == 0.
+    let payload = vec![0x5Au8; 4096];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &payload).unwrap(),
+        Some(4096)
+    );
+    for _ in 0..30 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+
+    // Close client write half while server RX buffer is still completely full (`RCV.WND == 0`).
+    assert!(poll_stream_shutdown(&mut c_stream).unwrap());
+    for _ in 0..40 {
+        now_ns += 500_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+
+    // Drain server RX buffer and confirm all 4096 bytes + clean EOF arrive.
+    let mut got = Vec::new();
+    let mut saw_eof = false;
+    for _ in 0..60 {
+        now_ns += 1_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if let Some(0) = poll_stream_read(&mut s_stream, &mut got).unwrap() {
+            saw_eof = true;
+            break;
+        }
+    }
+    assert_eq!(got, payload);
+    assert!(
+        saw_eof,
+        "server must receive EOF cleanly after zero-window FIN"
+    );
+    assert_eq!(
+        server_stack.tcp_state(server_tuple),
+        Some(TcpState::CloseWait)
+    );
+}
+
+#[test]
+fn tcp_retransmitted_syn_in_syn_received_reemits_syn_ack() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default().with_latency_ns(100_000),
+        |c| {
+            c.static_neighbors.push((
+                Ipv4Addr::new(10, 42, 0, 2),
+                MacAddr::new([0x02, 0, 0, 0, 0, 2]),
+            ));
+            c.tcp.min_rto_ns = 100_000_000;
+        },
+        |c| {
+            c.static_neighbors.push((
+                Ipv4Addr::new(10, 42, 0, 1),
+                MacAddr::new([0x02, 0, 0, 0, 0, 1]),
+            ));
+            // Suppress server SYN-ACK RTO so only client SYN retransmission drives recovery.
+            c.tcp.min_rto_ns = 10_000_000_000;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8097)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8097), None)
+        .unwrap();
+
+    // Deliver client SYN to server, then drop the server's first SYN-ACK before client reads it.
+    let mut now_ns = 1_000_000u64;
+    client_stack.poll_once(now_ns);
+    now_ns += 500_000;
+    net.advance(now_ns);
+    server_stack.poll_once(now_ns);
+    let server_tuple = TcpTuple {
+        local_port: 8097,
+        remote: SocketAddrV4::new(ip_c, client_stack.active_tcp_connections()[0].local_port),
+    };
+    assert_eq!(
+        server_stack.tcp_state(server_tuple),
+        Some(TcpState::SynReceived)
+    );
+
+    now_ns += 500_000;
+    net.advance(now_ns);
+    let mut dropped = Vec::new();
+    let dropped_count = client_stack.device_mut().rx_burst(&mut dropped, 16);
+    assert!(dropped_count >= 1, "server should have emitted SYN|ACK");
+    client_stack.poll_once(now_ns);
+    assert!(poll_connect(&mut connect_fut).unwrap().is_none());
+
+    // Advance past client SYN RTO (~1s); server SYN-ACK RTO is 10s away, so the retransmitted
+    // pure SYN arriving in SynReceived must elicit a fresh SYN|ACK and complete the handshake.
+    let mut connected = None;
+    for _ in 0..25 {
+        now_ns += 100_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        if connected.is_none() {
+            connected = poll_connect(&mut connect_fut).unwrap();
+        }
+        if connected.is_some() && poll_accept(&listener).unwrap().is_some() {
+            break;
+        }
+    }
+    assert!(
+        connected.is_some(),
+        "retransmitted pure SYN in SynReceived must elicit SYN|ACK and complete handshake"
+    );
+}
+
+#[test]
+fn tcp_ooo_never_shrinks_advertised_window_right_edge() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default()
+            .with_latency_ns(500_000)
+            .with_reorder_ppm(350_000),
+        |c| {
+            c.tcp.tx_buffer_bytes = 256 * 1024;
+        },
+        |c| {
+            // Small RX ring where OOO segments would shrink RCV.WND to zero if double-subtracted.
+            c.tcp.rx_buffer_bytes = 8192;
+            c.tcp.max_ooo_bytes = 8192;
+            c.tcp.delayed_ack_ns = 0;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8098)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8098), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (1_000_000, 120),
+    );
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
+    let mut sent = 0usize;
+    let mut got = Vec::with_capacity(payload.len());
+    for _ in 0..4000 {
+        if sent < payload.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &payload[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        now_ns += 500_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut got).unwrap();
+        if got.len() == payload.len() {
+            break;
+        }
+    }
+    assert_eq!(got, payload);
+}

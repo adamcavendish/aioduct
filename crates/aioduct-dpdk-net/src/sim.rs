@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use atomic_waker::AtomicWaker;
 use parking_lot::Mutex;
 
-use crate::checksum::ipv4_header_checksum;
+use crate::checksum::{ipv4_header_checksum, ipv4_tcp_checksum};
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TxPacket};
+use crate::wire::{TCP_FIN, TCP_PSH};
 
 /// Deterministic link impairment profile for [`SimNetwork`].
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +137,7 @@ impl SimSwitchInner {
         (self.next_rand() % 1_000_000) < u64::from(ppm)
     }
 
-    fn deliver_ready(&mut self, now_ns: u64) {
+    fn deliver_ready(&mut self, now_ns: u64) -> Vec<Arc<AtomicWaker>> {
         self.now_ns = self.now_ns.max(now_ns);
         let mut remaining = VecDeque::with_capacity(self.in_flight.len());
         let mut wake_ports = Vec::new();
@@ -174,9 +176,7 @@ impl SimSwitchInner {
             }
         }
         self.in_flight = remaining;
-        for waker in wake_ports {
-            waker.wake();
-        }
+        wake_ports
     }
 }
 
@@ -225,7 +225,15 @@ impl SimNetwork {
 
     /// Advance the virtual switch clock to `now_ns` and deliver due frames to recipient ports.
     pub fn advance(&self, now_ns: u64) {
-        self.inner.lock().deliver_ready(now_ns);
+        let wakers = self.inner.lock().deliver_ready(now_ns);
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Update the virtual switch impairment profile dynamically (e.g., to simulate burst loss).
+    pub fn set_profile(&self, profile: LinkProfile) {
+        self.inner.lock().profile = profile;
     }
 
     /// Return the number of frames currently in flight inside the virtual switch.
@@ -254,12 +262,78 @@ impl SimPacketDevice {
     }
 }
 
-// Complete the same partial checksum fields consumed by a hardware PMD.
-// UDP length excludes Ethernet padding. Its checksum field already contains
-// the pseudo-header sum, so it participates in the final ones' complement.
-fn complete_checksums(tx: &mut TxPacket) -> Option<()> {
+// Complete hardware checksum offloads and expand simulated hardware TSO
+// super-segments into wire-sized Ethernet frames matching DPDK NIC semantics.
+fn expand_and_complete_tx(mut tx: TxPacket, out: &mut Vec<Vec<u8>>) -> Option<()> {
     let l2 = usize::from(tx.meta.l2_len);
     let l3 = usize::from(tx.meta.l3_len);
+
+    if tx.meta.tx_tcp_tso && tx.meta.tso_segsz > 0 {
+        let l4 = usize::from(tx.meta.l4_len);
+        let hdr_end = l2.checked_add(l3)?.checked_add(l4)?;
+        if l3 < 20 || l4 < 20 || hdr_end > tx.data.len() {
+            return None;
+        }
+        let segsz = usize::from(tx.meta.tso_segsz);
+        let hdr_template = &tx.data[..hdr_end];
+        let payload = &tx.data[hdr_end..];
+        if payload.is_empty() {
+            return None;
+        }
+        let src_ip = Ipv4Addr::new(
+            hdr_template[l2 + 12],
+            hdr_template[l2 + 13],
+            hdr_template[l2 + 14],
+            hdr_template[l2 + 15],
+        );
+        let dst_ip = Ipv4Addr::new(
+            hdr_template[l2 + 16],
+            hdr_template[l2 + 17],
+            hdr_template[l2 + 18],
+            hdr_template[l2 + 19],
+        );
+        let base_ip_id = u16::from_be_bytes([hdr_template[l2 + 4], hdr_template[l2 + 5]]);
+        let base_seq = u32::from_be_bytes([
+            hdr_template[l2 + l3 + 4],
+            hdr_template[l2 + l3 + 5],
+            hdr_template[l2 + l3 + 6],
+            hdr_template[l2 + l3 + 7],
+        ]);
+        let base_flags = hdr_template[l2 + l3 + 13];
+        let total_chunks = payload.len().div_ceil(segsz);
+
+        for (idx, chunk) in payload.chunks(segsz).enumerate() {
+            let is_last = idx + 1 == total_chunks;
+            let mut seg = Vec::with_capacity(hdr_end + chunk.len());
+            seg.extend_from_slice(hdr_template);
+            seg.extend_from_slice(chunk);
+
+            // Update IPv4 total_len, ip_id, and checksum.
+            let ip_total = u16::try_from(l3 + l4 + chunk.len()).ok()?;
+            seg[l2 + 2..l2 + 4].copy_from_slice(&ip_total.to_be_bytes());
+            let ip_id = base_ip_id.wrapping_add(idx as u16);
+            seg[l2 + 4..l2 + 6].copy_from_slice(&ip_id.to_be_bytes());
+            seg[l2 + 10..l2 + 12].fill(0);
+            let ip_sum = ipv4_header_checksum(&seg[l2..l2 + l3]);
+            seg[l2 + 10..l2 + 12].copy_from_slice(&ip_sum.to_be_bytes());
+
+            // Update TCP seq, FIN/PSH flags (final segment only), and checksum.
+            let seq = base_seq.wrapping_add((idx * segsz) as u32);
+            seg[l2 + l3 + 4..l2 + l3 + 8].copy_from_slice(&seq.to_be_bytes());
+            seg[l2 + l3 + 13] = if is_last {
+                base_flags
+            } else {
+                base_flags & !(TCP_FIN | TCP_PSH)
+            };
+            seg[l2 + l3 + 16..l2 + l3 + 18].fill(0);
+            let tcp_sum =
+                ipv4_tcp_checksum(src_ip, dst_ip, &seg[l2 + l3..hdr_end], &seg[hdr_end..]);
+            seg[l2 + l3 + 16..l2 + l3 + 18].copy_from_slice(&tcp_sum.to_be_bytes());
+            out.push(seg);
+        }
+        return Some(());
+    }
+
     if tx.meta.tx_ipv4_cksum {
         let ip = tx.data.get_mut(l2..l2 + l3)?;
         let sum = ipv4_header_checksum(ip);
@@ -273,6 +347,17 @@ fn complete_checksums(tx: &mut TxPacket) -> Option<()> {
         let sum = if sum == 0 { u16::MAX } else { sum };
         udp.get_mut(6..8)?.copy_from_slice(&sum.to_be_bytes());
     }
+    if tx.meta.tx_tcp_cksum {
+        let ip_total = usize::from(u16::from_be_bytes([
+            *tx.data.get(l2 + 2)?,
+            *tx.data.get(l2 + 3)?,
+        ]));
+        let tcp_len = ip_total.checked_sub(l3)?;
+        let tcp = tx.data.get_mut(l2 + l3..l2 + l3 + tcp_len)?;
+        let sum = ipv4_header_checksum(tcp);
+        tcp.get_mut(16..18)?.copy_from_slice(&sum.to_be_bytes());
+    }
+    out.push(tx.data);
     Some(())
 }
 
@@ -290,14 +375,23 @@ impl PacketDevice for SimPacketDevice {
     }
 
     fn rx_burst(&mut self, out: &mut Vec<RxPacket>, max: usize) -> usize {
-        let mut guard = self.switch.lock();
-        let now = guard.now_ns;
-        guard.deliver_ready(now);
-        let Some(port) = guard.ports.get_mut(self.port_id) else {
-            return 0;
+        let (take, wakers) = {
+            let mut guard = self.switch.lock();
+            let now = guard.now_ns;
+            let wakers = guard.deliver_ready(now);
+            let take = match guard.ports.get_mut(self.port_id) {
+                Some(port) => {
+                    let take = port.rx_queue.len().min(max);
+                    out.extend(port.rx_queue.drain(..take));
+                    take
+                }
+                None => 0,
+            };
+            (take, wakers)
         };
-        let take = port.rx_queue.len().min(max);
-        out.extend(port.rx_queue.drain(..take));
+        for waker in wakers {
+            waker.wake();
+        }
         take
     }
 
@@ -309,35 +403,48 @@ impl PacketDevice for SimPacketDevice {
         let mut guard = self.switch.lock();
         let profile = guard.profile;
         let now = guard.now_ns;
-        for mut tx in frames.drain(..) {
-            if complete_checksums(&mut tx).is_none() || guard.roll_ppm(profile.loss_ppm) {
+        let mut expanded = Vec::with_capacity(count);
+        for tx in frames.drain(..) {
+            expanded.clear();
+            if expand_and_complete_tx(tx, &mut expanded).is_none() {
                 continue;
             }
-            let extra_delay = if guard.roll_ppm(profile.reorder_ppm) {
-                // Delay reordered packet by an extra jitter window to cross subsequent frames.
-                profile.latency_ns.max(100_000) + (guard.next_rand() % 500_000)
-            } else {
-                0
-            };
-            let deliver_at_ns = now
-                .saturating_add(profile.latency_ns)
-                .saturating_add(extra_delay);
-            let dup = guard.roll_ppm(profile.duplicate_ppm);
-            if dup {
+            for wire_frame in expanded.drain(..) {
+                if guard.roll_ppm(profile.loss_ppm) {
+                    continue;
+                }
+                let extra_delay = if guard.roll_ppm(profile.reorder_ppm) {
+                    // Delay reordered packet by an extra jitter window to cross subsequent frames.
+                    profile.latency_ns.max(100_000) + (guard.next_rand() % 500_000)
+                } else {
+                    0
+                };
+                let deliver_at_ns = now
+                    .saturating_add(profile.latency_ns)
+                    .saturating_add(extra_delay);
+                let dup = guard.roll_ppm(profile.duplicate_ppm);
+                if dup {
+                    guard.in_flight.push_back(InFlightFrame {
+                        deliver_at_ns,
+                        src_port: self.port_id,
+                        data: wire_frame.clone(),
+                    });
+                }
                 guard.in_flight.push_back(InFlightFrame {
                     deliver_at_ns,
                     src_port: self.port_id,
-                    data: tx.data.clone(),
+                    data: wire_frame,
                 });
             }
-            guard.in_flight.push_back(InFlightFrame {
-                deliver_at_ns,
-                src_port: self.port_id,
-                data: tx.data,
-            });
         }
-        if profile.latency_ns == 0 && profile.reorder_ppm == 0 {
-            guard.deliver_ready(now);
+        let wakers = if profile.latency_ns == 0 && profile.reorder_ppm == 0 {
+            guard.deliver_ready(now)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        for waker in wakers {
+            waker.wake();
         }
         count
     }
