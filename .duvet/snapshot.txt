@@ -263,6 +263,25 @@ SPECIFICATION: references/rfc/rfc5452.txt
     TEXT[!MUST,implementation,test]:    [RFC2181]).
     TEXT[!MUST,implementation,test]:    A mismatch and the response MUST be considered invalid.
 
+SPECIFICATION: references/rfc/rfc6066.txt
+  SECTION: [Server Name Indication](#section-3)
+    TEXT[!MUST,implementation,test]:    The ServerNameList MUST NOT contain more than one name of the same
+    TEXT[!MUST,implementation,test]:    name_type.
+    TEXT[!MUST,implementation,test]:    "HostName" contains the fully qualified DNS hostname of the server,
+    TEXT[!MUST,implementation,test]:    as understood by the client.  The hostname is represented as a byte
+    TEXT[!MUST,implementation,test]:    string using ASCII encoding without a trailing dot.  This allows the
+    TEXT[!MUST,implementation,test]:    support of internationalized domain names through the use of A-labels
+    TEXT[!MUST,implementation,test]:    defined in [RFC5890].  DNS hostnames are case-insensitive.  The
+    TEXT[!MUST,implementation,test]:    algorithm to compare hostnames is described in [RFC5890], Section
+    TEXT[!MUST,implementation,test]:    2.3.2.4.
+    TEXT[!MUST,implementation,test]:    Literal IPv4 and IPv6 addresses are not permitted in "HostName".
+    TEXT[!SHOULD,implementation,test]:    It is RECOMMENDED that clients include an extension of type
+    TEXT[!SHOULD,implementation,test]:    "server_name" in the client hello whenever they locate a server by a
+    TEXT[!SHOULD,implementation,test]:    supported name type.
+    TEXT[!SHOULD,implementation,test]: The client SHOULD
+    TEXT[!SHOULD,implementation,test]:    include the same server_name extension in the session resumption
+    TEXT[!SHOULD,implementation,test]:    request as it did in the full handshake that established the session.
+
 SPECIFICATION: references/rfc/rfc6265.txt
   SECTION: [Dates](#section-5.1.1)
     TEXT[!MUST,implementation,test]:    3.  If the year-value is greater than or equal to 70 and less than or
@@ -577,6 +596,51 @@ SPECIFICATION: references/rfc/rfc7239.txt
   SECTION: [HTTP Lists](#section-7.1)
     TEXT[implementation,test]:    Note that an HTTP list allows white spaces to occur between the
     TEXT[implementation,test]:    identifiers, and the list may be split over multiple header fields.
+
+SPECIFICATION: references/rfc/rfc7301.txt
+  SECTION: [The Application-Layer Protocol Negotiation Extension](#section-3.1)
+    TEXT[!MAY,implementation,test]:    A new extension type ("application_layer_protocol_negotiation(16)")
+    TEXT[!MAY,implementation,test]:    is defined and MAY be included by the client in its "ClientHello"
+    TEXT[!MAY,implementation,test]:    message.
+    TEXT[!MUST,implementation,test]:    The "extension_data" field of the
+    TEXT[!MUST,implementation,test]:    ("application_layer_protocol_negotiation(16)") extension SHALL
+    TEXT[!MUST,implementation,test]:    contain a "ProtocolNameList" value.
+    TEXT[!MUST,implementation,test]:    opaque ProtocolName<1..2^8-1>;
+    TEXT[!MUST,implementation,test]:    struct {
+    TEXT[!MUST,implementation,test]:        ProtocolName protocol_name_list<2..2^16-1>
+    TEXT[!MUST,implementation,test]:    } ProtocolNameList;
+    TEXT[!MUST,implementation,test]:    "ProtocolNameList" contains the list of protocols advertised by the
+    TEXT[!MUST,implementation,test]:    client, in descending order of preference.  Protocols are named by
+    TEXT[!MUST,implementation,test]:    IANA-registered, opaque, non-empty byte strings, as described further
+    TEXT[!MUST,implementation,test]:    in Section 6 ("IANA Considerations") of this document.  Empty strings
+    TEXT[!MUST,implementation,test]:    MUST NOT be included and byte strings MUST NOT be truncated.
+    TEXT[!MUST,implementation,test]: The "extension_data"
+    TEXT[!MUST,implementation,test]:    field of the ("application_layer_protocol_negotiation(16)") extension
+    TEXT[!MUST,implementation,test]:    is structured the same as described above for the client
+    TEXT[!MUST,implementation,test]:    "extension_data", except that the "ProtocolNameList" MUST contain
+    TEXT[!MUST,implementation,test]:    exactly one "ProtocolName".
+    TEXT[!MUST,implementation,test]:    Unlike many other TLS extensions, this extension does not establish
+    TEXT[!MUST,implementation,test]:    properties of the session, only of the connection.  When session
+    TEXT[!MUST,implementation,test]:    resumption or session tickets [RFC5077] are used, the previous
+    TEXT[!MUST,implementation,test]:    contents of this extension are irrelevant, and only the values in the
+    TEXT[!MUST,implementation,test]:    new handshake messages are considered.
+
+  SECTION: [Protocol Selection](#section-3.2)
+    TEXT[!MUST,implementation,test]: In the event that the server supports no
+    TEXT[!MUST,implementation,test]:    protocols that the client advertises, then the server SHALL respond
+    TEXT[!MUST,implementation,test]:    with a fatal "no_application_protocol" alert.
+    TEXT[!MUST,implementation,test]:    The protocol identified in the
+    TEXT[!MUST,implementation,test]:    "application_layer_protocol_negotiation" extension type in the
+    TEXT[!MUST,implementation,test]:    ServerHello SHALL be definitive for the connection, until
+    TEXT[!MUST,implementation,test]:    renegotiated.  The server SHALL NOT respond with a selected protocol
+    TEXT[!MUST,implementation,test]:    and subsequently use a different protocol for application data
+    TEXT[!MUST,implementation,test]:    exchange.
+
+  SECTION: [IANA Considerations](#section-6)
+    TEXT[!MUST,implementation,test]:    Protocol:  HTTP/1.1
+    TEXT[!MUST,implementation,test]:    Identification Sequence:
+    TEXT[!MUST,implementation,test]:       0x68 0x74 0x74 0x70 0x2f 0x31 0x2e 0x31 ("http/1.1")
+    TEXT[!MUST,implementation,test]:    Reference:  [RFC7230]
 
 SPECIFICATION: references/rfc/rfc7578.txt
   SECTION: ["Boundary" Parameter of multipart/form-data](#section-4.1)

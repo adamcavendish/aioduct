@@ -4,11 +4,62 @@ use std::sync::Arc;
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::CertificateDer;
 
 use super::stream::{TlsStream, poll_flush_retry, read_tls, write_tls};
 use super::verifier::{NoHostnameVerifier, NoVerifier};
 use crate::tls::{Certificate, Identity, TlsConnect, TlsConnectLocal, crypto_provider};
+
+const MAX_ALPN_PROTOCOL_LEN: usize = u8::MAX as usize;
+const MAX_ALPN_LIST_ENCODED_LEN: usize = u16::MAX as usize;
+
+//= references/rfc/rfc7301.txt#section-3.1
+//# The "extension_data" field of the
+//# ("application_layer_protocol_negotiation(16)") extension SHALL
+//# contain a "ProtocolNameList" value.
+//#
+//# opaque ProtocolName<1..2^8-1>;
+//#
+//# struct {
+//#     ProtocolName protocol_name_list<2..2^16-1>
+//# } ProtocolNameList;
+//
+//= references/rfc/rfc7301.txt#section-3.1
+//# "ProtocolNameList" contains the list of protocols advertised by the
+//# client, in descending order of preference.  Protocols are named by
+//# IANA-registered, opaque, non-empty byte strings, as described further
+//# in Section 6 ("IANA Considerations") of this document.  Empty strings
+//# MUST NOT be included and byte strings MUST NOT be truncated.
+pub(super) fn validate_alpn_protocols(protocols: &[Vec<u8>]) -> io::Result<()> {
+    let mut encoded_len = 0usize;
+    for proto in protocols {
+        if proto.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALPN protocol name must not be empty",
+            ));
+        }
+        if proto.len() > MAX_ALPN_PROTOCOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALPN protocol name exceeds 255-byte RFC 7301 limit",
+            ));
+        }
+        encoded_len = encoded_len.checked_add(1 + proto.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALPN protocol_name_list exceeds 65535-byte RFC 7301 limit",
+            )
+        })?;
+        if encoded_len > MAX_ALPN_LIST_ENCODED_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALPN protocol_name_list exceeds 65535-byte RFC 7301 limit",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// TLS connector backed by rustls.
 #[derive(Clone)]
@@ -18,6 +69,23 @@ pub struct RustlsConnector {
 }
 
 impl RustlsConnector {
+    //= references/rfc/rfc7301.txt#section-3.1
+    //# A new extension type ("application_layer_protocol_negotiation(16)")
+    //# is defined and MAY be included by the client in its "ClientHello"
+    //# message.
+    //
+    //= references/rfc/rfc7301.txt#section-3.1
+    //# "ProtocolNameList" contains the list of protocols advertised by the
+    //# client, in descending order of preference.  Protocols are named by
+    //# IANA-registered, opaque, non-empty byte strings, as described further
+    //# in Section 6 ("IANA Considerations") of this document.  Empty strings
+    //# MUST NOT be included and byte strings MUST NOT be truncated.
+    //
+    //= references/rfc/rfc7301.txt#section-6
+    //# Protocol:  HTTP/1.1
+    //# Identification Sequence:
+    //#    0x68 0x74 0x74 0x70 0x2f 0x31 0x2e 0x31 ("http/1.1")
+    //# Reference:  [RFC7230]
     const DEFAULT_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 
     /// Create a connector from a rustls client config.
@@ -73,7 +141,7 @@ impl RustlsConnector {
         let (Some(verifier), Some((leaf, intermediates)), Ok(name), Some(now)) = (
             &self.coalescing_verifier,
             chain.split_first(),
-            ServerName::try_from(super::super::server_name_host(host)),
+            super::super::parse_server_name(host),
             self.config.time_provider.current_time(),
         ) else {
             return false;
@@ -261,6 +329,26 @@ impl RustlsConnector {
         })
     }
 
+    //= references/rfc/rfc7301.txt#section-3.1
+    //# Unlike many other TLS extensions, this extension does not establish
+    //# properties of the session, only of the connection.  When session
+    //# resumption or session tickets [RFC5077] are used, the previous
+    //# contents of this extension are irrelevant, and only the values in the
+    //# new handshake messages are considered.
+    //
+    //= references/rfc/rfc7301.txt#section-3.2
+    //# The protocol identified in the
+    //# "application_layer_protocol_negotiation" extension type in the
+    //# ServerHello SHALL be definitive for the connection, until
+    //# renegotiated.  The server SHALL NOT respond with a selected protocol
+    //# and subsequently use a different protocol for application data
+    //# exchange.
+    //
+    //= references/rfc/rfc7301.txt#section-6
+    //# Protocol:  HTTP/1.1
+    //# Identification Sequence:
+    //#    0x68 0x74 0x74 0x70 0x2f 0x31 0x2e 0x31 ("http/1.1")
+    //# Reference:  [RFC7230]
     pub(crate) fn negotiated_http_protocol(
         tls_conn: &rustls::ClientConnection,
     ) -> Result<Option<AlpnProtocol>, &[u8]> {
@@ -302,14 +390,26 @@ pub(super) fn ensure_handshake_wants_read(wants_read: bool) -> io::Result<()> {
     }
 }
 
+//= references/rfc/rfc6066.txt#section-3
+//# The ServerNameList MUST NOT contain more than one name of the same
+//# name_type.
+//
+//= references/rfc/rfc6066.txt#section-3
+//# It is RECOMMENDED that clients include an extension of type
+//# "server_name" in the client hello whenever they locate a server by a
+//# supported name type.
+//
+//= references/rfc/rfc6066.txt#section-3
+//# The client SHOULD
+//# include the same server_name extension in the session resumption
+//# request as it did in the full handshake that established the session.
 fn new_client_connection(
     config: Arc<rustls::ClientConfig>,
     server_name: String,
     reject_ech: bool,
 ) -> io::Result<rustls::ClientConnection> {
-    let server_name = super::super::server_name_host(&server_name).to_owned();
-    let dns_name = ServerName::try_from(server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    validate_alpn_protocols(&config.alpn_protocols)?;
+    let dns_name = super::super::parse_server_name(&server_name)?;
     let tls_conn = rustls::ClientConnection::new(config, dns_name).map_err(io::Error::other)?;
     if reject_ech && tls_conn.ech_status() != rustls::client::EchStatus::NotOffered {
         return Err(io::Error::new(
@@ -351,6 +451,17 @@ where
                 "TLS handshake: peer closed connection",
             ));
         }
+        //= references/rfc/rfc7301.txt#section-3.1
+        //# The "extension_data"
+        //# field of the ("application_layer_protocol_negotiation(16)") extension
+        //# is structured the same as described above for the client
+        //# "extension_data", except that the "ProtocolNameList" MUST contain
+        //# exactly one "ProtocolName".
+        //
+        //= references/rfc/rfc7301.txt#section-3.2
+        //# In the event that the server supports no
+        //# protocols that the client advertises, then the server SHALL respond
+        //# with a fatal "no_application_protocol" alert.
         tls_stream
             .tls
             .process_new_packets()
