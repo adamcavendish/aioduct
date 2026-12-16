@@ -1404,3 +1404,124 @@ SPECIFICATION: references/rfc/rfc9530.txt
     TEXT[!MUST,implementation,test]:    corruption, but MUST NOT be used in a potentially adversarial
     TEXT[!MUST,implementation,test]:    setting, for example, when signing Integrity fields' values for
     TEXT[!MUST,implementation,test]:    authenticity.
+
+SPECIFICATION: references/rfc/rfc9651.txt
+  SECTION: [Notational Conventions](#section-1.2)
+    TEXT[!MUST,implementation,test]:    This document uses algorithms to specify parsing and serialization
+    TEXT[!MUST,implementation,test]:    behaviors.  When parsing from HTTP fields, implementations MUST have
+    TEXT[!MUST,implementation,test]:    behavior that is indistinguishable from following the algorithms.
+
+  SECTION: [Lists](#section-3.1)
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Lists containing at least 1024 members.
+
+  SECTION: [Inner Lists](#section-3.1.1)
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Inner Lists containing at least 256 members.
+
+  SECTION: [Parameters](#section-3.1.2)
+    TEXT[!MUST,implementation,test]:    Implementations MUST provide access to Parameters both by index and
+    TEXT[!MUST,implementation,test]:    by key.
+    TEXT[!MUST,implementation,test]:    Parameters whose value is Boolean (see Section 3.3.6) true MUST omit
+    TEXT[!MUST,implementation,test]:    that value when serialized.
+    TEXT[!MUST,implementation,test]:    Parsers MUST support at least 256 parameters on an Item or Inner
+    TEXT[!MUST,implementation,test]:    List, and support parameter keys with at least 64 characters.
+
+  SECTION: [Dictionaries](#section-3.2)
+    TEXT[!MUST,implementation,test]:    Implementations MUST provide access to Dictionaries both by index and
+    TEXT[!MUST,implementation,test]:    by key.
+    TEXT[!MUST,implementation,test]:    Members whose value is Boolean (see Section 3.3.6) true MUST omit
+    TEXT[!MUST,implementation,test]:    that value when serialized.
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Dictionaries containing at least 1024 key/value
+    TEXT[!MUST,implementation,test]:    pairs and keys with at least 64 characters.
+
+  SECTION: [Integers](#section-3.3.1)
+    TEXT[implementation,test]:    Integers have a range of -999,999,999,999,999 to 999,999,999,999,999
+    TEXT[implementation,test]:    inclusive (i.e., up to fifteen digits, signed), for IEEE 754
+    TEXT[implementation,test]:    compatibility [IEEE754].
+
+  SECTION: [Decimals](#section-3.3.2)
+    TEXT[implementation,test]:    Decimals are numbers with an integer and a fractional component.  The
+    TEXT[implementation,test]:    integer component has at most 12 digits; the fractional component has
+    TEXT[implementation,test]:    at most three digits.
+
+  SECTION: [Strings](#section-3.3.3)
+    TEXT[!MUST,implementation,test]:    Note that Strings only use DQUOTE as a delimiter; single quotes do
+    TEXT[!MUST,implementation,test]:    not delimit Strings.  Furthermore, only DQUOTE and "\" can be
+    TEXT[!MUST,implementation,test]:    escaped; other characters after "\" MUST cause parsing to fail.
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Strings (after any decoding) with at least 1024
+    TEXT[!MUST,implementation,test]:    characters.
+
+  SECTION: [Tokens](#section-3.3.4)
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Tokens with at least 512 characters.
+
+  SECTION: [Byte Sequences](#section-3.3.5)
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Byte Sequences with at least 16384 octets after
+    TEXT[!MUST,implementation,test]:    decoding.
+
+  SECTION: [Dates](#section-3.3.7)
+    TEXT[!MUST,implementation,test]:    Parsers MUST support Dates whose values include all days in years 1
+    TEXT[!MUST,implementation,test]:    to 9999 (i.e., -62,135,596,800 to 253,402,214,400 delta seconds from
+    TEXT[!MUST,implementation,test]:    1970-01-01T00:00:00Z).
+
+  SECTION: [Serializing a Byte Sequence](#section-4.1.8)
+    TEXT[!SHOULD,implementation,test]:    The encoded data is required to be padded with "=", as per [RFC4648],
+    TEXT[!SHOULD,implementation,test]:    Section 3.2.
+    TEXT[!SHOULD,implementation,test]:    Likewise, encoded data SHOULD have pad bits set to zero, as per
+    TEXT[!SHOULD,implementation,test]:    [RFC4648], Section 3.5, unless it is not possible to do so due to
+    TEXT[!SHOULD,implementation,test]:    implementation constraints.
+
+  SECTION: [Parsing Structured Fields](#section-4.2)
+    TEXT[implementation,test]:    1.  Convert input_bytes into an ASCII string input_string; if
+    TEXT[implementation,test]:        conversion fails, fail parsing.
+    TEXT[implementation,test]:    2.  Discard any leading SP characters from input_string.
+    TEXT[implementation,test]:    3.  If field_type is "list", let output be the result of running
+    TEXT[implementation,test]:        Parsing a List (Section 4.2.1) with input_string.
+    TEXT[implementation,test]:    4.  If field_type is "dictionary", let output be the result of
+    TEXT[implementation,test]:        running Parsing a Dictionary (Section 4.2.2) with input_string.
+    TEXT[implementation,test]:    5.  If field_type is "item", let output be the result of running
+    TEXT[implementation,test]:        Parsing an Item (Section 4.2.3) with input_string.
+    TEXT[implementation,test]:    6.  Discard any leading SP characters from input_string.
+    TEXT[implementation,test]:    7.  If input_string is not empty, fail parsing.
+    TEXT[implementation,test]:    8.  Otherwise, return output.
+
+  SECTION: [Parsing a Dictionary](#section-4.2.2)
+    TEXT[implementation,test]:        4.   If dictionary already contains a key this_key (comparing
+    TEXT[implementation,test]:             character for character), overwrite its value with member.
+    TEXT[implementation,test]:        5.   Otherwise, append key this_key with value member to
+    TEXT[implementation,test]:             dictionary.
+
+  SECTION: [Parsing Parameters](#section-4.2.3.2)
+    TEXT[implementation,test]:        7.  If parameters already contains a key param_key (comparing
+    TEXT[implementation,test]:            character for character), overwrite its value with
+    TEXT[implementation,test]:            param_value.
+    TEXT[implementation,test]:        8.  Otherwise, append key param_key with value param_value to
+    TEXT[implementation,test]:            parameters.
+
+  SECTION: [Parsing a Byte Sequence](#section-4.2.7)
+    TEXT[!SHOULD,implementation,test]:    Because some implementations of base64 do not allow rejection of
+    TEXT[!SHOULD,implementation,test]:    encoded data that is not properly "=" padded (see [RFC4648],
+    TEXT[!SHOULD,implementation,test]:    Section 3.2), parsers SHOULD NOT fail when "=" padding is not
+    TEXT[!SHOULD,implementation,test]:    present, unless they cannot be configured to do so.
+    TEXT[!SHOULD,implementation,test]:    Because some implementations of base64 do not allow rejection of
+    TEXT[!SHOULD,implementation,test]:    encoded data that has non-zero pad bits (see [RFC4648], Section 3.5),
+    TEXT[!SHOULD,implementation,test]:    parsers SHOULD NOT fail when non-zero pad bits are present, unless
+    TEXT[!SHOULD,implementation,test]:    they cannot be configured to do so.
+    TEXT[!MUST,implementation,test]:    This specification does not relax the requirements in Sections 3.1
+    TEXT[!MUST,implementation,test]:    and 3.3 of [RFC4648]; therefore, parsers MUST fail on characters
+    TEXT[!MUST,implementation,test]:    outside the base64 alphabet and on line feeds in encoded data.
+
+  SECTION: [Parsing a Display String](#section-4.2.10)
+    TEXT[implementation,test]:        3.  If char is "%":
+    TEXT[implementation,test]:            1.  Let octet_hex be the result of consuming two characters
+    TEXT[implementation,test]:                from input_string.  If there are not two characters, fail
+    TEXT[implementation,test]:                parsing.
+    TEXT[implementation,test]:            2.  If octet_hex contains characters outside the range
+    TEXT[implementation,test]:                %x30-39 or %x61-66 (i.e., it is not in 0-9 or lowercase
+    TEXT[implementation,test]:                a-f), fail parsing.
+    TEXT[implementation,test]:            3.  Let octet be the result of hex decoding octet_hex
+    TEXT[implementation,test]:                (Section 8 of [RFC4648]).
+    TEXT[implementation,test]:            4.  Append octet to byte_array.
+    TEXT[implementation,test]:        4.  If char is DQUOTE:
+    TEXT[implementation,test]:            1.  Let unicode_sequence be the result of decoding byte_array
+    TEXT[implementation,test]:                as a UTF-8 string (Section 3 of [UTF8]).  Fail parsing if
+    TEXT[implementation,test]:                decoding fails.
+    TEXT[implementation,test]:            2.  Return unicode_sequence.

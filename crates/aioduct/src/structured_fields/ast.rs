@@ -70,6 +70,17 @@ impl StructuredFieldValue {
 }
 
 impl Dictionary {
+    //= references/rfc/rfc9651.txt#section-3.2
+    //# Implementations MUST provide access to Dictionaries both by index and
+    //# by key.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn entries(&self) -> &[(String, ItemOrInnerList)] {
+        &self.entries
+    }
+
+    //= references/rfc/rfc9651.txt#section-3.2
+    //# Implementations MUST provide access to Dictionaries both by index and
+    //# by key.
     pub(crate) fn member(&self, key: &str) -> Option<&ItemOrInnerList> {
         self.entries
             .iter()
@@ -131,6 +142,28 @@ impl Item {
 }
 
 impl Parameters {
+    //= references/rfc/rfc9651.txt#section-3.1.2
+    //# Implementations MUST provide access to Parameters both by index and
+    //# by key.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn entries(&self) -> &[(String, BareItem)] {
+        &self.entries
+    }
+
+    //= references/rfc/rfc9651.txt#section-3.1.2
+    //# Implementations MUST provide access to Parameters both by index and
+    //# by key.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn get(&self, key: &str) -> Option<&BareItem> {
+        self.entries
+            .iter()
+            .find(|(param_key, _)| param_key == key)
+            .map(|(_, value)| value)
+    }
+
+    //= references/rfc/rfc9651.txt#section-3.1.2
+    //# Parameters whose value is Boolean (see Section 3.3.6) true MUST omit
+    //# that value when serialized.
     pub(crate) fn serialize(&self) -> String {
         let mut out = String::new();
         for (key, value) in &self.entries {
@@ -153,6 +186,13 @@ impl BareItem {
             | Self::Token(value)
             | Self::Date(value) => value.clone(),
             Self::String(value) => serialize_string(value),
+            //= references/rfc/rfc9651.txt#section-4.1.8
+            //# The encoded data is required to be padded with "=", as per [RFC4648],
+            //# Section 3.2.
+            //#
+            //# Likewise, encoded data SHOULD have pad bits set to zero, as per
+            //# [RFC4648], Section 3.5, unless it is not possible to do so due to
+            //# implementation constraints.
             Self::ByteSequence(value) => {
                 format!(
                     ":{}:",
@@ -231,6 +271,9 @@ fn serialize_display_string(value: &str) -> String {
     out
 }
 
+//= references/rfc/rfc9651.txt#section-3.2
+//# Members whose value is Boolean (see Section 3.3.6) true MUST omit
+//# that value when serialized.
 pub(super) fn serialize_dictionary_member(key: &str, member: &str) -> String {
     let mut out = String::from(key);
     match member.strip_prefix("?1") {

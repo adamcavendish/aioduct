@@ -1,4 +1,6 @@
 use base64::Engine as _;
+use base64::alphabet::STANDARD;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 
 use super::StructuredFieldError;
 use super::ast::{
@@ -6,11 +8,43 @@ use super::ast::{
     StructuredFieldValue, serialize_decimal, serialize_dictionary_member, serialize_integer,
 };
 
+// RFC 9651 §4.2.7: parsers SHOULD NOT fail when non-zero base64 pad bits are
+// present; padding is synthesized before decoding, so canonical padding mode
+// rejects invalid lengths or excess `=` while accepting non-zero pad bits.
+const BYTE_SEQUENCE_BASE64_DECODER: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
 struct Number {
     bare_item: BareItem,
     is_decimal: bool,
 }
 
+//= references/rfc/rfc9651.txt#section-1.2
+//# This document uses algorithms to specify parsing and serialization
+//# behaviors.  When parsing from HTTP fields, implementations MUST have
+//# behavior that is indistinguishable from following the algorithms.
+//= references/rfc/rfc9651.txt#section-4.2
+//# 1.  Convert input_bytes into an ASCII string input_string; if
+//#     conversion fails, fail parsing.
+//#
+//# 2.  Discard any leading SP characters from input_string.
+//#
+//# 3.  If field_type is "list", let output be the result of running
+//#     Parsing a List (Section 4.2.1) with input_string.
+//#
+//# 4.  If field_type is "dictionary", let output be the result of
+//#     running Parsing a Dictionary (Section 4.2.2) with input_string.
+//#
+//# 5.  If field_type is "item", let output be the result of running
+//#     Parsing an Item (Section 4.2.3) with input_string.
+//#
+//# 6.  Discard any leading SP characters from input_string.
+//#
+//# 7.  If input_string is not empty, fail parsing.
+//#
+//# 8.  Otherwise, return output.
 pub(crate) fn parse_field_value(
     input: &str,
     field_type: StructuredFieldType,
@@ -128,6 +162,15 @@ impl<'a> Parser<'a> {
         Ok(selected)
     }
 
+    //= references/rfc/rfc9651.txt#section-3.2
+    //# Parsers MUST support Dictionaries containing at least 1024 key/value
+    //# pairs and keys with at least 64 characters.
+    //= references/rfc/rfc9651.txt#section-4.2.2
+    //# 4.   If dictionary already contains a key this_key (comparing
+    //#      character for character), overwrite its value with member.
+    //#
+    //# 5.   Otherwise, append key this_key with value member to
+    //#      dictionary.
     fn parse_dictionary_field(&mut self) -> Result<Dictionary, StructuredFieldError> {
         let mut entries = Vec::<(String, ItemOrInnerList)>::new();
         for (key, member) in self.parse_dictionary_entries()? {
@@ -169,6 +212,8 @@ impl<'a> Parser<'a> {
         Ok(members)
     }
 
+    //= references/rfc/rfc9651.txt#section-3.1
+    //# Parsers MUST support Lists containing at least 1024 members.
     fn parse_list_field(&mut self) -> Result<List, StructuredFieldError> {
         let mut members = Vec::new();
         while !self.is_empty() {
@@ -196,6 +241,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    //= references/rfc/rfc9651.txt#section-3.1.1
+    //# Parsers MUST support Inner Lists containing at least 256 members.
     fn parse_inner_list(&mut self) -> Result<InnerList, StructuredFieldError> {
         if !self.consume_if(b'(') {
             return Err(StructuredFieldError::Parse);
@@ -230,6 +277,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    //= references/rfc/rfc9651.txt#section-3.1.2
+    //# Parsers MUST support at least 256 parameters on an Item or Inner
+    //# List, and support parameter keys with at least 64 characters.
+    //= references/rfc/rfc9651.txt#section-4.2.3.2
+    //# 7.  If parameters already contains a key param_key (comparing
+    //#     character for character), overwrite its value with
+    //#     param_value.
+    //#
+    //# 8.  Otherwise, append key param_key with value param_value to
+    //#     parameters.
     fn parse_parameters(&mut self) -> Result<Parameters, StructuredFieldError> {
         let mut entries = Vec::<(String, BareItem)>::new();
         while self.consume_if(b';') {
@@ -272,6 +329,10 @@ impl<'a> Parser<'a> {
         let integer_digits = &self.input[integer_start..self.pos];
 
         if self.consume_if(b'.') {
+            //= references/rfc/rfc9651.txt#section-3.3.2
+            //# Decimals are numbers with an integer and a fractional component.  The
+            //# integer component has at most 12 digits; the fractional component has
+            //# at most three digits.
             if integer_digits.len() > 12 {
                 return Err(StructuredFieldError::Parse);
             }
@@ -294,6 +355,10 @@ impl<'a> Parser<'a> {
                 is_decimal: true,
             })
         } else {
+            //= references/rfc/rfc9651.txt#section-3.3.1
+            //# Integers have a range of -999,999,999,999,999 to 999,999,999,999,999
+            //# inclusive (i.e., up to fifteen digits, signed), for IEEE 754
+            //# compatibility [IEEE754].
             if integer_digits.len() > 15 {
                 return Err(StructuredFieldError::Parse);
             }
@@ -305,6 +370,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    //= references/rfc/rfc9651.txt#section-3.3.3
+    //# Note that Strings only use DQUOTE as a delimiter; single quotes do
+    //# not delimit Strings.  Furthermore, only DQUOTE and "\" can be
+    //# escaped; other characters after "\" MUST cause parsing to fail.
+    //= references/rfc/rfc9651.txt#section-3.3.3
+    //# Parsers MUST support Strings (after any decoding) with at least 1024
+    //# characters.
     fn parse_string(&mut self) -> Result<BareItem, StructuredFieldError> {
         if !self.consume_if(b'"') {
             return Err(StructuredFieldError::Parse);
@@ -326,12 +398,14 @@ impl<'a> Parser<'a> {
                     out.push(next as char);
                 }
                 b'"' => return Ok(BareItem::String(out)),
-                0x00..=0x1f | 0x7f => return Err(StructuredFieldError::Parse),
+                0x00..=0x1f | 0x7f..=0xff => return Err(StructuredFieldError::Parse),
                 _ => out.push(byte as char),
             }
         }
     }
 
+    //= references/rfc/rfc9651.txt#section-3.3.4
+    //# Parsers MUST support Tokens with at least 512 characters.
     fn parse_token(&mut self) -> Result<BareItem, StructuredFieldError> {
         if !self
             .peek()
@@ -353,6 +427,9 @@ impl<'a> Parser<'a> {
         )))
     }
 
+    //= references/rfc/rfc9651.txt#section-3.3.5
+    //# Parsers MUST support Byte Sequences with at least 16384 octets after
+    //# decoding.
     fn parse_byte_sequence(&mut self) -> Result<BareItem, StructuredFieldError> {
         if !self.consume_if(b':') {
             return Err(StructuredFieldError::Parse);
@@ -366,15 +443,29 @@ impl<'a> Parser<'a> {
         }
 
         let content = &self.input[start..self.pos - 1];
+        //= references/rfc/rfc9651.txt#section-4.2.7
+        //# This specification does not relax the requirements in Sections 3.1
+        //# and 3.3 of [RFC4648]; therefore, parsers MUST fail on characters
+        //# outside the base64 alphabet and on line feeds in encoded data.
         if content.iter().any(|byte| !is_base64_char(*byte)) {
             return Err(StructuredFieldError::Parse);
         }
 
+        //= references/rfc/rfc9651.txt#section-4.2.7
+        //# Because some implementations of base64 do not allow rejection of
+        //# encoded data that is not properly "=" padded (see [RFC4648],
+        //# Section 3.2), parsers SHOULD NOT fail when "=" padding is not
+        //# present, unless they cannot be configured to do so.
         let mut padded = as_ascii_string(content);
         for _ in 0..((4 - padded.len() % 4) % 4) {
             padded.push('=');
         }
-        let decoded = base64::engine::general_purpose::STANDARD
+        //= references/rfc/rfc9651.txt#section-4.2.7
+        //# Because some implementations of base64 do not allow rejection of
+        //# encoded data that has non-zero pad bits (see [RFC4648], Section 3.5),
+        //# parsers SHOULD NOT fail when non-zero pad bits are present, unless
+        //# they cannot be configured to do so.
+        let decoded = BYTE_SEQUENCE_BASE64_DECODER
             .decode(padded.as_bytes())
             .map_err(|_| StructuredFieldError::Parse)?;
         Ok(BareItem::ByteSequence(decoded))
@@ -391,6 +482,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    //= references/rfc/rfc9651.txt#section-3.3.7
+    //# Parsers MUST support Dates whose values include all days in years 1
+    //# to 9999 (i.e., -62,135,596,800 to 253,402,214,400 delta seconds from
+    //# 1970-01-01T00:00:00Z).
     fn parse_date(&mut self) -> Result<BareItem, StructuredFieldError> {
         if !self.consume_if(b'@') {
             return Err(StructuredFieldError::Parse);
@@ -405,6 +500,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    //= references/rfc/rfc9651.txt#section-4.2.10
+    //# 3.  If char is "%":
+    //#
+    //#     1.  Let octet_hex be the result of consuming two characters
+    //#         from input_string.  If there are not two characters, fail
+    //#         parsing.
+    //#
+    //#     2.  If octet_hex contains characters outside the range
+    //#         %x30-39 or %x61-66 (i.e., it is not in 0-9 or lowercase
+    //#         a-f), fail parsing.
+    //#
+    //#     3.  Let octet be the result of hex decoding octet_hex
+    //#         (Section 8 of [RFC4648]).
+    //#
+    //#     4.  Append octet to byte_array.
+    //#
+    //# 4.  If char is DQUOTE:
+    //#
+    //#     1.  Let unicode_sequence be the result of decoding byte_array
+    //#         as a UTF-8 string (Section 3 of [UTF8]).  Fail parsing if
+    //#         decoding fails.
+    //#
+    //#     2.  Return unicode_sequence.
     fn parse_display_string(&mut self) -> Result<BareItem, StructuredFieldError> {
         if !self.consume_if(b'%') || !self.consume_if(b'"') {
             return Err(StructuredFieldError::Parse);
@@ -415,7 +533,7 @@ impl<'a> Parser<'a> {
             let Some(byte) = self.consume() else {
                 return Err(StructuredFieldError::Parse);
             };
-            if byte.is_ascii_control() || byte == 0x7f {
+            if matches!(byte, 0x00..=0x1f | 0x7f..=0xff) {
                 return Err(StructuredFieldError::Parse);
             }
             match byte {

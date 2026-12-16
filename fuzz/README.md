@@ -125,6 +125,13 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   8.4, 8.4.1) with raw bytes and structure-aware generators verifying token
   grammar, quoted-string `quoted-pair` round-trips, strict CTL/CRLF rejection,
   quote-aware splitting, and single- vs. multi-header `Content-Encoding` parity.
+- `parse_structured_fields`: fuzzes internal `aioduct::structured_fields`
+  (RFC 9651 §§3–4) across Dictionary, List, and Item entry points with raw
+  UTF-8/lossy inputs and structure-aware generators verifying AST round-trip
+  idempotence, canonical serialization, inner-list/parameter whitespace and
+  key rules, 15-digit integer and 12.3 decimal bounds, unpadded and non-zero
+  pad-bit base64 byte sequences, display strings, duplicate last-wins
+  overwrites, and strict CTL/escape/non-ASCII rejection.
 
 ## Common commands
 
@@ -154,6 +161,7 @@ just fuzz-check parse_dns_system_conf
 just fuzz-check fuzz_dns_exchange_lookup
 just fuzz-check parse_multipart
 just fuzz-check parse_http_field
+just fuzz-check parse_structured_fields
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -178,6 +186,7 @@ just fuzz-explore parse_dns_system_conf 30
 just fuzz-explore fuzz_dns_exchange_lookup 30
 just fuzz-explore parse_multipart 30
 just fuzz-explore parse_http_field 30
+just fuzz-explore parse_structured_fields 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz
