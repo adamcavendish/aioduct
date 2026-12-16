@@ -10,13 +10,6 @@ Async-native Rust HTTP client built directly on **hyper 1.x** — no hyper-util,
 
 [Documentation](https://adamcavendish.github.io/aioduct/) | [API Reference](https://docs.rs/aioduct) | [Crates.io](https://crates.io/crates/aioduct)
 
-## 0.2.6
-
-This release fixes HTTP/2 stream resets from google.com by generating automatic
-`Host` only for HTTP/1. Explicit and signed Host fields remain supported.
-See the [changelog](CHANGELOG.md#026---2026-09-28) for the `Vary: Host` cache
-compatibility change and other release notes.
-
 ## Why aioduct?
 
 - **reqwest** depends on hyper-util's `legacy::Client`, wrapping hyper 0.x-style patterns over hyper 1.x with years of backwards-compatibility baggage.
