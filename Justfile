@@ -174,26 +174,31 @@ test-wasmtime-e2e:
 
 # ---------- Coverage ----------
 
+coverage_ignore_regex := "(^|/)crates/aioduct-test-"
+
 # Show coverage summary table
+[env('LLVM_PROFILE_FILE_NAME', 'aioduct-%4m.profraw')]
 coverage:
     cargo llvm-cov clean --workspace
     cargo llvm-cov nextest -p aioduct --features {{ all_features_ring }} --no-report
-    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean
+    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean --ignore-filename-regex '{{ coverage_ignore_regex }}'
 
 # Generate HTML coverage report and open in browser
+[env('LLVM_PROFILE_FILE_NAME', 'aioduct-%4m.profraw')]
 coverage-html:
     mkdir -p coverage/html
     cargo llvm-cov clean --workspace
     cargo llvm-cov nextest -p aioduct --features {{ all_features_ring }} --no-report
-    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean --html --output-dir coverage/html
+    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean --ignore-filename-regex '{{ coverage_ignore_regex }}' --html --output-dir coverage/html
     open coverage/html/index.html 2>/dev/null || xdg-open coverage/html/index.html 2>/dev/null || true
 
 # Generate LCOV output for CI/editors
+[env('LLVM_PROFILE_FILE_NAME', 'aioduct-%4m.profraw')]
 coverage-lcov:
     mkdir -p coverage
     cargo llvm-cov clean --workspace
     cargo llvm-cov nextest -p aioduct --features {{ all_features_ring }} --no-report
-    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean --lcov --output-path coverage/lcov.info
+    cargo llvm-cov nextest -p aioduct --features {{ all_features_aws_lc_rs }} --no-clean --ignore-filename-regex '{{ coverage_ignore_regex }}' --lcov --output-path coverage/lcov.info
 
 # ---------- Miri ----------
 

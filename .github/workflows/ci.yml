@@ -268,6 +268,7 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
+      LLVM_PROFILE_FILE_NAME: "aioduct-%4m.profraw"
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -279,7 +280,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: coverage-mold
-      - run: cargo llvm-cov nextest -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --lcov --output-path lcov.info
+      - name: Run coverage tests and export LCOV
+        run: |
+          cargo llvm-cov nextest -p aioduct \
+            --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" \
+            --ignore-filename-regex '(^|/)crates/aioduct-test-' \
+            --lcov --output-path lcov.info
+          rm -f target/llvm-cov-target/*.profraw target/llvm-cov-target/*.profdata
       - uses: codecov/codecov-action@v6
         with:
           files: lcov.info
