@@ -207,10 +207,21 @@ impl ResponseHeaderPolicy {
         } else if self.protocol == HeaderProtocol::Http2 {
             trailer_policy.require_strict_field_values_for_version(self.downstream_version());
         }
+        //= references/rfc/rfc9110.txt#section-15.2
+        //# A 1xx response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
+        //
+        //= references/rfc/rfc9110.txt#section-15.3.5
+        //# A 204 response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
+        //
+        //= references/rfc/rfc9110.txt#section-15.4.5
+        //# A 304 response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
         let response_allows_body = response_allows_body(&self.request_method, status);
         if self.protocol == HeaderProtocol::Http10
-            || (self.protocol == HeaderProtocol::Http11
-                && (!response_allows_body || !self.downstream_accepts_trailers))
+            || !response_allows_body
+            || (self.protocol == HeaderProtocol::Http11 && !self.downstream_accepts_trailers)
         {
             trailer_policy.disallow_trailers();
         }
@@ -420,6 +431,7 @@ fn sanitize_bodyless_framing(
     headers: &mut HeaderMap,
 ) {
     headers.remove(TRANSFER_ENCODING);
+    headers.remove(http::header::TRAILER);
     if *method == http::Method::HEAD || status == http::StatusCode::NOT_MODIFIED {
         return;
     }
@@ -429,6 +441,16 @@ fn sanitize_bodyless_framing(
     }
 }
 
+//= references/rfc/rfc9110.txt#section-6.5.1
+//# The presence of the keyword "trailers" in the TE header field
+//# (Section 10.1.4) of a request indicates that the client is willing to
+//# accept trailer fields, on behalf of itself and any downstream
+//# clients.
+//
+//= references/rfc/rfc9110.txt#section-10.1.4
+//# A sender of TE MUST also send a "TE" connection option within the
+//# Connection header field (Section 7.6.1) to inform intermediaries not
+//# to forward this field.
 pub(crate) fn downstream_accepts_response_trailers(
     version: http::Version,
     headers: &HeaderMap,
@@ -437,18 +459,44 @@ pub(crate) fn downstream_accepts_response_trailers(
         http::Version::HTTP_10 => false,
         http::Version::HTTP_11 => {
             connection_options(headers).contains(&TE)
-                && headers.get_all(TE).iter().any(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value
-                            .split(',')
-                            .map(str::trim)
-                            .any(|token| token.eq_ignore_ascii_case("trailers"))
-                    })
-                })
+                && te_contains_trailers(headers.get_all(TE).iter())
         }
         http::Version::HTTP_2 | http::Version::HTTP_3 => true,
         _ => false,
     }
+}
+
+fn te_contains_trailers<'a>(values: impl IntoIterator<Item = &'a HeaderValue>) -> bool {
+    values.into_iter().any(|value| {
+        split_quoted_comma_list(value.as_bytes())
+            .into_iter()
+            .map(trim_ows)
+            .any(|member| member.eq_ignore_ascii_case(b"trailers"))
+    })
+}
+
+fn split_quoted_comma_list(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut members = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                members.push(&bytes[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    members.push(&bytes[start..]);
+    members
 }
 
 pub(crate) fn is_h1_upgrade(headers: &HeaderMap) -> bool {
@@ -494,8 +542,7 @@ pub(crate) fn sanitize_request(
     let te_values: Vec<HeaderValue> = headers.get_all(TE).iter().cloned().collect();
     let preserve_h1_te_trailers = protocol == HeaderProtocol::Http11
         && downstream_accepts_trailers
-        && !te_values.is_empty()
-        && validate_te_trailers(&te_values).is_ok();
+        && te_contains_trailers(te_values.iter());
     let upgrade_values = if h1_upgrade_request {
         if protocol != HeaderProtocol::Http11 {
             return Err(AioductError::Unsupported(
@@ -652,6 +699,22 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 //# name as the connection-option, and then remove the Connection header
 //# field itself (or replace it with the intermediary's own control
 //# options for the forwarded message).
+//
+//= references/rfc/rfc9110.txt#section-7.6.1
+//# Furthermore, intermediaries SHOULD remove or replace fields that are
+//# known to require removal before forwarding, whether or not they
+//# appear as a connection-option, after applying those fields'
+//# semantics.  This includes but is not limited to:
+//#
+//# *  Proxy-Connection (Appendix C.2.2 of [HTTP/1.1])
+//#
+//# *  Keep-Alive (Section 19.7.1 of [RFC2068])
+//#
+//# *  TE (Section 10.1.4)
+//#
+//# *  Transfer-Encoding (Section 6.1 of [HTTP/1.1])
+//#
+//# *  Upgrade (Section 7.8)
 //
 //= references/rfc/rfc9113.txt#section-8.2.2
 //# An intermediary transforming an HTTP/1.x message to HTTP/2 MUST
@@ -861,6 +924,10 @@ fn restore_h1_upgrade_request(
     }
 }
 
+//= references/rfc/rfc9110.txt#section-10.1.4
+//# A sender of TE MUST also send a "TE" connection option within the
+//# Connection header field (Section 7.6.1) to inform intermediaries not
+//# to forward this field.
 pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     headers.insert(CONNECTION, HeaderValue::from_static("TE"));
     headers.insert(TE, HeaderValue::from_static("trailers"));

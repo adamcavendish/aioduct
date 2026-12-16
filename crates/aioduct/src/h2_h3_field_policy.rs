@@ -21,6 +21,8 @@ pub(crate) const FORBIDDEN_TRAILER_FIELDS: &[&str] = &[
     "accept-language",
     "age",
     "allow",
+    "alt-svc",
+    "alt-used",
     "authorization",
     "cache-control",
     "connection",
@@ -36,6 +38,7 @@ pub(crate) const FORBIDDEN_TRAILER_FIELDS: &[&str] = &[
     "early-data",
     "expect",
     "expires",
+    "forwarded",
     "from",
     "host",
     "http2-settings",
@@ -48,12 +51,14 @@ pub(crate) const FORBIDDEN_TRAILER_FIELDS: &[&str] = &[
     "last-modified",
     "location",
     "max-forwards",
+    "pragma",
     "proxy-authenticate",
     "proxy-authorization",
     "proxy-connection",
     "range",
     "referer",
     "retry-after",
+    "server",
     "set-cookie",
     "strict-transport-security",
     "te",
@@ -62,6 +67,7 @@ pub(crate) const FORBIDDEN_TRAILER_FIELDS: &[&str] = &[
     "upgrade",
     "user-agent",
     "vary",
+    "via",
     "warning",
     "www-authenticate",
 ];
@@ -190,9 +196,21 @@ impl H2H3FieldPolicy {
         trailers: &HeaderMap,
     ) -> Result<(), AioductError> {
         self.validate_field_values(trailers, "trailer")?;
+        //= references/rfc/rfc9110.txt#section-15.2
+        //# A 1xx response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
+        //
+        //= references/rfc/rfc9110.txt#section-15.3.5
+        //# A 204 response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
+        //
+        //= references/rfc/rfc9110.txt#section-15.4.5
+        //# A 304 response is terminated by the end of the header section; it
+        //# cannot contain content or trailers.
         if self.direction == FieldDirection::Response
             && let Some(status) = status
-            && matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+            && (status.is_informational()
+                || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED))
         {
             return Err(AioductError::InvalidHeader(format!(
                 "{} {} responses must not contain trailers",
@@ -257,6 +275,11 @@ impl H2H3FieldPolicy {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-6.5.1
+//# A sender MUST NOT
+//# generate a trailer field unless the sender knows the corresponding
+//# header field name's definition permits the field to be sent in
+//# trailers.
 pub(crate) fn is_forbidden_trailer_field(direction: FieldDirection, name: &HeaderName) -> bool {
     FORBIDDEN_TRAILER_FIELDS
         .iter()
@@ -385,8 +408,44 @@ mod tests {
             request_allowed: true,
             response_allowed: true,
         },
+        TrailerCase {
+            name: "alt-svc",
+            request_allowed: false,
+            response_allowed: false,
+        },
+        TrailerCase {
+            name: "alt-used",
+            request_allowed: false,
+            response_allowed: false,
+        },
+        TrailerCase {
+            name: "forwarded",
+            request_allowed: false,
+            response_allowed: false,
+        },
+        TrailerCase {
+            name: "pragma",
+            request_allowed: false,
+            response_allowed: false,
+        },
+        TrailerCase {
+            name: "server",
+            request_allowed: false,
+            response_allowed: false,
+        },
+        TrailerCase {
+            name: "via",
+            request_allowed: false,
+            response_allowed: false,
+        },
     ];
 
+    //= references/rfc/rfc9110.txt#section-6.5.1
+    //= type=test
+    //# A sender MUST NOT
+    //# generate a trailer field unless the sender knows the corresponding
+    //# header field name's definition permits the field to be sent in
+    //# trailers.
     #[test]
     fn trailer_policy_is_protocol_consistent_and_direction_aware() {
         for protocol in [FieldProtocol::Http2, FieldProtocol::Http3] {
@@ -655,6 +714,43 @@ mod tests {
                         "{protocol:?} {direction:?} accepted padded trailer {padded:?}"
                     );
                 }
+            }
+        }
+    }
+
+    //= references/rfc/rfc9110.txt#section-15.2
+    //= type=test
+    //# A 1xx response is terminated by the end of the header section; it
+    //# cannot contain content or trailers.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.5
+    //= type=test
+    //# A 204 response is terminated by the end of the header section; it
+    //# cannot contain content or trailers.
+    //
+    //= references/rfc/rfc9110.txt#section-15.4.5
+    //= type=test
+    //# A 304 response is terminated by the end of the header section; it
+    //# cannot contain content or trailers.
+    #[test]
+    fn h2_and_h3_reject_trailers_on_1xx_204_and_304_responses() {
+        for protocol in [FieldProtocol::Http2, FieldProtocol::Http3] {
+            let policy = H2H3FieldPolicy::new(protocol, FieldDirection::Response);
+            for status in [
+                StatusCode::CONTINUE,
+                StatusCode::EARLY_HINTS,
+                StatusCode::NO_CONTENT,
+                StatusCode::NOT_MODIFIED,
+            ] {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("x-checksum", HeaderValue::from_static("sha256=abc"));
+                let err = policy
+                    .validate_trailers(Some(status), &trailers)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("must not contain trailers"),
+                    "{protocol:?} {status}: {err}"
+                );
             }
         }
     }
