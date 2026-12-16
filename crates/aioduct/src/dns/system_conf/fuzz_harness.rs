@@ -240,15 +240,22 @@ fn verify_hosts_table(hosts: &HostsTable, raw: &[u8]) -> Result<(), String> {
         }
         if let Some(ips) = ips {
             verify_unique(ips, "HostsTable ips")?;
-            if let Some(v4) = hosts.lookup_with_family(probe, 80, AddressFamily::Ipv4Only)
-                && !v4.iter().all(SocketAddr::is_ipv4)
-            {
-                return Err("HostsTable Ipv4Only returned non-IPv4".to_owned());
+            if let Some(v4) = hosts.lookup_with_family(probe, 80, AddressFamily::Ipv4Only) {
+                verify_unique(&v4, "HostsTable Ipv4Only")?;
+                if !v4.iter().all(SocketAddr::is_ipv4) {
+                    return Err("HostsTable Ipv4Only returned non-IPv4".to_owned());
+                }
             }
-            if let Some(v6) = hosts.lookup_with_family(probe, 80, AddressFamily::Ipv6Only)
-                && !v6.iter().all(SocketAddr::is_ipv6)
-            {
-                return Err("HostsTable Ipv6Only returned non-IPv6".to_owned());
+            if let Some(v6) = hosts.lookup_with_family(probe, 80, AddressFamily::Ipv6Only) {
+                verify_unique(&v6, "HostsTable Ipv6Only")?;
+                if !v6
+                    .iter()
+                    .all(|addr| addr.is_ipv6() && addr.ip().to_canonical().is_ipv6())
+                {
+                    return Err(
+                        "HostsTable Ipv6Only returned non-IPv6 or IPv4-mapped IPv6".to_owned()
+                    );
+                }
             }
         }
     }
@@ -764,13 +771,29 @@ fn check_structured_hosts(
     if with_dot != Some(expected.as_slice()) {
         return Err("structured hosts case/trailing-dot lookup mismatch".to_owned());
     }
-    let v4_only = table.lookup_with_family(&input.host_name, 443, AddressFamily::Ipv4Only);
-    if v4_only != Some(vec![SocketAddr::new(IpAddr::V4(input.ipv4_a), 443)]) {
-        return Err("structured hosts Ipv4Only mismatch".to_owned());
+    let mut expected_v4 = vec![SocketAddr::new(IpAddr::V4(input.ipv4_a), 443)];
+    if let Some(mapped_v4) = input.ipv6_a.to_ipv4_mapped()
+        && mapped_v4 != input.ipv4_a
+    {
+        expected_v4.push(SocketAddr::new(IpAddr::V4(mapped_v4), 443));
     }
+    let v4_only = table.lookup_with_family(&input.host_name, 443, AddressFamily::Ipv4Only);
+    if v4_only.as_deref() != Some(expected_v4.as_slice()) {
+        return Err(format!(
+            "structured hosts Ipv4Only mismatch: got {v4_only:?}, expected {:?}",
+            Some(expected_v4)
+        ));
+    }
+    let expected_v6 = if input.ipv6_a.to_ipv4_mapped().is_some() {
+        None
+    } else {
+        Some(vec![SocketAddr::new(IpAddr::V6(input.ipv6_a), 443)])
+    };
     let v6_only = table.lookup_with_family(&input.host_name, 443, AddressFamily::Ipv6Only);
-    if v6_only != Some(vec![SocketAddr::new(IpAddr::V6(input.ipv6_a), 443)]) {
-        return Err("structured hosts Ipv6Only mismatch".to_owned());
+    if v6_only != expected_v6 {
+        return Err(format!(
+            "structured hosts Ipv6Only mismatch: got {v6_only:?}, expected {expected_v6:?}"
+        ));
     }
 
     Ok(())
@@ -801,4 +824,73 @@ fn verify_canonical_unique_domains(domains: &[String], label: &str) -> Result<()
         verify_canonical_domain(domain, label)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input(ipv4_a: Ipv4Addr, ipv6_a: Ipv6Addr) -> StructuredSystemConfInput {
+        StructuredSystemConfInput {
+            use_bom: true,
+            use_crlf: false,
+            ipv4_a,
+            ipv4_b: Ipv4Addr::new(198, 51, 100, 53),
+            ipv6_a,
+            ipv6_b: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2),
+            zone_id: "eth0".to_owned(),
+            custom_port: 5353,
+            override_port: 8600,
+            ndots: 2,
+            timeout_secs: 5,
+            options_timeout_secs: 3,
+            attempts: 2,
+            rotate: false,
+            edns0: true,
+            use_vc: false,
+            trust_ad: false,
+            no_aaaa: false,
+            no_reload: false,
+            domain_wins_over_search: false,
+            search_domains: vec!["ns-0.corp.example".to_owned()],
+            single_domain: "corp.example".to_owned(),
+            lookup_bind_first: false,
+            include_openbsd_lookup: false,
+            use_stub_nameserver: false,
+            nss_files_first: true,
+            nss_has_resolve: false,
+            nss_has_non_default_action: false,
+            nss_unknown_module: "mod_custom".to_owned(),
+            macos_filename: "corp.example".to_owned(),
+            macos_explicit_domain: None,
+            macos_search_order: Some(10),
+            macos_mdns: false,
+            win_metric_a: 10,
+            win_metric_b: 20,
+            win_sep_idx: 0,
+            host_name: "service.example".to_owned(),
+            host_alias: "alias-svc".to_owned(),
+        }
+    }
+
+    #[test]
+    fn structured_harness_accepts_ipv4_mapped_ipv6_distinct_and_colliding() {
+        let distinct_mapped = sample_input(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(255, 255, 255, 255).to_ipv6_mapped(),
+        );
+        assert_eq!(check_structured(distinct_mapped), Ok(()));
+
+        let colliding_mapped = sample_input(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
+        );
+        assert_eq!(check_structured(colliding_mapped), Ok(()));
+
+        let native_v6 = sample_input(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+        );
+        assert_eq!(check_structured(native_v6), Ok(()));
+    }
 }
