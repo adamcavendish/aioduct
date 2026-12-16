@@ -1,0 +1,2 @@
+a=1000000000000000, b=1.0000, c="bad\escape	ctl", d=(x	y), e=:AQI
+:, f=%"bad%FF"

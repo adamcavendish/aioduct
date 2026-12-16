@@ -169,3 +169,10 @@ path = "fuzz_targets/parse_http_field.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_structured_fields"
+path = "fuzz_targets/parse_structured_fields.rs"
+test = false
+doc = false
+bench = false

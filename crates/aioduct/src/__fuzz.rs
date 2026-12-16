@@ -90,3 +90,10 @@ pub mod multipart {
 pub mod retry_after {
     pub use crate::retry::fuzz_harness::{parse_retry_after, parse_retry_after_at};
 }
+
+pub mod structured_fields {
+    pub use crate::structured_fields::fuzz_harness::{
+        check_dictionary_roundtrip, check_item_roundtrip, check_list_roundtrip,
+        parse_dictionary_serialized, parse_item_serialized, parse_list_serialized,
+    };
+}

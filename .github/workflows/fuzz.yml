@@ -104,7 +104,8 @@ jobs:
             parse_dns_system_conf \
             fuzz_dns_exchange_lookup \
             parse_multipart \
-            parse_http_field
+            parse_http_field \
+            parse_structured_fields
           do
             echo "::group::fuzz-check $target"
             just fuzz-check "$target"
@@ -152,6 +153,7 @@ jobs:
           - fuzz_dns_exchange_lookup
           - parse_multipart
           - parse_http_field
+          - parse_structured_fields
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
