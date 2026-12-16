@@ -69,7 +69,6 @@ pub(crate) enum Capability {
     Dns,
     Dot,
     Doh,
-    HickoryDns,
     Json,
     Gzip,
     Brotli,
@@ -89,7 +88,6 @@ impl Capability {
             Self::Dns => "dns",
             Self::Dot => "dot",
             Self::Doh => "doh",
-            Self::HickoryDns => "hickory_dns",
             Self::Json => "json",
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
@@ -109,7 +107,6 @@ impl Capability {
             "dns" => Some(Self::Dns),
             "dot" => Some(Self::Dot),
             "doh" => Some(Self::Doh),
-            "hickory_dns" => Some(Self::HickoryDns),
             "json" => Some(Self::Json),
             "gzip" => Some(Self::Gzip),
             "brotli" => Some(Self::Brotli),
@@ -130,7 +127,6 @@ impl Capability {
             Self::Dns => &["dns"],
             Self::Dot => &["dot"],
             Self::Doh => &["doh"],
-            Self::HickoryDns => &["hickory-dns"],
             Self::Json => &["json"],
             Self::Gzip => &["gzip"],
             Self::Brotli => &["brotli"],
@@ -500,9 +496,6 @@ pub(crate) fn resolve_features(csv: &str) -> BTreeSet<String> {
     if features.contains("doh") || features.contains("dot") {
         features.insert("dns".to_owned());
         features.insert("rustls".to_owned());
-    }
-    if features.contains("hickory-dns") {
-        features.insert("tokio".to_owned());
     }
     if features.contains("rustls-native-roots") {
         features.insert("rustls".to_owned());
@@ -1290,15 +1283,19 @@ mod tests {
 
     #[test]
     fn resolves_aioduct_feature_implications() {
-        let features = resolve_features("doh,dot");
-        assert!(features.contains("dns"));
-        assert!(features.contains("rustls"));
-        assert!(!features.contains("hickory-dns"));
-        assert!(!features.contains("tokio"));
+        let doh = resolve_features("doh");
+        assert!(doh.contains("dns"));
+        assert!(doh.contains("rustls"));
+        assert!(!doh.contains("tokio"));
 
-        let hickory = resolve_features("hickory-dns,rustls-native-roots");
-        assert!(hickory.contains("tokio"));
-        assert!(hickory.contains("rustls"));
+        let dot = resolve_features("dot");
+        assert!(dot.contains("dns"));
+        assert!(dot.contains("rustls"));
+        assert!(!dot.contains("tokio"));
+
+        let native_roots = resolve_features("rustls-native-roots");
+        assert!(native_roots.contains("rustls"));
+        assert!(!native_roots.contains("tokio"));
 
         let dns_only = resolve_features("dns");
         assert!(dns_only.contains("dns"));

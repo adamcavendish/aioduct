@@ -115,11 +115,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Response<ResponseBody<M>>::upgrade()` and `BlockingResponse` native
   accessors across both modes, and re-export `ResponseBody`, `BodyNext`,
   `SseNext`, and `ByteStreamExt` at the crate root.
-- **Breaking** `HickoryResolver::new()` now queries AAAA first and A in
-  parallel, matching DNS-over-HTTPS and DNS-over-TLS. For endpoint discovery
-  with custom options, replace `Ipv4thenIpv6` or `Ipv6thenIpv4` with
-  `Ipv4AndIpv6` or `Ipv6AndIpv4`. Sequential strategies still work for
-  `resolve` and `resolve_all`.
 - **Breaking** For native endpoint discovery, replace `EndpointQuery.previous`
   and `allow_view_change` with `EndpointSelection` in `selection`. Supply the
   round's absolute `deadline` or `None`. Declare stable family coverage in
@@ -370,9 +365,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SendMode` retry `ResponseDisposition::Retry` observer events to match
   `LocalMode`, and expose `BlockingResponse::json()` generically for all
   `ResponseExt` implementations.
-- Attribute trusted NXDOMAIN and NODATA responses to the selected Hickory
-  service when the CNAME chain reaches the negative answer's target and
-  the SOA covers that target. Unverified negatives remain failures.
 - Enforce `write_timeout()` when HTTP/1.1 or HTTP/2 stops accepting upload
   data. Stalled producers and transport backpressure now surface as
   `AioductError::WriteTimeout` on Tokio, smol, and compio.
@@ -439,6 +431,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rust 1.99 Clippy compatibility.
 
 ### Removed
+- **Breaking** Remove the `hickory-dns` Cargo feature, `aioduct::hickory`,
+  `HickoryResolver`, and the `hickory-resolver` dependency. Migrate to the
+  runtime-agnostic `dns`, `dot`, and `doh` features (`DnsResolver`,
+  `DnsConfig`, and `HttpEngineBuilder::{dns, dns_from_system, dns_over_tls, dns_over_https}`),
+  which run natively across Tokio, smol, compio, and blocking clients without
+  requiring Tokio.
 - **Breaking** Remove the `wasm` feature, `aioduct::wasm`, `WasmClient`, and
   `OwnedWasmRequestBuilder`. Browser and Worker applications should use their
   host's Fetch API or a Fetch-based client. The `wasi-p2` guest client and

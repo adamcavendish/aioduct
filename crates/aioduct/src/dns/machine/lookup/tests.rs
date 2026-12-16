@@ -796,10 +796,12 @@ fn lookup_order_honors_files_and_dns_permutations() {
         vec!["10.0.0.5:80".parse().unwrap()]
     );
     let (_, actions) = env.start_resolve(ResolveRequest::new("missing.example", 80));
+    let miss = expect_finish_addresses(actions).unwrap_err();
     assert!(matches!(
-        expect_finish_addresses(actions).unwrap_err(),
-        AioductError::Io(io) if io.kind() == io::ErrorKind::AddrNotAvailable
+        miss,
+        AioductError::Io(ref io) if io.kind() == io::ErrorKind::AddrNotAvailable
     ));
+    assert!(miss.is_dns(), "static hosts miss must satisfy is_dns()");
 
     // 4. `[Dns]`: skips hosts completely and sends DNS query.
     let mut env = TestEnv::new(true)
@@ -812,7 +814,7 @@ fn lookup_order_honors_files_and_dns_permutations() {
     assert_eq!(sent.qname(), &name("app.example."));
 }
 
-// ── Tests: Discovery, search, selection, CNAME, negatives (hickory parity) ──
+// ── Tests: Discovery, search, selection, CNAME, negatives ──────────────────
 
 #[test]
 fn endpoint_resolution_returns_first_family_and_pins_selected_search_name() {
@@ -2670,6 +2672,27 @@ fn failover_config_builders_and_empty_source_edge_cases() {
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::Permanent
     );
+    assert!(err.is_dns(), "NoNameServers failure must satisfy is_dns()");
+
+    // Ordinary NXDOMAIN lookup producing no addresses must also satisfy is_dns().
+    let mut env = TestEnv::new(true);
+    let (mut m, actions) = env.start_resolve(
+        ResolveRequest::new("missing.test.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_a = take_single_query(actions);
+    let actions = env.respond(
+        &mut m,
+        &q_a,
+        Rcode::NxDomain,
+        Vec::new(),
+        vec![soa_rr("test.", 30, 30)],
+    );
+    let nx_err = expect_finish_addresses(actions).unwrap_err();
+    assert!(matches!(
+        nx_err,
+        AioductError::Io(ref io) if io.kind() == io::ErrorKind::AddrNotAvailable
+    ));
+    assert!(nx_err.is_dns(), "ordinary NXDOMAIN must satisfy is_dns()");
 }
 
 #[test]

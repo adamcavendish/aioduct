@@ -71,10 +71,18 @@ test("DoT and DoH imply native dns and rustls without requiring Tokio", () => {
     setFeature(bothSelected, "dns", false);
     assert.deepEqual(resolveFeatures(bothSelected).features, new Set(["tokio"]));
 
-    const hickory = new Set(["compio", "hickory-dns"]);
-    assert.deepEqual(resolveFeatures(hickory).features, new Set(["compio", "hickory-dns", "tokio"]));
-    setFeature(hickory, "hickory-dns", false);
-    assert.deepEqual(resolveFeatures(hickory).features, new Set(["compio"]));
+    const nativeDns = new Set(["compio", "dns", "dot", "doh", "json"]);
+    setFeature(nativeDns, "wasi-p2", true);
+    const wasiState = resolveFeatures(nativeDns);
+    assert.deepEqual(wasiState.features, new Set(["wasi-p2", "json"]));
+    assert.ok(wasiState.disabled.has("dns"));
+    assert.ok(wasiState.disabled.has("dot"));
+    assert.ok(wasiState.disabled.has("doh"));
+    selectRuntime(nativeDns, "smol");
+    assert.deepEqual(
+        resolveFeatures(nativeDns).features,
+        new Set(["smol", "dns", "dot", "doh", "json", "rustls", "rustls-ring"]),
+    );
 });
 
 test("the example follows runtime edits and ignores unrelated changes", () => {

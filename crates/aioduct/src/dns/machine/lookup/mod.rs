@@ -541,7 +541,7 @@ impl LookupMachine {
 
             if !lookup_order.contains(&LookupSource::Dns) {
                 self.finish_err(no_addresses_error(
-                    "hostname not found in static hosts table",
+                    "DNS lookup: hostname not found in static hosts table",
                 ));
                 return;
             }
@@ -1173,7 +1173,7 @@ impl LookupMachine {
             if self.mode.is_endpoints() {
                 no_addresses_error("no endpoint search name resolved")
             } else {
-                no_addresses_error("no addresses found for hostname")
+                no_addresses_error("DNS lookup found no addresses for hostname")
             }
         });
         self.finish_err(err);

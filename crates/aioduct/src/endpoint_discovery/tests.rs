@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
-use crate::EndpointDiscoveryErrorKind::{Permanent, ServFail, Timeout, Transient};
 use crate::{NoEndpointsReason, retry::is_retryable_error};
 
 fn discovery(source: AioductError) -> AioductError {
@@ -36,32 +34,189 @@ fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
     ))));
 }
 
-#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
 #[test]
-fn hickory_transient_errors_are_classified_without_parsing_messages() {
+fn dns_exchange_errors_are_classified_without_parsing_messages() {
+    use crate::EndpointDiscoveryErrorKind::{Io, Permanent, ServFail, Timeout, Transient};
+    use crate::dns::wire::WireError;
+
+    let server = "127.0.0.1:53".parse().unwrap();
+    let url: http::Uri = "https://infer.test/".parse().unwrap();
+
     for (source, expected, retry, timeout) in [
-        (NetError::Timeout, Timeout, true, true),
-        (NetError::Busy, Transient, true, false),
         (
-            NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail)),
+            AioductError::Other(Box::new(ExchangeError::TimedOut)),
+            Timeout,
+            true,
+            true,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::TimedOut,
+            })),
+            Timeout,
+            true,
+            true,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
+            })),
             ServFail,
             true,
             false,
         ),
         (
-            NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)),
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::ServerRcode(Rcode::Refused),
+            })),
             Permanent,
             false,
             false,
         ),
+        (
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
+                    message: "connection refused".to_owned(),
+                }),
+            })),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Io {
+                    message: "broken pipe".to_owned(),
+                }),
+            })),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                last_server: server,
+                last_failure: ServerFailureKind::Transport(ExchangeTransportError::UnexpectedEof),
+            })),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::NoNameServers)),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName))),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "DNS socket timed out",
+            ))),
+            Io(ErrorKind::TimedOut),
+            true,
+            true,
+        ),
+        (
+            AioductError::Other(Box::new(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "DNS query denied",
+            ))),
+            Io(ErrorKind::PermissionDenied),
+            false,
+            false,
+        ),
+        (
+            AioductError::Context {
+                url: Some(Box::new(url.clone())),
+                remote_addr: None,
+                source: Box::new(ExchangeError::AllServersFailed {
+                    last_server: server,
+                    last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
+                }),
+            },
+            ServFail,
+            true,
+            false,
+        ),
+        (
+            AioductError::Context {
+                url: Some(Box::new(url.clone())),
+                remote_addr: None,
+                source: Box::new(std::io::Error::new(
+                    ErrorKind::ConnectionReset,
+                    "DNS connection reset",
+                )),
+            },
+            Io(ErrorKind::ConnectionReset),
+            true,
+            false,
+        ),
+        (
+            AioductError::Context {
+                url: Some(Box::new(url.clone())),
+                remote_addr: None,
+                source: Box::new(
+                    AioductError::Other(Box::new(ExchangeError::TimedOut)).with_url(url.clone()),
+                ),
+            },
+            Timeout,
+            true,
+            true,
+        ),
     ] {
-        let error = discovery(AioductError::Other(Box::new(source)));
+        assert!(source.is_dns(), "source should match is_dns(): {source:?}");
+        let error = discovery(source);
         assert!(
-            matches!(error.inner(), Some(AioductError::EndpointDiscovery {kind, ..}) if *kind == expected)
+            matches!(error.inner(), Some(AioductError::EndpointDiscovery { kind, .. }) if *kind == expected),
+            "unexpected classification for {error:?}, expected {expected:?}"
         );
         assert_eq!(is_retryable_error(&error), retry, "{error:?}");
-        assert_eq!(error.is_timeout(), timeout);
+        assert_eq!(error.is_timeout(), timeout, "{error:?}");
+        assert!(error.is_dns(), "{error:?}");
     }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("custom resolver failure")]
+    struct CustomResolverError;
+
+    for source in [
+        AioductError::Other(Box::new(CustomResolverError)),
+        AioductError::Context {
+            url: Some(Box::new(url)),
+            remote_addr: None,
+            source: Box::new(CustomResolverError),
+        },
+    ] {
+        assert!(!source.is_dns(), "{source:?}");
+        let error = discovery(source);
+        assert!(matches!(
+            error.inner(),
+            Some(AioductError::EndpointDiscovery {
+                kind: Permanent,
+                ..
+            })
+        ));
+        assert!(!is_retryable_error(&error));
+        assert!(!error.is_timeout());
+    }
+
+    let existing = discovery(AioductError::EndpointDiscovery {
+        kind: ServFail,
+        message: "already classified".to_owned(),
+    });
+    assert_eq!(EndpointDiscoveryErrorKind::classify(&existing), ServFail);
 }
 
 #[test]

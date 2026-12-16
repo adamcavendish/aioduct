@@ -37,20 +37,21 @@ use crate::{AddressFamily, AioductError};
 /// can return fallback answers followed by a complete primary view. A
 /// pinned query only visits the selected branch.
 ///
-/// With the `hickory-dns` feature, try Hickory before the OS resolver.
-/// Both use the same absolute deadline for endpoint discovery.
+/// With the `dns` feature, try `DnsResolver` before the OS resolver.
+/// Both use the same absolute deadline for endpoint discovery and work on any
+/// native runtime (`TokioRuntime`, `SmolRuntime`, or `CompioRuntime`).
 ///
 /// ```no_run
-/// # #[cfg(feature = "hickory-dns")]
+/// # #[cfg(all(feature = "dns", feature = "tokio"))]
 /// # fn discover() -> Result<(), aioduct::AioductError> {
 /// use std::time::{Duration, Instant};
 /// use aioduct::runtime::TokioRuntime;
 /// use aioduct::{
-///     AddressFamily, EndpointQuery, EndpointSelection, FallbackResolver,
-///     HickoryResolver, Resolve, SystemResolver,
+///     AddressFamily, DnsResolver, EndpointQuery, EndpointSelection,
+///     FallbackResolver, Resolve, SystemResolver,
 /// };
 ///
-/// let resolver = FallbackResolver::new(HickoryResolver::new()?, SystemResolver);
+/// let resolver = FallbackResolver::new(DnsResolver::from_system()?, SystemResolver);
 /// let answers = resolver
 ///     .resolve_endpoints(EndpointQuery {
 ///         host: "service.example".into(),
