@@ -55,6 +55,20 @@ impl RustlsConnector {
         self.coalescing_verifier.is_some()
     }
 
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //# For "https" resources, connection reuse additionally depends on
+    //# having a certificate that is valid for the host in the URI.  The
+    //# certificate presented by the server MUST satisfy any checks that the
+    //# client would perform when forming a new TLS connection for the host
+    //# in the URI.
+    //
+    //= references/rfc/rfc9110.txt#section-4.3.4
+    //# In general, a client MUST verify the service identity using the
+    //# verification process defined in Section 6 of [RFC6125].  The client
+    //# MUST construct a reference identity from the service's host: if the
+    //# host is a literal IP address (Section 4.3.5), the reference identity
+    //# is an IP-ID, otherwise the host is a name and the reference identity
+    //# is a DNS-ID.
     pub(crate) fn verifies_origin(&self, chain: &[CertificateDer<'_>], host: &str) -> bool {
         let (Some(verifier), Some((leaf, intermediates)), Ok(name), Some(now)) = (
             &self.coalescing_verifier,

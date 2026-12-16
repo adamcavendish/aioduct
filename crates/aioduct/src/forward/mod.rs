@@ -61,6 +61,16 @@ pub(crate) fn validate_h2_authority_and_host(
     request_target::validate_h2_authority_and_host(uri, headers)
 }
 
+pub(crate) fn validate_connect_authority(
+    authority: &http::uri::Authority,
+) -> Result<(), AioductError> {
+    request_target::validate_connect_authority(authority)
+}
+
+pub(crate) fn is_valid_token(value: &[u8]) -> bool {
+    hop_by_hop::valid_token(value)
+}
+
 pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     hop_by_hop::restore_h1_te_trailers(headers);
 }

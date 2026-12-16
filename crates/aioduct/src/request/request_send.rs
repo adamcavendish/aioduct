@@ -372,6 +372,11 @@ where
                     if recovered_421 && resp.status() == http::StatusCode::MISDIRECTED_REQUEST {
                         return Ok(resp);
                     }
+                    //= references/rfc/rfc9110.txt#section-15.5.20
+                    //# A client that receives a 421 (Misdirected Request) response MAY retry
+                    //# the request, whether or not the request method is idempotent, over a
+                    //# different connection, such as a fresh connection specific to the
+                    //# target resource's origin, or via an alternative service [ALTSVC].
                     let default_should_retry = config.retry_on_status
                         && (rejected.is_some()
                             || (crate::retry::is_retryable_status(resp.status())

@@ -174,6 +174,10 @@ impl TlsInfo {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-4.3.5
+//# A reference identity of type IP-ID matches if the address is
+//# identical to an iPAddress value of the subjectAltName extension of
+//# the certificate.
 /// Extract DNS Subject Alternative Names from a DER-encoded certificate.
 #[cfg(feature = "rustls")]
 pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {

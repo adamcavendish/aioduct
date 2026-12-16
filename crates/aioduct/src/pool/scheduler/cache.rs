@@ -17,7 +17,9 @@ use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, PoolMember, S
 #[cfg(feature = "rustls")]
 use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
-use crate::pool::coalescing::{AliasCandidate, RejectedAlias, Rejections};
+use crate::pool::coalescing::{
+    AliasCandidate, RejectedAlias, Rejections, san_lookup_name, wildcard_san_suffix,
+};
 use crate::pool::{
     ExchangeBudget, Expiry, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin,
     PooledConnection, ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
@@ -45,8 +47,12 @@ pub(super) fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<Vec
 }
 
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
-fn with_wildcard_name<R>(host: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
-    let (_, suffix) = host.split_once('.')?;
+fn with_wildcard_name<R>(
+    origin: &PoolOrigin,
+    lookup: &str,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
+    let suffix = wildcard_san_suffix(origin, lookup)?;
     let total = 2 + suffix.len();
     if total <= 256 {
         let mut buf = [0u8; 256];
@@ -723,7 +729,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             return false;
         }
         let target = route.target;
-        let host = target.origin.host_str();
+        let host = san_lookup_name(&target.origin);
         let state = self.lock_state();
         let idle = &state.cached;
         let mut eligible = |san: &str| {
@@ -747,7 +753,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                 })
             })
         };
-        eligible(&host) || with_wildcard_name(&host, eligible).unwrap_or(false)
+        eligible(&host) || with_wildcard_name(&target.origin, &host, eligible).unwrap_or(false)
     }
 
     #[cfg(any(feature = "rustls", test, feature = "__bench"))]
@@ -760,7 +766,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         san_index: &SanIndex,
         rejected_aliases: &mut Rejections,
     ) -> Vec<AliasCandidate> {
-        let host = target.origin.host_str();
+        let host = san_lookup_name(&target.origin);
         let state = self.lock_state();
         let mut candidates = Vec::new();
         let mut collect_for = |san: &str| {
@@ -791,7 +797,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             }
         };
         collect_for(&host);
-        with_wildcard_name(&host, collect_for);
+        with_wildcard_name(&target.origin, &host, collect_for);
         drop(state);
         if !rejected_aliases.is_empty() {
             candidates.retain(|c| !rejected_aliases.contains(c.connection, &target.origin));

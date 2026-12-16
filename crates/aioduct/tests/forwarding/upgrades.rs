@@ -695,3 +695,90 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
     );
     disposed().await;
 }
+
+//= references/rfc/rfc8441.txt#section-3
+//# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+//# client MAY use the Extended CONNECT as defined in this document when
+//# creating new streams.
+#[tokio::test]
+async fn forward_h2_extended_connect_rejected_when_peer_omits_enable_connect_protocol() {
+    use hyper::server::conn::http2 as server_http2;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let received_connect = Arc::new(AtomicUsize::new(0));
+    let server_connects = received_connect.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream.accept().await else {
+                break;
+            };
+            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let server_connects = server_connects.clone();
+            tokio::spawn(async move {
+                // Intentionally omit `.enable_connect_protocol()` so SETTINGS does not opt in.
+                let _ = server_http2::Builder::new(TokioExec)
+                    .serve_connection(
+                        io,
+                        service_fn(move |request: Request<hyper::body::Incoming>| {
+                            let server_connects = server_connects.clone();
+                            async move {
+                                if request.method() == http::Method::CONNECT {
+                                    server_connects.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                    b"ok",
+                                ))))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
+    let mut extended = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("http://downstream.test/ws")
+        .version(http::Version::HTTP_2)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    extended
+        .extensions_mut()
+        .insert(aioduct::Protocol::from_static("websocket"));
+
+    let error = client
+        .forward(extended)
+        .upstream(
+            format!("http://{upstream_addr}")
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .h2c()
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, aioduct::AioductError::Unsupported(ref msg) if msg.contains("SETTINGS_ENABLE_CONNECT_PROTOCOL")),
+        "{error:?}"
+    );
+    assert_eq!(
+        received_connect.load(Ordering::SeqCst),
+        0,
+        "client must not send :protocol before peer advertises SETTINGS_ENABLE_CONNECT_PROTOCOL=1"
+    );
+
+    // The healthy HTTP/2 connection remains usable for ordinary requests.
+    let follow_up = client
+        .get(&format!("http://{upstream_addr}/ok"))
+        .unwrap()
+        .h2c_prior_knowledge()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow_up.status(), http::StatusCode::OK);
+    assert_eq!(follow_up.text().await.unwrap(), "ok");
+}

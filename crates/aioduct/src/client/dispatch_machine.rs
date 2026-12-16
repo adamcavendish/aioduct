@@ -733,6 +733,11 @@ pub(super) fn classify_pooled_send_result<
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
     match result {
         Ok(mut resp) => {
+            //= references/rfc/rfc9113.txt#section-9.1.1
+            //# A server that does not wish clients to reuse connections can indicate
+            //# that it is not authoritative for a request by sending a 421
+            //# (Misdirected Request) status code in response to the request (see
+            //# Section 15.5.20 of [HTTP]).
             if ctx.coalesced && resp.status() == StatusCode::MISDIRECTED_REQUEST {
                 let rejected = core.pool.reject_alias(conn, ctx.pool_key);
                 resp.extensions_mut().insert(rejected);

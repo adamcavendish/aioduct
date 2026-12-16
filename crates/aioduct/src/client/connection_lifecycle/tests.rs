@@ -611,3 +611,200 @@ fn h2_request_target_rejects_userinfo_in_authority() {
         );
     }
 }
+
+//= references/rfc/rfc9110.txt#section-9.3.6
+//= type=test
+//# CONNECT uses a special form of request target, unique to this method,
+//# consisting of only the host and port number of the tunnel
+//# destination, separated by a colon.  There is no default port; a
+//# client MUST send the port number even if the CONNECT request is based
+//# on a URI reference that contains an authority component with an
+//# elided port (Section 4.1).
+#[test]
+fn h1_connect_target_uses_authority_form_with_required_port_and_rejects_extended_connect() {
+    for (full_uri, expected) in [
+        ("http://example.com/", "example.com:80"),
+        ("https://example.com/ignored", "example.com:443"),
+        ("https://example.com:8443/", "example.com:8443"),
+        ("https://[2001:db8::1]/", "[2001:db8::1]:443"),
+    ] {
+        let full_uri: Uri = full_uri.parse().unwrap();
+        let mut req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("/")
+            .body(())
+            .unwrap();
+        prepare_h1_request_target(&mut req, &full_uri).unwrap();
+        assert_eq!(req.uri(), expected);
+        assert!(req.uri().scheme().is_none());
+        assert!(req.uri().path_and_query().is_none());
+    }
+
+    // Authority-form target without an explicit port must be rejected.
+    let no_port = Uri::builder().authority("example.com").build().unwrap();
+    let mut missing_port = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(no_port.clone())
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        prepare_h1_request_target(&mut missing_port, &no_port),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    // Extended CONNECT (:protocol) is rejected on HTTP/1.1.
+    let full_uri: Uri = "https://example.com/ws".parse().unwrap();
+    let mut extended = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(full_uri.clone())
+        .body(())
+        .unwrap();
+    extended
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    assert!(matches!(
+        prepare_h1_request_target(&mut extended, &full_uri),
+        Err(AioductError::Unsupported(_))
+    ));
+}
+
+//= references/rfc/rfc9113.txt#section-8.5
+//= type=test
+//# *  The ":method" pseudo-header field is set to CONNECT.
+//#
+//# *  The ":scheme" and ":path" pseudo-header fields MUST be omitted.
+//#
+//# *  The ":authority" pseudo-header field contains the host and port to
+//#    connect to (equivalent to the authority-form of the request-target
+//#    of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
+//
+//= references/rfc/rfc9113.txt#section-8.5
+//= type=test
+//# A CONNECT request that does not conform to these restrictions is
+//# malformed (Section 8.1.1).
+#[test]
+fn h2_connect_target_omits_scheme_and_path_and_includes_port() {
+    for (full_uri, expected) in [
+        ("https://example.com/path", "example.com:443"),
+        ("http://example.com/path", "example.com:80"),
+        ("https://[::1]/", "[::1]:443"),
+        ("https://example.com:8443/path", "example.com:8443"),
+    ] {
+        let full_uri: Uri = full_uri.parse().unwrap();
+        let mut req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("/path")
+            .body(())
+            .unwrap();
+        prepare_h2_or_h3_request_target(&mut req, &full_uri, http::Version::HTTP_2).unwrap();
+        assert!(req.uri().scheme().is_none());
+        assert!(req.uri().path_and_query().is_none());
+        assert_eq!(req.uri().authority().unwrap().as_str(), expected);
+    }
+
+    let missing_port = Uri::builder().authority("example.com").build().unwrap();
+    let mut req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(missing_port.clone())
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        prepare_h2_or_h3_request_target(&mut req, &missing_port, http::Version::HTTP_2),
+        Err(AioductError::InvalidUrl(_))
+    ));
+}
+
+//= references/rfc/rfc8441.txt#section-4
+//= type=test
+//# o  A new pseudo-header field :protocol MAY be included on request
+//#    HEADERS indicating the desired protocol to be spoken on the tunnel
+//#    created by CONNECT.  The pseudo-header field is single valued and
+//#    contains a value from the "Hypertext Transfer Protocol (HTTP)
+//#    Upgrade Token Registry" located at
+//#    <https://www.iana.org/assignments/http-upgrade-tokens/>
+//
+//= references/rfc/rfc8441.txt#section-4
+//= type=test
+//# o  On requests that contain the :protocol pseudo-header field, the
+//#    :scheme and :path pseudo-header fields of the target URI (see
+//#    Section 5) MUST also be included.
+#[test]
+fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
+    let full_uri: Uri = "https://example.com/chat".parse().unwrap();
+    let mut valid = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(full_uri.clone())
+        .body(())
+        .unwrap();
+    valid
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    prepare_h2_or_h3_request_target(&mut valid, &full_uri, http::Version::HTTP_2).unwrap();
+    assert_eq!(valid.uri().scheme_str(), Some("https"));
+    assert_eq!(valid.uri().authority().unwrap().as_str(), "example.com");
+    assert_eq!(valid.uri().path(), "/chat");
+
+    // Authority-form target omits :scheme and :path -> must be rejected.
+    let authority_only = Uri::builder().authority("example.com:443").build().unwrap();
+    let mut missing_scheme_and_path = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(authority_only)
+        .body(())
+        .unwrap();
+    missing_scheme_and_path
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    assert!(matches!(
+        prepare_h2_or_h3_request_target(
+            &mut missing_scheme_and_path,
+            &full_uri,
+            http::Version::HTTP_2,
+        ),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    // Empty-path URI (`https://example.com?q=1`) lacks a valid `:path` -> must be rejected.
+    let empty_path: Uri = "https://example.com?q=1".parse().unwrap();
+    let mut missing_path = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(empty_path.clone())
+        .body(())
+        .unwrap();
+    missing_path
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    assert!(matches!(
+        prepare_h2_or_h3_request_target(&mut missing_path, &empty_path, http::Version::HTTP_2),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    // Invalid :protocol token -> must be rejected.
+    for invalid_protocol in ["", "two words"] {
+        let mut bad_proto = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(full_uri.clone())
+            .body(())
+            .unwrap();
+        bad_proto
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static(invalid_protocol));
+        assert!(matches!(
+            prepare_h2_or_h3_request_target(&mut bad_proto, &full_uri, http::Version::HTTP_2),
+            Err(AioductError::InvalidHeader(_))
+        ));
+    }
+
+    // HTTP/3 extended CONNECT is rejected.
+    let mut h3_req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(full_uri.clone())
+        .body(())
+        .unwrap();
+    h3_req
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    assert!(matches!(
+        prepare_h2_or_h3_request_target(&mut h3_req, &full_uri, http::Version::HTTP_3),
+        Err(AioductError::Unsupported(_))
+    ));
+}
