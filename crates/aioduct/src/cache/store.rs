@@ -97,9 +97,9 @@ impl CacheStore for InMemoryCacheStore {
             return;
         }
         if let Some(existing) = inner.entries.get_mut(&key).and_then(|variants| {
-            variants
-                .iter_mut()
-                .find(|e| e.request_vary_headers == entry.request_vary_headers)
+            variants.iter_mut().find(|e| {
+                super::policy::same_vary_key(&e.request_vary_headers, &entry.request_vary_headers)
+            })
         }) {
             *existing = entry;
             return;

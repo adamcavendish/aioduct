@@ -3,8 +3,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
-    AGE, ETAG, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RANGE,
-    VARY,
+    AGE, AUTHORIZATION, CONTENT_LOCATION, ETAG, HeaderName, HeaderValue, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
 
@@ -15,8 +15,10 @@ mod headers;
 mod policy;
 mod store;
 
+#[cfg(test)]
+pub(crate) use policy::is_response_cacheable;
 #[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) use policy::{allows_stale_on_error, is_response_cacheable};
+pub(crate) use policy::{allows_stale_on_error, can_store_response};
 pub use store::{CacheStore, InMemoryCacheStore};
 
 #[cfg(test)]
@@ -24,12 +26,18 @@ use crate::http_date::parse_http_date as httpdate_parse;
 #[cfg(test)]
 use headers::cache_timing;
 use headers::{
-    cache_timing_with_receipt, merge_revalidation_headers, parse_cache_control,
+    cache_timing_with_receipt, merge_revalidation_headers, parse_cache_control, response_date_or,
     sanitize_stored_headers, validators_match_for_freshen,
 };
-use policy::{is_cacheable_method, is_cacheable_status, is_unsafe_method, vary_matches};
+use policy::{
+    has_conditional_headers, is_cacheable_method, is_cacheable_status, is_unsafe_method,
+    resolve_same_origin_invalidation_uri, vary_matches,
+};
 
 pub(crate) fn can_store_request(method: &Method, headers: &HeaderMap) -> bool {
+    //= references/rfc/rfc9111.txt#section-5.2.1.5
+    //# The no-store request directive indicates that a cache MUST NOT store
+    //# any part of either this request or any response to it.
     is_cacheable_method(method)
         && !headers.contains_key(RANGE)
         && !parse_cache_control(headers).no_store
@@ -42,6 +50,7 @@ pub struct CacheEntry {
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
     pub(crate) stored_at: Instant,
+    pub(crate) response_date: SystemTime,
     pub(crate) max_age: Option<Duration>,
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
@@ -53,6 +62,9 @@ pub struct CacheEntry {
 }
 
 impl CacheEntry {
+    //= references/rfc/rfc9111.txt#section-4.2
+    //# response_is_fresh = (freshness_lifetime > current_age)
+    //
     //= references/rfc/rfc9111.txt#section-5.3
     //# A cache recipient MUST interpret invalid date formats, especially the
     //# value "0", as representing a time in the past (i.e., "already
@@ -145,7 +157,22 @@ impl HttpCache {
         uri: &Uri,
         request_headers: &HeaderMap,
     ) -> CacheLookup {
-        if !is_cacheable_method(method) || request_headers.contains_key(RANGE) {
+        //= references/rfc/rfc9111.txt#section-4
+        //# A cache MUST write through requests with methods that are unsafe
+        //# (Section 9.2.1 of [HTTP]) to the origin server; i.e., a cache is not
+        //# allowed to generate a reply to such a request before having forwarded
+        //# the request and having received a corresponding response.
+        //
+        //= references/rfc/rfc9111.txt#section-4.3.2
+        //# A cache MUST NOT evaluate conditional header fields that only apply
+        //# to an origin server, occur in a request with semantics that cannot be
+        //# satisfied with a cached response, or occur in a request with a target
+        //# resource for which it has no stored responses; such preconditions are
+        //# likely intended for some other (inbound) server.
+        if !is_cacheable_method(method)
+            || request_headers.contains_key(RANGE)
+            || has_conditional_headers(request_headers)
+        {
             return CacheLookup::Miss;
         }
 
@@ -159,9 +186,29 @@ impl HttpCache {
             return CacheLookup::Miss;
         }
 
+        //= references/rfc/rfc9111.txt#section-4
+        //# When more than one suitable response is stored, a cache MUST use the
+        //# most recent one (as determined by the Date header field).
+        //
+        //= references/rfc/rfc9111.txt#section-4.1
+        //# When a cache has multiple stored responses
+        //# for a target URI and one or more omits the Vary header field, the
+        //# cache SHOULD choose the most recent (see Section 4.2.3) stored
+        //# response with a valid Vary field value.
         let entry = entries
             .into_iter()
-            .find(|e| vary_matches(e, request_headers));
+            .enumerate()
+            .filter(|(_, e)| vary_matches(e, request_headers))
+            .max_by(|(idx_a, a), (idx_b, b)| {
+                let has_vary_a = a.headers.contains_key(VARY);
+                let has_vary_b = b.headers.contains_key(VARY);
+                has_vary_a
+                    .cmp(&has_vary_b)
+                    .then_with(|| a.response_date.cmp(&b.response_date))
+                    .then_with(|| a.stored_at.cmp(&b.stored_at))
+                    .then_with(|| idx_a.cmp(idx_b))
+            })
+            .map(|(_, e)| e);
         let Some(entry) = entry else {
             return CacheLookup::Miss;
         };
@@ -173,6 +220,10 @@ impl HttpCache {
         //# subsequent calculations overflows, the cache MUST consider the value
         //# to be 2147483648 (2^31) or the greatest positive integer it can
         //# conveniently represent.
+        //
+        //= references/rfc/rfc9111.txt#section-4.2.3
+        //# resident_time = now - response_time;
+        //# current_age = corrected_initial_age + resident_time;
         let age = entry
             .initial_age
             .saturating_add(captured_at.saturating_duration_since(entry.stored_at));
@@ -213,6 +264,8 @@ impl HttpCache {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(crate) fn store(
         &self,
         method: &Method,
@@ -222,10 +275,34 @@ impl HttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
     ) {
+        self.store_with_request_time(
+            method,
+            uri,
+            status,
+            headers,
+            body,
+            request_headers,
+            Instant::now(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_with_request_time(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &Bytes,
+        request_headers: &HeaderMap,
+        request_time: Instant,
+    ) {
         if !can_store_request(method, request_headers) || !is_cacheable_status(status) {
             return;
         }
 
+        let stored_at = Instant::now();
+        let response_delay = stored_at.saturating_duration_since(request_time);
         let sanitized_headers = sanitize_stored_headers(headers);
         let Some(entry) = build_cache_entry(
             status,
@@ -233,8 +310,9 @@ impl HttpCache {
             headers,
             body.clone(),
             request_headers,
-            Instant::now(),
+            stored_at,
             SystemTime::now(),
+            response_delay,
         ) else {
             return;
         };
@@ -242,10 +320,7 @@ impl HttpCache {
         self.store.put(method, uri, entry);
     }
 
-    //= references/rfc/rfc9111.txt#section-4.3.4
-    //# For each stored response identified, the cache MUST update its header
-    //# fields with the header fields provided in the 304 (Not Modified)
-    //# response, as per Section 3.2.
+    #[cfg(test)]
     pub(crate) fn revalidate(
         &self,
         method: &Method,
@@ -254,12 +329,36 @@ impl HttpCache {
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
     ) -> CachedResponse {
+        self.revalidate_with_request_time(
+            method,
+            uri,
+            cached,
+            not_modified_headers,
+            request_headers,
+            Instant::now(),
+        )
+    }
+
+    //= references/rfc/rfc9111.txt#section-4.3.4
+    //# For each stored response identified, the cache MUST update its header
+    //# fields with the header fields provided in the 304 (Not Modified)
+    //# response, as per Section 3.2.
+    pub(crate) fn revalidate_with_request_time(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        cached: CachedResponse,
+        not_modified_headers: &HeaderMap,
+        request_headers: &HeaderMap,
+        request_time: Instant,
+    ) -> CachedResponse {
         if !validators_match_for_freshen(&cached.headers, not_modified_headers) {
             return cached;
         }
 
         let merged_headers = merge_revalidation_headers(&cached.headers, not_modified_headers);
         let captured_at = Instant::now();
+        let response_delay = captured_at.saturating_duration_since(request_time);
         let now = SystemTime::now();
         let directives = parse_cache_control(&merged_headers);
         let (initial_age, _max_age) = cache_timing_with_receipt(
@@ -267,6 +366,7 @@ impl HttpCache {
             not_modified_headers,
             directives.max_age,
             now,
+            response_delay,
         );
 
         let updated = CachedResponse {
@@ -287,6 +387,7 @@ impl HttpCache {
                 request_headers,
                 captured_at,
                 now,
+                response_delay,
             ) {
                 self.store.put(method, uri, entry);
             } else {
@@ -297,10 +398,42 @@ impl HttpCache {
         updated
     }
 
-    pub(crate) fn invalidate(&self, method: &Method, uri: &Uri) {
-        if is_unsafe_method(method) {
-            self.store.remove(&Method::GET, uri);
-            self.store.remove(&Method::HEAD, uri);
+    fn remove_uri(&self, uri: &Uri) {
+        self.store.remove(&Method::GET, uri);
+        self.store.remove(&Method::HEAD, uri);
+    }
+
+    //= references/rfc/rfc9111.txt#section-4.4
+    //# A cache MUST invalidate the target URI (Section 7.1 of [HTTP]) when
+    //# it receives a non-error status code in response to an unsafe request
+    //# method (including methods whose safety is unknown).
+    pub(crate) fn invalidate(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        status: StatusCode,
+        response_headers: &HeaderMap,
+    ) {
+        if !is_unsafe_method(method) || !(status.is_success() || status.is_redirection()) {
+            return;
+        }
+
+        self.remove_uri(uri);
+
+        let mut invalidated = Vec::new();
+        for header in [LOCATION, CONTENT_LOCATION] {
+            for value in response_headers.get_all(header) {
+                let Ok(raw) = value.to_str() else {
+                    continue;
+                };
+                let Some(target) = resolve_same_origin_invalidation_uri(uri, raw) else {
+                    continue;
+                };
+                if target != *uri && !invalidated.contains(&target) {
+                    self.remove_uri(&target);
+                    invalidated.push(target);
+                }
+            }
         }
     }
 }
@@ -338,12 +471,22 @@ pub(crate) struct Validators {
 
 impl Validators {
     pub fn apply_to_request(&self, headers: &mut HeaderMap) {
-        if let Some(ref etag) = self.etag
+        //= references/rfc/rfc9111.txt#section-4.3.1
+        //# *  MUST send the relevant entity tags (using If-Match, If-None-Match,
+        //#    or If-Range) if the entity tags were provided in the stored
+        //#    response(s) being validated.
+        if !headers.contains_key(IF_NONE_MATCH)
+            && let Some(ref etag) = self.etag
             && let Ok(val) = etag.parse()
         {
             headers.insert(IF_NONE_MATCH, val);
         }
-        if let Some(ref lm) = self.last_modified
+        //= references/rfc/rfc9111.txt#section-4.3.1
+        //# *  SHOULD send the Last-Modified value (using If-Modified-Since) if
+        //#    the request is not for a subrange, a single stored response is
+        //#    being validated, and that response contains a Last-Modified value.
+        if !headers.contains_key(IF_MODIFIED_SINCE)
+            && let Some(ref lm) = self.last_modified
             && let Ok(val) = lm.parse()
         {
             headers.insert(IF_MODIFIED_SINCE, val);
@@ -356,6 +499,11 @@ impl CachedResponse {
         self.staleness.saturating_add(self.captured_at.elapsed()) <= window
     }
 
+    //= references/rfc/rfc9111.txt#section-4
+    //# When a stored response is used to satisfy a request without
+    //# validation, a cache MUST generate an Age header field (Section 5.1),
+    //# replacing any present in the response with a value equal to the
+    //# stored response's current_age; see Section 4.2.3.
     pub(crate) fn into_http_response_with<B>(
         self,
         make_body: impl FnOnce(Bytes) -> B,
@@ -376,6 +524,16 @@ impl CachedResponse {
     }
 }
 
+fn extract_validator(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches([' ', '\t']))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_cache_entry(
     status: StatusCode,
     stored_headers: HeaderMap,
@@ -384,6 +542,7 @@ fn build_cache_entry(
     request_headers: &HeaderMap,
     stored_at: Instant,
     now: SystemTime,
+    response_delay: Duration,
 ) -> Option<CacheEntry> {
     let directives = parse_cache_control(&stored_headers);
 
@@ -400,8 +559,22 @@ fn build_cache_entry(
         return None;
     }
 
-    let has_validators =
-        stored_headers.contains_key(ETAG) || stored_headers.contains_key(LAST_MODIFIED);
+    //= references/rfc/rfc9111.txt#section-3.5
+    //# A shared cache MUST NOT use a cached response to a request with an
+    //# Authorization header field (Section 11.6.2 of [HTTP]) to satisfy any
+    //# subsequent request unless the response contains a Cache-Control field
+    //# with a response directive (Section 5.2.2) that allows it to be stored
+    //# by a shared cache, and the cache conforms to the requirements of that
+    //# directive for that response.
+    if request_headers.contains_key(AUTHORIZATION)
+        && !directives.allows_shared_authenticated_storage()
+    {
+        return None;
+    }
+
+    let etag = extract_validator(&stored_headers, ETAG);
+    let last_modified = extract_validator(&stored_headers, LAST_MODIFIED);
+    let has_validators = etag.is_some() || last_modified.is_some();
     //= references/rfc/rfc9111.txt#section-5.2.2.4
     //# The no-cache response directive, in its unqualified form (without an
     //# argument), indicates that the response MUST NOT be used to satisfy
@@ -418,7 +591,7 @@ fn build_cache_entry(
         };
         for field in value
             .split(',')
-            .map(str::trim)
+            .map(|name| name.trim_matches([' ', '\t']))
             .filter(|name| !name.is_empty())
         {
             let Ok(name) = HeaderName::from_bytes(field.as_bytes()) else {
@@ -440,21 +613,20 @@ fn build_cache_entry(
         })
         .collect();
 
-    let (initial_age, max_age) =
-        cache_timing_with_receipt(&stored_headers, receipt_headers, directives.max_age, now);
-    let etag = stored_headers
-        .get(ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let last_modified = stored_headers
-        .get(LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let response_date = response_date_or(receipt_headers, now);
+    let (initial_age, max_age) = cache_timing_with_receipt(
+        &stored_headers,
+        receipt_headers,
+        directives.max_age,
+        now,
+        response_delay,
+    );
     Some(CacheEntry {
         status,
         headers: stored_headers,
         body,
         stored_at,
+        response_date,
         max_age,
         etag,
         last_modified,

@@ -1149,7 +1149,14 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    to be 2147483648 (2^31) or the greatest positive integer it can
     TEXT[!MUST,implementation,test]:    conveniently represent.
 
+  SECTION: [Storing Responses in Caches](#section-3)
+    TEXT[!MUST,implementation,test]:    *  the request method is understood by the cache;
+    TEXT[!MUST,implementation,test]:    *  the response status code is final (see Section 15 of [HTTP]);
+
   SECTION: [Storing Header and Trailer Fields](#section-3.1)
+    TEXT[!MUST,implementation,test]:    Caches MUST include all received response header fields -- including
+    TEXT[!MUST,implementation,test]:    unrecognized ones -- when storing a response; this assures that new
+    TEXT[!MUST,implementation,test]:    HTTP header fields can be successfully deployed.
     TEXT[!MUST,implementation,test]: Header fields that are specific to the proxy that a cache uses
     TEXT[!MUST,implementation,test]:       when forwarding a request MUST NOT be stored, unless the cache
     TEXT[!MUST,implementation,test]:       incorporates the identity of the proxy into the cache key.
@@ -1162,11 +1169,93 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    response to the stored response, replacing field values that are
     TEXT[!MUST,implementation,test]:    already present, with the following exceptions:
 
+  SECTION: [Storing Incomplete Responses](#section-3.3)
+    TEXT[!MUST,implementation,test]: However, a cache MUST NOT
+    TEXT[!MUST,implementation,test]:    store incomplete or partial-content responses if it does not support
+    TEXT[!MUST,implementation,test]:    the Range and Content-Range header fields or if it does not
+    TEXT[!MUST,implementation,test]:    understand the range units used in those fields.
+
+  SECTION: [Storing Responses to Authenticated Requests](#section-3.5)
+    TEXT[!MUST,implementation,test]:    A shared cache MUST NOT use a cached response to a request with an
+    TEXT[!MUST,implementation,test]:    Authorization header field (Section 11.6.2 of [HTTP]) to satisfy any
+    TEXT[!MUST,implementation,test]:    subsequent request unless the response contains a Cache-Control field
+    TEXT[!MUST,implementation,test]:    with a response directive (Section 5.2.2) that allows it to be stored
+    TEXT[!MUST,implementation,test]:    by a shared cache, and the cache conforms to the requirements of that
+    TEXT[!MUST,implementation,test]:    directive for that response.
+
+  SECTION: [Constructing Responses from Caches](#section-4)
+    TEXT[!MUST,implementation,test]:    When a stored response is used to satisfy a request without
+    TEXT[!MUST,implementation,test]:    validation, a cache MUST generate an Age header field (Section 5.1),
+    TEXT[!MUST,implementation,test]:    replacing any present in the response with a value equal to the
+    TEXT[!MUST,implementation,test]:    stored response's current_age; see Section 4.2.3.
+    TEXT[!MUST,implementation,test]:    A cache MUST write through requests with methods that are unsafe
+    TEXT[!MUST,implementation,test]:    (Section 9.2.1 of [HTTP]) to the origin server; i.e., a cache is not
+    TEXT[!MUST,implementation,test]:    allowed to generate a reply to such a request before having forwarded
+    TEXT[!MUST,implementation,test]:    the request and having received a corresponding response.
+    TEXT[!MUST,implementation,test]:    When more than one suitable response is stored, a cache MUST use the
+    TEXT[!MUST,implementation,test]:    most recent one (as determined by the Date header field).
+
+  SECTION: [Calculating Cache Keys with the Vary Header Field](#section-4.1)
+    TEXT[!MUST,implementation,test]:    When a cache receives a request that can be satisfied by a stored
+    TEXT[!MUST,implementation,test]:    response and that stored response contains a Vary header field
+    TEXT[!MUST,implementation,test]:    (Section 12.5.5 of [HTTP]), the cache MUST NOT use that stored
+    TEXT[!MUST,implementation,test]:    response without revalidation unless all the presented request header
+    TEXT[!MUST,implementation,test]:    fields nominated by that Vary field value match those fields in the
+    TEXT[!MUST,implementation,test]:    original request (i.e., the request that caused the cached response
+    TEXT[!MUST,implementation,test]:    to be stored).
+    TEXT[implementation,test]:    If (after any normalization that might take place) a header field is
+    TEXT[implementation,test]:    absent from a request, it can only match another request if it is
+    TEXT[implementation,test]:    also absent there.
+    TEXT[implementation,test]:    A stored response with a Vary header field value containing a member
+    TEXT[implementation,test]:    "*" always fails to match.
+    TEXT[!SHOULD,implementation,test]: When a cache has multiple stored responses
+    TEXT[!SHOULD,implementation,test]:    for a target URI and one or more omits the Vary header field, the
+    TEXT[!SHOULD,implementation,test]:    cache SHOULD choose the most recent (see Section 4.2.3) stored
+    TEXT[!SHOULD,implementation,test]:    response with a valid Vary field value.
+
+  SECTION: [Freshness](#section-4.2)
+    TEXT[implementation,test]:       response_is_fresh = (freshness_lifetime > current_age)
+    TEXT[!MUST,implementation,test]: A cache recipient MUST NOT allow local time zones to influence the
+    TEXT[!MUST,implementation,test]:       calculation or comparison of an age or expiration time.
+
+  SECTION: [Calculating Freshness Lifetime](#section-4.2.1)
+    TEXT[implementation,test]:    *  If the Expires response header field (Section 5.3) is present, use
+    TEXT[implementation,test]:       its value minus the value of the Date response header field (using
+    TEXT[implementation,test]:       the time the message was received if it is not present, as per
+    TEXT[implementation,test]:       Section 6.6.1 of [HTTP]), or
+
+  SECTION: [Calculating Heuristic Freshness](#section-4.2.2)
+    TEXT[!MUST,implementation,test]:    A cache MUST NOT use heuristics to determine freshness when an
+    TEXT[!MUST,implementation,test]:    explicit expiration time is present in the stored response.
+
+  SECTION: [Calculating Age](#section-4.2.3)
+    TEXT[!MUST,implementation,test]: A cache MUST
+    TEXT[!MUST,implementation,test]:        interpret this value relative to the time the request was
+    TEXT[!MUST,implementation,test]:        initiated, not the time that the response was received.
+    TEXT[implementation,test]:      apparent_age = max(0, response_time - date_value);
+    TEXT[implementation,test]:      resident_time = now - response_time;
+    TEXT[implementation,test]:      current_age = corrected_initial_age + resident_time;
+
   SECTION: [Serving Stale Responses](#section-4.2.4)
     TEXT[!MUST,implementation,test]:    A cache MUST NOT generate a stale response if it is prohibited by an
     TEXT[!MUST,implementation,test]:    explicit in-protocol directive (e.g., by a no-cache response
     TEXT[!MUST,implementation,test]:    directive, a must-revalidate response directive, or an applicable
     TEXT[!MUST,implementation,test]:    s-maxage or proxy-revalidate response directive; see Section 5.2.2).
+
+  SECTION: [Sending a Validation Request](#section-4.3.1)
+    TEXT[!MUST,implementation,test]:    *  MUST send the relevant entity tags (using If-Match, If-None-Match,
+    TEXT[!MUST,implementation,test]:       or If-Range) if the entity tags were provided in the stored
+    TEXT[!MUST,implementation,test]:       response(s) being validated.
+    TEXT[!SHOULD,implementation,test]:    *  SHOULD send the Last-Modified value (using If-Modified-Since) if
+    TEXT[!SHOULD,implementation,test]:       the request is not for a subrange, a single stored response is
+    TEXT[!SHOULD,implementation,test]:       being validated, and that response contains a Last-Modified value.
+
+  SECTION: [Handling a Received Validation Request](#section-4.3.2)
+    TEXT[!MUST,implementation,test]:    A cache MUST NOT evaluate conditional header fields that only apply
+    TEXT[!MUST,implementation,test]:    to an origin server, occur in a request with semantics that cannot be
+    TEXT[!MUST,implementation,test]:    satisfied with a cached response, or occur in a request with a target
+    TEXT[!MUST,implementation,test]:    resource for which it has no stored responses; such preconditions are
+    TEXT[!MUST,implementation,test]:    likely intended for some other (inbound) server.
 
   SECTION: [Freshening Stored Responses upon Validation](#section-4.3.4)
     TEXT[!MUST,implementation,test]: If the new response contains one or more "strong validators" (see
@@ -1180,6 +1269,27 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    For each stored response identified, the cache MUST update its header
     TEXT[!MUST,implementation,test]:    fields with the header fields provided in the 304 (Not Modified)
     TEXT[!MUST,implementation,test]:    response, as per Section 3.2.
+
+  SECTION: [Invalidating Stored Responses](#section-4.4)
+    TEXT[!MUST,implementation,test]:    A cache MUST invalidate the target URI (Section 7.1 of [HTTP]) when
+    TEXT[!MUST,implementation,test]:    it receives a non-error status code in response to an unsafe request
+    TEXT[!MUST,implementation,test]:    method (including methods whose safety is unknown).
+    TEXT[!MUST,implementation,test]: However, a cache MUST NOT trigger an
+    TEXT[!MUST,implementation,test]:    invalidation under these conditions if the origin (Section 4.3.1 of
+    TEXT[!MUST,implementation,test]:    [HTTP]) of the URI to be invalidated differs from that of the target
+    TEXT[!MUST,implementation,test]:    URI (Section 7.1 of [HTTP]).
+
+  SECTION: [Age](#section-5.1)
+    TEXT[!SHOULD,implementation,test]:    Although it is defined as a singleton header field, a cache
+    TEXT[!SHOULD,implementation,test]:    encountering a message with a list-based Age field value SHOULD use
+    TEXT[!SHOULD,implementation,test]:    the first member of the field value, discarding subsequent ones.
+    TEXT[!SHOULD,implementation,test]:    If the field value (after discarding additional members, as per
+    TEXT[!SHOULD,implementation,test]:    above) is invalid (e.g., it contains something other than a non-
+    TEXT[!SHOULD,implementation,test]:    negative integer), a cache SHOULD ignore the field.
+
+  SECTION: [no-store](#section-5.2.1.5)
+    TEXT[!MUST,implementation,test]:    The no-store request directive indicates that a cache MUST NOT store
+    TEXT[!MUST,implementation,test]:    any part of either this request or any response to it.
 
   SECTION: [no-cache](#section-5.2.2.4)
     TEXT[!MUST,implementation,test]:    The no-cache response directive, in its unqualified form (without an

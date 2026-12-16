@@ -82,6 +82,7 @@ fn test_in_memory_store_get_put_remove() {
         headers: HeaderMap::new(),
         body: Bytes::from("body"),
         stored_at: Instant::now(),
+        response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
         last_modified: None,
@@ -136,6 +137,7 @@ fn test_in_memory_store_eviction_oldest() {
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
+        response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
         last_modified: None,
@@ -173,6 +175,7 @@ fn test_in_memory_store_put_existing_key_no_eviction() {
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
+        response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
         last_modified: None,
@@ -204,6 +207,7 @@ fn test_in_memory_store_separate_method_keys() {
         headers: HeaderMap::new(),
         body: Bytes::from("get-body"),
         stored_at: Instant::now(),
+        response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
         last_modified: None,
@@ -284,7 +288,7 @@ fn test_custom_store_invalidate_calls_remove() {
         &HeaderMap::new(),
     );
 
-    cache.invalidate(&Method::POST, &uri);
+    cache.invalidate(&Method::POST, &uri, StatusCode::OK, &HeaderMap::new());
     assert_eq!(
         remove_count.load(Ordering::Relaxed),
         2,

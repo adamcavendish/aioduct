@@ -1,0 +1,249 @@
+# Curated RFC 9111 HTTP caching semantics requirements (§§3-4.4, §5.1, §5.2.1.5)
+# tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+# Carries the MUST strength from the introductory sentence of RFC 9111 Section 3:
+# "A cache MUST NOT store a response to a request unless:"
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3"
+level = "MUST"
+quote = '''
+*  the request method is understood by the cache;
+'''
+
+# Carries the MUST strength from the introductory sentence of RFC 9111 Section 3:
+# "A cache MUST NOT store a response to a request unless:"
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3"
+level = "MUST"
+quote = '''
+*  the response status code is final (see Section 15 of [HTTP]);
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3.1"
+level = "MUST"
+quote = '''
+Caches MUST include all received response header fields -- including
+unrecognized ones -- when storing a response; this assures that new
+HTTP header fields can be successfully deployed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3.3"
+level = "MUST"
+quote = '''
+However, a cache MUST NOT
+store incomplete or partial-content responses if it does not support
+the Range and Content-Range header fields or if it does not
+understand the range units used in those fields.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-3.5"
+level = "MUST"
+quote = '''
+A shared cache MUST NOT use a cached response to a request with an
+Authorization header field (Section 11.6.2 of [HTTP]) to satisfy any
+subsequent request unless the response contains a Cache-Control field
+with a response directive (Section 5.2.2) that allows it to be stored
+by a shared cache, and the cache conforms to the requirements of that
+directive for that response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4"
+level = "MUST"
+quote = '''
+When a stored response is used to satisfy a request without
+validation, a cache MUST generate an Age header field (Section 5.1),
+replacing any present in the response with a value equal to the
+stored response's current_age; see Section 4.2.3.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4"
+level = "MUST"
+quote = '''
+A cache MUST write through requests with methods that are unsafe
+(Section 9.2.1 of [HTTP]) to the origin server; i.e., a cache is not
+allowed to generate a reply to such a request before having forwarded
+the request and having received a corresponding response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4"
+level = "MUST"
+quote = '''
+When more than one suitable response is stored, a cache MUST use the
+most recent one (as determined by the Date header field).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.1"
+level = "MUST"
+quote = '''
+When a cache receives a request that can be satisfied by a stored
+response and that stored response contains a Vary header field
+(Section 12.5.5 of [HTTP]), the cache MUST NOT use that stored
+response without revalidation unless all the presented request header
+fields nominated by that Vary field value match those fields in the
+original request (i.e., the request that caused the cached response
+to be stored).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.1"
+quote = '''
+If (after any normalization that might take place) a header field is
+absent from a request, it can only match another request if it is
+also absent there.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.1"
+quote = '''
+A stored response with a Vary header field value containing a member
+"*" always fails to match.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.1"
+level = "SHOULD"
+quote = '''
+When a cache has multiple stored responses
+for a target URI and one or more omits the Vary header field, the
+cache SHOULD choose the most recent (see Section 4.2.3) stored
+response with a valid Vary field value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2"
+quote = '''
+response_is_fresh = (freshness_lifetime > current_age)
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2"
+level = "MUST"
+quote = '''
+A cache recipient MUST NOT allow local time zones to influence the
+calculation or comparison of an age or expiration time.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.1"
+quote = '''
+*  If the Expires response header field (Section 5.3) is present, use
+   its value minus the value of the Date response header field (using
+   the time the message was received if it is not present, as per
+   Section 6.6.1 of [HTTP]), or
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.2"
+level = "MUST"
+quote = '''
+A cache MUST NOT use heuristics to determine freshness when an
+explicit expiration time is present in the stored response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.3"
+level = "MUST"
+quote = '''
+A cache MUST
+interpret this value relative to the time the request was
+initiated, not the time that the response was received.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.3"
+quote = '''
+apparent_age = max(0, response_time - date_value);
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.2.3"
+quote = '''
+resident_time = now - response_time;
+current_age = corrected_initial_age + resident_time;
+'''
+
+# Carries the MUST strength from the introductory sentence of RFC 9111 Section 4.3.1:
+# "When generating a conditional request for validation, a cache:"
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.3.1"
+level = "MUST"
+quote = '''
+*  MUST send the relevant entity tags (using If-Match, If-None-Match,
+   or If-Range) if the entity tags were provided in the stored
+   response(s) being validated.
+'''
+
+# Carries the SHOULD strength from the introductory sentence of RFC 9111 Section 4.3.1:
+# "When generating a conditional request for validation, a cache:"
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.3.1"
+level = "SHOULD"
+quote = '''
+*  SHOULD send the Last-Modified value (using If-Modified-Since) if
+   the request is not for a subrange, a single stored response is
+   being validated, and that response contains a Last-Modified value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.3.2"
+level = "MUST"
+quote = '''
+A cache MUST NOT evaluate conditional header fields that only apply
+to an origin server, occur in a request with semantics that cannot be
+satisfied with a cached response, or occur in a request with a target
+resource for which it has no stored responses; such preconditions are
+likely intended for some other (inbound) server.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.4"
+level = "MUST"
+quote = '''
+A cache MUST invalidate the target URI (Section 7.1 of [HTTP]) when
+it receives a non-error status code in response to an unsafe request
+method (including methods whose safety is unknown).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-4.4"
+level = "MUST"
+quote = '''
+However, a cache MUST NOT trigger an
+invalidation under these conditions if the origin (Section 4.3.1 of
+[HTTP]) of the URI to be invalidated differs from that of the target
+URI (Section 7.1 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.1"
+level = "SHOULD"
+quote = '''
+Although it is defined as a singleton header field, a cache
+encountering a message with a list-based Age field value SHOULD use
+the first member of the field value, discarding subsequent ones.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.1"
+level = "SHOULD"
+quote = '''
+If the field value (after discarding additional members, as per
+above) is invalid (e.g., it contains something other than a non-
+negative integer), a cache SHOULD ignore the field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9111.txt#section-5.2.1.5"
+level = "MUST"
+quote = '''
+The no-store request directive indicates that a cache MUST NOT store
+any part of either this request or any response to it.
+'''

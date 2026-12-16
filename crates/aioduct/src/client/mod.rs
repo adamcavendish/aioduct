@@ -49,6 +49,7 @@ pub(crate) struct ResponseProcessing {
     pub(crate) method: http::Method,
     pub(crate) uri: http::Uri,
     pub(crate) request_headers: http::HeaderMap,
+    pub(crate) request_time: std::time::Instant,
     pub(crate) read_timeout: Option<std::time::Duration>,
     pub(crate) no_decompression: bool,
     pub(crate) bypass_cache: bool,
