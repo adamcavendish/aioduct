@@ -1,8 +1,13 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const ROOT_FILES: &[&str] = &["AGENTS.md", "README.md", ".duvet/README.md"];
-const RECURSIVE_DIRS: &[&str] = &[".agents", "docs"];
+const ROOT_FILES: &[&str] = &[
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "README.md",
+    ".duvet/README.md",
+];
+const RECURSIVE_DIRS: &[&str] = &[".agents", "contributing", "docs"];
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut root = PathBuf::from(".");
@@ -41,9 +46,9 @@ fn print_help() {
         "\
 Usage: cargo xtask check-docs-links [--root <PATH>]
 
-Verify that local Markdown links in AGENTS.md, README.md, .duvet/README.md,
-.agents/, and docs/ (excluding generated docs/book/) resolve to existing files
-within the repository and do not use local filesystem URIs."
+Verify that local Markdown links in AGENTS.md, CONTRIBUTING.md, README.md,
+.duvet/README.md, .agents/, contributing/, and docs/ (excluding generated
+docs/book/) resolve within the repository and do not use local filesystem URIs."
     );
 }
 
@@ -385,10 +390,21 @@ And [second](README.md#top \"title\").
             "[ok](docs/guide.md#intro) [ext](https://example.com)\n",
         )
         .unwrap();
+        fs::create_dir_all(temp_root.join("contributing")).unwrap();
+        fs::write(
+            temp_root.join("CONTRIBUTING.md"),
+            "[standards](contributing/rust-coding-standards.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_root.join("contributing/rust-coding-standards.md"),
+            "[guide](../docs/guide.md)\n",
+        )
+        .unwrap();
 
         let ok = check_repo_links(&temp_root).unwrap();
-        assert_eq!(ok.files_checked, 2);
-        assert_eq!(ok.links_checked, 1);
+        assert_eq!(ok.files_checked, 4);
+        assert_eq!(ok.links_checked, 3);
 
         fs::write(
             temp_root.join("AGENTS.md"),

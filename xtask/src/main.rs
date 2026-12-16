@@ -89,7 +89,7 @@ Usage: cargo xtask <COMMAND> [OPTIONS]
 
 Commands:
   check-test-matrix    Verify multi-runtime contract test symmetry and discovery invariants
-  check-docs-links     Verify local Markdown links in AGENTS.md, README.md, docs/, and .agents/
+  check-docs-links     Verify local Markdown links in user, contributor, and agent documentation
   check-feature-docs   Verify public Cargo features match docs/src/feature_flags.md
   fuzz                 Build, replay seeds, or run bounded nightly cargo-fuzz exploration
 

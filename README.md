@@ -536,6 +536,9 @@ pub trait Resolve: Send + Sync + 'static {
 
 ## Local development
 
+See the [contributing guide](CONTRIBUTING.md) for Rust coding standards and
+checks to run before opening a pull request.
+
 Run `just build` to build only the aioduct library with Tokio, smol, compio,
 and their blocking wrappers. Use `just build-workspace` to include the CLI,
 companion crates, and examples. Run WASI-P2 guest tests separately with

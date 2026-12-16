@@ -2,8 +2,8 @@
 
 High-signal failure modes encountered in `aioduct` that `rustc` alone does not
 prevent. Check the sections relevant to your change before implementing or
-reviewing a PR. For general Rust rules, see
-[docs/rust-coding-standards.md](../docs/rust-coding-standards.md).
+reviewing a PR. For general Rust rules, see the
+[Rust coding standards](../contributing/rust-coding-standards.md).
 
 ## Multi-runtime and feature-gate isolation
 
