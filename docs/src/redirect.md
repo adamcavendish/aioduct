@@ -15,8 +15,9 @@ aioduct follows HTTP redirects automatically by default (up to 10 hops). You can
 
 Regardless of policy, aioduct follows RFC 9110 §15.4 semantics for method changes:
 
-- **301, 302, 303** → method changes to `GET`, body is dropped, content-specific headers (`Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Type`, `Content-Length`, `Digest`, `Last-Modified`) are stripped
-- **307, 308** → method and body (and their content headers) are preserved
+- **301, 302** → `POST` changes to `GET`, its body is dropped, and content-specific headers (`Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Type`, `Content-Length`, `Digest`, `Last-Modified`) are stripped (RFC 9110 §§15.4.2, 15.4.3). Every other method (`GET`, `HEAD`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, custom) preserves its method, body, and content headers; a one-shot streaming body cannot be replayed and returns `AioductError::Redirect` without contacting the redirect target.
+- **303** → `GET` and `HEAD` are preserved (with no body); all other methods change to `GET`, drop their body, and strip the seven content-specific headers (RFC 9110 §15.4.4).
+- **307, 308** → method, body, and content headers are always preserved for every method (RFC 9110 §§15.4.8, 15.4.9); a one-shot streaming body cannot be replayed and returns `AioductError::Redirect` without contacting the redirect target.
 
 Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are automatically stripped when redirecting to a different origin. Headers whose `HeaderValue` is marked sensitive with `set_sensitive(true)` are stripped as well.
 
@@ -84,13 +85,13 @@ let client = TokioClient::builder()
     .build()?;
 ```
 
-When enabled, each redirect sets the `Referer` header to the URI of the previous request. For cross-origin hops the `Referer` is reduced to the scheme and authority (no path). Following [RFC 7231 §5.5.2](https://www.rfc-editor.org/rfc/rfc7231#section-5.5.2), aioduct never sends `Referer` on an HTTPS→HTTP downgrade, so a secure source URL is not leaked into a plaintext request.
+When enabled, each redirect sets the `Referer` header to the URI of the previous request. For cross-origin hops the `Referer` is reduced to the scheme and authority (no path). Following [RFC 9110 §10.1.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.3), aioduct never sends `Referer` on an HTTPS→HTTP downgrade, so a secure source URL is not leaked into a plaintext request.
 
 ## URL Fragments
 
-Per [RFC 7231 §7.1.2](https://www.rfc-editor.org/rfc/rfc7231#section-7.1.2), aioduct preserves the URL fragment across redirects:
+Per [RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2), aioduct preserves the URL fragment across redirects:
 
 - If the `Location` header carries its own fragment, that fragment wins.
 - If `Location` has no fragment, the original request's fragment is inherited by the redirect target.
 
-Fragments are not sent to servers (they are client-side per RFC 7230), so `http::Uri` strips them. aioduct tracks the effective fragment separately and exposes it on the final response via `Response::fragment()`.
+Fragments are not sent to servers (they are client-side per RFC 9110 §7.1), so `http::Uri` strips them. aioduct tracks the effective fragment separately and exposes it on the final response via `Response::fragment()`.

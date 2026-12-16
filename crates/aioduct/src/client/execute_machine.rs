@@ -26,7 +26,7 @@ use super::replay::{
     AppliedCookieHeader, CoalescedRetryToken, FinalizedCacheState, FinalizedRequestSnapshot,
     RetryEligibilityPermit,
 };
-use super::request_flow::{CacheLookupOutcome, PostExecuteAction};
+use super::request_flow::{CacheLookupOutcome, PostExecuteAction, RedirectReplayBody};
 use super::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, FinalizedRequestState, HttpEngineCore,
     PendingResponse, ResponseProcessing,
@@ -1251,12 +1251,20 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             self.materialize_deferred_defaults();
         }
 
+        let redirect_body = match (hop.body_for_replay, hop.body_replayability) {
+            (Some(body), _) => RedirectReplayBody::Buffered(body),
+            (None, BodyReplayability::Empty) => RedirectReplayBody::Empty,
+            (None, BodyReplayability::OneShot | BodyReplayability::Replayable) => {
+                RedirectReplayBody::OneShot
+            }
+        };
+
         let action = match self.core.post_execute(
             &resp,
             &self.current_method,
             &self.current_uri,
             &mut self.current_headers,
-            hop.body_for_replay,
+            redirect_body,
             self.original_fragment.as_deref(),
         ) {
             Ok(action) => action,

@@ -62,15 +62,51 @@ pub(crate) enum CacheLookupOutcome<M: ExecutionMode = SendMode> {
 
 pub(super) type RedirectResult = (Uri, Method, Option<RequestBody>, Option<String>);
 
+pub(super) enum RedirectReplayBody {
+    Empty,
+    Buffered(RequestBody),
+    OneShot,
+}
+
 pub(super) enum PostExecuteAction {
     Done,
     Redirect {
         uri: Uri,
         method: Method,
         body: Option<RequestBody>,
-        /// Effective fragment after this redirect hop (RFC 7231 7.1.2).
+        /// Effective fragment after this redirect hop (RFC 9110 §10.2.2).
         fragment: Option<String>,
     },
+}
+
+fn strip_content_headers(headers: &mut HeaderMap) {
+    //= references/rfc/rfc9110.txt#section-15.4
+    //# 5.  If the request method has been changed to GET or HEAD, remove
+    //#     content-specific header fields, including (but not limited to)
+    //#     Content-Encoding, Content-Language, Content-Location,
+    //#     Content-Type, Content-Length, Digest, Last-Modified.
+    headers.remove(CONTENT_ENCODING);
+    headers.remove(CONTENT_LANGUAGE);
+    headers.remove(CONTENT_LOCATION);
+    headers.remove(CONTENT_TYPE);
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(DIGEST);
+    headers.remove(LAST_MODIFIED);
+}
+
+fn preserve_redirect_body(
+    status: StatusCode,
+    current_method: Method,
+    body_for_replay: RedirectReplayBody,
+) -> Result<(Method, Option<RequestBody>), AioductError> {
+    match body_for_replay {
+        RedirectReplayBody::Buffered(body) => Ok((current_method, Some(body))),
+        RedirectReplayBody::Empty => Ok((current_method, None)),
+        RedirectReplayBody::OneShot => Err(AioductError::Redirect(format!(
+            "cannot replay streaming body for {} redirect",
+            status.as_u16()
+        ))),
+    }
 }
 
 impl std::fmt::Debug for PostExecuteAction {
@@ -353,7 +389,7 @@ impl<B> HttpEngineCore<B> {
         current_method: &Method,
         current_uri: &Uri,
         headers: &mut HeaderMap,
-        body_for_replay: Option<RequestBody>,
+        body_for_replay: RedirectReplayBody,
         original_fragment: Option<&str>,
     ) -> Result<PostExecuteAction, AioductError> {
         if let Some(ref cache) = self.cache {
@@ -418,7 +454,7 @@ impl<B> HttpEngineCore<B> {
         resp: &Response<RB>,
         current_uri: &Uri,
         current_method: Method,
-        body_for_replay: Option<RequestBody>,
+        body_for_replay: RedirectReplayBody,
         headers: &mut HeaderMap,
         original_fragment: Option<&str>,
     ) -> Result<Option<RedirectResult>, AioductError> {
@@ -444,22 +480,31 @@ impl<B> HttpEngineCore<B> {
         }
 
         let (next_method, next_body) = match status {
-            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
+            //= references/rfc/rfc9110.txt#section-15.4.2
+            //# For historical reasons, a user agent MAY change the
+            //# |  request method from POST to GET for the subsequent request.
+            //
+            //= references/rfc/rfc9110.txt#section-15.4.3
+            //# For historical reasons, a user agent MAY change the
+            //# |  request method from POST to GET for the subsequent request.
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
+                if current_method == Method::POST {
+                    strip_content_headers(headers);
+                    (Method::GET, None)
+                } else {
+                    preserve_redirect_body(status, current_method, body_for_replay)?
+                }
+            }
+            //= references/rfc/rfc9110.txt#section-15.4.4
+            //# A user agent can perform
+            //# a retrieval request targeting that URI (a GET or HEAD request if
+            //# using HTTP), which might also be redirected, and present the eventual
+            //# result as an answer to the original request.
+            StatusCode::SEE_OTHER => {
                 if current_method == Method::GET || current_method == Method::HEAD {
                     (current_method, None)
                 } else {
-                    //= references/rfc/rfc9110.txt#section-15.4
-                    //# 5.  If the request method has been changed to GET or HEAD, remove
-                    //#     content-specific header fields, including (but not limited to)
-                    //#     Content-Encoding, Content-Language, Content-Location,
-                    //#     Content-Type, Content-Length, Digest, Last-Modified.
-                    headers.remove(CONTENT_ENCODING);
-                    headers.remove(CONTENT_LANGUAGE);
-                    headers.remove(CONTENT_LOCATION);
-                    headers.remove(CONTENT_TYPE);
-                    headers.remove(CONTENT_LENGTH);
-                    headers.remove(DIGEST);
-                    headers.remove(LAST_MODIFIED);
+                    strip_content_headers(headers);
                     (Method::GET, None)
                 }
             }
@@ -475,17 +520,7 @@ impl<B> HttpEngineCore<B> {
             //# |  were later added to unambiguously indicate method-preserving
             //# |  redirects
             StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
-                match body_for_replay {
-                    Some(body) => (current_method, Some(body)),
-                    None if current_method == Method::GET || current_method == Method::HEAD => {
-                        (current_method, None)
-                    }
-                    None => {
-                        return Err(AioductError::Redirect(
-                            "cannot replay streaming body for 307/308 redirect".into(),
-                        ));
-                    }
-                }
+                preserve_redirect_body(status, current_method, body_for_replay)?
             }
             _ => return Err(AioductError::Redirect("unexpected redirect status".into())),
         };

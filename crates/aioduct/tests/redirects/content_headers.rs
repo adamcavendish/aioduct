@@ -120,6 +120,14 @@ fn assert_hop_stripped_content_headers(hop: &ObservedHop, label: &str) {
 //#     content-specific header fields, including (but not limited to)
 //#     Content-Encoding, Content-Language, Content-Location,
 //#     Content-Type, Content-Length, Digest, Last-Modified.
+//
+//= references/rfc/rfc9110.txt#section-15.4.2
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
+//
+//= references/rfc/rfc9110.txt#section-15.4.3
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
 async fn post_301_302_303_strips_explicit_content_headers(client: impl HttpClient) {
     for status in [
         StatusCode::MOVED_PERMANENTLY,
