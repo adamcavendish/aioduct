@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
-use super::config::{canonicalize_domain, canonicalize_domain_cow, parse_ip_stripping_zone};
+use super::config::{
+    canonicalize_domain, canonicalize_domain_cow, parse_ip_stripping_zone, push_unique,
+};
 use crate::AddressFamily;
 
 /// Parsed static hostname-to-IP mapping table from a system `hosts` file.
@@ -82,7 +84,8 @@ impl HostsTable {
     }
 
     /// Looks up socket addresses for `host` with `port`, applying `family`
-    /// filtering/preference.
+    /// filtering/preference and deduplicating canonicalized addresses while
+    /// preserving first-seen order.
     ///
     /// Returns `None` if `host` is not in the table or if no recorded address
     /// matches `family`. Callers that need to distinguish "absent from hosts"
@@ -96,7 +99,11 @@ impl HostsTable {
     ) -> Option<Vec<SocketAddr>> {
         let addrs = self.lookup(host, port)?;
         let filtered = family.apply(addrs);
-        (!filtered.is_empty()).then_some(filtered)
+        let mut deduped = Vec::with_capacity(filtered.len());
+        for addr in filtered {
+            push_unique(&mut deduped, addr);
+        }
+        (!deduped.is_empty()).then_some(deduped)
     }
 }
 
@@ -209,6 +216,112 @@ mod tests {
         );
         // `lookup_ips` still distinguishes presence in the other family from absence.
         assert!(table.lookup_ips("v4only.example").is_some());
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_and_deduplicates_under_address_families() {
+        let table = HostsTable::parse(
+            "\
+            192.0.2.1 mapped.example
+            ::ffff:255.255.255.255 mapped.example
+            192.0.2.1 colliding.example
+            ::ffff:192.0.2.1 colliding.example
+            ::ffff:192.0.2.1 reverse.example
+            192.0.2.2 reverse.example
+            192.0.2.1 reverse.example
+            ::ffff:255.255.255.255 mapped-only.example
+            ::ffff:192.0.2.10 mixed.example
+            2001:db8::1 mixed.example
+            ",
+        );
+
+        // Non-colliding IPv4 + IPv4-mapped IPv6 (`::ffff:255.255.255.255`).
+        assert_eq!(
+            table.lookup_with_family("mapped.example", 443, AddressFamily::Any),
+            Some(vec![
+                "192.0.2.1:443".parse().unwrap(),
+                "[::ffff:255.255.255.255]:443".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            table.lookup_with_family("mapped.example", 443, AddressFamily::Ipv4Only),
+            Some(vec![
+                "192.0.2.1:443".parse().unwrap(),
+                "255.255.255.255:443".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            table.lookup_with_family("mapped.example", 443, AddressFamily::Ipv6Only),
+            None
+        );
+        assert!(table.lookup_ips("mapped.example").is_some());
+
+        // Colliding `192.0.2.1` + `::ffff:192.0.2.1`: `Any` keeps distinct raw
+        // `IpAddr` variants; `Ipv4Only` deduplicates after canonicalization;
+        // `Ipv6Only` excludes both.
+        assert_eq!(
+            table.lookup_with_family("colliding.example", 443, AddressFamily::Any),
+            Some(vec![
+                "192.0.2.1:443".parse().unwrap(),
+                "[::ffff:192.0.2.1]:443".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            table.lookup_with_family("colliding.example", 443, AddressFamily::Ipv4Only),
+            Some(vec!["192.0.2.1:443".parse().unwrap()])
+        );
+        assert_eq!(
+            table.lookup_with_family("colliding.example", 443, AddressFamily::Ipv6Only),
+            None
+        );
+
+        // Reverse order (`::ffff:192.0.2.1`, `192.0.2.2`, `192.0.2.1`) preserves
+        // first-seen canonical order when deduplicating.
+        assert_eq!(
+            table.lookup_with_family("reverse.example", 443, AddressFamily::Ipv4Only),
+            Some(vec![
+                "192.0.2.1:443".parse().unwrap(),
+                "192.0.2.2:443".parse().unwrap(),
+            ])
+        );
+
+        // Host with only an IPv4-mapped IPv6 entry.
+        assert_eq!(
+            table.lookup_with_family("mapped-only.example", 443, AddressFamily::Any),
+            Some(vec!["[::ffff:255.255.255.255]:443".parse().unwrap()])
+        );
+        assert_eq!(
+            table.lookup_with_family("mapped-only.example", 443, AddressFamily::Ipv4Only),
+            Some(vec!["255.255.255.255:443".parse().unwrap()])
+        );
+        assert_eq!(
+            table.lookup_with_family("mapped-only.example", 443, AddressFamily::Ipv6Only),
+            None
+        );
+
+        // Mixed IPv4-mapped IPv6 + native IPv6 respects family filtering and preference.
+        assert_eq!(
+            table.lookup_with_family("mixed.example", 443, AddressFamily::Ipv4Only),
+            Some(vec!["192.0.2.10:443".parse().unwrap()])
+        );
+        assert_eq!(
+            table.lookup_with_family("mixed.example", 443, AddressFamily::Ipv6Only),
+            Some(vec!["[2001:db8::1]:443".parse().unwrap()])
+        );
+        assert_eq!(
+            table.lookup_with_family("mixed.example", 443, AddressFamily::PreferIpv6),
+            Some(vec![
+                "[2001:db8::1]:443".parse().unwrap(),
+                "[::ffff:192.0.2.10]:443".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            table.lookup_with_family("mixed.example", 443, AddressFamily::PreferIpv4),
+            Some(vec![
+                "[::ffff:192.0.2.10]:443".parse().unwrap(),
+                "[2001:db8::1]:443".parse().unwrap(),
+            ])
+        );
     }
 
     #[test]
