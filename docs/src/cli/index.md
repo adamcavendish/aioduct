@@ -13,8 +13,10 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/adamcavendish/aioduct/r
 **On-demand development build:**
 
 Maintainers can refresh the `nightly` prerelease by running the Nightly
-workflow manually. Check its release commit before installing; it may be older
-than the latest stable release.
+workflow manually. The Shell and PowerShell installers on that prerelease
+download the matching `nightly` archives. The CLI reports the workspace
+version, so check the [nightly release commit](https://github.com/adamcavendish/aioduct/releases/tag/nightly)
+to identify the build. It may be older than the latest stable release.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/adamcavendish/aioduct/releases/download/nightly/aioduct-cli-installer.sh | sh
