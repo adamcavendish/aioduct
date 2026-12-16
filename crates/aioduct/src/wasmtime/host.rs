@@ -102,7 +102,7 @@ impl WasiHttpHost {
     fn prepare_request(
         &self,
         request: hyper::Request<HyperOutgoingBody>,
-    ) -> Result<http::Request<crate::body::RequestBodySend>, ErrorCode> {
+    ) -> Result<http::Request<crate::body::BoxBodySend>, ErrorCode> {
         self.policy.validate_origin(request.uri())?;
         self.policy.check_request_headers(request.headers())?;
         self.policy.check_request_header_limit(request.headers())?;
@@ -129,8 +129,7 @@ impl WasiHttpHost {
         }
         self.policy.check_request_header_limit(&parts.headers)?;
 
-        let mut body: crate::body::RequestBodySend =
-            body.map_err(map_wasi_body_error).boxed_unsync();
+        let mut body: crate::body::BoxBodySend = body.map_err(map_wasi_body_error).boxed_unsync();
         body =
             RequestLimitBody::new_policy(body, self.policy.body_limit, &self.policy).boxed_unsync();
 

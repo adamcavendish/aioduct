@@ -104,7 +104,7 @@ async fn connect_send<R, C>(
     address: SocketAddr,
     ticket: DialTicket,
     group: TaskGroup,
-) -> Result<PooledConnection<crate::body::RequestBodySend>, crate::AioductError>
+) -> Result<PooledConnection<crate::body::BoxBodySend>, crate::AioductError>
 where
     R: crate::runtime::RuntimePoll,
     C: crate::runtime::ConnectorSend + Default,
@@ -126,8 +126,8 @@ where
 #[cfg(any(feature = "tokio", feature = "smol"))]
 async fn setup_send<R, C>(
     address: SocketAddr,
-    reservation: Reservation<PooledConnection<crate::body::RequestBodySend>>,
-) -> ReadyConnection<crate::body::RequestBodySend>
+    reservation: Reservation<PooledConnection<crate::body::BoxBodySend>>,
+) -> ReadyConnection<crate::body::BoxBodySend>
 where
     R: crate::runtime::RuntimePoll,
     C: crate::runtime::ConnectorSend + Default,
@@ -153,7 +153,7 @@ async fn tokio_supervised_h1_handoff_owns_hyper_setup() {
     type R = crate::runtime::TokioRuntime;
     supervised_h1_handoff::<R, _>(
         setup_send::<R, crate::runtime::tokio_rt::TcpConnector>,
-        RequestBody::into_hyper_body,
+        RequestBody::into_box_body::<crate::mode::SendMode>,
     )
     .await;
 }
@@ -164,7 +164,7 @@ fn smol_supervised_h1_handoff_owns_hyper_setup() {
     type R = crate::runtime::SmolRuntime;
     smol::block_on(supervised_h1_handoff::<R, _>(
         setup_send::<R, crate::runtime::smol_rt::TcpConnector>,
-        RequestBody::into_hyper_body,
+        RequestBody::into_box_body::<crate::mode::SendMode>,
     ));
 }
 
@@ -173,7 +173,7 @@ async fn connect_local<R, C>(
     address: SocketAddr,
     ticket: DialTicket,
     group: TaskGroup,
-) -> Result<PooledConnection<crate::body::RequestBodyLocal>, crate::AioductError>
+) -> Result<PooledConnection<crate::body::BoxBodyLocal>, crate::AioductError>
 where
     R: crate::runtime::RuntimeLocal,
     C: crate::runtime::ConnectorLocal + Clone + Default,
@@ -195,8 +195,8 @@ where
 #[cfg(feature = "compio")]
 async fn setup_local<R, C>(
     address: SocketAddr,
-    reservation: Reservation<PooledConnection<crate::body::RequestBodyLocal>>,
-) -> ReadyConnection<crate::body::RequestBodyLocal>
+    reservation: Reservation<PooledConnection<crate::body::BoxBodyLocal>>,
+) -> ReadyConnection<crate::body::BoxBodyLocal>
 where
     R: crate::runtime::RuntimeLocal,
     C: crate::runtime::ConnectorLocal + Clone + Default,
@@ -223,7 +223,7 @@ fn compio_supervised_h1_handoff_owns_hyper_setup() {
         .unwrap()
         .block_on(supervised_h1_handoff::<R, _>(
             setup_local::<R, crate::runtime::compio_rt::TcpConnector>,
-            RequestBody::into_local_body,
+            RequestBody::into_box_body::<crate::mode::LocalMode>,
         ));
 }
 
@@ -282,7 +282,13 @@ where
         .await
         .unwrap();
     let lease = candidate.establish(conn).unwrap();
-    exercise_reuse(&pool, &key, lease, RequestBody::into_hyper_body).await;
+    exercise_reuse(
+        &pool,
+        &key,
+        lease,
+        RequestBody::into_box_body::<crate::mode::SendMode>,
+    )
+    .await;
     assert!(
         crate::timeout::race_deadline(
             completion.tasks_disposed(),
@@ -336,7 +342,13 @@ fn compio_h1_reuses_one_physical_connection_and_explicitly_closes() {
         .await
         .unwrap();
         let lease = candidate.establish(conn).unwrap();
-        exercise_reuse(&pool, &key, lease, RequestBody::into_local_body).await;
+        exercise_reuse(
+            &pool,
+            &key,
+            lease,
+            RequestBody::into_box_body::<crate::mode::LocalMode>,
+        )
+        .await;
         assert!(
             crate::timeout::race_deadline(
                 completion.tasks_disposed(),

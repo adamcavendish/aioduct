@@ -124,10 +124,7 @@ impl DispatchDeadline {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) fn guard_h3_opening(
-        self,
-        request: &mut http::Request<crate::body::RequestBodySend>,
-    ) {
+    pub(super) fn guard_h3_opening(self, request: &mut http::Request<crate::body::BoxBodySend>) {
         if self.end.is_some() {
             request.extensions_mut().insert(self);
         }

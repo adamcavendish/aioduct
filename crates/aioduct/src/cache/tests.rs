@@ -616,7 +616,7 @@ fn test_cached_response_into_http_response() {
         captured_at: Instant::now(),
         staleness: Duration::ZERO,
     };
-    let resp = cached.into_http_response();
+    let resp = cached.into_http_response_with(|body| body);
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get(AGE).unwrap().to_str().unwrap(), "42");
 }
@@ -1169,7 +1169,7 @@ fn cache_age_is_preserved_and_replaced_once() {
         );
         match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
             CacheLookup::Fresh(cached) if age == 30 => {
-                let response = cached.into_http_response();
+                let response = cached.into_http_response_with(|body| body);
                 assert_eq!(response.headers().get_all(AGE).iter().count(), 1);
                 assert!(
                     response.headers()[AGE]
@@ -1405,7 +1405,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
     );
     match cache.lookup(&Method::GET, &stale_uri, &HeaderMap::new()) {
         CacheLookup::Stale { cached, .. } => {
-            let response = cached.into_http_response();
+            let response = cached.into_http_response_with(|body| body);
             assert_eq!(
                 response.headers()[AGE].to_str().unwrap(),
                 u64::MAX.to_string()
@@ -1443,7 +1443,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
         CacheLookup::Stale { cached, .. } => {
             assert_eq!(cached.age, Duration::MAX);
             assert!(cached.within_stale_window(Duration::MAX));
-            let response = cached.into_http_response();
+            let response = cached.into_http_response_with(|body| body);
             assert_eq!(
                 response.headers()[AGE].to_str().unwrap(),
                 u64::MAX.to_string()
@@ -1828,7 +1828,7 @@ fn revalidate_304_merges_headers_freshens_store_and_enforces_exclusions() {
     not_modified.insert(PROXY_AUTHENTICATE, "Basic realm=\"p\"".parse().unwrap());
 
     let updated = cache.revalidate(&Method::GET, &uri, cached, &not_modified, &HeaderMap::new());
-    let resp = updated.into_http_response();
+    let resp = updated.into_http_response_with(|body| body);
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[CACHE_CONTROL], "max-age=3600");
@@ -2093,7 +2093,34 @@ fn into_http_response_overwrites_stale_age_header() {
         captured_at: Instant::now(),
         staleness: Duration::ZERO,
     };
-    let resp = cached.into_http_response();
+    let resp = cached.into_http_response_with(|body| body);
     assert_eq!(resp.headers().get_all(AGE).iter().count(), 1);
     assert_eq!(resp.headers()[AGE], "42");
+}
+
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
+    use http_body_util::BodyExt;
+
+    let make_cached = || CachedResponse {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from_static(b"cached body"),
+        age: Duration::from_secs(7),
+        captured_at: Instant::now(),
+        staleness: Duration::ZERO,
+    };
+
+    let send_resp = make_cached().into_http_response::<crate::mode::SendMode>();
+    assert_eq!(send_resp.status(), StatusCode::OK);
+    assert_eq!(send_resp.headers()[AGE], "7");
+    let send_bytes = send_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&send_bytes[..], b"cached body");
+
+    let local_resp = make_cached().into_http_response::<crate::mode::LocalMode>();
+    assert_eq!(local_resp.status(), StatusCode::OK);
+    assert_eq!(local_resp.headers()[AGE], "7");
+    let local_bytes = local_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&local_bytes[..], b"cached body");
 }

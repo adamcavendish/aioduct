@@ -1,10 +1,10 @@
 use super::*;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::runtime::SmolRuntime;
 use crate::runtime::smol_rt::SmolIo;
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 
-async fn make_h1_conn() -> PooledConnection<RequestBodySend> {
+async fn make_h1_conn() -> PooledConnection<BoxBodySend> {
     let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -46,7 +46,7 @@ fn key(host: &str) -> PoolKey {
 #[test]
 fn checkin_then_checkout_returns_connection() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -68,7 +68,7 @@ fn checkin_then_checkout_returns_connection() {
 #[test]
 fn checkout_with_different_key_returns_none() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -89,7 +89,7 @@ fn checkout_with_different_key_returns_none() {
 fn pool_respects_max_idle_per_host() {
     smol::block_on(async {
         let max_idle = 2;
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(max_idle)
             .with_idle_timeout(Duration::from_secs(30));
@@ -114,7 +114,7 @@ fn pool_respects_max_idle_per_host() {
 #[test]
 fn checkin_checkout_is_lifo() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -146,7 +146,7 @@ fn checkin_checkout_is_lifo() {
 #[test]
 fn checkout_expired_connection_returns_none() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(50));
@@ -167,7 +167,7 @@ fn checkout_expired_connection_returns_none() {
 #[test]
 fn reaper_removes_expired_connections() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .with_max_idle_per_host(1)
             .with_idle_timeout(Duration::from_millis(50));
         pool.ensure_reaper::<SmolRuntime>();
@@ -191,7 +191,7 @@ fn reaper_removes_expired_connections() {
 fn max_active_per_host_blocks_when_at_cap() {
     smol::block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -219,7 +219,7 @@ fn max_active_per_host_blocks_when_at_cap() {
 fn checkin_frees_active_slot() {
     smol::block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -248,7 +248,7 @@ fn checkin_frees_active_slot() {
 fn drop_frees_active_slot() {
     smol::block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -272,7 +272,7 @@ fn drop_frees_active_slot() {
 
 #[test]
 fn max_active_per_host_none_means_unlimited() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -282,7 +282,7 @@ fn max_active_per_host_none_means_unlimited() {
 
 #[test]
 fn max_active_per_host_zero_disables_cap() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -295,7 +295,7 @@ fn max_active_per_host_zero_disables_cap() {
 fn per_host_isolation() {
     smol::block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -322,7 +322,7 @@ fn per_host_isolation() {
 #[test]
 fn max_lifetime_checkin_drops_before_insert() {
     smol::block_on(async {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))

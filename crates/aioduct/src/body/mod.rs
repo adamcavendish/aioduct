@@ -14,7 +14,6 @@ mod tests;
 mod next_tests;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 
 use std::sync::{
     Arc,
@@ -29,6 +28,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use crate::error::AioductError;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::mode::ExecutionMode;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{BodyNext, BodyStream};
@@ -159,114 +160,72 @@ impl Drop for SendObservationHandle {
 /// `RequestBody::Streaming` and `RequestBuilder::body_stream`.
 pub type StreamingBody = http_body_util::combinators::UnsyncBoxBody<Bytes, AioductError>;
 
-/// Internal alias for the `Send` boxed body used across the dispatch and pool
-/// pipeline.
-pub(crate) type RequestBodySend = StreamingBody;
+/// Internal alias for the `Send` boxed body used across the dispatch, pool,
+/// and response pipelines.
+pub(crate) type BoxBodySend = StreamingBody;
 
-#[cfg(not(target_arch = "wasm32"))]
-pin_project_lite::pin_project! {
-    /// Counts source bytes for the low-frequency request-body observation.
-    /// It deliberately reports only source end or source error, never frames
-    /// or Pending polls.
-    pub(crate) struct ObservedRequestBodySend {
-        #[pin]
-        inner: RequestBodySend,
-        observer: crate::observer::SendAttemptObserver,
-        attempt: u64,
-        bytes: u64,
-        ended: bool,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ObservedRequestBodySend {
-    pub(crate) fn new(
-        inner: RequestBodySend,
-        observer: crate::observer::SendAttemptObserver,
-    ) -> Self {
-        let attempt = observer.current_attempt();
-        Self {
-            inner,
-            observer,
-            attempt,
-            bytes: 0,
-            ended: false,
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl http_body::Body for ObservedRequestBodySend {
-    type Data = Bytes;
-    type Error = AioductError;
-
-    fn poll_frame(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let mut this = self.project();
-        match this.inner.as_mut().poll_frame(cx) {
-            std::task::Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    *this.bytes = this.bytes.saturating_add(data.len() as u64);
-                }
-                if this.inner.is_end_stream() && !*this.ended {
-                    *this.ended = true;
-                    this.observer.request_body_ended(*this.attempt, *this.bytes);
-                }
-                std::task::Poll::Ready(Some(Ok(frame)))
-            }
-            std::task::Poll::Ready(None) => {
-                if !*this.ended {
-                    *this.ended = true;
-                    this.observer.request_body_ended(*this.attempt, *this.bytes);
-                }
-                std::task::Poll::Ready(None)
-            }
-            std::task::Poll::Ready(Some(Err(error))) => {
-                if !*this.ended {
-                    *this.ended = true;
-                    this.observer.request_body_failed(*this.attempt, &error);
-                }
-                std::task::Poll::Ready(Some(Err(error)))
-            }
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn observe_request_body_send(
-    body: RequestBodySend,
-    observer: crate::observer::SendAttemptObserver,
-) -> RequestBodySend {
-    http_body_util::BodyExt::boxed_unsync(ObservedRequestBodySend::new(body, observer))
-}
-
-/// Boxed `!Send` request body for completion-based runtimes (compio).
+/// Boxed `!Send` body for completion-based runtimes (`compio`).
 ///
 /// Used in the Local execution path where the body may contain `!Send` state
 /// (e.g. compio futures). The body is created, polled, and dropped on the
 /// same thread — no cross-thread migration occurs.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type RequestBodyLocal =
+pub(crate) type BoxBodyLocal =
     Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>;
+
+/// Observer hooks for low-frequency request-body byte counting and completion.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait RequestBodyObserver {
+    fn current_attempt(&self) -> u64;
+    fn request_body_ended(&self, attempt: u64, bytes: u64);
+    fn request_body_failed(&self, attempt: u64, error: &AioductError);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RequestBodyObserver for crate::observer::SendAttemptObserver {
+    #[inline]
+    fn current_attempt(&self) -> u64 {
+        crate::observer::SendAttemptObserver::current_attempt(self)
+    }
+
+    #[inline]
+    fn request_body_ended(&self, attempt: u64, bytes: u64) {
+        crate::observer::SendAttemptObserver::request_body_ended(self, attempt, bytes);
+    }
+
+    #[inline]
+    fn request_body_failed(&self, attempt: u64, error: &AioductError) {
+        crate::observer::SendAttemptObserver::request_body_failed(self, attempt, error);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RequestBodyObserver for crate::observer::LocalAttemptObserver {
+    #[inline]
+    fn current_attempt(&self) -> u64 {
+        crate::observer::LocalAttemptObserver::current_attempt(self)
+    }
+
+    #[inline]
+    fn request_body_ended(&self, attempt: u64, bytes: u64) {
+        crate::observer::LocalAttemptObserver::request_body_ended(self, attempt, bytes);
+    }
+
+    #[inline]
+    fn request_body_failed(&self, attempt: u64, error: &AioductError) {
+        crate::observer::LocalAttemptObserver::request_body_failed(self, attempt, error);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pin_project_lite::pin_project! {
-    /// Local counterpart of [`ObservedRequestBodySend`].
-    pub(crate) struct ObservedRequestBodyLocal {
+    /// Counts source bytes for low-frequency request-body observation across
+    /// both `SendMode` and `LocalMode`. Deliberately reports only source end or
+    /// source error, never individual frames or `Pending` polls.
+    pub(crate) struct ObservedRequestBody<B, O> {
         #[pin]
-        inner: RequestBodyLocal,
-        observer: crate::observer::LocalAttemptObserver,
+        inner: B,
+        observer: O,
         attempt: u64,
         bytes: u64,
         ended: bool,
@@ -274,11 +233,8 @@ pin_project_lite::pin_project! {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ObservedRequestBodyLocal {
-    pub(crate) fn new(
-        inner: RequestBodyLocal,
-        observer: crate::observer::LocalAttemptObserver,
-    ) -> Self {
+impl<B, O: RequestBodyObserver> ObservedRequestBody<B, O> {
+    pub(crate) fn new(inner: B, observer: O) -> Self {
         let attempt = observer.current_attempt();
         Self {
             inner,
@@ -291,7 +247,11 @@ impl ObservedRequestBodyLocal {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl http_body::Body for ObservedRequestBodyLocal {
+impl<B, O> http_body::Body for ObservedRequestBody<B, O>
+where
+    B: http_body::Body<Data = Bytes, Error = AioductError>,
+    O: RequestBodyObserver,
+{
     type Data = Bytes;
     type Error = AioductError;
 
@@ -339,11 +299,19 @@ impl http_body::Body for ObservedRequestBodyLocal {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn observe_request_body_send(
+    body: BoxBodySend,
+    observer: crate::observer::SendAttemptObserver,
+) -> BoxBodySend {
+    http_body_util::BodyExt::boxed_unsync(ObservedRequestBody::new(body, observer))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn observe_request_body_local(
-    body: RequestBodyLocal,
+    body: BoxBodyLocal,
     observer: crate::observer::LocalAttemptObserver,
-) -> RequestBodyLocal {
-    Box::pin(ObservedRequestBodyLocal::new(body, observer))
+) -> BoxBodyLocal {
+    Box::pin(ObservedRequestBody::new(body, observer))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -372,43 +340,6 @@ pub(crate) trait LocalBodyObserver: 'static {
     }
 
     fn on_channel_io(&self, _event: &crate::observer::ChannelIoEvent<'_>) {}
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct SendBodyObserverAdapter(Arc<dyn SendBodyObserver>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl LocalBodyObserver for SendBodyObserverAdapter {
-    fn on_response_body(&self, event: &crate::observer::ResponseBodyEvent<'_>) {
-        self.0.on_response_body(event);
-    }
-
-    fn on_response_channel_handoff(
-        &self,
-        event: &crate::observer::ResponseChannelHandoffEvent<'_>,
-    ) {
-        self.0.on_response_channel_handoff(event);
-    }
-
-    fn on_channel_io(&self, event: &crate::observer::ChannelIoEvent<'_>) {
-        self.0.on_channel_io(event);
-    }
-
-    fn sse_interest(&self) -> crate::observer::Interest {
-        self.0.sse_interest()
-    }
-
-    fn on_response_sse(&self, event: crate::observer::ResponseSseEvent<'_>) {
-        self.0.on_response_sse(event);
-    }
-
-    fn on_body_end(&self, end: LocalBodyEnd) {
-        self.0.on_body_end(end);
-    }
-
-    fn on_body_error(&self, error: &AioductError) {
-        self.0.on_body_error(error);
-    }
 }
 
 #[cfg(all(test, feature = "compio", not(target_arch = "wasm32")))]
@@ -449,17 +380,6 @@ impl LocalObservationHandle {
             .then(|| self.observer.clone())
     }
 
-    pub(crate) fn from_send(owner: SendObservationHandle) -> Self {
-        let terminal = owner.is_terminal();
-        let awaiting_handoff = owner.awaiting_handoff;
-        let observer = owner.observer.clone();
-        owner.discard();
-        Self {
-            observer: Rc::new(SendBodyObserverAdapter(observer)),
-            terminal: Cell::new(terminal),
-            awaiting_handoff,
-        }
-    }
     pub(crate) fn new(observer: Rc<dyn LocalBodyObserver>) -> Self {
         Self {
             observer,
@@ -531,37 +451,11 @@ impl std::fmt::Debug for RequestBody {
 }
 
 impl RequestBody {
-    pub(crate) fn empty_hyper_body() -> RequestBodySend {
-        http_body_util::Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn empty_local_body() -> RequestBodyLocal {
-        Box::pin(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}))
-    }
-
-    pub(crate) fn into_hyper_body(self) -> RequestBodySend {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn into_box_body<M: ExecutionMode>(self) -> M::BoxBody {
         match self {
-            RequestBody::Buffered(b) if b.is_empty() => Self::empty_hyper_body(),
-            RequestBody::Buffered(b) => http_body_util::Full::new(b)
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-            #[cfg(not(target_arch = "wasm32"))]
-            RequestBody::Streaming(body) => body,
-        }
-    }
-
-    /// Convert to a `!Send` local body for completion-based runtimes.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn into_local_body(self) -> RequestBodyLocal {
-        match self {
-            RequestBody::Buffered(b) if b.is_empty() => Self::empty_local_body(),
-            RequestBody::Buffered(b) => {
-                Box::pin(http_body_util::Full::new(b).map_err(|never| match never {}))
-            }
-            RequestBody::Streaming(body) => Box::pin(body),
+            RequestBody::Buffered(b) => M::full_body(b),
+            RequestBody::Streaming(body) => M::box_streaming_body(body),
         }
     }
 

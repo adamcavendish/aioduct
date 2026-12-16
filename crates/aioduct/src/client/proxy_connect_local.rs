@@ -9,7 +9,7 @@ use super::proxy_connect::{
     ProxyOriginProtocol, configure_proxy_socket, negotiate_proxy_stream,
 };
 use super::proxy_stream::ProxyStreamLocal;
-use crate::body::RequestBodyLocal;
+use crate::body::BoxBodyLocal;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::observer::{
@@ -32,14 +32,14 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_via_proxy_plan_adaptive_h2c_local(
         &self,
-        dials: &DialCandidates<PooledConnection<RequestBodyLocal>>,
+        dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
         h2_plan: &ProxyEstablishmentPlan,
         h1_plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         probe_key: &H2cProbeKey,
         attempt_observer: Option<&LocalAttemptObserver>,
         deadline: ConnectionDeadline,
-    ) -> Result<(PooledConnection<RequestBodyLocal>, Option<H2cProbeToken>), AioductError> {
+    ) -> Result<(PooledConnection<BoxBodyLocal>, Option<H2cProbeToken>), AioductError> {
         self.drive_proxy_connect_local(
             dials,
             ProxyConnectMode::AdaptiveH2c {
@@ -56,13 +56,13 @@ where
 
     pub(super) async fn connect_via_proxy_plan_local(
         &self,
-        dials: &DialCandidates<PooledConnection<RequestBodyLocal>>,
+        dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         h2_peer_settings: H2PeerSettingsRequirement,
         attempt_observer: Option<&LocalAttemptObserver>,
         deadline: ConnectionDeadline,
-    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError> {
+    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError> {
         let (connection, _) = self
             .drive_proxy_connect_local(
                 dials,
@@ -80,12 +80,12 @@ where
 
     async fn drive_proxy_connect_local(
         &self,
-        dials: &DialCandidates<PooledConnection<RequestBodyLocal>>,
+        dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
         mode: ProxyConnectMode<'_>,
         force_addr: Option<SocketAddr>,
         attempt_observer: Option<&LocalAttemptObserver>,
         deadline: ConnectionDeadline,
-    ) -> Result<(PooledConnection<RequestBodyLocal>, Option<H2cProbeToken>), AioductError> {
+    ) -> Result<(PooledConnection<BoxBodyLocal>, Option<H2cProbeToken>), AioductError> {
         #[cfg(feature = "rustls")]
         let tls_missing_error = None;
         #[cfg(not(feature = "rustls"))]
@@ -97,9 +97,9 @@ where
         let mut current_observation: Option<LocalConnectionObservationOwner> = None;
         let mut current_establishment = None;
         let mut acquisition = AcquisitionPhases::new(attempt_observer);
-        let mut current_candidate: Option<Candidate<PooledConnection<RequestBodyLocal>>> = None;
+        let mut current_candidate: Option<Candidate<PooledConnection<BoxBodyLocal>>> = None;
         let mut current_stream: Option<ProxyStreamLocal> = None;
-        let mut established_connection: Option<PooledConnection<RequestBodyLocal>> = None;
+        let mut established_connection: Option<PooledConnection<BoxBodyLocal>> = None;
 
         loop {
             match machine.step(event) {
@@ -349,12 +349,12 @@ where
 
     async fn connect_first_proxy_local(
         &self,
-        dials: &DialCandidates<PooledConnection<RequestBodyLocal>>,
+        dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
         addrs: &[SocketAddr],
         observation: Option<LocalConnectionObservationOwner>,
     ) -> Result<
         (
-            (C::Stream, Candidate<PooledConnection<RequestBodyLocal>>),
+            (C::Stream, Candidate<PooledConnection<BoxBodyLocal>>),
             SocketAddr,
         ),
         AioductError,
@@ -393,7 +393,7 @@ where
         h2_peer_settings: H2PeerSettingsRequirement,
         connection_observation: Option<LocalConnectionObservationOwner>,
         acquisition: &mut AcquisitionPhases<'_, LocalAttemptObserver>,
-    ) -> Result<PooledConnection<RequestBodyLocal>, AioductError> {
+    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError> {
         match protocol {
             ProxyOriginProtocol::Tls {
                 server_name,

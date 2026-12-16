@@ -6,7 +6,7 @@ use crate::observer::{
 
 #[derive(Clone)]
 struct Recorder {
-    inner: Weak<Mutex<PoolInner<RequestBodySend>>>,
+    inner: Weak<Mutex<PoolInner<BoxBodySend>>>,
     facts: Arc<Mutex<Vec<(bool, u64)>>>,
 }
 
@@ -52,9 +52,9 @@ impl Observer for Provider {
 }
 
 async fn observed(
-    pool: &ConnectionPool<RequestBodySend>,
+    pool: &ConnectionPool<BoxBodySend>,
     facts: Arc<Mutex<Vec<(bool, u64)>>>,
-) -> PooledConnection<RequestBodySend> {
+) -> PooledConnection<BoxBodySend> {
     let mut connection = make_h1_conn().await;
     let provider = Provider(Recorder {
         inner: Arc::downgrade(&pool.inner),

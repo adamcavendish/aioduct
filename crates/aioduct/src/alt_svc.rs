@@ -39,7 +39,7 @@ impl RequestTime {
         }
     }
 
-    pub(crate) fn delay(response: &crate::Response) -> Duration {
+    pub(crate) fn delay<B>(response: &crate::Response<B>) -> Duration {
         response
             .extensions()
             .get::<Self>()

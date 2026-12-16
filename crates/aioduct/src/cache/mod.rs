@@ -7,7 +7,6 @@ use http::header::{
     VARY,
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
@@ -357,17 +356,23 @@ impl CachedResponse {
         self.staleness.saturating_add(self.captured_at.elapsed()) <= window
     }
 
-    pub fn into_http_response(self) -> http::Response<crate::body::RequestBodySend> {
+    pub(crate) fn into_http_response_with<B>(
+        self,
+        make_body: impl FnOnce(Bytes) -> B,
+    ) -> http::Response<B> {
         let age = self.age.saturating_add(self.captured_at.elapsed());
-        let mut response = http::Response::new(
-            Full::new(self.body)
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        );
+        let mut response = http::Response::new(make_body(self.body));
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers;
         response.headers_mut().insert(AGE, age.as_secs().into());
         response
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_http_response<M: crate::mode::ExecutionMode>(
+        self,
+    ) -> http::Response<M::BoxBody> {
+        self.into_http_response_with(M::full_body)
     }
 }
 

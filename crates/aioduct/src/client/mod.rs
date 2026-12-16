@@ -31,13 +31,13 @@ mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
-pub(crate) use connection_lifecycle::{LocalH1Returns, SendH1Returns};
+pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
 
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.
 #[derive(Debug)]
-pub(crate) struct PendingResponse {
-    pub(crate) response: crate::response::Response,
+pub(crate) struct PendingResponse<M: ExecutionMode = SendMode> {
+    pub(crate) response: crate::response::Response<crate::response::ResponseBody<M>>,
     pub(crate) source: crate::observer::ResponseSource,
     pub(crate) processing: Option<Box<ResponseProcessing>>,
     pub(crate) processing_timeout: Option<std::time::Duration>,
@@ -54,9 +54,9 @@ pub(crate) struct ResponseProcessing {
     pub(crate) bypass_cache: bool,
 }
 
-impl PendingResponse {
+impl<M: ExecutionMode> PendingResponse<M> {
     pub(crate) fn ready(
-        response: crate::response::Response,
+        response: crate::response::Response<crate::response::ResponseBody<M>>,
         source: crate::observer::ResponseSource,
     ) -> Self {
         Self {
@@ -103,7 +103,6 @@ use http::Method;
 use http::header::HeaderMap;
 use http::header::HeaderName;
 use http::{StatusCode, Uri};
-use http_body_util::BodyExt;
 use std::collections::HashSet;
 
 pub(crate) use replay::{
@@ -111,7 +110,6 @@ pub(crate) use replay::{
     RequestReplayPolicy, RetryDispatch,
 };
 
-use crate::body::RequestBodySend;
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
@@ -132,8 +130,8 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 /// other settings shared across [`HttpEngine`] execution modes.
 ///
 /// Generic over `B`, the body type stored in the connection pool:
-/// - `SendMode` uses `B = RequestBodySend` (inner body is `Send`)
-/// - `LocalMode` uses `B = RequestBodyLocal` (inner body may be `!Send`)
+/// - `SendMode` uses `B = BoxBodySend` (inner body is `Send`)
+/// - `LocalMode` uses `B = BoxBodyLocal` (inner body may be `!Send`)
 pub(crate) struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) base_url: Option<Arc<url::Url>>,
@@ -255,8 +253,8 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
 /// use [`LocalMode`], which avoids `+ Send` bounds while sharing the same
 /// unified request and builder API.
 pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
-    pub(crate) core: HttpEngineCore<M::PoolBody>,
-    discovery: Option<Arc<discovery::Discovery<M::PoolBody, M::DiscoveryAnswers>>>,
+    pub(crate) core: HttpEngineCore<M::BoxBody>,
+    discovery: Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
     h1_returns: M::H1Returns,
     pub(crate) connector: C,
     pub(crate) observer: M::ObserverHandle<O>,
@@ -756,11 +754,11 @@ fn resolve_redirect(
     Ok((uri, effective_fragment))
 }
 
-fn boxed_response_from_bytes(
+fn boxed_response_from_bytes<M: ExecutionMode>(
     status: StatusCode,
     headers: &HeaderMap,
     body: Bytes,
-) -> http::Response<RequestBodySend> {
+) -> http::Response<M::BoxBody> {
     let mut builder = http::Response::builder().status(status);
     for (name, value) in headers {
         builder = builder.header(name, value);
@@ -769,11 +767,7 @@ fn boxed_response_from_bytes(
     // already validated when the response was originally built.
     #[allow(clippy::expect_used)]
     builder
-        .body(
-            http_body_util::Full::new(body)
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(M::full_body(body))
         .expect("response builder with valid status cannot fail")
 }
 

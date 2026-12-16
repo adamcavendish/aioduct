@@ -5,8 +5,9 @@ use http::header::ACCEPT_ENCODING;
 use http::header::CONTENT_ENCODING;
 use http::{HeaderMap, HeaderValue};
 
-use crate::body::RequestBodySend;
 use crate::error::AioductError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::mode::ExecutionMode;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AcceptEncoding {
@@ -152,11 +153,12 @@ pub(crate) fn parse_content_encodings(headers: &HeaderMap) -> Vec<String> {
     encodings
 }
 
-pub(crate) fn maybe_decompress(
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn maybe_decompress<M: ExecutionMode>(
     headers: &mut HeaderMap,
-    body: RequestBodySend,
+    body: M::BoxBody,
     accept: &AcceptEncoding,
-) -> RequestBodySend {
+) -> M::BoxBody {
     if accept.is_empty() {
         return body;
     }
@@ -168,7 +170,7 @@ pub(crate) fn maybe_decompress(
         feature = "zstd"
     ))]
     {
-        decompress_impl(headers, body, accept)
+        decompress_impl::<M>(headers, body, accept)
     }
 
     #[cfg(not(any(
@@ -261,7 +263,7 @@ pub(crate) fn decoded_size_exceeded_limit(err: &AioductError) -> Option<u64> {
 ///
 /// Applies decoders from outermost to innermost encoding (reverse of `Content-Encoding`
 /// order, RFC 9110 §8.4), enforces `accept.max_decoded_size`, and stops at the first
-/// unsupported or disabled encoding just like streaming [`maybe_decompress`].
+/// unsupported or disabled encoding just like streaming `maybe_decompress`.
 ///
 /// Returns `Ok(None)` when no decoder applies (leaving the caller's buffer untouched
 /// without copying).
@@ -318,18 +320,25 @@ pub(crate) fn decompress_bytes(
 ))]
 mod imp {
     use std::io::Write;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::pin::Pin;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::task::{Context, Poll};
 
+    #[cfg(not(target_arch = "wasm32"))]
     use bytes::Bytes;
+    #[cfg(not(target_arch = "wasm32"))]
     use http::HeaderMap;
+    #[cfg(not(target_arch = "wasm32"))]
     use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
-    use http_body_util::BodyExt;
 
-    use crate::body::RequestBodySend;
     use crate::error::AioductError;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::mode::ExecutionMode;
 
-    use super::{AcceptEncoding, DecodedSizeExceeded, parse_content_encodings};
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::parse_content_encodings;
+    use super::{AcceptEncoding, DecodedSizeExceeded};
 
     struct BoundedBuf {
         buf: Vec<u8>,
@@ -473,14 +482,19 @@ mod imp {
         }
     }
 
-    struct DecompressBody {
-        body: RequestBodySend,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub struct DecompressBody<B> {
+        body: B,
         decoder: Option<StreamDecoder>,
         finished: bool,
         has_data: bool,
     }
 
-    impl http_body::Body for DecompressBody {
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<B> http_body::Body for DecompressBody<B>
+    where
+        B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin,
+    {
         type Data = Bytes;
         type Error = AioductError;
 
@@ -579,11 +593,12 @@ mod imp {
         None
     }
 
-    pub(super) fn decompress_impl(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn decompress_impl<M: ExecutionMode>(
         headers: &mut HeaderMap,
-        body: RequestBodySend,
+        body: M::BoxBody,
         accept: &AcceptEncoding,
-    ) -> RequestBodySend {
+    ) -> M::BoxBody {
         let encodings = parse_content_encodings(headers);
 
         if encodings.is_empty() {
@@ -603,7 +618,7 @@ mod imp {
                         finished: false,
                         has_data: false,
                     };
-                    current_body = decompress.boxed_unsync();
+                    current_body = M::box_decompress_body(decompress);
                 }
                 Some(Err(_)) => return current_body,
                 None => break,
@@ -665,13 +680,33 @@ mod imp {
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    )
+))]
+pub(crate) use imp::DecompressBody;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    )
+))]
+use imp::decompress_impl;
 #[cfg(any(
     feature = "gzip",
     feature = "deflate",
     feature = "brotli",
     feature = "zstd"
 ))]
-use imp::{decompress_impl, decompress_slice_impl};
+use imp::decompress_slice_impl;
 
 #[cfg(test)]
 mod tests;

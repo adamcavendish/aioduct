@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
+use crate::body::BoxBodySend;
 use http::HeaderMap;
 use http::header::ACCEPT_ENCODING;
 
@@ -65,11 +67,11 @@ async fn maybe_decompress_gzip_round_trip() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
@@ -113,11 +115,11 @@ async fn maybe_decompress_deflate_round_trip() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
@@ -147,11 +149,11 @@ async fn maybe_decompress_brotli_round_trip() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
 
@@ -176,11 +178,11 @@ async fn maybe_decompress_zstd_round_trip() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
 
@@ -197,11 +199,11 @@ async fn maybe_decompress_empty_gzip_body() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
-    let body: RequestBodySend = http_body_util::Empty::new()
+    let body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let collected = result_body.collect().await.unwrap().to_bytes();
     assert!(collected.is_empty());
@@ -217,11 +219,11 @@ async fn maybe_decompress_unknown_encoding_passthrough() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "identity".parse().unwrap());
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from("raw"))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from("raw"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(headers.contains_key(CONTENT_ENCODING));
     let collected = result_body.collect().await.unwrap().to_bytes();
@@ -239,14 +241,14 @@ async fn maybe_decompress_gzip_disabled_passthrough() {
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
     let raw = b"not actually gzip";
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(&raw[..]))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(&raw[..]))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding {
         gzip: false,
         ..AcceptEncoding::default()
     };
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(headers.contains_key(CONTENT_ENCODING));
     let collected = result_body.collect().await.unwrap().to_bytes();
@@ -275,11 +277,11 @@ async fn maybe_decompress_gzip_finish_with_no_remaining() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let collected = result_body.collect().await.unwrap().to_bytes();
     assert_eq!(collected.len(), 65536);
@@ -296,12 +298,12 @@ async fn maybe_decompress_corrupt_deflate_returns_error() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "deflate".parse().unwrap());
 
-    let body: RequestBodySend =
+    let body: BoxBodySend =
         http_body_util::Full::new(Bytes::from(vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
             .map_err(|never| match never {})
             .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let result = result_body.collect().await;
     assert!(
@@ -320,12 +322,12 @@ async fn maybe_decompress_corrupt_brotli_returns_error() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "br".parse().unwrap());
 
-    let body: RequestBodySend =
+    let body: BoxBodySend =
         http_body_util::Full::new(Bytes::from(vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
             .map_err(|never| match never {})
             .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let result = result_body.collect().await;
     assert!(
@@ -387,13 +389,13 @@ async fn maybe_decompress_body_with_trailers_frame() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
-    let body: RequestBodySend = TrailersBody {
+    let body: BoxBodySend = TrailersBody {
         state: 0,
         data: Bytes::from(compressed),
     }
     .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let collected = result_body.collect().await.unwrap().to_bytes();
     assert_eq!(&collected[..], b"with trailers");
@@ -435,9 +437,9 @@ async fn maybe_decompress_upstream_body_error() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
-    let body: RequestBodySend = ErrorBody { errored: false }.boxed_unsync();
+    let body: BoxBodySend = ErrorBody { errored: false }.boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let result = result_body.collect().await;
     assert!(result.is_err(), "upstream body error should propagate");
@@ -460,11 +462,11 @@ async fn maybe_decompress_multi_encoding_with_identity() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "identity, gzip".parse().unwrap());
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let collected = result_body.collect().await.unwrap().to_bytes();
     assert_eq!(&collected[..], b"multi-encoding");
@@ -480,12 +482,12 @@ async fn maybe_decompress_corrupt_gzip_returns_error() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
 
-    let body: RequestBodySend =
+    let body: BoxBodySend =
         http_body_util::Full::new(Bytes::from(vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
             .map_err(|never| match never {})
             .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     let result = result_body.collect().await;
     assert!(result.is_err(), "corrupt gzip data should produce an error");
@@ -519,11 +521,11 @@ async fn maybe_decompress_double_layer_deflate_then_gzip() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
@@ -551,11 +553,11 @@ async fn maybe_decompress_partial_decode_preserves_remaining_header() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "custom-enc, gzip".parse().unwrap());
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     // custom-enc should remain in the header
     let remaining = headers.get(CONTENT_ENCODING).unwrap().to_str().unwrap();
@@ -608,7 +610,7 @@ async fn no_spurious_pending_on_buffered_decode() {
             }
         },
     );
-    let body: RequestBodySend = http_body_util::StreamBody::new(body)
+    let body: BoxBodySend = http_body_util::StreamBody::new(body)
         .map_err(|e| e)
         .boxed_unsync();
 
@@ -617,7 +619,7 @@ async fn no_spurious_pending_on_buffered_decode() {
     headers.insert(CONTENT_LENGTH, chunk_count.to_string().parse().unwrap());
 
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     // Use a custom waker to count spurious wakes.
     let waker = {
@@ -647,7 +649,7 @@ async fn no_spurious_pending_on_buffered_decode() {
     };
 
     let mut cx = std::task::Context::from_waker(&waker);
-    let mut body: Pin<Box<RequestBodySend>> = Box::pin(result_body);
+    let mut body: Pin<Box<BoxBodySend>> = Box::pin(result_body);
     let mut output = Vec::new();
     let mut pending_count = 0usize;
 
@@ -700,11 +702,11 @@ async fn decompress_strips_content_length() {
         compressed.len().to_string().parse().unwrap(),
     );
 
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from(compressed))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from(compressed))
         .map_err(|never| match never {})
         .boxed_unsync();
     let ae = AcceptEncoding::default();
-    let result_body = maybe_decompress(&mut headers, body, &ae);
+    let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     // Content-Length must be stripped because decompression changes the size
     assert!(
@@ -930,11 +932,12 @@ async fn maybe_decompress_truncated_zstd_errors() {
 
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "zstd".parse().unwrap());
-    let body: RequestBodySend = http_body_util::Full::new(truncated)
+    let body: BoxBodySend = http_body_util::Full::new(truncated)
         .map_err(|never| match never {})
         .boxed_unsync();
 
-    let result_body = maybe_decompress(&mut headers, body, &AcceptEncoding::default());
+    let result_body =
+        maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
     assert!(
         result_body.collect().await.is_err(),
         "truncated streaming zstd body must return an error"
@@ -958,15 +961,41 @@ async fn maybe_decompress_truncated_brotli_errors() {
 
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_ENCODING, "br".parse().unwrap());
-    let body: RequestBodySend = http_body_util::Full::new(truncated)
+    let body: BoxBodySend = http_body_util::Full::new(truncated)
         .map_err(|never| match never {})
         .boxed_unsync();
 
-    let result_body = maybe_decompress(&mut headers, body, &AcceptEncoding::default());
+    let result_body =
+        maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
     assert!(
         result_body.collect().await.is_err(),
         "truncated streaming brotli body must return an error"
     );
+}
+
+#[cfg(all(feature = "gzip", feature = "tokio"))]
+#[tokio::test]
+async fn maybe_decompress_local_mode_gzip_round_trip() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use http_body_util::BodyExt;
+    use std::io::Write;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"local mode gzip body").unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+    let body: crate::body::BoxBodyLocal = Box::pin(
+        http_body_util::Full::new(Bytes::from(compressed)).map_err(|never| match never {}),
+    );
+
+    let result_body =
+        maybe_decompress::<crate::mode::LocalMode>(&mut headers, body, &AcceptEncoding::default());
+    assert!(!headers.contains_key(CONTENT_ENCODING));
+    let collected = result_body.collect().await.unwrap().to_bytes();
+    assert_eq!(&collected[..], b"local mode gzip body");
 }
 
 #[test]

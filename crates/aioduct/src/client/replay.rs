@@ -643,7 +643,7 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn cancelling_an_already_returned_hyper_request_preserves_the_421_budget() {
-        use crate::body::RequestBodySend;
+        use crate::body::BoxBodySend;
         use crate::client::HttpEngineCore;
         use crate::client::connection_lifecycle::PooledSendError;
         use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
@@ -684,7 +684,10 @@ mod tests {
                 )
                 .unwrap();
             let mut send = Box::pin(
-                HttpEngineCore::<RequestBodySend>::try_send_on_pooled_connection(
+                HttpEngineCore::<BoxBodySend>::try_send_on_pooled_connection::<
+                    crate::mode::SendMode,
+                    _,
+                >(
                     &mut pooled,
                     request,
                     uri,

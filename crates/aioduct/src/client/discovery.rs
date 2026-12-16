@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineLocal, HttpEngineSend};
-use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, RoundId, Schedule};
 use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
@@ -330,7 +330,7 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<RequestBodySend, EndpointAnswers>>, AioductError> {
+    ) -> Result<Option<Activity<BoxBodySend, EndpointAnswers>>, AioductError> {
         self.core
             .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
                 R::spawn_send(driver.run::<R>(self.core.pool.discovery_activity()));
@@ -344,7 +344,7 @@ impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<RequestBodyLocal, LocalEndpointAnswers>>, AioductError> {
+    ) -> Result<Option<Activity<BoxBodyLocal, LocalEndpointAnswers>>, AioductError> {
         self.core
             .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
                 R::spawn_local(driver.run::<R>(self.core.pool.discovery_activity()));

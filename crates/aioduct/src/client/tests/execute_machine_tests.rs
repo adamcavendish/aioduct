@@ -25,7 +25,7 @@ use super::super::{
     precompute_default_headers,
 };
 use crate::address_family::AddressFamily;
-use crate::body::{RequestBody, RequestBodySend};
+use crate::body::{BoxBodySend, RequestBody};
 use crate::cache::{CacheLookup, HttpCache};
 use crate::cookie::CookieJar;
 use crate::decompress::AcceptEncoding;
@@ -178,7 +178,7 @@ fn make_response(status: StatusCode, headers: &[(&str, &str)], body: &'static [u
 #[test]
 fn execute_machine_is_send_for_send_engine_core() {
     fn assert_send<T: Send>() {}
-    assert_send::<ExecuteMachine<'_, RequestBodySend>>();
+    assert_send::<ExecuteMachine<'_, BoxBodySend>>();
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn execute_machine_rejects_cleartext_when_https_only() {
     let mut core = empty_core();
     core.https_only = true;
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/secret"),
         ExecuteMode::Local,
@@ -223,7 +223,8 @@ fn execute_machine_fresh_cache_hit_short_circuits_without_dispatch() {
     let mut input = base_input(Method::GET, "http://example.com/item");
     input.original_fragment = Some("frag".to_owned());
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Finish(Ok(pending)) => {
@@ -250,7 +251,8 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         .headers
         .insert(AUTHORIZATION, "Bearer secret".parse().unwrap());
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     // Hop 1: initial dispatch keeps force_addr and Authorization.
     let dispatch1 = match machine.step(ExecuteEvent::Start, &observer) {
@@ -350,7 +352,7 @@ fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
     core.cache = Some(cache);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/resource"),
         ExecuteMode::Local,
@@ -407,7 +409,7 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     core.cache = Some(cache);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/freshen-machine"),
         ExecuteMode::Send {
@@ -443,7 +445,7 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     }
 
     // A subsequent request must hit the freshened entry directly without dispatching.
-    let mut next_machine = ExecuteMachine::new(
+    let mut next_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/freshen-machine"),
         ExecuteMode::Send {
@@ -486,7 +488,7 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
     core.cache = Some(cache);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie"),
         ExecuteMode::Local,
@@ -542,7 +544,7 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
     // 1. Transport I/O error -> falls back to CacheStaleIfError.
     let core = make_cached_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
@@ -567,7 +569,7 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
     // 2. Policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
     let core = make_cached_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
@@ -587,7 +589,7 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
     // 2b. Context-wrapped policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
     let core = make_cached_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
@@ -616,7 +618,8 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
     let observer = RecordingObserver::default();
     let mut input = base_input(Method::GET, "http://example.com/sie-err");
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -648,7 +651,8 @@ fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_ad
     input.finalized_request = Some(&finalized);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
@@ -719,7 +723,8 @@ fn execute_machine_dropping_during_digest_drain_refunds_retry_permit() {
 
     let observer = RecordingObserver::default();
     {
-        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
         assert!(matches!(
             machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -775,7 +780,8 @@ fn execute_machine_signing_inserts_headers_before_dispatch() {
     input.finalized_request = Some(&finalized);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     let signature = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::SignRequest(action) => {
@@ -821,7 +827,7 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
         input.counter = Some(&counter);
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &core,
             input,
             ExecuteMode::Send {
@@ -850,7 +856,7 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
         input.counter = Some(&counter);
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &core,
             input,
             ExecuteMode::Send {
@@ -909,7 +915,8 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     let mut input = base_input(Method::GET, "http://example.com/signed-digest");
     input.finalized_request = Some(&finalized);
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::SignRequest(action) => action.signature,
@@ -971,7 +978,8 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     let mut input = base_input(Method::GET, "http://example.com/signed-digest");
     input.finalized_request = Some(&finalized);
     {
-        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
         let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
             ExecuteAction::SignRequest(action) => action.signature,
             other => panic!("expected SignRequest, got {}", action_name(&other)),
@@ -1013,7 +1021,8 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     ));
     let mut input = base_input(Method::GET, "http://example.com/signed-digest");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::SignRequest(action) => action.signature,
         other => panic!("expected SignRequest, got {}", action_name(&other)),
@@ -1060,7 +1069,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         config,
         Arc::new(DummySigner),
     ));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sign-fail"),
         ExecuteMode::Local,
@@ -1086,7 +1095,8 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     ));
     let mut input = base_input(Method::GET, "http://example.com/drain-fail");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -1122,7 +1132,8 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     ));
     let mut input = base_input(Method::GET, "http://example.com/digest-dispatch-fail");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -1162,7 +1173,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     {
         let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
         input.finalized_request = Some(&finalized);
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &core,
             input,
             ExecuteMode::Send {
@@ -1184,7 +1195,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         input,
         ExecuteMode::Send {
@@ -1213,7 +1224,8 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
     {
         let mut input = base_input(Method::GET, "http://example.com/v1");
         input.finalized_request = Some(&finalized);
-        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
         assert!(matches!(
             machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -1231,7 +1243,8 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
     // instead of replaying the old /v1 snapshot.
     let mut input = base_input(Method::GET, "http://example.com/v1");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -1269,7 +1282,7 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
 fn execute_machine_step_after_finish_returns_invalid_transition_error() {
     let core = empty_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/once"),
         ExecuteMode::Local,
@@ -1304,7 +1317,7 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
     {
         let mut input = base_input(Method::GET, "https://example.com/expired-token");
         input.finalized_request = Some(&finalized);
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &core,
             input,
             ExecuteMode::Send {
@@ -1329,7 +1342,7 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
     let mut input = base_input(Method::GET, "https://example.com/expired-token");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         input,
         ExecuteMode::Send {
@@ -1377,7 +1390,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
     // 1a. 503 response drains body and falls back to CacheStaleIfError.
     let core = make_within_window_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
@@ -1405,7 +1418,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
     // 1b. Transport I/O error falls back to CacheStaleIfError.
     let core = make_within_window_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
@@ -1454,7 +1467,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
     // 2a. 503 returns Transport response directly with no DiscardBody and no StaleIfError event.
     let core = make_expired_window_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
@@ -1479,7 +1492,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
     // 2b. Transport I/O error propagates as Finish(Err).
     let core = make_expired_window_core();
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
@@ -1611,7 +1624,7 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
     core.cache = Some(cache);
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/old"),
         ExecuteMode::Local,
@@ -1655,7 +1668,8 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
     input.automatic_content_digest = true;
 
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     // Hop 0 POST carries automatic Content-Digest.
     let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
@@ -1734,7 +1748,8 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
     input.headers = headers;
     input.finalized_request = Some(&finalized);
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -1744,7 +1759,8 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
     let _ = finalized.lock().unwrap().try_start_configured_retry();
     let mut replay_input = base_input(Method::GET, "http://example.com/multi-cookie");
     replay_input.finalized_request = Some(&finalized);
-    let mut replay_machine = ExecuteMachine::new(&core, replay_input, ExecuteMode::Local);
+    let mut replay_machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, replay_input, ExecuteMode::Local);
     let dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected replay Dispatch, got {}", action_name(&other)),
@@ -1813,7 +1829,7 @@ fn prepared_body_implements_body_with_exact_end_stream_size_hint_and_poll_frame(
     assert_eq!(poll_all(buffered), vec![Bytes::from_static(b"hello")]);
 
     // 4. Streaming
-    let stream: RequestBodySend = Full::new(Bytes::from_static(b"streamed"))
+    let stream: BoxBodySend = Full::new(Bytes::from_static(b"streamed"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let streaming = PreparedBody::Streaming(stream);
@@ -1834,14 +1850,15 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
     ));
 
     // 1. Streaming body without automatic Content-Digest -> OneShot, no stale replay bytes, no snapshot.
-    let stream: RequestBodySend = Full::new(Bytes::from_static(b"chunk"))
+    let stream: BoxBodySend = Full::new(Bytes::from_static(b"chunk"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut input = base_input(Method::POST, "http://example.com/upload");
     input.body = Some(RequestBody::Streaming(stream));
     input.finalized_request = Some(&finalized);
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
@@ -1854,14 +1871,15 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
     drop(state);
 
     // 2. Streaming body with automatic Content-Digest -> Finish(Err(Unsupported)).
-    let stream: RequestBodySend = Full::new(Bytes::from_static(b"chunk"))
+    let stream: BoxBodySend = Full::new(Bytes::from_static(b"chunk"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut input = base_input(Method::POST, "http://example.com/upload");
     input.body = Some(RequestBody::Streaming(stream));
     input.automatic_content_digest = true;
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Finish(Err(AioductError::Unsupported(_)))
@@ -1890,7 +1908,8 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     // Attempt 0: sends sid=old, receives 401 Digest challenge, retries with nc=00000001.
     let mut input = base_input(Method::GET, "http://example.com/account");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
@@ -1944,7 +1963,8 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     );
     let mut replay_input = base_input(Method::GET, "http://example.com/account");
     replay_input.finalized_request = Some(&finalized);
-    let mut replay_machine = ExecuteMachine::new(&core, replay_input, ExecuteMode::Local);
+    let mut replay_machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, replay_input, ExecuteMode::Local);
     let replay_dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected replay Dispatch, got {}", action_name(&other)),
@@ -1999,7 +2019,8 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     let mut input = base_input(Method::GET, "http://example.com/expired-digest");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2021,7 +2042,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     // 2. Non-Digest WWW-Authenticate -> returns 401 Finish(Ok) directly without DiscardBody.
     let mut core = empty_core();
     core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/basic-401"),
         ExecuteMode::Local,
@@ -2051,7 +2072,8 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     ));
     let mut input = base_input(Method::GET, "http://example.com/no-permit");
     input.finalized_request = Some(&finalized_zero);
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2072,12 +2094,13 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     }
 
     // 4. Streaming body (no replay snapshot) -> returns 401 Finish(Ok) directly.
-    let stream: RequestBodySend = Full::new(Bytes::from_static(b"payload"))
+    let stream: BoxBodySend = Full::new(Bytes::from_static(b"payload"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut input = base_input(Method::POST, "http://example.com/stream-401");
     input.body = Some(RequestBody::Streaming(stream));
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2114,7 +2137,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         config,
         Arc::new(DummySigner),
     ));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/missing-sig-header"),
         ExecuteMode::Local,
@@ -2142,7 +2165,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     ));
     let mut input = base_input(Method::GET, "https://example.com/send-sign");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         input,
         ExecuteMode::Send {
@@ -2175,7 +2198,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
     let mut recovery_input = base_input(Method::GET, "https://example.com/send-sign");
     recovery_input.finalized_request = Some(&finalized);
-    let mut recovery_machine = ExecuteMachine::new(
+    let mut recovery_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         recovery_input,
         ExecuteMode::Send {
@@ -2190,7 +2213,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     // 3. post_execute redirect error (https_only downgrade) -> Finish(Err(HttpsOnly)).
     let mut core = empty_core();
     core.https_only = true;
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "https://example.com/secure"),
         ExecuteMode::Local,
@@ -2216,7 +2239,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         (Method::CONNECT, StatusCode::OK, true),
         (Method::GET, StatusCode::OK, false),
     ] {
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &core,
             base_input(method, "http://example.com/handoff"),
             ExecuteMode::Local,
@@ -2305,7 +2328,7 @@ fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
         no_decompression: false,
         bypass_cache: false,
     };
-    let stored_resp = core.store_cached_response(
+    let stored_resp = core.store_cached_response::<crate::mode::SendMode>(
         processing,
         StatusCode::OK,
         &resp_headers,
@@ -2336,7 +2359,7 @@ fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
         &HeaderMap::new(),
     );
 
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/none-obs"),
         ExecuteMode::Local,
@@ -2351,7 +2374,7 @@ fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
         ExecuteAction::Finish(Ok(pending)) if pending.source == ResponseSource::CacheRevalidated
     ));
 
-    let mut fail_machine = ExecuteMachine::new(
+    let mut fail_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/none-obs-err"),
         ExecuteMode::Local,
@@ -2395,7 +2418,8 @@ fn execute_machine_bypass_cache_strips_hop_by_hop_headers_and_preserves_explicit
     input.bypass_cache = true;
     input.version = Some(Version::HTTP_2);
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
@@ -2423,7 +2447,7 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
     // Attempt 0 records a finalized snapshot.
     let mut input0 = base_input(Method::GET, "https://example.com/hop0");
     input0.finalized_request = Some(&finalized);
-    let mut machine0 = ExecuteMachine::new(
+    let mut machine0 = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         input0,
         ExecuteMode::Send {
@@ -2446,7 +2470,7 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
 
     let mut input1 = base_input(Method::GET, "https://example.com/hop0");
     input1.finalized_request = Some(&finalized);
-    let mut machine1 = ExecuteMachine::new(
+    let mut machine1 = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         input1,
         ExecuteMode::Send {
@@ -2487,7 +2511,7 @@ fn execute_machine_unauthorizable_digest_challenge_returns_401_directly() {
     // `can_authorize_prepared` even after `prepare_challenge` parses the challenge.
     core.digest_auth = Some(DigestAuth::new("alice\r\n".into(), random_password()));
     let observer = RecordingObserver::default();
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/unauthorizable-digest"),
         ExecuteMode::Local,
@@ -2538,7 +2562,8 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
     //    headers, include Accept-Encoding, and still strip framing headers.
     let mut input = base_input(Method::POST, "http://origin.example/submit");
     input.body = Some(RequestBody::from("payload"));
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
@@ -2586,7 +2611,8 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
     // 2. Per-request no_decompression suppresses Accept-Encoding even with deferred defaults.
     let mut no_decomp_input = base_input(Method::GET, "http://origin.example/raw");
     no_decomp_input.no_decompression = true;
-    let mut machine = ExecuteMachine::new(&core, no_decomp_input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, no_decomp_input, ExecuteMode::Local);
     let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
@@ -2637,7 +2663,8 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
         .headers
         .insert(CONTENT_LENGTH, HeaderValue::from_static("12"));
 
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
@@ -2668,7 +2695,8 @@ fn execute_machine_emits_response_processing_only_when_needed() {
     let core = empty_core();
     let mut input = base_input(Method::GET, "http://origin.example/rt");
     input.read_timeout = Some(Duration::from_secs(5));
-    let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Local);
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2685,7 +2713,7 @@ fn execute_machine_emits_response_processing_only_when_needed() {
     // 2. Bandwidth limiter requires ResponseProcessing.
     let mut bw_core = empty_core();
     bw_core.bandwidth_limiter = Some(crate::bandwidth::BandwidthLimiter::new(1024));
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &bw_core,
         base_input(Method::GET, "http://origin.example/bw"),
         ExecuteMode::Local,
@@ -2706,7 +2734,7 @@ fn execute_machine_emits_response_processing_only_when_needed() {
     // 3. Enabled cache requires ResponseProcessing unless bypass_cache is set.
     let mut cache_core = empty_core();
     cache_core.cache = Some(HttpCache::new());
-    let mut machine = ExecuteMachine::new(
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &cache_core,
         base_input(Method::GET, "http://origin.example/cache"),
         ExecuteMode::Local,
@@ -2726,7 +2754,11 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
     let mut bypass_input = base_input(Method::GET, "http://origin.example/cache");
     bypass_input.bypass_cache = true;
-    let mut machine = ExecuteMachine::new(&cache_core, bypass_input, ExecuteMode::Local);
+    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
+        &cache_core,
+        bypass_input,
+        ExecuteMode::Local,
+    );
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2745,7 +2777,7 @@ fn execute_machine_emits_response_processing_only_when_needed() {
     #[cfg(feature = "gzip")]
     {
         let gzip_core = empty_core();
-        let mut machine = ExecuteMachine::new(
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &gzip_core,
             base_input(Method::GET, "http://origin.example/gz"),
             ExecuteMode::Local,
@@ -2761,7 +2793,7 @@ fn execute_machine_emits_response_processing_only_when_needed() {
         };
         assert!(pending.processing.is_some());
 
-        let mut head_machine = ExecuteMachine::new(
+        let mut head_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
             &gzip_core,
             base_input(Method::HEAD, "http://origin.example/gz"),
             ExecuteMode::Local,
@@ -2779,7 +2811,11 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
         let mut no_decomp = base_input(Method::GET, "http://origin.example/gz");
         no_decomp.no_decompression = true;
-        let mut no_decomp_machine = ExecuteMachine::new(&gzip_core, no_decomp, ExecuteMode::Local);
+        let mut no_decomp_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
+            &gzip_core,
+            no_decomp,
+            ExecuteMode::Local,
+        );
         assert!(matches!(
             no_decomp_machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -2796,11 +2832,11 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
 #[test]
 fn empty_bodies_produce_end_stream_zero_exact_bodies() {
-    let send_empty = RequestBody::Buffered(Bytes::new()).into_hyper_body();
+    let send_empty = RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::SendMode>();
     assert!(send_empty.is_end_stream());
     assert_eq!(send_empty.size_hint().exact(), Some(0));
 
-    let local_empty = RequestBody::Buffered(Bytes::new()).into_local_body();
+    let local_empty = RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::LocalMode>();
     assert!(local_empty.is_end_stream());
     assert_eq!(local_empty.size_hint().exact(), Some(0));
 }

@@ -29,7 +29,7 @@ use super::super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget}
 use super::super::request_replay::ReplayableRequestHead;
 use super::super::{AttemptTimeouts, BodyReplayability, HttpEngineCore};
 use crate::address_family::AddressFamily;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
@@ -168,13 +168,13 @@ impl RuntimeCompletion for SyncTestRuntime {
     }
 }
 
-fn empty_send_body() -> RequestBodySend {
+fn empty_send_body() -> BoxBodySend {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed_unsync()
 }
 
-fn make_send_request(method: Method, uri: &str) -> Request<RequestBodySend> {
+fn make_send_request(method: Method, uri: &str) -> Request<BoxBodySend> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -190,8 +190,8 @@ fn make_test_response(status: StatusCode) -> Response {
     Response::from_boxed(raw, Uri::from_static("https://example.com/resource"))
 }
 
-fn sync_h1_conn() -> (PooledConnection<RequestBodySend>, Box<dyn Any>) {
-    let (sender, driver) = hyper::client::conn::http1::handshake::<_, RequestBodySend>(NullIo)
+fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
+    let (sender, driver) = hyper::client::conn::http1::handshake::<_, BoxBodySend>(NullIo)
         .now_or_never()
         .expect("http1 handshake resolves immediately")
         .expect("http1 handshake succeeds");
@@ -199,17 +199,15 @@ fn sync_h1_conn() -> (PooledConnection<RequestBodySend>, Box<dyn Any>) {
 }
 
 fn sync_h2_conn() -> (
-    PooledConnection<RequestBodySend>,
+    PooledConnection<BoxBodySend>,
     crate::runtime::task_group::H2DriverGuard,
     Box<dyn Any>,
 ) {
-    let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<RequestBodySend>>(
-        NoopExecutor,
-        NullIo,
-    )
-    .now_or_never()
-    .expect("http2 handshake resolves immediately")
-    .expect("http2 handshake succeeds");
+    let (sender, driver) =
+        hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(NoopExecutor, NullIo)
+            .now_or_never()
+            .expect("http2 handshake resolves immediately")
+            .expect("http2 handshake succeeds");
     let group = TaskGroup::default();
     let exit = group.register_h2_driver();
     let mut conn = PooledConnection::new_h2(sender);
@@ -233,7 +231,7 @@ fn test_pool_key(uri: &str, hint: ProtocolHint) -> PoolKey {
     )
 }
 
-fn make_closed_h2_error(conn: &mut PooledConnection<RequestBodySend>) -> AioductError {
+fn make_closed_h2_error(conn: &mut PooledConnection<BoxBodySend>) -> AioductError {
     let req = make_send_request(Method::GET, "https://example.com/resource").map(H2Body::untracked);
     match &mut conn.conn {
         crate::pool::HttpConnection::H2(sender) => sender
@@ -383,7 +381,7 @@ impl AttemptDispatchObserver for RecordingDispatchObserver {
 #[test]
 fn direct_connect_machine_is_send_for_send_engine_core() {
     fn assert_send<T: Send>() {}
-    assert_send::<DirectConnectMachine<'_, RequestBodySend>>();
+    assert_send::<DirectConnectMachine<'_, BoxBodySend>>();
 }
 
 #[test]
@@ -1414,7 +1412,7 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
 
 #[test]
 fn dispatch_helpers_cover_observer_acquired_socket_config_finalize_and_fresh_replay_head() {
-    let mut core = empty_core_for::<RequestBodySend>();
+    let mut core = empty_core_for::<BoxBodySend>();
     let remote = addr("192.0.2.50:443");
     let existing = addr("192.0.2.51:443");
 
@@ -1567,7 +1565,7 @@ fn dispatch_helpers_cover_observer_acquired_socket_config_finalize_and_fresh_rep
 
 #[test]
 fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stale_retries() {
-    let core = empty_core_for::<RequestBodySend>();
+    let core = empty_core_for::<BoxBodySend>();
     let uri: Uri = "https://example.com/resource".parse().unwrap();
     let key = test_pool_key("https://example.com/resource", ProtocolHint::Auto);
     let remote = addr("192.0.2.60:443");
@@ -1661,7 +1659,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         ..coalesced_ctx
     };
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result(
+    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Recovered {
@@ -1691,7 +1689,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let (mut h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
     let mut h2_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result(
+    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h2_conn,
         Err(PooledSendError::Recovered {
@@ -1710,7 +1708,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     assert!(matches!(decision, PooledSendDecision::Retry(_)));
     assert_eq!(core.pool.snapshot().stale_reuse_retries, retries_before + 1);
 
-    let err = classify_pooled_send_result(
+    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h2_conn,
         Err(PooledSendError::Recovered {
@@ -1737,7 +1735,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     };
     let mut fresh_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let err = classify_pooled_send_result(
+    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Recovered {
@@ -1765,7 +1763,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let mut stale_budget = StaleReplayBudget::default();
     let stale_observer = RecordingDispatchObserver::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result(
+    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Failed(AioductError::Io(io::Error::new(
@@ -1806,7 +1804,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     ));
     let mut post_budget = StaleReplayBudget::default();
     let post_observer = RecordingDispatchObserver::default();
-    let err = classify_pooled_send_result(
+    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut h2_goaway_conn,
         Err(PooledSendError::Failed(goaway_err)),
@@ -1828,7 +1826,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
 
 #[test]
 fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_eviction() {
-    let core = empty_core_for::<RequestBodySend>();
+    let core = empty_core_for::<BoxBodySend>();
     let remote = addr("192.0.2.70:80");
     let probe_key = H2cProbeKey::new(
         Scheme::HTTP,
@@ -1880,7 +1878,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
         }
         H2cProbeAction::UseH1 => panic!("expected Probe"),
     };
-    let err = classify_fresh_send_result(
+    let err = classify_fresh_send_result::<_, crate::mode::SendMode>(
         &core,
         &mut h1_conn,
         Err(AioductError::Timeout),
@@ -1901,7 +1899,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let goaway_err = make_closed_h2_error(&mut h2_goaway);
     let saved_get =
         ReplayableRequestHead::capture(&make_send_request(Method::GET, "https://fresh.example/"));
-    let recovery = match classify_fresh_send_result(
+    let recovery = match classify_fresh_send_result::<_, crate::mode::SendMode>(
         &core,
         &mut h2_goaway,
         Err(goaway_err),
@@ -1938,9 +1936,15 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let (mut h2_fatal, _notify_fatal) = core.share_multiplex(&key_fatal, h2_fatal, true);
     drop(h2_driver_fatal);
     let fatal_err = make_closed_h2_error(&mut h2_fatal);
-    let err = classify_fresh_send_result(&core, &mut h2_fatal, Err(fatal_err), None, None)
-        .err()
-        .expect("fatal non-GOAWAY fresh H2 error propagates");
+    let err = classify_fresh_send_result::<_, crate::mode::SendMode>(
+        &core,
+        &mut h2_fatal,
+        Err(fatal_err),
+        None,
+        None,
+    )
+    .err()
+    .expect("fatal non-GOAWAY fresh H2 error propagates");
     assert!(matches!(err, AioductError::Hyper(_)));
     assert!(
         core.pool.checkout(&key_fatal).is_none(),
@@ -1951,7 +1955,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_connection() {
-    let core = empty_core_for::<RequestBodySend>();
+    let core = empty_core_for::<BoxBodySend>();
     let key = test_pool_key("https://refused.example/", ProtocolHint::Http2);
     let uri: Uri = "https://refused.example/submit".parse().unwrap();
 
@@ -1964,7 +1968,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         }
     });
 
-    let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<RequestBodySend>>(
+    let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(
         crate::runtime::executor::poll_executor::<crate::runtime::tokio_rt::TokioRuntime>(),
         crate::runtime::tokio_rt::TokioIo::new(client_io),
     )
@@ -2008,7 +2012,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
     };
     let mut budget = StaleReplayBudget::default();
     let observer = RecordingDispatchObserver::default();
-    let recovery = match classify_pooled_send_result(
+    let recovery = match classify_pooled_send_result::<_, crate::mode::SendMode, _>(
         &core,
         &mut shared_conn,
         Err(PooledSendError::Failed(err1)),
@@ -2055,7 +2059,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         Method::POST,
         "https://refused.example/submit",
     ));
-    let recovery2 = match classify_fresh_send_result(
+    let recovery2 = match classify_fresh_send_result::<_, crate::mode::SendMode>(
         &core,
         &mut shared_conn,
         Err(err2),

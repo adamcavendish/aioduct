@@ -1,10 +1,10 @@
 use super::*;
-use crate::body::RequestBodyLocal;
+use crate::body::BoxBodyLocal;
 use crate::runtime::CompioRuntime;
 use crate::runtime::compio_rt::CompioIo;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 
-async fn make_h1_conn() -> PooledConnection<RequestBodyLocal> {
+async fn make_h1_conn() -> PooledConnection<BoxBodyLocal> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -57,7 +57,7 @@ fn key(host: &str) -> PoolKey {
 
 /// Wait for async-io's background reactor to drive the connection driver,
 /// yielding multiple times so the cross-reactor wakeup has time to land.
-async fn wait_for_ready(pool: &ConnectionPool<RequestBodyLocal>, k: &PoolKey) -> bool {
+async fn wait_for_ready(pool: &ConnectionPool<BoxBodyLocal>, k: &PoolKey) -> bool {
     for _ in 0..10 {
         CompioRuntime::sleep(Duration::from_millis(5)).await;
         let inner = pool.inner.lock().unwrap();
@@ -72,7 +72,7 @@ async fn wait_for_ready(pool: &ConnectionPool<RequestBodyLocal>, k: &PoolKey) ->
 
 #[test]
 fn checkout_returns_none_on_empty_pool() {
-    let pool = ConnectionPool::<RequestBodyLocal>::new()
+    let pool = ConnectionPool::<BoxBodyLocal>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -82,7 +82,7 @@ fn checkout_returns_none_on_empty_pool() {
 #[test]
 fn checkin_then_checkout_returns_connection() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -107,7 +107,7 @@ fn checkin_then_checkout_returns_connection() {
 #[test]
 fn checkout_with_different_key_returns_none() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -130,7 +130,7 @@ fn checkout_with_different_key_returns_none() {
 #[test]
 fn checkin_checkout_is_lifo() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -166,7 +166,7 @@ fn checkin_checkout_is_lifo() {
 fn pool_respects_max_idle_per_host() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_idle = 2;
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(max_idle)
             .with_idle_timeout(Duration::from_secs(30));
@@ -194,7 +194,7 @@ fn pool_respects_max_idle_per_host() {
 #[test]
 fn checkout_expired_connection_returns_none() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(50));
@@ -215,7 +215,7 @@ fn checkout_expired_connection_returns_none() {
 #[test]
 fn idle_timeout_eviction_on_checkout() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(1));
@@ -237,7 +237,7 @@ fn idle_timeout_eviction_on_checkout() {
 fn local_reaper_removes_expired_connections() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let pool =
-            ConnectionPool::<RequestBodyLocal>::new().with_idle_timeout(Duration::from_millis(50));
+            ConnectionPool::<BoxBodyLocal>::new().with_idle_timeout(Duration::from_millis(50));
         pool.ensure_reaper_local::<CompioRuntime>();
         let k = key("example.com:80");
         let conn = make_h1_conn().await;
@@ -267,7 +267,7 @@ fn local_reaper_removes_expired_connections() {
 fn max_active_per_host_blocks_when_at_cap() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -299,7 +299,7 @@ fn max_active_per_host_blocks_when_at_cap() {
 fn checkin_frees_active_slot() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -337,7 +337,7 @@ fn checkin_frees_active_slot() {
 fn drop_frees_active_slot() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -365,7 +365,7 @@ fn drop_frees_active_slot() {
 
 #[test]
 fn max_active_per_host_none_means_unlimited() {
-    let pool = ConnectionPool::<RequestBodyLocal>::new()
+    let pool = ConnectionPool::<BoxBodyLocal>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -375,7 +375,7 @@ fn max_active_per_host_none_means_unlimited() {
 
 #[test]
 fn max_active_per_host_zero_disables_cap() {
-    let pool = ConnectionPool::<RequestBodyLocal>::new()
+    let pool = ConnectionPool::<BoxBodyLocal>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -388,7 +388,7 @@ fn max_active_per_host_zero_disables_cap() {
 fn per_host_isolation() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
@@ -421,7 +421,7 @@ fn per_host_isolation() {
 fn max_active_per_host_isolation() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let max_active = std::num::NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))

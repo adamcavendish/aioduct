@@ -33,9 +33,7 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
             .map(|handoff| crate::mode::sealed::PendingUpgradeToken(*handoff));
         M::upgrade_response(self.inner, handoff).await
     }
-}
 
-impl Response {
     /// Drain an intermediate response for connection reuse without retaining
     /// its payload. Observers only need the number of discarded bytes.
     pub(crate) async fn discard_body(self) -> Result<u64, AioductError> {
@@ -70,7 +68,7 @@ mod tests {
             })
         });
         let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
-        let response = Response::from_boxed(
+        let response: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
         );
@@ -84,7 +82,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let bytes = resp.bytes().await.unwrap();
@@ -98,7 +96,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let text = resp.text().await.unwrap();
@@ -113,7 +111,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let val: serde_json::Value = resp.json().await.unwrap();
@@ -129,7 +127,7 @@ mod tests {
         let inner = http::Response::builder()
             .status(400)
             .header("content-type", "application/json")
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let result = resp.problem_details().await;
@@ -147,7 +145,7 @@ mod tests {
         let inner = http::Response::builder()
             .status(404)
             .header("content-type", "application/problem+json")
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let result = resp.problem_details().await;
@@ -165,7 +163,7 @@ mod tests {
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain; charset=iso-8859-1")
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let text = resp.text_with_charset("utf-8").await.unwrap();
@@ -181,7 +179,7 @@ mod tests {
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain")
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let text = resp.text_with_charset("utf-8").await.unwrap();
@@ -196,7 +194,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let text = resp.text_with_charset("utf-8").await.unwrap();
@@ -212,7 +210,7 @@ mod tests {
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain; charset=made-up-encoding")
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let text = resp.text_with_charset("utf-8").await.unwrap();
@@ -226,7 +224,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let mut stream = resp.into_bytes_stream();
@@ -246,7 +244,7 @@ mod tests {
             .boxed_unsync();
         let inner = http::Response::builder()
             .status(200)
-            .body(ResponseBody::from_boxed(body))
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
             .unwrap();
         let resp = Response::new(inner, "http://example.com/".parse().unwrap());
         let bytes = resp.bytes().await.unwrap();
@@ -264,7 +262,7 @@ mod tests {
             Ok(Frame::trailers(http::HeaderMap::new())),
         ];
         let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
-        let resp = Response::from_boxed(
+        let resp: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
         );
@@ -309,7 +307,7 @@ mod tests {
             ]),
         }
         .boxed_unsync();
-        let resp = Response::from_boxed(
+        let resp: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
         );
@@ -349,7 +347,9 @@ mod tests {
                 if let Some(ct) = content_type {
                     builder = builder.header("content-type", ct);
                 }
-                let inner = builder.body(ResponseBody::from_boxed(body)).unwrap();
+                let inner = builder
+                    .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
+                    .unwrap();
                 let resp = Response::new(inner, "http://example.com/".parse().unwrap());
                 let default_enc = if content_type == Some("text/plain; charset=made-up-encoding") {
                     "iso-8859-1"

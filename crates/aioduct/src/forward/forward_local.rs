@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http::header::HeaderName;
 use http_body::Body;
 
-use crate::body::RequestBodyLocal;
+use crate::body::BoxBodyLocal;
 use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired};
 use crate::error::AioductError;
 use crate::message_signatures::{
@@ -18,9 +18,9 @@ use super::dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
 };
 use super::{
-    ForwardBuilder, apply_forward_response_content_digest_local, is_h1_upgrade_request,
+    ForwardBuilder, apply_forward_response_content_digest, is_h1_upgrade_request,
     prepare_forward_response_related_request, reject_response_finalization_for_tunnel_or_upgrade,
-    sanitize_forward_response_body_local,
+    sanitize_forward_response_body,
 };
 
 impl<'a, R, C, B, O> ForwardBuilder<'a, R, C, B, O, LocalMode>
@@ -149,11 +149,11 @@ where
         let request_trailer_policy = plan.request_trailer_policy();
         let write_timeout = self.write_timeout;
 
-        let boxed_body: RequestBodyLocal = Box::pin(super::TrailerSanitizedBody::new(
+        let boxed_body: BoxBodyLocal = Box::pin(super::TrailerSanitizedBody::new(
             body,
             request_trailer_policy,
         ));
-        let boxed_body: RequestBodyLocal = match write_timeout {
+        let boxed_body: BoxBodyLocal = match write_timeout {
             Some(duration) => Box::pin(crate::timeout::WriteTimeoutBody::<_, R>::new(
                 boxed_body, duration,
             )),
@@ -242,7 +242,7 @@ where
             if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
                 observer.failed(observer.current_attempt(), error);
             }
-            let mut resp = execution?.into_local();
+            let mut resp = execution?;
 
             if let Some(observer) = response_observer.as_ref() {
                 observer.observe_headers(crate::observer::ResponseInfo {
@@ -277,8 +277,7 @@ where
                 Some(upstream_response_version),
             )?;
             let mut resp =
-                sanitize_forward_response_body_local::<R>(resp, trailer_policy, read_timeout)
-                    .await?;
+                sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout).await?;
 
             if let Some(hook) = on_response {
                 let response_status = resp.status();
@@ -295,12 +294,11 @@ where
                 )?;
                 let trailer_policy =
                     response_header_policy.sanitize(resp.status(), resp.headers_mut(), None)?;
-                resp =
-                    sanitize_forward_response_body_local::<R>(resp, trailer_policy, read_timeout)
-                        .await?;
+                resp = sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout)
+                    .await?;
             }
 
-            let mut resp = apply_forward_response_content_digest_local::<R>(
+            let mut resp = apply_forward_response_content_digest::<R, _>(
                 resp,
                 response_content_digest_max_bytes,
                 &response_request_method,
@@ -348,7 +346,7 @@ where
             }
         };
         let mut resp = if let Some(duration) = read_timeout {
-            resp.apply_read_timeout_local::<R>(duration)
+            resp.apply_read_timeout::<R>(duration)
         } else {
             resp
         };

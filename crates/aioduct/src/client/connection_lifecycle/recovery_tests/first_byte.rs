@@ -136,7 +136,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 async fn poll_to_h1_queue(
-    pool: &crate::pool::ConnectionPool<RequestBodySend>,
+    pool: &crate::pool::ConnectionPool<BoxBodySend>,
     mut request: std::pin::Pin<&mut impl Future>,
     waiters: usize,
 ) {

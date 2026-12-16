@@ -9,7 +9,7 @@ use std::time::Instant;
 use aioduct_test_server::tls::generate_self_signed;
 
 use super::*;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::pool::PooledConnection;
 use crate::pool::scheduler::Assignment;
 use crate::pool::tests_tokio::{make_h1_conn, make_h2_conn};
@@ -21,8 +21,8 @@ use crate::runtime::transport::TransportLifetime;
 #[cfg(feature = "rustls")]
 use crate::tls::{Certificate, RustlsConnector};
 
-type Pool = ConnectionPool<RequestBodySend>;
-type Connection = PooledConnection<RequestBodySend>;
+type Pool = ConnectionPool<BoxBodySend>;
+type Connection = PooledConnection<BoxBodySend>;
 
 fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
     Pool::new()
@@ -43,7 +43,7 @@ async fn establish(pool: &Pool, key: &PoolKey, selected: Member, conn: Connectio
 async fn attach(
     pool: &Pool,
     key: &PoolKey,
-    admission: TcpAdmission<RequestBodySend>,
+    admission: TcpAdmission<BoxBodySend>,
     mut conn: Connection,
 ) -> Connection {
     let selected = address(&admission);

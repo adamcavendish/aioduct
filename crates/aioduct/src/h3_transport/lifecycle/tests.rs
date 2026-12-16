@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_channel::oneshot;
 use http_body_util::BodyExt;
 
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::h3_transport::endpoint::{ClientEndpoint, Connection as ObservedConnection};
 use crate::h3_transport::test_peer::endpoint;
 use crate::h3_transport::{connect_h3, send_on_h3};
@@ -402,7 +402,7 @@ impl RuntimePoll for DiscardTasks {
 async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
     let (_endpoint, connection, _peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
     let retained = connection.clone();
-    let pooled: crate::pool::PooledConnection<RequestBodySend> =
+    let pooled: crate::pool::PooledConnection<BoxBodySend> =
         connect_h3::<DiscardTasks>(connection, None).await.unwrap();
     let group = pooled.task_group.as_ref().unwrap();
     within::<TokioRuntime, _>(group.drained()).await;

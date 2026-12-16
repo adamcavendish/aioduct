@@ -17,17 +17,19 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Body;
 use http_body_util::BodyExt;
 
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngine};
 use crate::error::{AioductError, BuilderError};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
     MessageSignatureSigner,
 };
-use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::mode::{ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll};
+
+pub(crate) use hop_by_hop::SanitizedForwardResponseBody;
 
 use dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
@@ -73,20 +75,16 @@ fn project_deferred_headers_for_signature<B>(request: &mut http::Request<B>) {
     }
 }
 
-pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
-    response: Response,
+pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion, M: ExecutionMode>(
+    response: Response<ResponseBody<M>>,
     policy: hop_by_hop::ResponseBodyPolicy,
     read_timeout: Option<Duration>,
-) -> Result<Response, AioductError> {
+) -> Result<Response<ResponseBody<M>>, AioductError> {
     let eager_validate = policy.eager_validate_before_handoff();
     let response = response.map_body(|body| {
-        ResponseBody::from_boxed(
-            SanitizedForwardResponseBody {
-                inner: Some(body),
-                policy,
-            }
-            .boxed_unsync(),
-        )
+        ResponseBody::from_boxed(M::box_sanitized_forward(SanitizedForwardResponseBody::new(
+            body, policy,
+        )))
     });
     if eager_validate {
         if let Some(duration) = read_timeout {
@@ -96,35 +94,6 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion>(
                 .await
         } else {
             response.into_drained_body().await
-        }
-    } else {
-        Ok(response)
-    }
-}
-
-pub(crate) async fn sanitize_forward_response_body_local<R: RuntimeCompletion>(
-    response: Response<ResponseBody<LocalMode>>,
-    policy: hop_by_hop::ResponseBodyPolicy,
-    read_timeout: Option<Duration>,
-) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-    let eager_validate = policy.eager_validate_before_handoff();
-    let response = response.map_body(|body| {
-        ResponseBody::<LocalMode>::with_local_owner(
-            Box::pin(SanitizedForwardResponseBody {
-                inner: Some(body),
-                policy,
-            }),
-            None,
-        )
-    });
-    if eager_validate {
-        if let Some(duration) = read_timeout {
-            response
-                .map_body(|body| crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration))
-                .into_drained_body_local()
-                .await
-        } else {
-            response.into_drained_body_local().await
         }
     } else {
         Ok(response)
@@ -180,72 +149,6 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
-    }
-}
-
-pin_project_lite::pin_project! {
-    struct SanitizedForwardResponseBody<B> {
-        #[pin]
-        inner: Option<B>,
-        policy: hop_by_hop::ResponseBodyPolicy,
-    }
-}
-
-impl<B> Body for SanitizedForwardResponseBody<B>
-where
-    B: Body<Data = Bytes, Error = AioductError>,
-{
-    type Data = Bytes;
-    type Error = AioductError;
-
-    fn poll_frame(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let mut this = self.project();
-        loop {
-            let Some(inner) = this.inner.as_mut().as_pin_mut() else {
-                return Poll::Ready(None);
-            };
-            match inner.poll_frame(cx) {
-                Poll::Ready(Some(Ok(frame))) => match this.policy.sanitize_frame(frame) {
-                    Ok(Some(frame)) => return Poll::Ready(Some(Ok(frame))),
-                    Ok(None) => continue,
-                    Err(error) => {
-                        this.inner.set(None);
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                },
-                Poll::Ready(Some(Err(error))) => {
-                    this.inner.set(None);
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Poll::Ready(None) => {
-                    this.inner.set(None);
-                    return match this.policy.finish() {
-                        Ok(()) => Poll::Ready(None),
-                        Err(error) => Poll::Ready(Some(Err(error))),
-                    };
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        let Some(inner) = self.inner.as_ref() else {
-            return true;
-        };
-        self.policy.is_end_stream(inner.is_end_stream())
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        let inner = self
-            .inner
-            .as_ref()
-            .map(http_body::Body::size_hint)
-            .unwrap_or_else(|| http_body::SizeHint::with_exact(0));
-        self.policy.size_hint(inner)
     }
 }
 
@@ -408,12 +311,15 @@ fn forward_content_digest_limit(
     Some(max_bytes)
 }
 
-pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
-    resp: Response,
+pub(crate) async fn apply_forward_response_content_digest<
+    R: RuntimeCompletion,
+    M: ExecutionMode,
+>(
+    resp: Response<ResponseBody<M>>,
     max_bytes: Option<usize>,
     request_method: &http::Method,
     read_timeout: Option<Duration>,
-) -> Result<Response, AioductError> {
+) -> Result<Response<ResponseBody<M>>, AioductError> {
     let Some(max_bytes) =
         forward_content_digest_limit(max_bytes, resp.headers(), request_method, resp.status())
     else {
@@ -426,30 +332,6 @@ pub(crate) async fn apply_forward_response_content_digest<R: RuntimeCompletion>(
             .await?
     } else {
         resp.into_buffered_with_limit(max_bytes, "forward response Content-Digest")
-            .await?
-    };
-    insert_forward_response_content_digest(resp.headers_mut(), &body)?;
-    Ok(resp)
-}
-
-pub(crate) async fn apply_forward_response_content_digest_local<R: RuntimeCompletion>(
-    resp: Response<ResponseBody<LocalMode>>,
-    max_bytes: Option<usize>,
-    request_method: &http::Method,
-    read_timeout: Option<Duration>,
-) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-    let Some(max_bytes) =
-        forward_content_digest_limit(max_bytes, resp.headers(), request_method, resp.status())
-    else {
-        return Ok(resp);
-    };
-
-    let (mut resp, body) = if let Some(duration) = read_timeout {
-        resp.map_body(|body| crate::timeout::ReadTimeoutBody::<_, R>::new(body, duration))
-            .into_buffered_with_limit_local(max_bytes, "forward response Content-Digest")
-            .await?
-    } else {
-        resp.into_buffered_with_limit_local(max_bytes, "forward response Content-Digest")
             .await?
     };
     insert_forward_response_content_digest(resp.headers_mut(), &body)?;
@@ -480,7 +362,7 @@ fn response_has_no_content(request_method: &http::Method, status: http::StatusCo
 ///
 /// Created via `HttpEngine::forward` on [`HttpEngine`]. Uses
 /// [`SendMode`] by default (`TokioClient`, `SmolClient`) and
-/// [`LocalMode`] on completion-based runtimes
+/// [`LocalMode`](crate::mode::LocalMode) on completion-based runtimes
 /// (`CompioClient`). Strips hop-by-hop headers, rewrites the URI to target the
 /// upstream, and streams the body through without buffering. Bypasses client
 /// response processing (redirects, cookies, cache, decompression).
@@ -916,7 +798,7 @@ where
         let full_uri = plan.full_uri().clone();
         let response_header_policy = plan.response_header_policy();
 
-        // Convert body to RequestBodySend.
+        // Convert body to BoxBodySend.
         let first_byte_timeout = self.first_byte_timeout;
         let write_timeout = self.write_timeout;
         let read_timeout = self.read_timeout;
@@ -925,7 +807,7 @@ where
         let body_replayability = BodyReplayability::for_forwarded_body(&body);
         let request_trailer_policy = plan.request_trailer_policy();
 
-        let mut boxed_body: RequestBodySend =
+        let mut boxed_body: BoxBodySend =
             TrailerSanitizedBody::new(body, request_trailer_policy).boxed_unsync();
         if let Some(duration) = write_timeout {
             boxed_body =
@@ -1049,7 +931,7 @@ where
                 Some(upstream_response_version),
             )?;
             let mut resp =
-                sanitize_forward_response_body::<R>(resp, trailer_policy, read_timeout).await?;
+                sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout).await?;
 
             if let Some(hook) = on_response {
                 let response_status = resp.status();
@@ -1066,11 +948,11 @@ where
                 )?;
                 let trailer_policy =
                     response_header_policy.sanitize(resp.status(), resp.headers_mut(), None)?;
-                resp =
-                    sanitize_forward_response_body::<R>(resp, trailer_policy, read_timeout).await?;
+                resp = sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout)
+                    .await?;
             }
 
-            let mut resp = apply_forward_response_content_digest::<R>(
+            let mut resp = apply_forward_response_content_digest::<R, _>(
                 resp,
                 response_content_digest_max_bytes,
                 &response_request_method,

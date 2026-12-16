@@ -7,11 +7,11 @@ use bytes::Bytes;
 use futures_channel::mpsc;
 use futures_core::Stream;
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt;
 
 use super::HttpEngineCore;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::client::HttpEngineSend;
+use crate::mode::ExecutionMode;
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimePoll;
@@ -28,13 +28,13 @@ pub(crate) use local::LocalH1Returns;
 /// response body ends, avoiding a per-response task spawn and `oneshot`
 /// allocation on the hot path.
 #[derive(Clone, Default)]
-pub struct SendH1Returns(Arc<OnceLock<mpsc::UnboundedSender<H1Return<RequestBodySend>>>>);
+pub struct SendH1Returns(Arc<OnceLock<mpsc::UnboundedSender<H1Return<BoxBodySend>>>>);
 
 impl SendH1Returns {
-    fn sender<R: RuntimePoll>(&self) -> mpsc::UnboundedSender<H1Return<RequestBodySend>> {
+    fn sender<R: RuntimePoll>(&self) -> mpsc::UnboundedSender<H1Return<BoxBodySend>> {
         self.0
             .get_or_init(|| {
-                let (send, mut recv) = mpsc::unbounded::<H1Return<RequestBodySend>>();
+                let (send, mut recv) = mpsc::unbounded::<H1Return<BoxBodySend>>();
                 R::spawn_send(async move {
                     while let Some(exchange) = poll_fn(|cx| Pin::new(&mut recv).poll_next(cx)).await
                     {
@@ -49,31 +49,10 @@ impl SendH1Returns {
     }
 }
 
-/// Terminal return state for an HTTP/1.1 response body.
-trait H1BodyTerminal: Unpin {
-    fn on_complete(&mut self, complete: bool);
-
-    fn is_awaiting_ready(&self) -> bool {
-        false
-    }
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
-        Poll::Ready(())
-    }
-}
-
-impl<F: FnOnce(bool) + Unpin> H1BodyTerminal for Option<F> {
-    fn on_complete(&mut self, complete: bool) {
-        if let Some(finish) = self.take() {
-            finish(complete);
-        }
-    }
-}
-
-enum SendTerminal {
+enum H1Terminal<B> {
     Active {
-        exchange: H1Return<RequestBodySend>,
-        deferred: Option<mpsc::UnboundedSender<H1Return<RequestBodySend>>>,
+        exchange: H1Return<B>,
+        deferred: Option<mpsc::UnboundedSender<H1Return<B>>>,
         wait_for_ready_on_eof: bool,
     },
     /// Response body reached end-of-stream with no upload in flight while
@@ -81,13 +60,13 @@ enum SendTerminal {
     /// Poll readiness directly before yielding EOF `None` so sequential
     /// requests see the connection back in the pool deterministically.
     AwaitingReady {
-        exchange: H1Return<RequestBodySend>,
-        deferred: Option<mpsc::UnboundedSender<H1Return<RequestBodySend>>>,
+        exchange: H1Return<B>,
+        deferred: Option<mpsc::UnboundedSender<H1Return<B>>>,
     },
     Done,
 }
 
-impl H1BodyTerminal for SendTerminal {
+impl<B: 'static> H1Terminal<B> {
     fn on_complete(&mut self, complete: bool) {
         match std::mem::replace(self, Self::Done) {
             Self::Active {
@@ -134,15 +113,15 @@ impl H1BodyTerminal for SendTerminal {
     }
 }
 
-/// Lives inside the raw body, below decoding, timeouts, SSE and Send-to-Local
-/// conversion. Only the first terminal frame can transfer this exchange.
-struct H1Body<T: H1BodyTerminal> {
-    inner: ResponseBody,
+/// Lives inside the raw body, below decoding, timeouts, and SSE.
+/// Only the first terminal frame can transfer this exchange.
+pub struct H1Body<M: ExecutionMode> {
+    inner: ResponseBody<M>,
     close: Option<CloseOnDrop>,
-    terminal: T,
+    terminal: H1Terminal<M::BoxBody>,
 }
 
-impl<T: H1BodyTerminal> H1Body<T> {
+impl<M: ExecutionMode> H1Body<M> {
     fn end(&mut self, complete: bool) {
         if let Some(close) = self.close.take()
             && complete
@@ -153,7 +132,7 @@ impl<T: H1BodyTerminal> H1Body<T> {
     }
 }
 
-impl<T: H1BodyTerminal> Drop for H1Body<T> {
+impl<M: ExecutionMode> Drop for H1Body<M> {
     //= references/rfc/rfc9112.txt#section-9.3
     //# Likewise, a
     //# client MUST read the entire response message body if it intends to
@@ -163,7 +142,7 @@ impl<T: H1BodyTerminal> Drop for H1Body<T> {
     }
 }
 
-impl<T: H1BodyTerminal> Body for H1Body<T> {
+impl<M: ExecutionMode> Body for H1Body<M> {
     type Data = Bytes;
     type Error = crate::AioductError;
 
@@ -196,6 +175,7 @@ impl<T: H1BodyTerminal> Body for H1Body<T> {
     fn is_end_stream(&self) -> bool {
         !self.terminal.is_awaiting_ready() && self.inner.is_end_stream()
     }
+
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
@@ -257,59 +237,34 @@ impl<B: 'static> H1Return<B> {
             .as_ref()
             .map(|group| group.close_on_drop())
     }
-}
 
-impl H1Return<RequestBodySend> {
-    fn attach_send_body(
+    pub(super) fn attach_body<M: ExecutionMode<BoxBody = B>>(
         self,
-        response: Response,
+        response: Response<ResponseBody<M>>,
         deferred: Option<mpsc::UnboundedSender<Self>>,
         wait_for_ready_on_eof: bool,
-    ) -> Response {
+    ) -> Response<ResponseBody<M>> {
         let close = self.close_on_drop();
-        attach_terminal(
-            response,
-            close,
-            SendTerminal::Active {
-                exchange: self,
-                deferred,
-                wait_for_ready_on_eof,
-            },
-        )
+        response.map_body(|inner| {
+            ResponseBody::from_boxed(M::box_h1_body(H1Body {
+                inner,
+                close,
+                terminal: H1Terminal::Active {
+                    exchange: self,
+                    deferred,
+                    wait_for_ready_on_eof,
+                },
+            }))
+        })
     }
 }
 
-fn attach_terminal<T: H1BodyTerminal + Send + 'static>(
-    response: Response,
-    close: Option<CloseOnDrop>,
-    terminal: T,
-) -> Response {
-    response.map_body(|inner| {
-        ResponseBody::from_boxed(
-            H1Body {
-                inner,
-                close,
-                terminal,
-            }
-            .boxed_unsync(),
-        )
-    })
-}
-
-fn attach<F: FnOnce(bool) + Send + Unpin + 'static>(
-    response: Response,
-    close: Option<CloseOnDrop>,
-    finish: F,
-) -> Response {
-    attach_terminal(response, close, Some(finish))
-}
-
 impl<B: 'static> HttpEngineCore<B> {
-    fn response_return(
+    fn response_return<RB>(
         &self,
         key: PoolKey,
         mut conn: PooledConnection<B>,
-        resp: &Response,
+        resp: &Response<RB>,
         method: &http::Method,
     ) -> Option<H1Return<B>> {
         //= references/rfc/rfc9110.txt#section-15.2.2
@@ -376,7 +331,7 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
     pub(in crate::client) async fn finish_response_send(
         &self,
         key: PoolKey,
-        mut conn: PooledConnection<RequestBodySend>,
+        mut conn: PooledConnection<BoxBodySend>,
         resp: Response,
         method: &http::Method,
         request_body_empty: bool,
@@ -386,7 +341,7 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
             self.core.pool.ensure_reaper::<R>();
         }
         if conn.is_h1()
-            && HttpEngineCore::<RequestBodySend>::is_handoff(&resp, method)
+            && HttpEngineCore::<BoxBodySend>::is_handoff(&resp, method)
             && let Some(group) = &conn.task_group
         {
             crate::upgrade::PendingUpgradeSend::attach::<R>(&mut resp, group);
@@ -412,7 +367,7 @@ impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
         } else {
             Some(self.h1_returns.sender::<R>())
         };
-        exchange.attach_send_body(resp, deferred, request_body_empty)
+        exchange.attach_body(resp, deferred, request_body_empty)
     }
 }
 

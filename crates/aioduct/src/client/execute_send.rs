@@ -7,14 +7,12 @@ use http::{HeaderMap, Method, Uri, Version};
 use super::execute_machine::{
     ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, PreparedDispatch,
 };
-use super::{
-    AttemptTimeouts, FinalizedRequestState, HttpEngineSend, PendingResponse, ResponseProcessing,
-};
+use super::{AttemptTimeouts, FinalizedRequestState, HttpEngineSend, PendingResponse};
 use crate::body::RequestBody;
 use crate::error::AioductError;
+use crate::mode::SendMode;
 use crate::observer::{Observer, RequestAttemptCounter, SendAttemptObserver};
 use crate::pool::ProtocolHint;
-use crate::response::Response;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
 impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
@@ -86,7 +84,8 @@ where
                     force_addr,
                     body_replayability,
                 }) => {
-                    let request = request.map(|body| body.into_send_body::<R>(write_timeout));
+                    let request =
+                        request.map(|body| body.into_box_body::<R, SendMode>(write_timeout));
                     let result = self
                         .execute_single_with_hint_send(
                             request,
@@ -121,46 +120,5 @@ where
                 ExecuteAction::Finish(result) => return result,
             }
         }
-    }
-
-    pub(crate) async fn finalize_response_send(
-        &self,
-        resp: Response,
-        processing: ResponseProcessing,
-        max_download_bytes: Option<u64>,
-    ) -> Result<(Response, bool), AioductError> {
-        let resp = self.core.decompress_response_if_needed(
-            resp,
-            &processing.method,
-            processing.no_decompression,
-            max_download_bytes,
-        )?;
-        let resp = match processing.read_timeout {
-            Some(read_timeout) => resp.apply_read_timeout::<R>(read_timeout),
-            None => resp,
-        };
-        let resp = match self.core.bandwidth_limiter.as_ref() {
-            Some(limiter) => resp.apply_bandwidth_limit::<R>(limiter.clone()),
-            None => resp,
-        };
-
-        let status = resp.status();
-        if self.core.should_cache_response(
-            processing.bypass_cache,
-            &processing.method,
-            &processing.request_headers,
-            status,
-            resp.headers(),
-        ) {
-            let headers = resp.headers().clone();
-            let fragment = resp.fragment().map(str::to_owned);
-            let body_bytes = resp.bytes().await?;
-            let response = self
-                .core
-                .store_cached_response(processing, status, &headers, body_bytes, fragment);
-            return Ok((response, true));
-        }
-
-        Ok((resp, false))
     }
 }

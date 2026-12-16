@@ -114,7 +114,7 @@ impl<M: ExecutionMode> BodyStream<M> {
 
 #[cfg(test)]
 impl BodyStream<SendMode> {
-    pub(crate) fn new(body: super::RequestBodySend) -> Self {
+    pub(crate) fn new(body: super::BoxBodySend) -> Self {
         Self::from_response_body(ResponseBody::from_boxed(body))
     }
 }

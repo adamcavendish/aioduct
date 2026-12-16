@@ -29,7 +29,7 @@ fn request(
     uri: &http::Uri,
     identity: Arc<()>,
     polls: Arc<AtomicUsize>,
-) -> http::Request<RequestBodySend> {
+) -> http::Request<BoxBodySend> {
     let frame = http_body::Frame::data(Bytes::from_static(b"only once"));
     let body = futures_util::stream::once(async move {
         polls.fetch_add(1, Ordering::SeqCst);
@@ -44,7 +44,7 @@ fn request(
 }
 
 async fn assert_original(
-    request: http::Request<RequestBodySend>,
+    request: http::Request<BoxBodySend>,
     uri: &http::Uri,
     identity: &Arc<()>,
     polls: &AtomicUsize,
@@ -124,7 +124,8 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     assert!(!is_endpoint_failure(&error));
     assert_eq!(replay_evidence(&error), Some(H3ReplayEvidence::Ambiguous));
 
-    let body = crate::body::RequestBody::from(Bytes::new()).into_hyper_body();
+    let body =
+        crate::body::RequestBody::from(Bytes::new()).into_box_body::<crate::mode::SendMode>();
     let next = send_on_h3::<R>(
         sender,
         http::Request::get(uri.clone()).body(body).unwrap(),
@@ -431,7 +432,10 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
         let admission_closed = sender.admission_closed();
         let uri: http::Uri = "https://localhost/live".parse().unwrap();
         let request = http::Request::get(&uri)
-            .body(crate::body::RequestBody::Buffered(Bytes::new()).into_hyper_body())
+            .body(
+                crate::body::RequestBody::Buffered(Bytes::new())
+                    .into_box_body::<crate::mode::SendMode>(),
+            )
             .unwrap();
         let response = send_on_h3::<SmolRuntime>(sender, request, uri, None, Some(lease));
         pool.checkin(key, pooled);

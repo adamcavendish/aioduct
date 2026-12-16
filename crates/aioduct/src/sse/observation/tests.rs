@@ -8,7 +8,6 @@ use crate::sse::SseEvent;
 use crate::traits::SseStreamExt;
 use bytes::Bytes;
 use http_body::{Body, Frame};
-use http_body_util::BodyExt;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -124,13 +123,14 @@ impl Body for Script {
     }
 }
 
-fn response(steps: impl IntoIterator<Item = Step>) -> (crate::Response, Arc<AtomicUsize>) {
+fn response<M: crate::mode::ExecutionMode>(
+    steps: impl IntoIterator<Item = Step>,
+) -> (crate::Response<crate::ResponseBody<M>>, Arc<AtomicUsize>) {
     let polls = Arc::new(AtomicUsize::new(0));
-    let body = Script {
+    let body = M::box_send_body(Script {
         steps: steps.into_iter().collect(),
         polls: polls.clone(),
-    }
-    .boxed_unsync();
+    });
     (
         crate::Response::from_boxed(
             http::Response::new(body),
@@ -144,7 +144,7 @@ fn send(
     steps: impl IntoIterator<Item = Step>,
     recorder: &Recorder,
 ) -> (crate::sse::SseStream, Arc<AtomicUsize>) {
-    let (mut response, polls) = response(steps);
+    let (mut response, polls) = response::<crate::mode::SendMode>(steps);
     let method = http::Method::GET;
     let uri = "http://localhost/".parse().unwrap();
     let mut handle = SendRequestObservationHandle::new(
@@ -173,8 +173,7 @@ fn local(
     crate::sse::SseStream<crate::mode::LocalMode>,
     Arc<AtomicUsize>,
 ) {
-    let (response, polls) = response(steps);
-    let mut response = response.into_local();
+    let (mut response, polls) = response::<crate::mode::LocalMode>(steps);
     let method = http::Method::GET;
     let uri = "http://localhost/".parse().unwrap();
     let mut handle = LocalRequestObservationHandle::new(
@@ -338,7 +337,7 @@ fn observed_and_unobserved_streams_share_fragmented_parser_behavior() {
             };
             let steps = || fixture.chunks(stride).map(Step::Data);
             let observed = send(steps(), &recorder).0.with_max_payload_size(24);
-            let (response, _) = response(steps());
+            let (response, _) = response::<crate::mode::SendMode>(steps());
             let (body, _) = response.into_body().into_parts();
             let unobserved = SseStream::new(body).with_max_payload_size(24);
             assert_eq!(collect(observed), collect(unobserved), "stride={stride}");
@@ -514,12 +513,12 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
         for abandon in [false, true] {
             let facts = Arc::new(Mutex::new(Vec::new()));
             let observer = HttpOnlyRecorder(facts.clone());
-            let (mut resp, _) = response([Step::Data(b"data: one\n\n")]);
             let method = http::Method::GET;
             let uri = "http://localhost/".parse().unwrap();
 
             if is_local {
-                let mut resp = resp.into_local();
+                let (mut resp, _) =
+                    response::<crate::mode::LocalMode>([Step::Data(b"data: one\n\n")]);
                 let mut handle = LocalRequestObservationHandle::new(
                     &observer,
                     RequestInfo {
@@ -546,6 +545,8 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
                     assert!(run(stream.next()).is_none());
                 }
             } else {
+                let (mut resp, _) =
+                    response::<crate::mode::SendMode>([Step::Data(b"data: one\n\n")]);
                 let mut handle = SendRequestObservationHandle::new(
                     &observer,
                     RequestInfo {
@@ -633,13 +634,13 @@ fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
     for is_local in [false, true] {
         let facts = Arc::new(Mutex::new(Vec::new()));
         let observer = PanicOnStart(facts.clone());
-        let (mut resp, _) = response([Step::Data(b"data: x\n\n")]);
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             if is_local {
-                let mut resp = resp.into_local();
+                let (mut resp, _) =
+                    response::<crate::mode::LocalMode>([Step::Data(b"data: x\n\n")]);
                 let mut handle = LocalRequestObservationHandle::new(
                     &observer,
                     RequestInfo {
@@ -658,6 +659,7 @@ fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
                 drop(handle);
                 let _ = resp.into_sse_stream();
             } else {
+                let (mut resp, _) = response::<crate::mode::SendMode>([Step::Data(b"data: x\n\n")]);
                 let mut handle = SendRequestObservationHandle::new(
                     &observer,
                     RequestInfo {

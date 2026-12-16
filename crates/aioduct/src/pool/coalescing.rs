@@ -337,7 +337,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::body::RequestBodySend;
+    use crate::body::BoxBodySend;
     #[cfg(feature = "rustls")]
     use crate::pool::TcpAdmission;
 
@@ -347,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejection_during_verification_and_request_exclusion_after_lru_eviction() {
-        let pool = ConnectionPool::<RequestBodySend>::new();
+        let pool = ConnectionPool::<BoxBodySend>::new();
         let owner = key("a.example");
         let target = key("b.example");
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -414,7 +414,7 @@ mod tests {
             crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
                 cert.cert_der.to_vec(),
             )]);
-        let pool = ConnectionPool::<RequestBodySend>::new();
+        let pool = ConnectionPool::<BoxBodySend>::new();
         let mut conn = super::super::tests_tokio::make_h2_conn().await;
         let addr = "127.0.0.1:443".parse().unwrap();
         conn.remote_addr = Some(addr);
@@ -451,7 +451,7 @@ mod tests {
             excluded: None,
             tls: &tls,
         };
-        let pool = ConnectionPool::<RequestBodySend>::new();
+        let pool = ConnectionPool::<BoxBodySend>::new();
         let addr = "127.0.0.1:443".parse().unwrap();
         let mut indexed = super::super::tests_tokio::make_h2_conn().await;
         indexed.sans = Arc::from(["b.example".to_owned()]);
@@ -492,7 +492,7 @@ mod tests {
         use crate::observer::SendAttemptObserver;
         use crate::runtime::TokioRuntime;
         let one = NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .with_max_active_per_host(Some(one))
             .with_max_active_streams_per_connection(Some(one))
             .with_tcp_wait(

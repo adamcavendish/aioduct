@@ -182,7 +182,7 @@ async fn poll_through_submission<F: Future>(request: Pin<&mut F>, acquired: ones
     ));
 }
 
-fn upload() -> (crate::body::RequestBodySend, std::sync::Weak<[u8]>) {
+fn upload() -> (crate::body::BoxBodySend, std::sync::Weak<[u8]>) {
     let data: Arc<[u8]> = Arc::from(&b"one-shot upload"[..]);
     let owner = Arc::downgrade(&data);
     let body = http_body_util::Full::new(Bytes::from_owner(data)).map_err(|never| match never {});

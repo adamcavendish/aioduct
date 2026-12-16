@@ -9,7 +9,7 @@ use std::future::Future;
 ))]
 use std::pin::Pin;
 
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::error::AioductError;
 use crate::observer::ConnectionObservationOwner;
 use crate::pool::{PooledConnection, ProtocolHint};
@@ -37,11 +37,7 @@ where
         stream: S,
         force_h2c: bool,
     ) -> Pin<
-        Box<
-            dyn Future<Output = Result<PooledConnection<RequestBodySend>, AioductError>>
-                + Send
-                + '_,
-        >,
+        Box<dyn Future<Output = Result<PooledConnection<BoxBodySend>, AioductError>> + Send + '_>,
     >
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
@@ -65,11 +61,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
     ) -> Pin<
-        Box<
-            dyn Future<Output = Result<PooledConnection<RequestBodySend>, AioductError>>
-                + Send
-                + '_,
-        >,
+        Box<dyn Future<Output = Result<PooledConnection<BoxBodySend>, AioductError>> + Send + '_>,
     >
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
@@ -86,7 +78,7 @@ where
     pub(crate) async fn connect_h1<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -103,7 +95,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -125,7 +117,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         transport: Option<crate::observer::transport::SendTransportObservation>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -170,7 +162,7 @@ where
     pub(crate) async fn connect_h2_prior_knowledge<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -187,7 +179,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -206,7 +198,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -270,7 +262,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -288,7 +280,7 @@ where
         &self,
         tcp_stream: S,
         host: &str,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -302,7 +294,7 @@ where
         tcp_stream: S,
         host: &str,
         protocol_hint: ProtocolHint,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
     {
@@ -317,7 +309,7 @@ where
         host: &str,
         protocol_hint: ProtocolHint,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
         F: FnOnce(&crate::tls::TlsStream<S>, std::time::Duration),
@@ -342,7 +334,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         group: crate::runtime::task_group::TaskGroup,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
         F: FnOnce(&crate::tls::TlsStream<S>, std::time::Duration),
@@ -502,7 +494,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         _group: crate::runtime::task_group::TaskGroup,
         _on_tls_complete: F,
-    ) -> Result<PooledConnection<RequestBodySend>, AioductError>
+    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
         S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
         F: FnOnce(&(), std::time::Duration),

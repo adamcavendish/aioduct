@@ -45,7 +45,7 @@ pub(super) fn poll_across_cutoff(
     })
 }
 
-pub(super) async fn next(pool: &Pool, key: &PoolKey) -> TcpAdmission<RequestBodySend> {
+pub(super) async fn next(pool: &Pool, key: &PoolKey) -> TcpAdmission<BoxBodySend> {
     balanced::<TokioRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true)
         .await
         .unwrap()
@@ -65,7 +65,7 @@ async fn open(pool: &Pool, key: &PoolKey) -> Connection {
 async fn finish_dial(
     pool: &Pool,
     key: &PoolKey,
-    admission: TcpAdmission<RequestBodySend>,
+    admission: TcpAdmission<BoxBodySend>,
 ) -> Connection {
     let conn = if key.protocol == ProtocolHint::Http1 {
         make_h1_conn().await
@@ -134,7 +134,7 @@ async fn tokio_streaming_load_follows_the_response_and_excludes_retained_credit(
         panic!()
     };
     drop(lease.submit(()));
-    let body = lease.receive(ResponseBody::from_boxed(
+    let body = lease.receive(ResponseBody::<crate::mode::SendMode>::from_boxed(
         Full::new(Bytes::from_static(b"data: event\n\n"))
             .map_err(|never| match never {})
             .boxed_unsync(),

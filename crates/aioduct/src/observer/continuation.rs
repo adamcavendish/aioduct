@@ -1237,7 +1237,7 @@ impl SendRequestObservationHandle {
         response.map_body(|body| {
             use http_body_util::BodyExt;
             let (body, owner) = body.into_parts();
-            crate::response::ResponseBody::with_owner(
+            crate::response::ResponseBody::<crate::mode::SendMode>::with_owner(
                 original_data::OriginalDataBody::new(body, snapshot).boxed_unsync(),
                 owner,
             )
@@ -1506,18 +1506,17 @@ impl LocalRequestObservationHandle {
 
     pub(crate) fn count_original_data(
         &self,
-        response: crate::response::Response,
-    ) -> crate::response::Response {
+        response: crate::response::Response<crate::response::ResponseBody<crate::mode::LocalMode>>,
+    ) -> crate::response::Response<crate::response::ResponseBody<crate::mode::LocalMode>> {
         if !self.inner.interest.contains(Interest::RESPONSE_BODY_BYTES) {
             return response;
         }
         let snapshot = Arc::new(AtomicU64::new(0));
         *self.inner.original_data.borrow_mut() = Some(snapshot.clone());
         response.map_body(|body| {
-            use http_body_util::BodyExt;
             let (body, owner) = body.into_parts();
-            crate::response::ResponseBody::with_owner(
-                original_data::OriginalDataBody::new(body, snapshot).boxed_unsync(),
+            crate::response::ResponseBody::<crate::mode::LocalMode>::with_owner(
+                Box::pin(original_data::OriginalDataBody::new(body, snapshot)),
                 owner,
             )
         })
@@ -1584,7 +1583,6 @@ mod tests {
     use crate::error::AioductError;
     use crate::observer::NoopConnectionObservation;
     use bytes::Bytes;
-    use http_body_util::BodyExt;
 
     #[derive(Clone, Default)]
     struct Phases(Arc<Mutex<Vec<(u64, super::super::ConnectionAcquisitionPhase)>>>);
@@ -1717,10 +1715,14 @@ mod tests {
         }
     }
 
-    fn setup() -> (Recorder, crate::response::Response) {
+    fn setup<M: crate::mode::ExecutionMode>() -> (
+        Recorder,
+        crate::response::Response<crate::response::ResponseBody<M>>,
+    ) {
         let source = Arc::new(());
-        let body =
-            ErrorBody(Some(AioductError::Other(Box::new(Marker(source.clone()))))).boxed_unsync();
+        let body = M::box_send_body(ErrorBody(Some(AioductError::Other(Box::new(Marker(
+            source.clone(),
+        ))))));
         let response = crate::response::Response::from_boxed(
             http::Response::new(body),
             "http://localhost/".parse().unwrap(),
@@ -1746,7 +1748,7 @@ mod tests {
 
     #[test]
     fn send_body_error_borrows_original_source_and_finishes_once() {
-        let (recorder, mut response) = setup();
+        let (recorder, mut response) = setup::<crate::mode::SendMode>();
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
         let mut handle = SendRequestObservationHandle::new(
@@ -1773,8 +1775,7 @@ mod tests {
 
     #[test]
     fn local_body_error_borrows_original_source_and_finishes_once() {
-        let (recorder, response) = setup();
-        let mut response = response.into_local();
+        let (recorder, mut response) = setup::<crate::mode::LocalMode>();
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
         let mut handle = LocalRequestObservationHandle::new(

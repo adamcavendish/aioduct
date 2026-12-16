@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::error::{AioductError, UnsupportedCapability};
 use crate::response::Response;
 use crate::runtime::RuntimePoll;
@@ -224,7 +224,7 @@ impl From<AioductError> for UploadInterruption {
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) fn send_on_h3<R>(
     connection: &mut super::H3Connection,
-    request: Request<RequestBodySend>,
+    request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
@@ -237,7 +237,7 @@ where
 
 pub(crate) fn send_request<R, F: FnOnce() + Send + 'static>(
     connection: &mut super::H3Connection,
-    mut request: Request<RequestBodySend>,
+    mut request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
@@ -438,7 +438,7 @@ pub(super) fn prefer_driver_error(
 
 async fn supervise_upload<R: RuntimePoll>(
     mut stream: H3SendStream,
-    body: RequestBodySend,
+    body: BoxBodySend,
     mut request_stream: super::quinn_adapter::RequestStreamState,
     write_timeout: Option<Duration>,
     control: futures_channel::oneshot::Receiver<UploadControl>,

@@ -12,8 +12,8 @@ use super::BandwidthLimiter;
 pin_project! {
     /// Body wrapper that enforces bandwidth limits on data frames.
     ///
-    /// Generic over the inner body type `B` — works with both `RequestBodySend`
-    /// (Send path) and `ResponseBody<LocalMode>` (Local path).
+    /// Generic over the inner body type `B` — works with both `BoxBodySend`
+    /// (`SendMode`) and `BoxBodyLocal` (`LocalMode`).
     pub(crate) struct BandwidthBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,
@@ -161,7 +161,7 @@ mod tokio_tests {
     use http_body_util::BodyExt;
     use tokio::time;
 
-    use crate::body::RequestBodySend;
+    use crate::body::BoxBodySend;
     use crate::runtime::tokio_rt::TokioRuntime;
 
     use super::*;
@@ -193,12 +193,12 @@ mod tokio_tests {
         }
     }
 
-    fn boxed_body(chunk: Bytes) -> RequestBodySend {
+    fn boxed_body(chunk: Bytes) -> BoxBodySend {
         OneChunkBody { data: Some(chunk) }.boxed_unsync()
     }
 
     fn local_body(chunk: Bytes) -> crate::response::ResponseBody<crate::mode::LocalMode> {
-        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
             OneChunkBody { data: Some(chunk) },
         ))
     }
@@ -357,7 +357,7 @@ mod tokio_tests {
             }
         }
 
-        let body: RequestBodySend = TrailerBody { sent_data: false }.boxed_unsync();
+        let body: BoxBodySend = TrailerBody { sent_data: false }.boxed_unsync();
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -399,7 +399,7 @@ mod tokio_tests {
             }
         }
 
-        let body: RequestBodySend = ErrorBody.boxed_unsync();
+        let body: BoxBodySend = ErrorBody.boxed_unsync();
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -427,7 +427,7 @@ mod tokio_tests {
             }
         }
 
-        let body: RequestBodySend = PendingBody.boxed_unsync();
+        let body: BoxBodySend = PendingBody.boxed_unsync();
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());

@@ -4,7 +4,7 @@ use std::net::IpAddr;
 #[tokio::test]
 async fn checkout_coalesced_skips_candidate_at_host_cap_without_deadlocking() {
     let max_active = std::num::NonZeroUsize::new(1).unwrap();
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -43,7 +43,7 @@ async fn checkout_coalesced_skips_candidate_at_host_cap_without_deadlocking() {
 
 #[tokio::test]
 async fn checkout_coalesced_finds_by_san() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -71,7 +71,7 @@ async fn checkout_coalesced_finds_by_san() {
 
 #[tokio::test]
 async fn checkout_coalesced_rejects_h1() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -95,7 +95,7 @@ async fn checkout_coalesced_rejects_h1() {
 
 #[tokio::test]
 async fn checkout_coalesced_rejects_different_ip() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -119,7 +119,7 @@ async fn checkout_coalesced_rejects_different_ip() {
 
 #[tokio::test]
 async fn checkout_coalesced_rejects_different_port() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -146,7 +146,7 @@ async fn checkout_coalesced_rejects_different_port() {
 
 #[tokio::test]
 async fn checkout_coalesced_rejects_forced_pool_entries() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -170,7 +170,7 @@ async fn checkout_coalesced_rejects_forced_pool_entries() {
 
 #[tokio::test]
 async fn h2_coalescing_rejects_h3_endpoint_pool_entries() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -191,7 +191,7 @@ async fn h2_coalescing_rejects_h3_endpoint_pool_entries() {
 
 #[tokio::test]
 async fn checkout_coalesced_skips_expired() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -218,7 +218,7 @@ async fn checkout_coalesced_skips_expired() {
 
 #[test]
 fn checkout_coalesced_empty_pool_returns_none() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -233,7 +233,7 @@ fn checkout_coalesced_empty_pool_returns_none() {
 
 #[tokio::test]
 async fn coalesced_checkout_skips_past_max_lifetime() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))

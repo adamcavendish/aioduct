@@ -275,6 +275,7 @@ pub(crate) mod sealed {
     use std::task::{Context, Poll};
 
     use bytes::Bytes;
+    use http_body_util::BodyExt as _;
 
     use crate::error::AioductError;
     use crate::observer::{ChannelDetachReason, ChannelIoOperation, SseStatisticsSnapshot};
@@ -311,58 +312,6 @@ pub(crate) mod sealed {
             error: std::io::Error,
         ) -> std::io::Result<T>;
         fn detach(&mut self, reason: ChannelDetachReason);
-    }
-
-    #[repr(transparent)]
-    pub struct SendResponseInner(pub(crate) crate::response::SendBodyInner);
-
-    impl http_body::Body for SendResponseInner {
-        type Data = Bytes;
-        type Error = AioductError;
-
-        #[inline]
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-            Pin::new(&mut self.0).poll_frame(cx)
-        }
-
-        #[inline]
-        fn is_end_stream(&self) -> bool {
-            self.0.is_end_stream()
-        }
-
-        #[inline]
-        fn size_hint(&self) -> http_body::SizeHint {
-            self.0.size_hint()
-        }
-    }
-
-    #[repr(transparent)]
-    pub struct LocalResponseInner(pub(crate) crate::body::RequestBodyLocal);
-
-    impl http_body::Body for LocalResponseInner {
-        type Data = Bytes;
-        type Error = AioductError;
-
-        #[inline]
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-            self.0.as_mut().poll_frame(cx)
-        }
-
-        #[inline]
-        fn is_end_stream(&self) -> bool {
-            self.0.is_end_stream()
-        }
-
-        #[inline]
-        fn size_hint(&self) -> http_body::SizeHint {
-            self.0.size_hint()
-        }
     }
 
     #[repr(transparent)]
@@ -654,7 +603,7 @@ pub(crate) mod sealed {
 
     #[allow(async_fn_in_trait)]
     pub trait Sealed: Copy + 'static {
-        type PoolBody: 'static;
+        type BoxBody: http_body::Body<Data = Bytes, Error = AioductError> + Unpin + 'static;
         type ResolveFuture: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, AioductError>>
             + Unpin
             + 'static;
@@ -668,13 +617,46 @@ pub(crate) mod sealed {
         type ForwardRequestHook;
         type ForwardResponseHook;
 
-        type ResponseBodyInner: http_body::Body<Data = Bytes, Error = AioductError>
-            + Unpin
-            + 'static;
         type BodyOwner: BodyOwner;
         type SseContinuation: SseSink + Default;
         type UpgradedIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
         type Channel: ChannelSink + Default;
+
+        fn empty_body() -> Self::BoxBody;
+
+        fn full_body(bytes: Bytes) -> Self::BoxBody;
+
+        fn box_send_body<B>(body: B) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static;
+
+        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody;
+
+        fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody;
+
+        #[cfg(any(
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        fn box_decompress_body(
+            body: crate::decompress::DecompressBody<Self::BoxBody>,
+        ) -> Self::BoxBody;
+
+        fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody
+        where
+            Self: super::ExecutionMode;
+
+        fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody
+        where
+            Self: super::ExecutionMode;
+
+        fn box_sanitized_forward(
+            body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
+        ) -> Self::BoxBody
+        where
+            Self: super::ExecutionMode;
 
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture;
 
@@ -703,7 +685,7 @@ pub(crate) mod sealed {
     }
 
     impl Sealed for super::SendMode {
-        type PoolBody = crate::body::RequestBodySend;
+        type BoxBody = crate::body::BoxBodySend;
         type ResolveFuture = crate::runtime::SendResolveFuture;
         type DiscoveryAnswers = crate::runtime::EndpointAnswers;
         type H1Returns = crate::client::SendH1Returns;
@@ -713,11 +695,76 @@ pub(crate) mod sealed {
         type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts) + Send>;
         type ForwardResponseHook = Box<dyn FnOnce(&mut crate::response::Response) + Send>;
 
-        type ResponseBodyInner = SendResponseInner;
         type BodyOwner = SendBodyOwner;
         type SseContinuation = SendSseSlot;
         type UpgradedIo = SendUpgradeIo;
         type Channel = SendChannelSlot;
+
+        #[inline]
+        fn empty_body() -> Self::BoxBody {
+            http_body_util::Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync()
+        }
+
+        #[inline]
+        fn full_body(bytes: Bytes) -> Self::BoxBody {
+            if bytes.is_empty() {
+                Self::empty_body()
+            } else {
+                http_body_util::Full::new(bytes)
+                    .map_err(|never| match never {})
+                    .boxed_unsync()
+            }
+        }
+
+        #[inline]
+        fn box_send_body<B>(body: B) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static,
+        {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody {
+            body
+        }
+
+        #[inline]
+        fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[cfg(any(
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        #[inline]
+        fn box_decompress_body(
+            body: crate::decompress::DecompressBody<Self::BoxBody>,
+        ) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_sanitized_forward(
+            body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
+        ) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
 
         #[inline]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
@@ -762,7 +809,7 @@ pub(crate) mod sealed {
     }
 
     impl Sealed for super::LocalMode {
-        type PoolBody = crate::body::RequestBodyLocal;
+        type BoxBody = crate::body::BoxBodyLocal;
         type ResolveFuture = crate::runtime::LocalResolveFuture;
         type DiscoveryAnswers = crate::runtime::LocalEndpointAnswers;
         type H1Returns = crate::client::LocalH1Returns;
@@ -776,11 +823,72 @@ pub(crate) mod sealed {
             ),
         >;
 
-        type ResponseBodyInner = LocalResponseInner;
         type BodyOwner = LocalBodyOwner;
         type SseContinuation = LocalSseSlot;
         type UpgradedIo = LocalUpgradeIo;
         type Channel = LocalChannelSlot;
+
+        #[inline]
+        fn empty_body() -> Self::BoxBody {
+            Box::pin(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}))
+        }
+
+        #[inline]
+        fn full_body(bytes: Bytes) -> Self::BoxBody {
+            if bytes.is_empty() {
+                Self::empty_body()
+            } else {
+                Box::pin(http_body_util::Full::new(bytes).map_err(|never| match never {}))
+            }
+        }
+
+        #[inline]
+        fn box_send_body<B>(body: B) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static,
+        {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[cfg(any(
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        #[inline]
+        fn box_decompress_body(
+            body: crate::decompress::DecompressBody<Self::BoxBody>,
+        ) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_sanitized_forward(
+            body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
+        ) -> Self::BoxBody {
+            Box::pin(body)
+        }
 
         #[inline]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
@@ -940,7 +1048,67 @@ pub(crate) mod sealed {
             download.download_local_inner()
         }
     }
+
+    pub(crate) trait BoxRuntimeBody<R: crate::runtime::RuntimeCompletion>:
+        super::ExecutionMode
+    {
+        fn box_read_timeout(
+            body: crate::timeout::ReadTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody;
+
+        fn box_bandwidth(body: crate::bandwidth::BandwidthBody<Self::BoxBody, R>) -> Self::BoxBody;
+
+        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static;
+    }
+
+    impl<R: crate::runtime::RuntimePoll> BoxRuntimeBody<R> for super::SendMode {
+        #[inline]
+        fn box_read_timeout(
+            body: crate::timeout::ReadTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_bandwidth(body: crate::bandwidth::BandwidthBody<Self::BoxBody, R>) -> Self::BoxBody {
+            body.boxed_unsync()
+        }
+
+        #[inline]
+        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static,
+        {
+            body.boxed_unsync()
+        }
+    }
+
+    impl<R: crate::runtime::RuntimeCompletion> BoxRuntimeBody<R> for super::LocalMode {
+        #[inline]
+        fn box_read_timeout(
+            body: crate::timeout::ReadTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_bandwidth(body: crate::bandwidth::BandwidthBody<Self::BoxBody, R>) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
+        where
+            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static,
+        {
+            Box::pin(body)
+        }
+    }
 }
+
+pub(crate) use sealed::BoxRuntimeBody;
 
 /// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
 /// runtime, connector, and observer for building [`HttpEngine`](crate::HttpEngine),

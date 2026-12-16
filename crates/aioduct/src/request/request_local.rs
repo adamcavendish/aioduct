@@ -83,14 +83,15 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
                     match pending.processing {
                         Some(processing) => {
                             client
-                                .finalize_response_local(
+                                .core
+                                .finalize_response::<R, LocalMode>(
                                     pending.response,
                                     *processing,
                                     max_download_bytes,
                                 )
                                 .await
                         }
-                        None => Ok((pending.response.into_local(), false)),
+                        None => Ok((pending.response, false)),
                     }
                 };
                 let completed = match completion_timeout {
@@ -128,7 +129,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         self,
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse, AioductError> {
+    ) -> Result<crate::client::PendingResponse<LocalMode>, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {
@@ -189,7 +190,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         counter: Option<crate::observer::RequestAttemptCounter>,
         attempt_observer: Option<crate::observer::LocalAttemptObserver>,
         mut part_attempt: Option<&mut u32>,
-    ) -> Result<crate::client::PendingResponse, AioductError> {
+    ) -> Result<crate::client::PendingResponse<LocalMode>, AioductError> {
         let effective_timeout = if self.force_no_timeout {
             None
         } else {
@@ -719,7 +720,7 @@ mod tests {
         use http_body_util::BodyExt;
         let client = test_client();
         let rb = client.post("http://example.com").unwrap();
-        let stream_body: crate::body::RequestBodySend = http_body_util::Empty::new()
+        let stream_body: crate::body::BoxBodySend = http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync();
         let rb = rb.body_stream(stream_body);

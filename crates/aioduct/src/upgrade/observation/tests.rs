@@ -608,9 +608,8 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
     };
 
     let make_local_resp = |observer: &UpgradeObserver, pending: Option<PendingUpgrade>| {
-        let body = http_body_util::Empty::<bytes::Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body: crate::body::BoxBodyLocal =
+            Box::pin(http_body_util::Empty::<bytes::Bytes>::new().map_err(|never| match never {}));
         let mut inner = http::Response::builder()
             .status(http::StatusCode::SWITCHING_PROTOCOLS)
             .body(body)
@@ -621,8 +620,10 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
             status: http::StatusCode::SWITCHING_PROTOCOLS,
             connection: Some(ConnectionAssociation::allocate()),
         });
-        let mut resp =
-            crate::Response::from_boxed(inner, "http://localhost/".parse().unwrap()).into_local();
+        let mut resp = crate::Response::<crate::ResponseBody<crate::mode::LocalMode>>::from_boxed(
+            inner,
+            "http://localhost/".parse().unwrap(),
+        );
         resp.pending_upgrade = pending.map(Box::new);
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();

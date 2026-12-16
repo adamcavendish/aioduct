@@ -44,7 +44,7 @@ fn request_trailers_body(headers: HeaderMap) -> HyperOutgoingBody {
     .boxed_unsync()
 }
 
-fn native_trailers_body(headers: HeaderMap) -> crate::body::RequestBodySend {
+fn native_trailers_body(headers: HeaderMap) -> crate::body::BoxBodySend {
     StreamBody::new(futures_util::stream::once(async move {
         Ok::<Frame<Bytes>, crate::AioductError>(Frame::trailers(headers))
     }))
@@ -66,7 +66,7 @@ fn pending_incoming_body() -> HyperIncomingBody {
     PendingBody::<ErrorCode>(PhantomData).boxed_unsync()
 }
 
-fn pending_native_body() -> crate::body::RequestBodySend {
+fn pending_native_body() -> crate::body::BoxBodySend {
     PendingBody::<crate::AioductError>(PhantomData).boxed_unsync()
 }
 
@@ -96,7 +96,7 @@ impl sealed::Sealed for PendingResponseTransport {}
 impl WasiHostTransport for PendingResponseTransport {
     fn forward_wasi_http(
         &self,
-        _request: http::Request<crate::body::RequestBodySend>,
+        _request: http::Request<crate::body::BoxBodySend>,
         _options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         Box::pin(async {
@@ -118,7 +118,7 @@ impl sealed::Sealed for CollectingTransport {}
 impl WasiHostTransport for CollectingTransport {
     fn forward_wasi_http(
         &self,
-        request: http::Request<crate::body::RequestBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         _options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         Box::pin(async move {
@@ -145,7 +145,7 @@ impl sealed::Sealed for PanickingTransport {}
 impl WasiHostTransport for PanickingTransport {
     fn forward_wasi_http(
         &self,
-        _request: http::Request<crate::body::RequestBodySend>,
+        _request: http::Request<crate::body::BoxBodySend>,
         _options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         panic!("denied request must not reach transport")
@@ -162,7 +162,7 @@ impl sealed::Sealed for TrailerResponseTransport {}
 impl WasiHostTransport for TrailerResponseTransport {
     fn forward_wasi_http(
         &self,
-        _request: http::Request<crate::body::RequestBodySend>,
+        _request: http::Request<crate::body::BoxBodySend>,
         _options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let trailers = self.trailers.clone();

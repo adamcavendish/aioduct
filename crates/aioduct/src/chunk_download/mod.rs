@@ -394,7 +394,9 @@ where
         max_bytes,
     )
     .map_err(|err| err.with_url(url));
-    let _ = head_resp.into_buffered_with_limit(0, "HEAD probe").await;
+    let _ = head_resp
+        .into_buffered_with_limit::<crate::mode::SendMode>(0, "HEAD probe")
+        .await;
     probe
 }
 

@@ -1,9 +1,8 @@
 use http::header::HeaderMap;
 use http::{Method, Uri, Version};
 use http_body::Body;
-use http_body_util::BodyExt;
 
-use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::mode::ExecutionMode;
 use crate::pool::ProtocolHint;
 
 #[derive(Clone, Default)]
@@ -159,24 +158,11 @@ impl ReplayableRequestHead {
     }
 }
 
-pub(super) fn replay_request_send(
+pub(super) fn replay_request<M: ExecutionMode>(
     head: ReplayableRequestHead,
     replay_body: &Option<bytes::Bytes>,
-) -> http::Request<RequestBodySend> {
-    let body = http_body_util::Full::new(replay_body.clone().unwrap_or_default())
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    head.into_request(body)
-}
-
-pub(super) fn replay_request_local(
-    head: ReplayableRequestHead,
-    replay_body: &Option<bytes::Bytes>,
-) -> http::Request<RequestBodyLocal> {
-    let body = Box::pin(
-        http_body_util::Full::new(replay_body.clone().unwrap_or_default())
-            .map_err(|never| match never {}),
-    );
+) -> http::Request<M::BoxBody> {
+    let body = M::full_body(replay_body.clone().unwrap_or_default());
     head.into_request(body)
 }
 

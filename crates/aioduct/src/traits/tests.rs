@@ -155,7 +155,16 @@ mod compio_local_tests {
         headers: HeaderMap,
         body_bytes: &[u8],
     ) -> Response<ResponseBody<LocalMode>> {
-        make_send_response_with_headers(status, headers, body_bytes).into_local()
+        let body: crate::body::BoxBodyLocal = Box::pin(
+            http_body_util::Full::new(bytes::Bytes::copy_from_slice(body_bytes))
+                .map_err(|never| match never {}),
+        );
+        let mut inner = http::Response::builder()
+            .status(status)
+            .body(ResponseBody::<LocalMode>::from_boxed(body))
+            .unwrap();
+        *inner.headers_mut() = headers;
+        Response::new(inner, "http://example.com/".parse().unwrap())
     }
 
     #[test]

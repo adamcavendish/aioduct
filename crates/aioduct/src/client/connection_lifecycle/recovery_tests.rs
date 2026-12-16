@@ -1,5 +1,5 @@
 use super::*;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::client::replay::RequestReplayPolicy;
 use crate::client::{BodyReplayability, HttpEngineSend};
 use crate::observer::{
@@ -14,16 +14,16 @@ use std::future::Future as _;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-type Core = HttpEngineCore<RequestBodySend>;
+type Core = HttpEngineCore<BoxBodySend>;
 
-fn test_request_body(bytes: &'static [u8]) -> RequestBodySend {
+fn test_request_body(bytes: &'static [u8]) -> BoxBodySend {
     http_body_util::Full::new(bytes::Bytes::from_static(bytes))
         .map_err(|never| match never {})
         .boxed_unsync()
 }
 
 async fn assert_recovered_request(
-    mut pooled: PooledConnection<RequestBodySend>,
+    mut pooled: PooledConnection<BoxBodySend>,
     uri: http::Uri,
     expected_uri: &str,
 ) {
@@ -36,7 +36,7 @@ async fn assert_recovered_request(
             .extension(retry.clone())
             .body(test_request_body(b"one-shot-upload"))
             .unwrap();
-        let result = Core::try_send_on_pooled_connection(
+        let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
             &mut pooled,
             request,
             uri.clone(),
@@ -69,7 +69,7 @@ async fn assert_recovered_request(
         .body(test_request_body(b"one-shot-upload"))
         .unwrap();
     // The fresh dispatch entry point also refunds an intact Hyper return.
-    Core::send_on_connection(
+    Core::send_on_connection::<crate::mode::SendMode, _>(
         &mut pooled,
         request,
         uri,
@@ -114,13 +114,14 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
     let request = http::Request::get("/upload")
         .body(test_request_body(b""))
         .unwrap();
-    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection(
-        &mut pooled,
-        request,
-        uri.clone(),
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await
+    let Err(PooledSendError::Recovered { request, .. }) =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
+            &mut pooled,
+            request,
+            uri.clone(),
+            crate::observer::NoopAttemptStartObserver,
+        )
+        .await
     else {
         panic!("closed H1 sender should recover unsent request");
     };
@@ -132,13 +133,14 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
         .header(http::header::HOST, "override.example")
         .body(test_request_body(b""))
         .unwrap();
-    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection(
-        &mut pooled,
-        request,
-        uri,
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await
+    let Err(PooledSendError::Recovered { request, .. }) =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
+            &mut pooled,
+            request,
+            uri,
+            crate::observer::NoopAttemptStartObserver,
+        )
+        .await
     else {
         panic!("closed H1 sender should recover unsent request");
     };
@@ -198,7 +200,7 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
     let request = http::Request::post(uri.clone())
         .body(test_request_body(b"post"))
         .unwrap();
-    let result = Core::try_send_on_pooled_connection(
+    let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
         &mut conn,
         request,
         uri,
@@ -257,7 +259,7 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
         .unwrap();
     let uri = "http://example.com/upload".parse().unwrap();
 
-    let result = Core::try_send_on_pooled_connection(
+    let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
         &mut pooled,
         request,
         uri,
@@ -442,7 +444,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     let stream = futures_util::stream::iter([Ok::<_, crate::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from_static(b"one-shot-upload")),
     )]);
-    let body: RequestBodySend = http_body_util::StreamBody::new(stream).boxed_unsync();
+    let body: BoxBodySend = http_body_util::StreamBody::new(stream).boxed_unsync();
     let request = http::Request::post("/upload")
         .header(http::header::HOST, addr.to_string())
         .header(http::header::CONTENT_LENGTH, "15")

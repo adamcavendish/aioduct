@@ -1,8 +1,9 @@
 use http::Uri;
 
 use crate::error::AioductError;
+use crate::mode::{ExecutionMode, SendMode};
 use crate::pool::{HttpConnection, PoolKey, PooledConnection};
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 
 use super::replay::ReplayReason;
 use super::request_replay::ReplayableRequestHead;
@@ -11,8 +12,8 @@ use super::request_replay::ReplayableRequestHead;
     clippy::large_enum_variant,
     reason = "Return successful responses without a heap allocation"
 )]
-pub(super) enum DispatchOutcome<B> {
-    Response(Response),
+pub(super) enum DispatchOutcome<B, M: ExecutionMode = SendMode> {
+    Response(Response<ResponseBody<M>>),
     Retry(http::Request<B>),
     RecoverH2(H2Recovery),
 }
@@ -72,7 +73,7 @@ impl H2Recovery {
 }
 
 mod h1;
-pub(crate) use h1::{LocalH1Returns, SendH1Returns};
+pub(crate) use h1::{H1Body, LocalH1Returns, SendH1Returns};
 
 // A request recovered before serialization can be retried on another protocol.
 // Track only whether this attempt synthesized an HTTP/1 Host header so
@@ -309,23 +310,23 @@ impl<B: 'static> HttpEngineCore<B> {
     //# be willing to do so after the client upgrades to a different
     //# protocol.  The server MUST send an Upgrade header field in a 426
     //# response to indicate the required protocol(s) (Section 7.8).
-    fn is_handoff(resp: &Response, method: &http::Method) -> bool {
+    fn is_handoff<RB>(resp: &Response<RB>, method: &http::Method) -> bool {
         resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
             || (*method == http::Method::CONNECT
                 && resp.status().is_success()
                 && resp.version() != http::Version::HTTP_2)
     }
 
-    fn should_skip_checkin(resp: &Response, method: &http::Method) -> bool {
+    fn should_skip_checkin<RB>(resp: &Response<RB>, method: &http::Method) -> bool {
         Self::is_handoff(resp, method)
             || crate::message_framing::connection_close(resp.version(), resp.headers())
     }
 
-    fn retain_stream_permit(
-        mut response: Response,
+    fn retain_stream_permit<M: ExecutionMode>(
+        mut response: Response<ResponseBody<M>>,
         method: &http::Method,
         connection: &mut PooledConnection<B>,
-    ) -> Response {
+    ) -> Response<ResponseBody<M>> {
         if *method == http::Method::CONNECT
             && response.status().is_success()
             && response.version() == http::Version::HTTP_2
@@ -484,19 +485,22 @@ impl<B: 'static> HttpEngineCore<B> {
         Self::is_stale_connection_error(err)
     }
 
-    pub(super) async fn send_on_connection<A: crate::observer::AttemptStartObserver>(
+    pub(super) async fn send_on_connection<
+        M: ExecutionMode,
+        A: crate::observer::AttemptStartObserver,
+    >(
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
         url: Uri,
         attempt_observer: A,
-    ) -> Result<Response, AioductError>
+    ) -> Result<Response<ResponseBody<M>>, AioductError>
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
         // Hyper can return even a fresh sender's request intact. Keep that
         // evidence for reserved 421 retries; box only this uncommon path.
         if request.extensions().get::<super::RetryDispatch>().is_some() {
-            return Box::pin(Self::try_send_on_pooled_connection(
+            return Box::pin(Self::try_send_on_pooled_connection::<M, _>(
                 conn,
                 request,
                 url,
@@ -603,12 +607,15 @@ impl<B: 'static> HttpEngineCore<B> {
         result
     }
 
-    pub(super) async fn try_send_on_pooled_connection<A: crate::observer::AttemptStartObserver>(
+    pub(super) async fn try_send_on_pooled_connection<
+        M: ExecutionMode,
+        A: crate::observer::AttemptStartObserver,
+    >(
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
         url: Uri,
         attempt_observer: A,
-    ) -> Result<Response, PooledSendError<B>>
+    ) -> Result<Response<ResponseBody<M>>, PooledSendError<B>>
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
@@ -741,10 +748,10 @@ impl<B: 'static> HttpEngineCore<B> {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl HttpEngineCore<crate::body::RequestBodySend> {
+impl HttpEngineCore<crate::body::BoxBodySend> {
     pub(super) async fn send_on_connection_send<R>(
-        conn: &mut PooledConnection<crate::body::RequestBodySend>,
-        request: http::Request<crate::body::RequestBodySend>,
+        conn: &mut PooledConnection<crate::body::BoxBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
     ) -> Result<Response, AioductError>
@@ -764,8 +771,8 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
     }
 
     async fn send_h3<R: crate::runtime::RuntimePoll>(
-        conn: &mut PooledConnection<crate::body::RequestBodySend>,
-        mut request: http::Request<crate::body::RequestBodySend>,
+        conn: &mut PooledConnection<crate::body::BoxBodySend>,
+        mut request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
         return_to: Option<crate::h3_transport::ReturnRequest>,
@@ -853,11 +860,11 @@ impl HttpEngineCore<crate::body::RequestBodySend> {
     }
 
     pub(super) async fn try_send_on_pooled_connection_send<R>(
-        conn: &mut PooledConnection<crate::body::RequestBodySend>,
-        request: http::Request<crate::body::RequestBodySend>,
+        conn: &mut PooledConnection<crate::body::BoxBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
-    ) -> Result<Response, PooledSendError<crate::body::RequestBodySend>>
+    ) -> Result<Response, PooledSendError<crate::body::BoxBodySend>>
     where
         R: crate::runtime::RuntimePoll,
     {

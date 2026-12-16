@@ -10,7 +10,7 @@ impl sealed::Sealed for RecordingTransport {}
 impl WasiHostTransport for RecordingTransport {
     fn forward_wasi_http(
         &self,
-        _request: http::Request<crate::body::RequestBodySend>,
+        _request: http::Request<crate::body::BoxBodySend>,
         options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         *self.options.lock().expect("options lock") = Some(options);
