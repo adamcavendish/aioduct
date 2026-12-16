@@ -9,7 +9,85 @@ use crate::proxy::ProxyAuth;
 
 const SOCKS4_VERSION: u8 = 0x04;
 const CMD_CONNECT: u8 = 0x01;
+const REPLY_VERSION: u8 = 0x00;
 const REPLY_GRANTED: u8 = 0x5A;
+const REPLY_LEN: usize = 8;
+
+fn encode_socks4_request(
+    addr: Ipv4Addr,
+    port: u16,
+    userid: &[u8],
+) -> Result<Vec<u8>, Socks4HandshakeError> {
+    if userid.contains(&0) {
+        return Err(Socks4HandshakeError::Protocol(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS4: user ID cannot contain NUL bytes",
+        )));
+    }
+
+    let mut request = Vec::with_capacity(9 + userid.len());
+    request.extend_from_slice(&[SOCKS4_VERSION, CMD_CONNECT]);
+    request.extend_from_slice(&port.to_be_bytes());
+    request.extend_from_slice(&addr.octets());
+    request.extend_from_slice(userid);
+    request.push(0);
+    Ok(request)
+}
+
+fn encode_socks4a_request(
+    host: &str,
+    port: u16,
+    userid: &[u8],
+) -> Result<Vec<u8>, Socks4HandshakeError> {
+    if userid.contains(&0) || host.as_bytes().contains(&0) {
+        return Err(Socks4HandshakeError::Protocol(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS4: user ID and hostname cannot contain NUL bytes",
+        )));
+    }
+
+    // SOCKS4a: set DSTIP to 0.0.0.1 to signal domain-based addressing.
+    let mut request = Vec::with_capacity(10 + userid.len() + host.len());
+    request.extend_from_slice(&[SOCKS4_VERSION, CMD_CONNECT]);
+    request.extend_from_slice(&port.to_be_bytes());
+    request.extend_from_slice(&[0, 0, 0, 1]);
+    request.extend_from_slice(userid);
+    request.push(0);
+    request.extend_from_slice(host.as_bytes());
+    request.push(0);
+    Ok(request)
+}
+
+fn parse_socks4_reply(reply: &[u8]) -> Result<(u16, Ipv4Addr), Socks4HandshakeError> {
+    if reply.len() < REPLY_LEN {
+        return Err(Socks4HandshakeError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "SOCKS4: proxy closed connection",
+        )));
+    }
+    if reply[0] != REPLY_VERSION {
+        return Err(Socks4HandshakeError::Protocol(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SOCKS4: unexpected reply version {}", reply[0]),
+        )));
+    }
+    if reply[1] != REPLY_GRANTED {
+        let message = match reply[1] {
+            0x5B => "request rejected or failed",
+            0x5C => "cannot connect to identd on the client",
+            0x5D => "client's identd reported different user-id",
+            _ => "unknown error",
+        };
+        return Err(Socks4HandshakeError::ConnectRejected {
+            code: reply[1],
+            message,
+        });
+    }
+
+    let port = u16::from_be_bytes([reply[2], reply[3]]);
+    let ip = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
+    Ok((port, ip))
+}
 
 #[derive(Debug)]
 pub(crate) enum Socks4HandshakeError {
@@ -48,37 +126,12 @@ pub(crate) fn socks4a_handshake(
     auth: Option<&ProxyAuth>,
 ) -> io::Result<()> {
     let userid = auth.map(|a| a.username.as_bytes()).unwrap_or(b"");
-
-    // SOCKS4a: set DSTIP to 0.0.0.1 to signal domain-based addressing
-    let dstip = Ipv4Addr::new(0, 0, 0, 1);
-
-    let mut msg = Vec::with_capacity(10 + userid.len() + host.len());
-    msg.push(SOCKS4_VERSION);
-    msg.push(CMD_CONNECT);
-    msg.push((port >> 8) as u8);
-    msg.push(port as u8);
-    msg.extend_from_slice(&dstip.octets());
-    msg.extend_from_slice(userid);
-    msg.push(0x00); // NULL terminator for userid
-    msg.extend_from_slice(host.as_bytes());
-    msg.push(0x00); // NULL terminator for domain
+    let msg = encode_socks4a_request(host, port, userid).map_err(Socks4HandshakeError::into_io)?;
     stream.write_all(&msg)?;
 
-    let mut reply = [0u8; 8];
+    let mut reply = [0u8; REPLY_LEN];
     stream.read_exact(&mut reply)?;
-
-    if reply[1] != REPLY_GRANTED {
-        let msg = match reply[1] {
-            0x5B => "request rejected or failed",
-            0x5C => "cannot connect to identd on the client",
-            0x5D => "client's identd reported different user-id",
-            _ => "unknown error",
-        };
-        return Err(io::Error::other(format!(
-            "SOCKS4: {msg} (code 0x{:02X})",
-            reply[1]
-        )));
-    }
+    let _ = parse_socks4_reply(&reply).map_err(Socks4HandshakeError::into_io)?;
 
     Ok(())
 }
@@ -136,26 +189,9 @@ where
 {
     write_all_async(stream, request).await?;
 
-    let mut reply = [0u8; 8];
+    let mut reply = [0u8; REPLY_LEN];
     read_exact_async(stream, &mut reply).await?;
-    if reply[0] != 0 {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS4: unexpected reply version {}", reply[0]),
-        )));
-    }
-    if reply[1] != REPLY_GRANTED {
-        let message = match reply[1] {
-            0x5B => "request rejected or failed",
-            0x5C => "cannot connect to identd on the client",
-            0x5D => "client's identd reported different user-id",
-            _ => "unknown error",
-        };
-        return Err(Socks4HandshakeError::ConnectRejected {
-            code: reply[1],
-            message,
-        });
-    }
+    let _ = parse_socks4_reply(&reply)?;
 
     Ok(())
 }
@@ -171,19 +207,7 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     let userid = auth.map(|auth| auth.username.as_bytes()).unwrap_or(b"");
-    if userid.contains(&0) {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS4: user ID cannot contain NUL bytes",
-        )));
-    }
-
-    let mut request = Vec::with_capacity(9 + userid.len());
-    request.extend_from_slice(&[SOCKS4_VERSION, CMD_CONNECT]);
-    request.extend_from_slice(&port.to_be_bytes());
-    request.extend_from_slice(&addr.octets());
-    request.extend_from_slice(userid);
-    request.push(0);
+    let request = encode_socks4_request(addr, port, userid)?;
     finish_handshake_async(stream, &request).await
 }
 
@@ -198,21 +222,7 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     let userid = auth.map(|auth| auth.username.as_bytes()).unwrap_or(b"");
-    if userid.contains(&0) || host.as_bytes().contains(&0) {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS4: user ID and hostname cannot contain NUL bytes",
-        )));
-    }
-
-    let mut request = Vec::with_capacity(10 + userid.len() + host.len());
-    request.extend_from_slice(&[SOCKS4_VERSION, CMD_CONNECT]);
-    request.extend_from_slice(&port.to_be_bytes());
-    request.extend_from_slice(&[0, 0, 0, 1]);
-    request.extend_from_slice(userid);
-    request.push(0);
-    request.extend_from_slice(host.as_bytes());
-    request.push(0);
+    let request = encode_socks4a_request(host, port, userid)?;
     finish_handshake_async(stream, &request).await
 }
 
@@ -523,5 +533,149 @@ mod tests {
             err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut,
             "expected timeout error, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn parse_reply_validates_version_length_and_bound_endpoint() {
+        let (port, ip) = parse_socks4_reply(&[0x00, 0x5A, 0x01, 0xBB, 203, 0, 113, 9]).unwrap();
+        assert_eq!(port, 443);
+        assert_eq!(ip, Ipv4Addr::new(203, 0, 113, 9));
+
+        assert!(matches!(
+            parse_socks4_reply(&[0x00, 0x5A, 0x00]),
+            Err(Socks4HandshakeError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            parse_socks4_reply(&[0x04, 0x5A, 0, 0, 0, 0, 0, 0]),
+            Err(Socks4HandshakeError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn sync_handshake_rejects_nonzero_reply_version_and_nul_inputs() {
+        run_test(
+            |server| {
+                let mut buf = [0u8; 256];
+                let _ = server.read(&mut buf).unwrap();
+                server
+                    .write_all(&[0x04, REPLY_GRANTED, 0, 0, 0, 0, 0, 0])
+                    .unwrap();
+            },
+            |client| {
+                let err = socks4a_handshake(client, "example.com", 80, None).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("unexpected reply version"));
+            },
+        );
+
+        assert!(encode_socks4_request(Ipv4Addr::LOCALHOST, 80, b"a\0b").is_err());
+        assert!(encode_socks4a_request("bad\0host", 80, b"user").is_err());
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use std::net::Ipv4Addr;
+
+    use super::{
+        CMD_CONNECT, SOCKS4_VERSION, Socks4HandshakeError, encode_socks4_request as encode_v4,
+        encode_socks4a_request as encode_v4a, parse_socks4_reply as parse_reply,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzSocks4ErrorKind {
+        Io,
+        Protocol,
+        ConnectRejected { code: u8, retryable: bool },
+    }
+
+    impl From<Socks4HandshakeError> for FuzzSocks4ErrorKind {
+        fn from(error: Socks4HandshakeError) -> Self {
+            let retryable = error.is_target_connect_failure();
+            match error {
+                Socks4HandshakeError::Io(_) => Self::Io,
+                Socks4HandshakeError::Protocol(_) => Self::Protocol,
+                Socks4HandshakeError::ConnectRejected { code, .. } => {
+                    Self::ConnectRejected { code, retryable }
+                }
+            }
+        }
+    }
+
+    pub fn encode_socks4_request(
+        addr: Ipv4Addr,
+        port: u16,
+        userid: &[u8],
+    ) -> Result<Vec<u8>, FuzzSocks4ErrorKind> {
+        encode_v4(addr, port, userid).map_err(FuzzSocks4ErrorKind::from)
+    }
+
+    pub fn encode_socks4a_request(
+        host: &str,
+        port: u16,
+        userid: &[u8],
+    ) -> Result<Vec<u8>, FuzzSocks4ErrorKind> {
+        encode_v4a(host, port, userid).map_err(FuzzSocks4ErrorKind::from)
+    }
+
+    pub fn parse_socks4_reply(reply: &[u8]) -> Result<(u16, Ipv4Addr), FuzzSocks4ErrorKind> {
+        parse_reply(reply).map_err(FuzzSocks4ErrorKind::from)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FuzzDecodedSocks4Request {
+        pub port: u16,
+        pub addr: Ipv4Addr,
+        pub userid: Vec<u8>,
+        pub host: Option<Vec<u8>>,
+    }
+
+    pub fn decode_socks4_request_roundtrip(
+        wire: &[u8],
+    ) -> Result<FuzzDecodedSocks4Request, String> {
+        if wire.len() < 9 {
+            return Err("SOCKS4 request shorter than 9 bytes".to_owned());
+        }
+        if wire[0] != SOCKS4_VERSION || wire[1] != CMD_CONNECT {
+            return Err(format!(
+                "unexpected SOCKS4 header bytes [{}, {}]",
+                wire[0], wire[1]
+            ));
+        }
+        let port = u16::from_be_bytes([wire[2], wire[3]]);
+        let addr = Ipv4Addr::new(wire[4], wire[5], wire[6], wire[7]);
+        let rest = &wire[8..];
+        let Some(uid_end) = rest.iter().position(|&b| b == 0) else {
+            return Err("missing NUL terminator for SOCKS4 userid".to_owned());
+        };
+        let userid = rest[..uid_end].to_vec();
+        let after_uid = &rest[uid_end + 1..];
+        if addr.octets()[0..3] == [0, 0, 0] && addr.octets()[3] != 0 {
+            let Some(host_end) = after_uid.iter().position(|&b| b == 0) else {
+                return Err("missing NUL terminator for SOCKS4a hostname".to_owned());
+            };
+            if host_end + 1 != after_uid.len() {
+                return Err("trailing bytes after SOCKS4a hostname NUL".to_owned());
+            }
+            let host = after_uid[..host_end].to_vec();
+            Ok(FuzzDecodedSocks4Request {
+                port,
+                addr,
+                userid,
+                host: Some(host),
+            })
+        } else {
+            if !after_uid.is_empty() {
+                return Err("trailing bytes after SOCKS4 userid NUL".to_owned());
+            }
+            Ok(FuzzDecodedSocks4Request {
+                port,
+                addr,
+                userid,
+                host: None,
+            })
+        }
     }
 }

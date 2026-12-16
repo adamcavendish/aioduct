@@ -176,3 +176,24 @@ path = "fuzz_targets/parse_structured_fields.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_h2_peer_settings"
+path = "fuzz_targets/parse_h2_peer_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_connect_handshake"
+path = "fuzz_targets/parse_connect_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_socks_wire"
+path = "fuzz_targets/parse_socks_wire.rs"
+test = false
+doc = false
+bench = false

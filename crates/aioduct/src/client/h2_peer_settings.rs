@@ -387,6 +387,7 @@ struct SettingsFrameDetector {
     setting_len: usize,
     enable_connect_protocol: bool,
     receive_max_frame_size: usize,
+    decided: Option<bool>,
 }
 
 impl SettingsFrameDetector {
@@ -399,10 +400,14 @@ impl SettingsFrameDetector {
             setting_len: 0,
             enable_connect_protocol: false,
             receive_max_frame_size,
+            decided: None,
         }
     }
 
     fn observe(&mut self, mut bytes: &[u8]) -> Option<bool> {
+        if let Some(result) = self.decided {
+            return Some(result);
+        }
         if self.payload_remaining.is_none() {
             let header_remaining = FRAME_HEADER_LEN - self.header_len;
             let copied = header_remaining.min(bytes.len());
@@ -422,6 +427,7 @@ impl SettingsFrameDetector {
                 && payload_len <= self.receive_max_frame_size
                 && payload_len.is_multiple_of(6);
             if !valid {
+                self.decided = Some(false);
                 return Some(false);
             }
             self.payload_remaining = Some(payload_len);
@@ -433,10 +439,12 @@ impl SettingsFrameDetector {
             self.setting[self.setting_len] = *byte;
             self.setting_len += 1;
             if self.setting_len == SETTING_LEN {
-                if !self.valid_server_setting() {
+                let valid = self.valid_server_setting();
+                self.setting_len = 0;
+                if !valid {
+                    self.decided = Some(false);
                     return Some(false);
                 }
-                self.setting_len = 0;
             }
         }
 
@@ -444,6 +452,7 @@ impl SettingsFrameDetector {
         self.payload_remaining = Some(remaining);
         if remaining == 0 {
             debug_assert_eq!(self.setting_len, 0);
+            self.decided = Some(true);
             Some(true)
         } else {
             None
@@ -852,5 +861,302 @@ mod tests {
             assert_eq!(detector.observe(std::slice::from_ref(byte)), None);
         }
         assert_eq!(detector.observe(&frame[frame.len() - 1..]), Some(false));
+    }
+
+    #[test]
+    fn observe_is_idempotent_after_terminal_decision() {
+        // Invalid setting must latch `Some(false)` without leaving `setting_len == 6`.
+        let invalid_setting = settings_frame(&[(0x04, 0x8000_0000), (0x01, 4096)]);
+        let mut bad_setting = detector();
+        assert_eq!(bad_setting.observe(&invalid_setting[..15]), Some(false));
+        assert_eq!(bad_setting.observe(&invalid_setting[15..]), Some(false));
+        assert_eq!(bad_setting.observe(&[0, 1, 2, 3]), Some(false));
+
+        // Invalid header must latch `Some(false)`.
+        let mut bad_header = detector();
+        assert_eq!(bad_header.observe(b"HTTP/1.1 200 OK\r\n\r\n"), Some(false));
+        assert_eq!(bad_header.observe(&settings_frame(&[])), Some(false));
+
+        // Valid SETTINGS frame must latch `Some(true)`.
+        let mut valid = detector();
+        assert_eq!(valid.observe(&settings_frame(&[(0x08, 1)])), Some(true));
+        assert_eq!(valid.observe(&[0xff, 0xff, 0xff]), Some(true));
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use super::{PeerFrameEvent, PeerFrameObserver, SettingsFrameDetector};
+    use crate::http2::Http2Config;
+    use crate::runtime::task_group::{H2DriverState, PeerConnectProtocolState};
+
+    pub const DEFAULT_MAX_FRAME_SIZE: usize = Http2Config::DEFAULT_MAX_FRAME_SIZE;
+    pub const MAX_MAX_FRAME_SIZE: usize = Http2Config::MAX_MAX_FRAME_SIZE as usize;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzPeerFrameEvent {
+        Settings {
+            enable_connect_protocol: Option<bool>,
+            invalid: bool,
+        },
+        GoAway,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzConnectProtocolState {
+        Pending,
+        Disabled,
+        Enabled,
+        Invalid,
+    }
+
+    impl From<PeerFrameEvent> for FuzzPeerFrameEvent {
+        fn from(event: PeerFrameEvent) -> Self {
+            match event {
+                PeerFrameEvent::Settings {
+                    enable_connect_protocol,
+                    invalid,
+                } => Self::Settings {
+                    enable_connect_protocol,
+                    invalid,
+                },
+                PeerFrameEvent::GoAway => Self::GoAway,
+            }
+        }
+    }
+
+    impl From<PeerConnectProtocolState> for FuzzConnectProtocolState {
+        fn from(state: PeerConnectProtocolState) -> Self {
+            match state {
+                PeerConnectProtocolState::Pending => Self::Pending,
+                PeerConnectProtocolState::Disabled => Self::Disabled,
+                PeerConnectProtocolState::Enabled => Self::Enabled,
+                PeerConnectProtocolState::Invalid => Self::Invalid,
+            }
+        }
+    }
+
+    pub struct FuzzSettingsDetector {
+        inner: SettingsFrameDetector,
+    }
+
+    impl FuzzSettingsDetector {
+        pub fn new(receive_max_frame_size: usize) -> Self {
+            Self {
+                inner: SettingsFrameDetector::new(receive_max_frame_size),
+            }
+        }
+
+        pub fn observe(&mut self, bytes: &[u8]) -> Option<bool> {
+            self.inner.observe(bytes)
+        }
+    }
+
+    pub struct FuzzPeerFrameObserver {
+        inner: PeerFrameObserver,
+        driver: H2DriverState,
+    }
+
+    impl FuzzPeerFrameObserver {
+        pub fn new() -> Self {
+            Self {
+                inner: PeerFrameObserver::default(),
+                driver: H2DriverState::default(),
+            }
+        }
+
+        pub fn observe(&mut self, bytes: &[u8], max_frame_size: usize) -> Vec<FuzzPeerFrameEvent> {
+            let mut events = Vec::new();
+            self.inner.observe(bytes, max_frame_size, |event| {
+                match event {
+                    PeerFrameEvent::Settings {
+                        enable_connect_protocol,
+                        invalid,
+                    } => {
+                        self.driver
+                            .record_peer_settings(enable_connect_protocol, invalid);
+                        if invalid {
+                            self.driver.stop_admission();
+                        }
+                    }
+                    PeerFrameEvent::GoAway => {
+                        self.driver.stop_admission();
+                    }
+                }
+                events.push(FuzzPeerFrameEvent::from(event));
+            });
+            events
+        }
+
+        pub fn connect_protocol_state(&self) -> FuzzConnectProtocolState {
+            self.driver.peer_connect_protocol_state().into()
+        }
+
+        pub fn is_draining(&self) -> bool {
+            self.driver.is_draining()
+        }
+    }
+
+    impl Default for FuzzPeerFrameObserver {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    fn run_detector_chunks<'a>(
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+        receive_max_frame_size: usize,
+        stop_on_decision: bool,
+    ) -> Result<Option<bool>, String> {
+        let mut detector = SettingsFrameDetector::new(receive_max_frame_size);
+        let mut decided = None;
+        for chunk in chunks {
+            let outcome = detector.observe(chunk);
+            if let Some(prev) = decided {
+                if outcome != Some(prev) {
+                    return Err(format!(
+                        "SettingsFrameDetector changed decision from Some({prev}) to {outcome:?}"
+                    ));
+                }
+            } else if let Some(value) = outcome {
+                decided = Some(value);
+                if stop_on_decision {
+                    break;
+                }
+            }
+        }
+        Ok(decided)
+    }
+
+    fn split_slices<'a>(data: &'a [u8], splits: &[usize]) -> Vec<&'a [u8]> {
+        let mut out = Vec::with_capacity(splits.len() + 1);
+        let mut offset: usize = 0;
+        for &step in splits {
+            let end = offset.saturating_add(step).min(data.len());
+            out.push(&data[offset..end]);
+            offset = end;
+        }
+        if offset < data.len() || out.is_empty() {
+            out.push(&data[offset..]);
+        }
+        out
+    }
+
+    pub fn check_settings_chunk_independence(
+        data: &[u8],
+        receive_max_frame_size: usize,
+        splits: &[usize],
+    ) -> Result<Option<bool>, String> {
+        let one_shot = run_detector_chunks([data], receive_max_frame_size, true)?;
+        let one_shot_keep = run_detector_chunks([data], receive_max_frame_size, false)?;
+        if one_shot != one_shot_keep {
+            return Err(format!(
+                "one-shot decision mismatch: stop={one_shot:?} vs continue={one_shot_keep:?}"
+            ));
+        }
+
+        for chunk_size in [1usize, 2, 5] {
+            let fixed_stop =
+                run_detector_chunks(data.chunks(chunk_size), receive_max_frame_size, true)?;
+            if fixed_stop != one_shot {
+                return Err(format!(
+                    "SettingsFrameDetector chunk_size={chunk_size} mismatch: got {fixed_stop:?}, expected {one_shot:?}"
+                ));
+            }
+            let fixed_cont =
+                run_detector_chunks(data.chunks(chunk_size), receive_max_frame_size, false)?;
+            if fixed_cont != one_shot {
+                return Err(format!(
+                    "SettingsFrameDetector continue chunk_size={chunk_size} mismatch: got {fixed_cont:?}, expected {one_shot:?}"
+                ));
+            }
+        }
+
+        let variable = split_slices(data, splits);
+        let var_stop = run_detector_chunks(variable.iter().copied(), receive_max_frame_size, true)?;
+        if var_stop != one_shot {
+            return Err(format!(
+                "SettingsFrameDetector variable splits mismatch: got {var_stop:?}, expected {one_shot:?}"
+            ));
+        }
+        let var_cont =
+            run_detector_chunks(variable.iter().copied(), receive_max_frame_size, false)?;
+        if var_cont != one_shot {
+            return Err(format!(
+                "SettingsFrameDetector variable continue mismatch: got {var_cont:?}, expected {one_shot:?}"
+            ));
+        }
+
+        Ok(one_shot)
+    }
+
+    fn run_observer_chunks<'a>(
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+        max_frame_size: usize,
+    ) -> Result<(Vec<FuzzPeerFrameEvent>, FuzzConnectProtocolState, bool), String> {
+        let mut observer = FuzzPeerFrameObserver::new();
+        let mut events = Vec::new();
+        let mut saw_invalid = false;
+        let mut saw_goaway = false;
+        for chunk in chunks {
+            let batch = observer.observe(chunk, max_frame_size);
+            for event in &batch {
+                match event {
+                    FuzzPeerFrameEvent::Settings { invalid: true, .. } => {
+                        saw_invalid = true;
+                    }
+                    FuzzPeerFrameEvent::GoAway => {
+                        saw_goaway = true;
+                    }
+                    FuzzPeerFrameEvent::Settings { invalid: false, .. } => {}
+                }
+            }
+            if saw_invalid {
+                if observer.connect_protocol_state() != FuzzConnectProtocolState::Invalid {
+                    return Err(format!(
+                        "connect protocol state left Invalid: {:?}",
+                        observer.connect_protocol_state()
+                    ));
+                }
+                if !observer.is_draining() {
+                    return Err("invalid SETTINGS did not stop admission".to_owned());
+                }
+            }
+            if saw_goaway && !observer.is_draining() {
+                return Err("GOAWAY did not stop admission".to_owned());
+            }
+            events.extend(batch);
+        }
+        Ok((
+            events,
+            observer.connect_protocol_state(),
+            observer.is_draining(),
+        ))
+    }
+
+    pub fn check_observer_chunk_independence(
+        data: &[u8],
+        max_frame_size: usize,
+        splits: &[usize],
+    ) -> Result<(Vec<FuzzPeerFrameEvent>, FuzzConnectProtocolState, bool), String> {
+        let one_shot = run_observer_chunks([data], max_frame_size)?;
+        for chunk_size in [1usize, 3, 7] {
+            let fixed = run_observer_chunks(data.chunks(chunk_size), max_frame_size)?;
+            if fixed != one_shot {
+                return Err(format!(
+                    "PeerFrameObserver chunk_size={chunk_size} mismatch: got {fixed:?}, expected {one_shot:?}"
+                ));
+            }
+        }
+        let variable = split_slices(data, splits);
+        let var_res = run_observer_chunks(variable.iter().copied(), max_frame_size)?;
+        if var_res != one_shot {
+            return Err(format!(
+                "PeerFrameObserver variable splits mismatch: got {var_res:?}, expected {one_shot:?}"
+            ));
+        }
+        Ok(one_shot)
     }
 }
