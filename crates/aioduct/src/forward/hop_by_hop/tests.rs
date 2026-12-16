@@ -44,6 +44,22 @@ fn strips_every_connection_value_and_named_field() {
     assert!(headers.contains_key("content-type"));
 }
 
+//= references/rfc/rfc9110.txt#section-7.6.1
+//= type=test
+//# Furthermore, intermediaries SHOULD remove or replace fields that are
+//# known to require removal before forwarding, whether or not they
+//# appear as a connection-option, after applying those fields'
+//# semantics.  This includes but is not limited to:
+//#
+//# *  Proxy-Connection (Appendix C.2.2 of [HTTP/1.1])
+//#
+//# *  Keep-Alive (Section 19.7.1 of [RFC2068])
+//#
+//# *  TE (Section 10.1.4)
+//#
+//# *  Transfer-Encoding (Section 6.1 of [HTTP/1.1])
+//#
+//# *  Upgrade (Section 7.8)
 #[test]
 fn strips_all_known_connection_fields_including_orphan_upgrade() {
     let mut headers = HeaderMap::new();
@@ -1031,4 +1047,148 @@ fn transfer_encoding_takes_precedence_over_removed_response_content_length() {
     body.sanitize_frame(http_body::Frame::data(bytes::Bytes::from_static(b"data")))
         .unwrap();
     body.finish().unwrap();
+}
+
+//= references/rfc/rfc9110.txt#section-6.5.1
+//= type=test
+//# The presence of the keyword "trailers" in the TE header field
+//# (Section 10.1.4) of a request indicates that the client is willing to
+//# accept trailer fields, on behalf of itself and any downstream
+//# clients.
+//
+//= references/rfc/rfc9110.txt#section-10.1.4
+//= type=test
+//# A sender of TE MUST also send a "TE" connection option within the
+//# Connection header field (Section 7.6.1) to inform intermediaries not
+//# to forward this field.
+#[test]
+fn te_trailer_detection_respects_connection_option_and_quoted_parameters() {
+    // Missing Connection: TE must not accept HTTP/1.1 trailers.
+    let mut missing_conn = HeaderMap::new();
+    missing_conn.insert(TE, HeaderValue::from_static("trailers"));
+    assert!(!downstream_accepts_response_trailers(
+        http::Version::HTTP_11,
+        &missing_conn
+    ));
+
+    // HTTP/1.0 never accepts trailers; HTTP/2 and HTTP/3 accept trailers by version.
+    assert!(!downstream_accepts_response_trailers(
+        http::Version::HTTP_10,
+        &missing_conn
+    ));
+    assert!(downstream_accepts_response_trailers(
+        http::Version::HTTP_2,
+        &HeaderMap::new()
+    ));
+    assert!(downstream_accepts_response_trailers(
+        http::Version::HTTP_3,
+        &HeaderMap::new()
+    ));
+
+    // Quoted-string commas and weighted "trailers" are NOT valid "trailers" members.
+    for rejected in [
+        b"custom;param=\"a, trailers, b\"".as_slice(),
+        b"custom;param=\"a\\\"b, trailers\", gzip",
+        b"custom;param=\"unclosed, trailers",
+        b"trailers;q=0.5",
+        b"gzip, deflate;q=0.5",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("TE"));
+        headers.insert(TE, HeaderValue::from_bytes(rejected).unwrap());
+        assert!(
+            !downstream_accepts_response_trailers(http::Version::HTTP_11, &headers),
+            "falsely matched TE {:?}",
+            String::from_utf8_lossy(rejected)
+        );
+    }
+
+    // Valid "trailers" members after quoted/escaped/obs-text parameters and OWS.
+    for accepted in [
+        b"trailers".as_slice(),
+        b" , \tTrailers\t , ",
+        b"gzip, trailers",
+        b"custom;param=\"a\\\\\", trailers",
+        b"custom;param=\"\x80\", trailers",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive, te"));
+        headers.insert(TE, HeaderValue::from_bytes(accepted).unwrap());
+        assert!(
+            downstream_accepts_response_trailers(http::Version::HTTP_11, &headers),
+            "failed to match TE {:?}",
+            String::from_utf8_lossy(accepted)
+        );
+    }
+
+    // HTTP/1.1 request sanitization strips hop-by-hop transfer codings while
+    // regenerating canonical Connection: TE + TE: trailers when downstream
+    // advertised trailers alongside another transfer coding.
+    let mut mixed = HeaderMap::new();
+    mixed.insert(CONNECTION, HeaderValue::from_static("TE"));
+    mixed.insert(TE, HeaderValue::from_static("gzip, Trailers"));
+    sanitize_request(&mut mixed, HeaderProtocol::Http11, false, true).unwrap();
+    assert_eq!(mixed[CONNECTION], "TE");
+    assert_eq!(mixed[TE], "trailers");
+}
+
+//= references/rfc/rfc9110.txt#section-15.2
+//= type=test
+//# A 1xx response is terminated by the end of the header section; it
+//# cannot contain content or trailers.
+//
+//= references/rfc/rfc9110.txt#section-15.3.5
+//= type=test
+//# A 204 response is terminated by the end of the header section; it
+//# cannot contain content or trailers.
+//
+//= references/rfc/rfc9110.txt#section-15.4.5
+//= type=test
+//# A 304 response is terminated by the end of the header section; it
+//# cannot contain content or trailers.
+#[test]
+fn bodyless_responses_strip_trailer_header_and_block_trailers_on_all_protocols() {
+    for protocol in [
+        HeaderProtocol::Http10,
+        HeaderProtocol::Http11,
+        HeaderProtocol::Http2,
+        HeaderProtocol::Http3,
+    ] {
+        for (method, status) in [
+            (http::Method::GET, http::StatusCode::EARLY_HINTS),
+            (http::Method::GET, http::StatusCode::NO_CONTENT),
+            (http::Method::GET, http::StatusCode::RESET_CONTENT),
+            (http::Method::GET, http::StatusCode::NOT_MODIFIED),
+            (http::Method::HEAD, http::StatusCode::OK),
+            (http::Method::CONNECT, http::StatusCode::OK),
+        ] {
+            let policy = ResponseHeaderPolicy::new(protocol, method.clone(), true, None);
+            let mut headers = HeaderMap::new();
+            headers.insert(TRAILER, HeaderValue::from_static("x-checksum"));
+
+            let mut body_policy = policy
+                .sanitize(status, &mut headers, Some(http::Version::HTTP_11))
+                .unwrap();
+            assert!(
+                !headers.contains_key(TRAILER),
+                "{protocol:?} {method} {status} preserved Trailer header"
+            );
+
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-checksum", HeaderValue::from_static("sha256=abc"));
+            let result =
+                body_policy.sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers));
+            if protocol == HeaderProtocol::Http3 {
+                assert!(
+                    matches!(result, Err(AioductError::Unsupported(_))),
+                    "{protocol:?} {method} {status}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Ok(None)),
+                    "{protocol:?} {method} {status} forwarded trailers on bodyless response: {result:?}"
+                );
+            }
+        }
+    }
 }

@@ -1,0 +1,206 @@
+# Curated RFC 9110 trailer fields, TE, Host/authority, hop-by-hop removal, and
+# RFC 9112 request-target and chunked trailer requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-6.5.1"
+level = "MUST"
+quote = '''
+A sender MUST NOT
+generate a trailer field unless the sender knows the corresponding
+header field name's definition permits the field to be sent in
+trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-6.5.1"
+level = "MUST"
+quote = '''
+A recipient MUST NOT merge a trailer field into a header
+section unless the recipient understands the corresponding header
+field definition and that definition explicitly permits and defines
+how trailer field values can be safely merged.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-6.5.1"
+quote = '''
+The presence of the keyword "trailers" in the TE header field
+(Section 10.1.4) of a request indicates that the client is willing to
+accept trailer fields, on behalf of itself and any downstream
+clients.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-6.6.2"
+level = "SHOULD"
+quote = '''
+A sender that intends to generate one or more trailer fields in a
+message SHOULD generate a Trailer header field in the header section
+of that message to indicate which fields might be present in the
+trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.1"
+level = "MUST"
+quote = '''
+*  For CONNECT (Section 9.3.6), the request target is the host name
+   and port number of the tunnel destination, separated by a colon.
+
+*  For OPTIONS (Section 9.3.7), the request target can be a single
+   asterisk ("*").
+
+See the respective method definitions for details.  These forms MUST
+NOT be used with other methods.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.2"
+level = "MUST"
+quote = '''
+A user agent MUST generate a Host header field in a request
+unless it sends that information as an ":authority" pseudo-header
+field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-7.6.1"
+level = "SHOULD"
+quote = '''
+Furthermore, intermediaries SHOULD remove or replace fields that are
+known to require removal before forwarding, whether or not they
+appear as a connection-option, after applying those fields'
+semantics.  This includes but is not limited to:
+
+*  Proxy-Connection (Appendix C.2.2 of [HTTP/1.1])
+
+*  Keep-Alive (Section 19.7.1 of [RFC2068])
+
+*  TE (Section 10.1.4)
+
+*  Transfer-Encoding (Section 6.1 of [HTTP/1.1])
+
+*  Upgrade (Section 7.8)
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-10.1.4"
+level = "MUST"
+quote = '''
+A sender of TE MUST also send a "TE" connection option within the
+Connection header field (Section 7.6.1) to inform intermediaries not
+to forward this field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.2"
+quote = '''
+A 1xx response is terminated by the end of the header section; it
+cannot contain content or trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.3.5"
+quote = '''
+A 204 response is terminated by the end of the header section; it
+cannot contain content or trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4.5"
+quote = '''
+A 304 response is terminated by the end of the header section; it
+cannot contain content or trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2"
+level = "MUST"
+quote = '''
+A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
+HTTP/1.1 request messages.  If the target URI includes an authority
+component, then a client MUST send a field value for Host that is
+identical to that authority component, excluding any userinfo
+subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
+authority component is missing or undefined for the target URI, then
+a client MUST send a Host header field with an empty field value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2"
+level = "MUST"
+quote = '''
+A server MUST respond with a 400 (Bad Request) status code to any
+HTTP/1.1 request message that lacks a Host header field and to any
+request message that contains more than one Host header field line or
+a Host header field with an invalid field value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2.1"
+level = "MUST"
+quote = '''
+When making a request directly to an origin server, other than a
+CONNECT or server-wide OPTIONS request (as detailed below), a client
+MUST send only the absolute path and query components of the target
+URI as the request-target.  If the target URI's path component is
+empty, the client MUST send "/" as the path within the origin-form of
+request-target.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2.2"
+level = "MUST"
+quote = '''
+When a proxy receives a request with an absolute-form of request-
+target, the proxy MUST ignore the received Host header field (if any)
+and instead replace it with the host information of the request-
+target.  A proxy that forwards such a request MUST generate a new
+Host field value based on the received request-target rather than
+forward the received Host field value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2.3"
+level = "MUST"
+quote = '''
+When making a CONNECT request to establish a tunnel through one or
+more proxies, a client MUST send only the host and port of the tunnel
+destination as the request-target.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2.4"
+level = "MUST"
+quote = '''
+When a client wishes to request OPTIONS for the server as a whole, as
+opposed to a specific named resource of that server, the client MUST
+send only "*" (%x2A) as the request-target.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-3.2.4"
+level = "MUST"
+quote = '''
+If a proxy receives an OPTIONS request with an absolute-form of
+request-target in which the URI has an empty path and no query
+component, then the last proxy on the request chain MUST send a
+request-target of "*" when it forwards the request to the indicated
+origin server.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-7.1.2"
+level = "MUST"
+quote = '''
+A recipient that removes the chunked coding from a message MAY
+selectively retain or discard the received trailer fields.  A
+recipient that retains a received trailer field MUST either store/
+forward the trailer field separately from the received header fields
+or merge the received trailer field into the header section.  A
+recipient MUST NOT merge a received trailer field into the header
+section unless its corresponding header field definition explicitly
+permits and instructs how the trailer field value can be safely
+merged.
+'''

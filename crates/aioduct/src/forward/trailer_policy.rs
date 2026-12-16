@@ -104,20 +104,24 @@ impl TrailerPolicy {
 
     pub(crate) fn restrict_to_declaration(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if self.mode() != UNSUPPORTED_H3_TRAILERS {
+        if !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
             self.set_mode(DECLARED_TRAILERS_ONLY);
         }
     }
 
     pub(crate) fn defer_to_connection(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if self.mode() != UNSUPPORTED_H3_TRAILERS {
+        if !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
             self.set_mode(DEFER_TRAILER_POLICY);
         }
     }
 
     pub(crate) fn select_for_version(&self, version: http::Version) {
+        if matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
+            return;
+        }
         let mode = match version {
+            http::Version::HTTP_10 => DISALLOW_TRAILERS,
             http::Version::HTTP_2 => {
                 self.require_strict_field_values_for_version(version);
                 PRESERVE_TRAILERS
@@ -141,20 +145,18 @@ impl TrailerPolicy {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-6.6.2
+    //# A sender that intends to generate one or more trailer fields in a
+    //# message SHOULD generate a Trailer header field in the header section
+    //# of that message to indicate which fields might be present in the
+    //# trailers.
     pub(crate) fn sanitize_declaration(&self, headers: &mut HeaderMap) {
         if self.mode() == DISALLOW_TRAILERS {
             headers.remove(TRAILER);
             return;
         }
 
-        let declared_names = headers
-            .get_all(TRAILER)
-            .iter()
-            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-            .map(trim_ows)
-            .filter_map(|token| HeaderName::from_bytes(token).ok())
-            .filter(|name| !self.is_forbidden(name))
-            .collect::<Vec<_>>();
+        let declared_names = self.declared_names(headers);
 
         headers.remove(TRAILER);
         if declared_names.is_empty() {
@@ -171,6 +173,22 @@ impl TrailerPolicy {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-6.5.1
+    //# A recipient MUST NOT merge a trailer field into a header
+    //# section unless the recipient understands the corresponding header
+    //# field definition and that definition explicitly permits and defines
+    //# how trailer field values can be safely merged.
+    //
+    //= references/rfc/rfc9112.txt#section-7.1.2
+    //# A recipient that removes the chunked coding from a message MAY
+    //# selectively retain or discard the received trailer fields.  A
+    //# recipient that retains a received trailer field MUST either store/
+    //# forward the trailer field separately from the received header fields
+    //# or merge the received trailer field into the header section.  A
+    //# recipient MUST NOT merge a received trailer field into the header
+    //# section unless its corresponding header field definition explicitly
+    //# permits and instructs how the trailer field value can be safely
+    //# merged.
     pub(crate) fn sanitize_frame<D>(
         &self,
         frame: http_body::Frame<D>,
@@ -262,14 +280,20 @@ impl TrailerPolicy {
     }
 
     fn declared_names(&self, headers: &HeaderMap) -> Vec<HeaderName> {
-        headers
+        let mut names = Vec::new();
+        for name in headers
             .get_all(TRAILER)
             .iter()
             .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
             .map(trim_ows)
             .filter_map(|token| HeaderName::from_bytes(token).ok())
             .filter(|name| !self.is_forbidden(name))
-            .collect()
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 
     fn mode(&self) -> u8 {
@@ -695,5 +719,123 @@ mod tests {
             );
             assert!(error.to_string().contains("HTTP/3 request trailers"));
         }
+    }
+
+    //= references/rfc/rfc9110.txt#section-6.6.2
+    //= type=test
+    //# A sender that intends to generate one or more trailer fields in a
+    //# message SHOULD generate a Trailer header field in the header section
+    //# of that message to indicate which fields might be present in the
+    //# trailers.
+    #[test]
+    fn trailer_declaration_deduplicates_trims_ows_and_strips_forbidden_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("X-Hop-Only"));
+        headers.append(
+            TRAILER,
+            HeaderValue::from_static(
+                " , \tX-Checksum\t , x-checksum , Via , Server , Pragma , Forwarded , Alt-Svc , Alt-Used , X-Hop-Only , bad name ",
+            ),
+        );
+        headers.append(TRAILER, HeaderValue::from_static("X-Signature, X-CHECKSUM"));
+
+        let mut policy = TrailerPolicy::capture(&headers);
+        policy.sanitize_declaration(&mut headers);
+        assert_eq!(headers[TRAILER], "x-checksum, x-signature");
+
+        policy.restrict_to_declaration(&headers);
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("sha256=ok"));
+        trailers.insert("x-signature", HeaderValue::from_static("sig=ok"));
+        trailers.insert("x-undeclared", HeaderValue::from_static("drop"));
+        trailers.insert("via", HeaderValue::from_static("1.1 proxy"));
+        trailers.insert("server", HeaderValue::from_static("evil"));
+        trailers.insert("pragma", HeaderValue::from_static("no-cache"));
+        trailers.insert("forwarded", HeaderValue::from_static("for=192.0.2.1"));
+        trailers.insert("alt-svc", HeaderValue::from_static("h3=\":443\""));
+        trailers.insert("alt-used", HeaderValue::from_static("example.test:443"));
+        trailers.insert("x-hop-only", HeaderValue::from_static("drop"));
+
+        let sanitized = policy
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized["x-checksum"], "sha256=ok");
+        assert_eq!(sanitized["x-signature"], "sig=ok");
+    }
+
+    //= references/rfc/rfc9110.txt#section-6.5.1
+    //= type=test
+    //# A recipient MUST NOT merge a trailer field into a header
+    //# section unless the recipient understands the corresponding header
+    //# field definition and that definition explicitly permits and defines
+    //# how trailer field values can be safely merged.
+    //
+    //= references/rfc/rfc9112.txt#section-7.1.2
+    //= type=test
+    //# A recipient that removes the chunked coding from a message MAY
+    //# selectively retain or discard the received trailer fields.  A
+    //# recipient that retains a received trailer field MUST either store/
+    //# forward the trailer field separately from the received header fields
+    //# or merge the received trailer field into the header section.  A
+    //# recipient MUST NOT merge a received trailer field into the header
+    //# section unless its corresponding header field definition explicitly
+    //# permits and instructs how the trailer field value can be safely
+    //# merged.
+    #[test]
+    fn sanitized_trailers_remain_separate_trailer_frames_and_http10_disallows_trailers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRAILER, HeaderValue::from_static("x-checksum"));
+        let mut policy = TrailerPolicy::capture(&headers);
+        policy.defer_to_connection(&headers);
+        policy.select_for_version(http::Version::HTTP_11);
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("sha256=123"));
+        trailers.insert("x-undeclared", HeaderValue::from_static("drop"));
+        let frame = policy
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
+            .unwrap()
+            .unwrap();
+        assert!(frame.is_trailers());
+        let retained = frame.into_trailers().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained["x-checksum"], "sha256=123");
+        // Header section is never mutated or merged with trailer fields.
+        assert!(!headers.contains_key("x-checksum"));
+
+        // HTTP/1.0 does not support chunked framing or trailer sections.
+        let mut h10_policy = TrailerPolicy::capture(&headers);
+        h10_policy.defer_to_connection(&headers);
+        h10_policy.select_for_version(http::Version::HTTP_10);
+        let mut h10_trailers = HeaderMap::new();
+        h10_trailers.insert("x-checksum", HeaderValue::from_static("drop"));
+        assert!(
+            h10_policy
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h10_trailers))
+                .unwrap()
+                .is_none()
+        );
+
+        // Once disallowed, restrict/defer/select must not re-enable trailers.
+        let mut disallowed = TrailerPolicy::capture(&headers);
+        disallowed.disallow_trailers();
+        disallowed.restrict_to_declaration(&headers);
+        disallowed.defer_to_connection(&headers);
+        disallowed.select_for_version(http::Version::HTTP_2);
+        let mut disallowed_trailers = HeaderMap::new();
+        disallowed_trailers.insert("x-checksum", HeaderValue::from_static("drop"));
+        assert!(
+            disallowed
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
+                    disallowed_trailers
+                ))
+                .unwrap()
+                .is_none()
+        );
     }
 }

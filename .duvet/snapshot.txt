@@ -889,6 +889,39 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    than 50 years in the future as representing the most recent year in
     TEXT[!MUST,implementation,test]:    the past that had the same last two digits.
 
+  SECTION: [Limitations on Use of Trailers](#section-6.5.1)
+    TEXT[!MUST,implementation,test]: A sender MUST NOT
+    TEXT[!MUST,implementation,test]:    generate a trailer field unless the sender knows the corresponding
+    TEXT[!MUST,implementation,test]:    header field name's definition permits the field to be sent in
+    TEXT[!MUST,implementation,test]:    trailers.
+    TEXT[!MUST,implementation,test]: A recipient MUST NOT merge a trailer field into a header
+    TEXT[!MUST,implementation,test]:    section unless the recipient understands the corresponding header
+    TEXT[!MUST,implementation,test]:    field definition and that definition explicitly permits and defines
+    TEXT[!MUST,implementation,test]:    how trailer field values can be safely merged.
+    TEXT[implementation,test]:    The presence of the keyword "trailers" in the TE header field
+    TEXT[implementation,test]:    (Section 10.1.4) of a request indicates that the client is willing to
+    TEXT[implementation,test]:    accept trailer fields, on behalf of itself and any downstream
+    TEXT[implementation,test]:    clients.
+
+  SECTION: [Trailer](#section-6.6.2)
+    TEXT[!SHOULD,implementation,test]:    A sender that intends to generate one or more trailer fields in a
+    TEXT[!SHOULD,implementation,test]:    message SHOULD generate a Trailer header field in the header section
+    TEXT[!SHOULD,implementation,test]:    of that message to indicate which fields might be present in the
+    TEXT[!SHOULD,implementation,test]:    trailers.
+
+  SECTION: [Determining the Target Resource](#section-7.1)
+    TEXT[!MUST,implementation,test]:    *  For CONNECT (Section 9.3.6), the request target is the host name
+    TEXT[!MUST,implementation,test]:       and port number of the tunnel destination, separated by a colon.
+    TEXT[!MUST,implementation,test]:    *  For OPTIONS (Section 9.3.7), the request target can be a single
+    TEXT[!MUST,implementation,test]:       asterisk ("*").
+    TEXT[!MUST,implementation,test]:    See the respective method definitions for details.  These forms MUST
+    TEXT[!MUST,implementation,test]:    NOT be used with other methods.
+
+  SECTION: [Host and :authority](#section-7.2)
+    TEXT[!MUST,implementation,test]: A user agent MUST generate a Host header field in a request
+    TEXT[!MUST,implementation,test]:    unless it sends that information as an ":authority" pseudo-header
+    TEXT[!MUST,implementation,test]:    field.
+
   SECTION: [Connection](#section-7.6.1)
     TEXT[!MUST,implementation,test]:    Intermediaries MUST parse a received Connection header field before a
     TEXT[!MUST,implementation,test]:    message is forwarded and, for each connection-option in this field,
@@ -896,6 +929,15 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    name as the connection-option, and then remove the Connection header
     TEXT[!MUST,implementation,test]:    field itself (or replace it with the intermediary's own control
     TEXT[!MUST,implementation,test]:    options for the forwarded message).
+    TEXT[!SHOULD,implementation,test]:    Furthermore, intermediaries SHOULD remove or replace fields that are
+    TEXT[!SHOULD,implementation,test]:    known to require removal before forwarding, whether or not they
+    TEXT[!SHOULD,implementation,test]:    appear as a connection-option, after applying those fields'
+    TEXT[!SHOULD,implementation,test]:    semantics.  This includes but is not limited to:
+    TEXT[!SHOULD,implementation,test]:    *  Proxy-Connection (Appendix C.2.2 of [HTTP/1.1])
+    TEXT[!SHOULD,implementation,test]:    *  Keep-Alive (Section 19.7.1 of [RFC2068])
+    TEXT[!SHOULD,implementation,test]:    *  TE (Section 10.1.4)
+    TEXT[!SHOULD,implementation,test]:    *  Transfer-Encoding (Section 6.1 of [HTTP/1.1])
+    TEXT[!SHOULD,implementation,test]:    *  Upgrade (Section 7.8)
 
   SECTION: [Upgrade](#section-7.8)
     TEXT[implementation,test]:    The "Upgrade" header field is intended to provide a simple mechanism
@@ -973,6 +1015,11 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    ignore any Content-Length or Transfer-Encoding header fields received
     TEXT[!MUST,implementation,test]:    in a successful response to CONNECT.
 
+  SECTION: [TE](#section-10.1.4)
+    TEXT[!MUST,implementation,test]:    A sender of TE MUST also send a "TE" connection option within the
+    TEXT[!MUST,implementation,test]:    Connection header field (Section 7.6.1) to inform intermediaries not
+    TEXT[!MUST,implementation,test]:    to forward this field.
+
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
     TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
@@ -1011,6 +1058,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    only the 206 (Partial Content) and 416 (Range Not Satisfiable) status
     TEXT[implementation,test]:    codes describe a meaning for Content-Range.
 
+  SECTION: [Informational 1xx](#section-15.2)
+    TEXT[implementation,test]:    A 1xx response is terminated by the end of the header section; it
+    TEXT[implementation,test]:    cannot contain content or trailers.
+
   SECTION: [101 Switching Protocols](#section-15.2.2)
     TEXT[!MUST,implementation,test]:    The 101 (Switching Protocols) status code indicates that the server
     TEXT[!MUST,implementation,test]:    understands and is willing to comply with the client's request, via
@@ -1018,6 +1069,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    application protocol being used on this connection.  The server MUST
     TEXT[!MUST,implementation,test]:    generate an Upgrade header field in the response that indicates which
     TEXT[!MUST,implementation,test]:    protocol(s) will be in effect after this response.
+
+  SECTION: [204 No Content](#section-15.3.5)
+    TEXT[implementation,test]:    A 204 response is terminated by the end of the header section; it
+    TEXT[implementation,test]:    cannot contain content or trailers.
 
   SECTION: [206 Partial Content](#section-15.3.7)
     TEXT[!MUST,implementation,test]:    A client MUST inspect a 206 response's Content-Type and Content-Range
@@ -1051,6 +1106,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    a retrieval request targeting that URI (a GET or HEAD request if
     TEXT[implementation,test]:    using HTTP), which might also be redirected, and present the eventual
     TEXT[implementation,test]:    result as an answer to the original request.
+
+  SECTION: [304 Not Modified](#section-15.4.5)
+    TEXT[implementation,test]:    A 304 response is terminated by the end of the header section; it
+    TEXT[implementation,test]:    cannot contain content or trailers.
 
   SECTION: [307 Temporary Redirect](#section-15.4.8)
     TEXT[!MUST,implementation,test]:    The 307 (Temporary Redirect) status code indicates that the target
@@ -1159,6 +1218,50 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    the Expires header field.
 
 SPECIFICATION: references/rfc/rfc9112.txt
+  SECTION: [Request Target](#section-3.2)
+    TEXT[!MUST,implementation,test]:    A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
+    TEXT[!MUST,implementation,test]:    HTTP/1.1 request messages.  If the target URI includes an authority
+    TEXT[!MUST,implementation,test]:    component, then a client MUST send a field value for Host that is
+    TEXT[!MUST,implementation,test]:    identical to that authority component, excluding any userinfo
+    TEXT[!MUST,implementation,test]:    subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
+    TEXT[!MUST,implementation,test]:    authority component is missing or undefined for the target URI, then
+    TEXT[!MUST,implementation,test]:    a client MUST send a Host header field with an empty field value.
+    TEXT[!MUST,implementation,test]:    A server MUST respond with a 400 (Bad Request) status code to any
+    TEXT[!MUST,implementation,test]:    HTTP/1.1 request message that lacks a Host header field and to any
+    TEXT[!MUST,implementation,test]:    request message that contains more than one Host header field line or
+    TEXT[!MUST,implementation,test]:    a Host header field with an invalid field value.
+
+  SECTION: [origin-form](#section-3.2.1)
+    TEXT[!MUST,implementation,test]:    When making a request directly to an origin server, other than a
+    TEXT[!MUST,implementation,test]:    CONNECT or server-wide OPTIONS request (as detailed below), a client
+    TEXT[!MUST,implementation,test]:    MUST send only the absolute path and query components of the target
+    TEXT[!MUST,implementation,test]:    URI as the request-target.  If the target URI's path component is
+    TEXT[!MUST,implementation,test]:    empty, the client MUST send "/" as the path within the origin-form of
+    TEXT[!MUST,implementation,test]:    request-target.
+
+  SECTION: [absolute-form](#section-3.2.2)
+    TEXT[!MUST,implementation,test]:    When a proxy receives a request with an absolute-form of request-
+    TEXT[!MUST,implementation,test]:    target, the proxy MUST ignore the received Host header field (if any)
+    TEXT[!MUST,implementation,test]:    and instead replace it with the host information of the request-
+    TEXT[!MUST,implementation,test]:    target.  A proxy that forwards such a request MUST generate a new
+    TEXT[!MUST,implementation,test]:    Host field value based on the received request-target rather than
+    TEXT[!MUST,implementation,test]:    forward the received Host field value.
+
+  SECTION: [authority-form](#section-3.2.3)
+    TEXT[!MUST,implementation,test]:    When making a CONNECT request to establish a tunnel through one or
+    TEXT[!MUST,implementation,test]:    more proxies, a client MUST send only the host and port of the tunnel
+    TEXT[!MUST,implementation,test]:    destination as the request-target.
+
+  SECTION: [asterisk-form](#section-3.2.4)
+    TEXT[!MUST,implementation,test]:    When a client wishes to request OPTIONS for the server as a whole, as
+    TEXT[!MUST,implementation,test]:    opposed to a specific named resource of that server, the client MUST
+    TEXT[!MUST,implementation,test]:    send only "*" (%x2A) as the request-target.
+    TEXT[!MUST,implementation,test]:    If a proxy receives an OPTIONS request with an absolute-form of
+    TEXT[!MUST,implementation,test]:    request-target in which the URI has an empty path and no query
+    TEXT[!MUST,implementation,test]:    component, then the last proxy on the request chain MUST send a
+    TEXT[!MUST,implementation,test]:    request-target of "*" when it forwards the request to the indicated
+    TEXT[!MUST,implementation,test]:    origin server.
+
   SECTION: [Transfer-Encoding](#section-6.1)
     TEXT[!MUST,implementation,test]:    A server or client that receives an HTTP/1.0 message containing a
     TEXT[!MUST,implementation,test]:    Transfer-Encoding header field MUST treat the message as if the
@@ -1190,6 +1293,17 @@ SPECIFICATION: references/rfc/rfc9112.txt
     TEXT[!MUST,implementation,test]:        the recipient times out before the indicated number of octets are
     TEXT[!MUST,implementation,test]:        received, the recipient MUST consider the message to be
     TEXT[!MUST,implementation,test]:        incomplete and close the connection.
+
+  SECTION: [Chunked Trailer Section](#section-7.1.2)
+    TEXT[!MUST,implementation,test]:    A recipient that removes the chunked coding from a message MAY
+    TEXT[!MUST,implementation,test]:    selectively retain or discard the received trailer fields.  A
+    TEXT[!MUST,implementation,test]:    recipient that retains a received trailer field MUST either store/
+    TEXT[!MUST,implementation,test]:    forward the trailer field separately from the received header fields
+    TEXT[!MUST,implementation,test]:    or merge the received trailer field into the header section.  A
+    TEXT[!MUST,implementation,test]:    recipient MUST NOT merge a received trailer field into the header
+    TEXT[!MUST,implementation,test]:    section unless its corresponding header field definition explicitly
+    TEXT[!MUST,implementation,test]:    permits and instructs how the trailer field value can be safely
+    TEXT[!MUST,implementation,test]:    merged.
 
   SECTION: [Persistence](#section-9.3)
     TEXT[implementation,test]:    A recipient determines whether a connection is persistent or not

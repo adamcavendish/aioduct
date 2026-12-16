@@ -330,12 +330,23 @@ impl ForwardDispatchPlan {
             ));
         }
 
+        //= references/rfc/rfc9112.txt#section-3.2.3
+        //# When making a CONNECT request to establish a tunnel through one or
+        //# more proxies, a client MUST send only the host and port of the tunnel
+        //# destination as the request-target.
         let ordinary_connect = mode == ForwardMode::Normal && parts.method == http::Method::CONNECT;
         let (full_uri, server_wide_options, connect_authority) = if ordinary_connect {
+            let inbound_authority =
+                inbound_target.connect_authority().cloned().ok_or_else(|| {
+                    AioductError::InvalidUrl(
+                        "forward: ordinary CONNECT requires an authority-form inbound target"
+                            .to_owned(),
+                    )
+                })?;
             let hook_changed_target = parts.uri != *rewritten_uri;
             let authority = if hook_changed_target {
                 if parts.uri.scheme().is_none()
-                    && parts.uri.path().is_empty()
+                    && parts.uri.path_and_query().is_none()
                     && let Some(authority) = parts.uri.authority()
                 {
                     authority.clone()
@@ -346,12 +357,7 @@ impl ForwardDispatchPlan {
                     ));
                 }
             } else {
-                inbound_target.connect_authority().cloned().ok_or_else(|| {
-                    AioductError::InvalidUrl(
-                        "forward: ordinary CONNECT requires an authority-form inbound target"
-                            .to_owned(),
-                    )
-                })?
+                inbound_authority
             };
             validate_connect_authority(&authority)?;
             (rewritten_uri.clone(), None, Some(authority))
@@ -847,6 +853,7 @@ fn resolve_hook_uri(
                 .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))
         }
         (None, Some(authority)) if *method == http::Method::CONNECT => {
+            validate_authority(authority)?;
             let mut uri_parts = rewritten_uri.clone().into_parts();
             uri_parts.authority = Some(authority.clone());
             uri_parts.path_and_query = Some(PathAndQuery::from_static("/"));
@@ -860,6 +867,13 @@ fn resolve_hook_uri(
     }
 }
 
+//= references/rfc/rfc9112.txt#section-3.2.1
+//# When making a request directly to an origin server, other than a
+//# CONNECT or server-wide OPTIONS request (as detailed below), a client
+//# MUST send only the absolute path and query components of the target
+//# URI as the request-target.  If the target URI's path component is
+//# empty, the client MUST send "/" as the path within the origin-form of
+//# request-target.
 fn normalize_absolute_hook_uri(uri: &Uri) -> Result<Uri, AioductError> {
     let path_and_query = match uri.path_and_query() {
         Some(path_and_query) if !path_and_query.as_str().starts_with('?') => {
@@ -920,7 +934,7 @@ pub(crate) fn rewrite_for_upstream(
     let mut forwarded_values = Vec::new();
     let mut visited_names = Vec::new();
     for name in preserved_names {
-        if visited_names.contains(&name) {
+        if name == HOST || visited_names.contains(&name) {
             continue;
         }
         visited_names.push(name.clone());
@@ -954,6 +968,7 @@ pub(crate) fn rewrite_for_upstream(
         .authority()
         .cloned()
         .ok_or_else(|| AioductError::InvalidUrl("forward: upstream has no authority".into()))?;
+    validate_authority(&upstream_authority)?;
 
     let server_wide_options_authority_in_target =
         inbound_target.server_wide_options_authority_in_target();
@@ -1000,6 +1015,13 @@ pub(crate) fn rewrite_for_upstream(
     let full_uri = Uri::from_parts(uri_parts)
         .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}")))?;
 
+    //= references/rfc/rfc9112.txt#section-3.2.2
+    //# When a proxy receives a request with an absolute-form of request-
+    //# target, the proxy MUST ignore the received Host header field (if any)
+    //# and instead replace it with the host information of the request-
+    //# target.  A proxy that forwards such a request MUST generate a new
+    //# Host field value based on the received request-target rather than
+    //# forward the received Host field value.
     if rewrite.preserve_host {
         if let Some(authority) = inbound_target.preserved_authority() {
             rewrite_host(&mut parts.headers, authority)?;
@@ -1037,6 +1059,19 @@ pub(crate) fn rewrite_for_upstream(
     })
 }
 
+//= references/rfc/rfc9110.txt#section-7.2
+//# A user agent MUST generate a Host header field in a request
+//# unless it sends that information as an ":authority" pseudo-header
+//# field.
+//
+//= references/rfc/rfc9112.txt#section-3.2
+//# A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
+//# HTTP/1.1 request messages.  If the target URI includes an authority
+//# component, then a client MUST send a field value for Host that is
+//# identical to that authority component, excluding any userinfo
+//# subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
+//# authority component is missing or undefined for the target URI, then
+//# a client MUST send a Host header field with an empty field value.
 fn rewrite_host(
     headers: &mut HeaderMap,
     authority: &http::uri::Authority,
@@ -1106,6 +1141,17 @@ fn request_uri(
             .as_str()
             .parse()
             .map_err(|error| AioductError::Other(Box::new(error))),
+        //= references/rfc/rfc9112.txt#section-3.2.4
+        //# When a client wishes to request OPTIONS for the server as a whole, as
+        //# opposed to a specific named resource of that server, the client MUST
+        //# send only "*" (%x2A) as the request-target.
+        //
+        //= references/rfc/rfc9112.txt#section-3.2.4
+        //# If a proxy receives an OPTIONS request with an absolute-form of
+        //# request-target in which the URI has an empty path and no query
+        //# component, then the last proxy on the request chain MUST send a
+        //# request-target of "*" when it forwards the request to the indicated
+        //# origin server.
         RequestTargetForm::Asterisk => Ok(Uri::from_static("*")),
         // `http::Uri` cannot represent a scheme without an authority. The H3
         // encoder consumes `ForwardAsteriskAuthority` to omit `:authority` for

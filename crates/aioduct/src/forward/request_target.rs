@@ -45,6 +45,11 @@ impl InboundRequestTarget {
             parts.version,
             http::Version::HTTP_10 | http::Version::HTTP_11
         );
+        //= references/rfc/rfc9112.txt#section-3.2
+        //# A server MUST respond with a 400 (Bad Request) status code to any
+        //# HTTP/1.1 request message that lacks a Host header field and to any
+        //# request message that contains more than one Host header field line or
+        //# a Host header field with an invalid field value.
         let host = single_host_field(&parts.headers)?;
         if parts.version == http::Version::HTTP_11 && host == HostField::Missing {
             return Err(AioductError::InvalidHeader(
@@ -57,6 +62,15 @@ impl InboundRequestTarget {
                     "the asterisk request target must not include a query".to_owned(),
                 ));
             }
+            //= references/rfc/rfc9110.txt#section-7.1
+            //# *  For CONNECT (Section 9.3.6), the request target is the host name
+            //#    and port number of the tunnel destination, separated by a colon.
+            //#
+            //# *  For OPTIONS (Section 9.3.7), the request target can be a single
+            //#    asterisk ("*").
+            //#
+            //# See the respective method definitions for details.  These forms MUST
+            //# NOT be used with other methods.
             if parts.method != http::Method::OPTIONS {
                 return Err(AioductError::InvalidUrl(
                     "the asterisk request target is only valid for OPTIONS".to_owned(),
@@ -103,6 +117,11 @@ impl InboundRequestTarget {
                     "authority-form request targets are valid only for CONNECT".to_owned(),
                 ));
             }
+            if parts.extensions.get::<crate::Protocol>().is_some() {
+                return Err(AioductError::InvalidUrl(
+                    "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
+                ));
+            }
             validate_connect_authority(authority)?;
             match parts.version {
                 http::Version::HTTP_10 => {}
@@ -136,21 +155,33 @@ impl InboundRequestTarget {
             //# o  On requests that contain the :protocol pseudo-header field, the
             //#    :scheme and :path pseudo-header fields of the target URI (see
             //#    Section 5) MUST also be included.
-            if parts.method == http::Method::CONNECT
-                && parts.extensions.get::<crate::Protocol>().is_some()
-                && uri
+            if parts.method == http::Method::CONNECT {
+                if parts.extensions.get::<crate::Protocol>().is_none() {
+                    return Err(AioductError::InvalidUrl(
+                        "ordinary CONNECT requires an authority-form request target".to_owned(),
+                    ));
+                }
+                if uri
                     .path_and_query()
                     .is_none_or(|pq| !pq.as_str().starts_with('/'))
-            {
-                return Err(AioductError::InvalidUrl(
-                    "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
-                ));
+                {
+                    return Err(AioductError::InvalidUrl(
+                        "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
+                    ));
+                }
             }
             if !uri.path().is_empty() && !uri.path().starts_with('/') {
                 return Err(AioductError::InvalidUrl(
                     "absolute request targets must use an absolute path".to_owned(),
                 ));
             }
+            //= references/rfc/rfc9112.txt#section-3.2.2
+            //# When a proxy receives a request with an absolute-form of request-
+            //# target, the proxy MUST ignore the received Host header field (if any)
+            //# and instead replace it with the host information of the request-
+            //# target.  A proxy that forwards such a request MUST generate a new
+            //# Host field value based on the received request-target rather than
+            //# forward the received Host field value.
             if !is_h1 {
                 validate_uri_host_match(
                     parts.version,
@@ -160,6 +191,12 @@ impl InboundRequestTarget {
                     "inbound URI authority and Host field disagree",
                 )?;
             }
+            //= references/rfc/rfc9112.txt#section-3.2.4
+            //# If a proxy receives an OPTIONS request with an absolute-form of
+            //# request-target in which the URI has an empty path and no query
+            //# component, then the last proxy on the request chain MUST send a
+            //# request-target of "*" when it forwards the request to the indicated
+            //# origin server.
             return Ok(Self::Absolute {
                 authority: authority.clone(),
                 scheme: scheme.clone(),
@@ -171,6 +208,17 @@ impl InboundRequestTarget {
         if uri.scheme().is_some() {
             return Err(AioductError::InvalidUrl(
                 "absolute request targets require an authority".to_owned(),
+            ));
+        }
+
+        if parts.method == http::Method::CONNECT {
+            if parts.extensions.get::<crate::Protocol>().is_some() {
+                return Err(AioductError::InvalidUrl(
+                    "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
+                ));
+            }
+            return Err(AioductError::InvalidUrl(
+                "ordinary CONNECT requires an authority-form request target".to_owned(),
             ));
         }
 
@@ -242,6 +290,14 @@ pub(crate) fn single_host_field(headers: &HeaderMap) -> Result<HostField, Aioduc
     Ok(HostField::Authority(authority))
 }
 
+//= references/rfc/rfc9112.txt#section-3.2
+//# A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
+//# HTTP/1.1 request messages.  If the target URI includes an authority
+//# component, then a client MUST send a field value for Host that is
+//# identical to that authority component, excluding any userinfo
+//# subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
+//# authority component is missing or undefined for the target URI, then
+//# a client MUST send a Host header field with an empty field value.
 pub(crate) fn validate_authority(authority: &Authority) -> Result<Option<u16>, AioductError> {
     if authority.as_str().contains('@') {
         return Err(AioductError::InvalidHeader(
@@ -326,6 +382,11 @@ fn h1_connect_authorities_match(
     Ok(target_port == host_port)
 }
 
+//= references/rfc/rfc9112.txt#section-3.2.3
+//# When making a CONNECT request to establish a tunnel through one or
+//# more proxies, a client MUST send only the host and port of the tunnel
+//# destination as the request-target.
+//
 //= references/rfc/rfc9113.txt#section-8.5
 //# A CONNECT request that does not conform to these restrictions is
 //# malformed (Section 8.1.1).
@@ -443,6 +504,14 @@ mod tests {
         request.into_parts().0
     }
 
+    //= references/rfc/rfc9112.txt#section-3.2.2
+    //= type=test
+    //# When a proxy receives a request with an absolute-form of request-
+    //# target, the proxy MUST ignore the received Host header field (if any)
+    //# and instead replace it with the host information of the request-
+    //# target.  A proxy that forwards such a request MUST generate a new
+    //# Host field value based on the received request-target rather than
+    //# forward the received Host field value.
     #[test]
     fn h1_absolute_form_uses_uri_authority_and_ignores_host() {
         let parts = parts(
@@ -596,10 +665,39 @@ mod tests {
         assert!(InboundRequestTarget::capture(&parts).is_err());
     }
 
+    //= references/rfc/rfc9110.txt#section-7.1
+    //= type=test
+    //# *  For CONNECT (Section 9.3.6), the request target is the host name
+    //#    and port number of the tunnel destination, separated by a colon.
+    //#
+    //# *  For OPTIONS (Section 9.3.7), the request target can be a single
+    //#    asterisk ("*").
+    //#
+    //# See the respective method definitions for details.  These forms MUST
+    //# NOT be used with other methods.
     #[test]
     fn asterisk_form_is_rejected_for_non_options_methods() {
         let parts = parts("*", http::Version::HTTP_11, Some("downstream.test"));
         assert!(InboundRequestTarget::capture(&parts).is_err());
+
+        let authority = parts_with_method(
+            http::Method::GET,
+            "example.test:443",
+            http::Version::HTTP_11,
+            Some("example.test:443"),
+        );
+        assert!(InboundRequestTarget::capture(&authority).is_err());
+    }
+
+    fn parts_with_method(
+        method: http::Method,
+        uri: &str,
+        version: http::Version,
+        host: Option<&str>,
+    ) -> http::request::Parts {
+        let mut p = parts(uri, version, host);
+        p.method = method;
+        p
     }
 
     #[test]
@@ -683,6 +781,83 @@ mod tests {
             assert!(
                 InboundRequestTarget::capture(&parts).is_err(),
                 "accepted mismatched Host {host}"
+            );
+        }
+    }
+
+    //= references/rfc/rfc9112.txt#section-3.2
+    //= type=test
+    //# A server MUST respond with a 400 (Bad Request) status code to any
+    //# HTTP/1.1 request message that lacks a Host header field and to any
+    //# request message that contains more than one Host header field line or
+    //# a Host header field with an invalid field value.
+    #[test]
+    fn h11_rejects_missing_duplicate_invalid_and_userinfo_host() {
+        let missing = parts("/resource", http::Version::HTTP_11, None);
+        assert!(matches!(
+            InboundRequestTarget::capture(&missing),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        let mut duplicate = parts("/resource", http::Version::HTTP_11, Some("a.test"));
+        duplicate
+            .headers
+            .append(HOST, http::HeaderValue::from_static("b.test"));
+        assert!(matches!(
+            InboundRequestTarget::capture(&duplicate),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        for invalid in ["bad host", "user@example.test", "example.test:notaport"] {
+            let p = parts("/resource", http::Version::HTTP_11, Some(invalid));
+            assert!(
+                matches!(
+                    InboundRequestTarget::capture(&p),
+                    Err(AioductError::InvalidHeader(_))
+                ),
+                "accepted invalid Host {invalid:?}"
+            );
+        }
+    }
+
+    //= references/rfc/rfc9112.txt#section-3.2.3
+    //= type=test
+    //# When making a CONNECT request to establish a tunnel through one or
+    //# more proxies, a client MUST send only the host and port of the tunnel
+    //# destination as the request-target.
+    #[test]
+    fn ordinary_connect_rejects_origin_and_absolute_form_targets() {
+        for (version, uri, host) in [
+            (http::Version::HTTP_11, "/tunnel", Some("example.test")),
+            (
+                http::Version::HTTP_11,
+                "https://example.test:443/tunnel",
+                Some("example.test:443"),
+            ),
+            (http::Version::HTTP_2, "/tunnel", None),
+            (
+                http::Version::HTTP_2,
+                "https://example.test:443/tunnel",
+                None,
+            ),
+        ] {
+            let p = parts_with_method(http::Method::CONNECT, uri, version, host);
+            let err = InboundRequestTarget::capture(&p).unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains("authority-form")),
+                "{version:?} {uri}: {err}"
+            );
+        }
+
+        // Extended CONNECT with :protocol rejects authority-form and origin-form directly.
+        for uri in ["example.test:443", "/tunnel"] {
+            let mut p = parts_with_method(http::Method::CONNECT, uri, http::Version::HTTP_2, None);
+            p.extensions
+                .insert(crate::Protocol::from_static("websocket"));
+            let err = InboundRequestTarget::capture(&p).unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains(":scheme, :authority, and :path")),
+                "extended CONNECT {uri}: {err}"
             );
         }
     }

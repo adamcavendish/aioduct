@@ -38,15 +38,31 @@ fn finalize_after_hook(
     version_changed: bool,
     downstream_connect_protocol: Option<&str>,
 ) -> Result<ForwardDispatchPlan, AioductError> {
+    let inbound_target = InboundRequestTarget::capture(parts)?;
+    finalize_with_inbound_target(
+        parts,
+        &inbound_target,
+        hint,
+        version_changed,
+        downstream_connect_protocol,
+    )
+}
+
+fn finalize_with_inbound_target(
+    parts: &mut http::request::Parts,
+    inbound_target: &InboundRequestTarget,
+    hint: ProtocolHint,
+    version_changed: bool,
+    downstream_connect_protocol: Option<&str>,
+) -> Result<ForwardDispatchPlan, AioductError> {
     let rewritten = "https://example.test/base?q=1".parse().unwrap();
     let downstream_version = parts.version;
     let downstream_method = parts.method.clone();
     let downstream_h1_upgrade_offer = hop_by_hop::h1_upgrade_offer(&parts.headers);
-    let inbound_target = InboundRequestTarget::capture(parts)?;
     let plan = ForwardDispatchPlan::finalize(
         parts,
         &rewritten,
-        &inbound_target,
+        inbound_target,
         &TrailerPolicy::default(),
         hint,
         false,
@@ -524,6 +540,7 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
             .extensions
             .insert(crate::Protocol::from_static("websocket"));
         let downstream = capture_downstream_connect_protocol(&mut changed).unwrap();
+        let inbound_target = InboundRequestTarget::capture(&changed).unwrap();
         changed.extensions.remove::<crate::Protocol>();
         if let Some(replacement) = replacement {
             changed
@@ -531,8 +548,9 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
                 .insert(crate::Protocol::from_static(replacement));
         }
 
-        let error = finalize_after_hook(
+        let error = finalize_with_inbound_target(
             &mut changed,
+            &inbound_target,
             ProtocolHint::Http2,
             false,
             downstream.as_deref(),
@@ -868,4 +886,281 @@ fn negotiated_h2_framing_removes_http1_transfer_encoding() {
     framing.apply(&mut headers, http::Version::HTTP_2).unwrap();
 
     assert!(!headers.contains_key(http::header::TRANSFER_ENCODING));
+}
+
+//= references/rfc/rfc9112.txt#section-3.2.1
+//= type=test
+//# When making a request directly to an origin server, other than a
+//# CONNECT or server-wide OPTIONS request (as detailed below), a client
+//# MUST send only the absolute path and query components of the target
+//# URI as the request-target.  If the target URI's path component is
+//# empty, the client MUST send "/" as the path within the origin-form of
+//# request-target.
+#[test]
+fn origin_form_normalizes_empty_path_and_preserves_query() {
+    let rewritten: Uri = "https://example.test/base".parse().unwrap();
+
+    let empty_path: Uri = "https://hook.test".parse().unwrap();
+    let (resolved, server_wide) =
+        resolve_hook_uri(&rewritten, &empty_path, &http::Method::GET).unwrap();
+    assert_eq!(resolved, "https://hook.test/");
+    assert_eq!(server_wide, None);
+    assert_eq!(
+        request_uri(&resolved, RequestTargetForm::Origin, None).unwrap(),
+        "/"
+    );
+
+    let query_only = Uri::builder()
+        .scheme("https")
+        .authority("hook.test")
+        .path_and_query("?a=1")
+        .build()
+        .unwrap();
+    let (resolved, server_wide) =
+        resolve_hook_uri(&rewritten, &query_only, &http::Method::GET).unwrap();
+    assert_eq!(resolved, "https://hook.test/?a=1");
+    assert_eq!(server_wide, None);
+    assert_eq!(
+        request_uri(&resolved, RequestTargetForm::Origin, None).unwrap(),
+        "/?a=1"
+    );
+}
+
+//= references/rfc/rfc9112.txt#section-3.2.4
+//= type=test
+//# When a client wishes to request OPTIONS for the server as a whole, as
+//# opposed to a specific named resource of that server, the client MUST
+//# send only "*" (%x2A) as the request-target.
+//
+//= references/rfc/rfc9112.txt#section-3.2.4
+//= type=test
+//# If a proxy receives an OPTIONS request with an absolute-form of
+//# request-target in which the URI has an empty path and no query
+//# component, then the last proxy on the request chain MUST send a
+//# request-target of "*" when it forwards the request to the indicated
+//# origin server.
+#[test]
+fn pathless_absolute_options_forwards_as_asterisk_on_http11() {
+    // In `http::Uri`, a pathless absolute-form OPTIONS target with authority is
+    // represented by `scheme + authority + path_and_query("*")` (whose Display
+    // omits the `*` per RFC 9112 §3.2.4: `http://www.example.org:8001`).
+    let pathless_absolute = Uri::builder()
+        .scheme("http")
+        .authority("www.example.org:8001")
+        .path_and_query("*")
+        .build()
+        .unwrap();
+    assert_eq!(pathless_absolute.to_string(), "http://www.example.org:8001");
+
+    let mut request = http::Request::builder()
+        .method(http::Method::OPTIONS)
+        .uri(pathless_absolute)
+        .version(http::Version::HTTP_2)
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let upstream: Uri = "http://origin.test:8001".parse().unwrap();
+    let rewritten = rewrite_for_upstream(
+        &mut request,
+        ForwardRewrite {
+            upstream: &upstream,
+            strip_prefix: None,
+            preserve_host: true,
+            forward_headers: &[],
+            extra_headers: &HeaderMap::new(),
+            remove_headers: &[],
+        },
+    )
+    .unwrap();
+
+    let plan = ForwardDispatchPlan::finalize(
+        &mut request,
+        &rewritten.uri,
+        &rewritten.inbound_target,
+        &rewritten.trailer_policy,
+        ProtocolHint::Http1,
+        false,
+        None,
+        false,
+        true,
+        true,
+        None,
+        http::Version::HTTP_2,
+        &http::Method::OPTIONS,
+        false,
+        true,
+    )
+    .unwrap();
+    plan.apply(&mut request, true).unwrap();
+
+    assert_eq!(request.uri, "*");
+    assert_eq!(request.headers[HOST], "www.example.org:8001");
+
+    // Direct HTTP/1.1 `OPTIONS *` also forwards with `*` request-target.
+    let mut h1_asterisk = parts(http::Method::OPTIONS, "*", http::Version::HTTP_11);
+    let h1_plan = finalize(&mut h1_asterisk, ProtocolHint::Http1, false).unwrap();
+    assert_eq!(h1_plan.protocol_hint(), ProtocolHint::Http1);
+    assert_eq!(h1_asterisk.uri, "*");
+}
+
+//= references/rfc/rfc9110.txt#section-7.2
+//= type=test
+//# A user agent MUST generate a Host header field in a request
+//# unless it sends that information as an ":authority" pseudo-header
+//# field.
+//
+//= references/rfc/rfc9112.txt#section-3.2
+//= type=test
+//# A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
+//# HTTP/1.1 request messages.  If the target URI includes an authority
+//# component, then a client MUST send a field value for Host that is
+//# identical to that authority component, excluding any userinfo
+//# subcomponent and its "@" delimiter (Section 4.2 of [HTTP]).  If the
+//# authority component is missing or undefined for the target URI, then
+//# a client MUST send a Host header field with an empty field value.
+#[test]
+fn rewrite_replaces_host_ignoring_forward_header_host_and_rejects_userinfo_upstream() {
+    let mut request = parts(
+        http::Method::GET,
+        "http://target.example/resource",
+        http::Version::HTTP_11,
+    );
+    request
+        .headers
+        .insert(HOST, HeaderValue::from_static("spoofed.example"));
+    let upstream: Uri = "http://upstream.example:8080/base".parse().unwrap();
+
+    // Even if `HOST` is listed in `forward_headers`, RFC 9112 section 3.2.2
+    // requires replacing Host with the absolute-form target (when preserving)
+    // or the upstream authority (when not preserving).
+    let mut preserved = request.clone();
+    rewrite_for_upstream(
+        &mut preserved,
+        ForwardRewrite {
+            upstream: &upstream,
+            strip_prefix: None,
+            preserve_host: true,
+            forward_headers: &[HOST],
+            extra_headers: &HeaderMap::new(),
+            remove_headers: &[],
+        },
+    )
+    .unwrap();
+    assert_eq!(preserved.headers[HOST], "target.example");
+
+    let mut replaced = request.clone();
+    rewrite_for_upstream(
+        &mut replaced,
+        ForwardRewrite {
+            upstream: &upstream,
+            strip_prefix: None,
+            preserve_host: false,
+            forward_headers: &[HOST],
+            extra_headers: &HeaderMap::new(),
+            remove_headers: &[],
+        },
+    )
+    .unwrap();
+    assert_eq!(replaced.headers[HOST], "upstream.example:8080");
+
+    // Upstream URIs containing userinfo must be rejected before generating Host.
+    let userinfo_upstream: Uri = "http://user:pass@upstream.example/base".parse().unwrap();
+    assert!(
+        rewrite_for_upstream(
+            &mut request,
+            ForwardRewrite {
+                upstream: &userinfo_upstream,
+                strip_prefix: None,
+                preserve_host: false,
+                forward_headers: &[],
+                extra_headers: &HeaderMap::new(),
+                remove_headers: &[],
+            },
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ordinary_connect_hook_rejects_non_authority_and_invalid_inbound_targets() {
+    let rewritten: Uri = "http://upstream.example/".parse().unwrap();
+
+    // Even when a hook rewrites `parts.uri` to a valid authority-form target,
+    // an ordinary CONNECT with a non-authority inbound target must be rejected.
+    let mut from_origin = parts(
+        http::Method::CONNECT,
+        "retarget.example:8443",
+        http::Version::HTTP_11,
+    );
+    let invalid_inbound = InboundRequestTarget::Origin {
+        authority: Some("original.example:443".parse().unwrap()),
+    };
+    let err = ForwardDispatchPlan::finalize(
+        &mut from_origin,
+        &rewritten,
+        &invalid_inbound,
+        &TrailerPolicy::default(),
+        ProtocolHint::Http1,
+        false,
+        None,
+        false,
+        true,
+        true,
+        None,
+        http::Version::HTTP_11,
+        &http::Method::CONNECT,
+        false,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains("authority-form inbound target")),
+        "{err}"
+    );
+
+    // Hook rewriting an ordinary CONNECT target to non-authority, portless, or
+    // userinfo targets must be rejected.
+    for bad_target in [
+        "/tunnel",
+        "http://retarget.example:8443/",
+        "retarget.example",
+        "user@retarget.example:8443",
+    ] {
+        let mut request = parts(
+            http::Method::CONNECT,
+            "original.example:443",
+            http::Version::HTTP_11,
+        );
+        let inbound_target = InboundRequestTarget::capture(&request).unwrap();
+        request.uri = bad_target.parse().unwrap();
+
+        let err = ForwardDispatchPlan::finalize(
+            &mut request,
+            &rewritten,
+            &inbound_target,
+            &TrailerPolicy::default(),
+            ProtocolHint::Http1,
+            false,
+            None,
+            false,
+            true,
+            true,
+            None,
+            http::Version::HTTP_11,
+            &http::Method::CONNECT,
+            false,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                err,
+                AioductError::InvalidUrl(_) | AioductError::InvalidHeader(_)
+            ),
+            "accepted bad CONNECT hook target {bad_target:?}: {err}"
+        );
+    }
 }
