@@ -5,7 +5,6 @@
 //! across the `Send` (`RuntimePoll`) and `Local` (`RuntimeLocal`) engines while
 //! keeping async I/O and body boxing inside each thin driver shell.
 
-use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -19,7 +18,6 @@ use http::header::{
 use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::{BodyExt, Full};
 
 use super::auto_tune::select_protocol;
 use super::replay::{
@@ -31,7 +29,7 @@ use super::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, FinalizedRequestState, HttpEngineCore,
     PendingResponse, ResponseProcessing,
 };
-use crate::body::{BoxBodySend, RequestBody};
+use crate::body::{RequestBody, StreamingBody};
 use crate::cache::{CachedResponse, allows_stale_on_error};
 use crate::digest_auth::PreparedDigestChallenge;
 use crate::digest_fields::ContentDigestBody;
@@ -53,36 +51,39 @@ use crate::timeout::WriteTimeoutBody;
 /// Implements [`Body`] with exact `is_end_stream` and `size_hint` fidelity so
 /// request-head capture and auto-tune protocol selection inspect the same body
 /// metadata before the driver shell boxes the body for `Send` or `Local` I/O.
-pub(super) enum PreparedBody {
+pub(super) enum PreparedBody<M: ExecutionMode = SendMode> {
     Empty,
     Buffered(Bytes),
-    Streaming(BoxBodySend),
+    Streaming(StreamingBody<M>),
 }
 
-impl PreparedBody {
-    pub(super) fn into_box_body<R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
+impl<M: ExecutionMode> PreparedBody<M> {
+    pub(super) fn into_box_body<R: RuntimeCompletion>(
         self,
         write_timeout: Option<Duration>,
-    ) -> M::BoxBody {
+    ) -> M::BoxBody
+    where
+        M: BoxRuntimeBody<R>,
+    {
         match (self, write_timeout) {
             (Self::Empty, _) => M::empty_body(),
             (Self::Buffered(bytes), _) if bytes.is_empty() => M::empty_body(),
             (Self::Buffered(bytes), None) => M::full_body(bytes),
-            (Self::Streaming(stream), None) => M::box_streaming_body(stream),
+            (Self::Streaming(stream), None) => stream.into_box_body(),
             (Self::Buffered(bytes), Some(duration)) => {
-                M::box_write_timeout(WriteTimeoutBody::<_, R>::new(
-                    Full::new(bytes).map_err(|never| match never {}),
-                    duration,
-                ))
+                M::box_buffered_write_timeout(bytes, duration)
             }
             (Self::Streaming(stream), Some(duration)) => {
-                M::box_write_timeout(WriteTimeoutBody::<_, R>::new(stream, duration))
+                M::box_write_timeout(WriteTimeoutBody::<_, R>::new(
+                    stream.into_box_body(),
+                    duration,
+                ))
             }
         }
     }
 }
 
-impl Body for PreparedBody {
+impl<M: ExecutionMode> Body for PreparedBody<M> {
     type Data = Bytes;
     type Error = AioductError;
 
@@ -129,11 +130,11 @@ pub(super) enum ExecuteMode {
 }
 
 /// All inputs required to start one execution flow.
-pub(super) struct ExecuteInput<'a> {
+pub(super) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
     pub(super) method: Method,
     pub(super) original_uri: Uri,
     pub(super) headers: HeaderMap,
-    pub(super) body: Option<RequestBody>,
+    pub(super) body: Option<RequestBody<M>>,
     pub(super) version: Option<Version>,
     pub(super) timeouts: AttemptTimeouts,
     pub(super) read_timeout: Option<Duration>,
@@ -148,8 +149,8 @@ pub(super) struct ExecuteInput<'a> {
 }
 
 /// A finalized single-hop dispatch prepared by [`ExecuteMachine`].
-pub(super) struct PreparedDispatch {
-    pub(super) request: Request<PreparedBody>,
+pub(super) struct PreparedDispatch<M: ExecutionMode = SendMode> {
+    pub(super) request: Request<PreparedBody<M>>,
     pub(super) protocol_hint: ProtocolHint,
     pub(super) replay_bytes_for_stale: Option<Bytes>,
     pub(super) force_addr: Option<SocketAddr>,
@@ -174,7 +175,7 @@ pub(super) enum ExecuteAction<M: ExecutionMode = SendMode> {
     /// Sign the prepared request using RFC 9421 message signatures.
     SignRequest(Box<SignRequestAction>),
     /// Dispatch a single finalized request through the engine transport.
-    Dispatch(PreparedDispatch),
+    Dispatch(PreparedDispatch<M>),
     /// Drain and discard a superseded response body before continuing.
     ///
     /// The caller must wrap the async drain in `observer.cleanup(attempt)` so
@@ -201,19 +202,19 @@ struct CacheHopState {
 }
 
 struct HopState {
-    body_for_replay: Option<RequestBody>,
+    body_for_replay: Option<Bytes>,
     body_replayability: BodyReplayability,
     cache: Option<Box<CacheHopState>>,
 }
 
-struct PreparedHop {
-    request: Request<PreparedBody>,
+struct PreparedHop<M: ExecutionMode> {
+    request: Request<PreparedBody<M>>,
     hop: HopState,
     finalized_cache_state: Option<FinalizedCacheState>,
 }
 
 enum FreshHopOutcome<M: ExecutionMode> {
-    Ready(PreparedHop),
+    Ready(PreparedHop<M>),
     Finish(ExecuteAction<M>),
 }
 
@@ -226,8 +227,8 @@ struct DigestRetryState<'a> {
     selected_protocol_hint: ProtocolHint,
 }
 
-struct SigningInitialState {
-    request: Request<PreparedBody>,
+struct SigningInitialState<M: ExecutionMode> {
+    request: Request<PreparedBody<M>>,
     hop: HopState,
     finalized_cache_state: Option<FinalizedCacheState>,
 }
@@ -237,23 +238,23 @@ struct DrainingDigestState<'a> {
     challenge: PreparedDigestChallenge,
 }
 
-struct SigningDigestState<'a> {
+struct SigningDigestState<'a, M: ExecutionMode> {
     retry: DigestRetryState<'a>,
-    retry_request: Request<PreparedBody>,
+    retry_request: Request<PreparedBody<M>>,
 }
 
 struct DrainingRedirectState {
     next_uri: Uri,
     next_method: Method,
-    next_body: Option<RequestBody>,
+    next_body: Option<Bytes>,
     next_fragment: Option<String>,
 }
 
-enum Phase<'a> {
+enum Phase<'a, M: ExecutionMode> {
     Init {
         initial_error: Option<Box<AioductError>>,
     },
-    SigningInitial(Box<SigningInitialState>),
+    SigningInitial(Box<SigningInitialState<M>>),
     WaitingInitialDispatch {
         hop: HopState,
         finalized_snapshot: Option<Box<FinalizedRequestSnapshot>>,
@@ -261,7 +262,7 @@ enum Phase<'a> {
     },
     DrainingStaleIfError(Box<CachedResponse>),
     DrainingDigestChallenge(Box<DrainingDigestState<'a>>),
-    SigningDigestRetry(Box<SigningDigestState<'a>>),
+    SigningDigestRetry(Box<SigningDigestState<'a, M>>),
     WaitingDigestDispatch {
         hop: HopState,
     },
@@ -288,7 +289,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     site_for_cookies: Option<Box<str>>,
     current_uri: Uri,
     current_method: Method,
-    current_body: Option<RequestBody>,
+    current_body: Option<RequestBody<M>>,
     current_headers: HeaderMap,
     replay_snapshot: Option<Box<FinalizedRequestSnapshot>>,
     needs_replay_snapshot: bool,
@@ -299,14 +300,13 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     rejected_alias: Option<Arc<RejectedAlias>>,
     retry_token: Option<CoalescedRetryToken>,
     initial_sign_deadline: Option<DispatchDeadline>,
-    phase: Phase<'a>,
-    _mode: PhantomData<M>,
+    phase: Phase<'a, M>,
 }
 
 impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     pub(super) fn new(
         core: &'a HttpEngineCore<B>,
-        input: ExecuteInput<'a>,
+        input: ExecuteInput<'a, M>,
         mode: ExecuteMode,
     ) -> Self {
         let ExecuteInput {
@@ -478,7 +478,6 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             phase: Phase::Init {
                 initial_error: initial_error.map(Box::new),
             },
-            _mode: PhantomData,
         }
     }
 
@@ -600,7 +599,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                         .redirected_force_addr(&self.current_uri, &next_uri, self.force_addr);
                 self.current_uri = next_uri;
                 self.current_method = next_method;
-                self.current_body = next_body;
+                self.current_body = next_body.map(RequestBody::Buffered);
                 self.original_fragment = next_fragment;
                 self.prepare_hop()
             }
@@ -689,7 +688,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     #[cold]
     #[inline(never)]
-    fn prepare_replay_hop(&mut self, snapshot: &FinalizedRequestSnapshot) -> PreparedHop {
+    fn prepare_replay_hop(&mut self, snapshot: &FinalizedRequestSnapshot) -> PreparedHop<M> {
         self.defaults_deferred = false;
         self.current_uri = snapshot.effective_uri().clone();
         self.current_headers = snapshot.headers().clone();
@@ -737,7 +736,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 .extensions_mut()
                 .insert(AppliedCookieHeader(applied_cookie_header));
         }
-        let body_for_replay = snapshot.stale_replay_bytes().map(RequestBody::Buffered);
+        let body_for_replay = snapshot.stale_replay_bytes();
 
         PreparedHop {
             request,
@@ -772,7 +771,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
         let (req_body, body_for_replay, body_replayability) = match self.current_body.take() {
             Some(RequestBody::Buffered(body)) => {
-                let body_clone = RequestBody::Buffered(body.clone());
+                let body_clone = body.clone();
                 (
                     PreparedBody::Buffered(body),
                     Some(body_clone),
@@ -901,7 +900,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     fn finish_prepare_initial_dispatch(
         &mut self,
-        mut request: Request<PreparedBody>,
+        mut request: Request<PreparedBody<M>>,
         mut hop: HopState,
         finalized_cache_state: Option<FinalizedCacheState>,
     ) -> ExecuteAction<M> {
@@ -915,15 +914,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             request.extensions_mut().insert(observer.clone());
         }
         let replay_bytes_for_stale = if matches!(self.core.redirect_policy, RedirectPolicy::None) {
-            match hop.body_for_replay.take() {
-                Some(RequestBody::Buffered(bytes)) => Some(bytes),
-                _ => None,
-            }
+            hop.body_for_replay.take()
         } else {
-            match hop.body_for_replay.as_ref() {
-                Some(RequestBody::Buffered(bytes)) => Some(bytes.clone()),
-                _ => None,
-            }
+            hop.body_for_replay.clone()
         };
         let finalized_snapshot = if let Some(mut snapshot) = self.replay_snapshot.take() {
             // Only a replay of this exact hop inherits its Digest challenge.
@@ -1185,7 +1178,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     fn finish_prepare_digest_dispatch(
         &mut self,
         retry: DigestRetryState<'a>,
-        retry_request: Request<PreparedBody>,
+        retry_request: Request<PreparedBody<M>>,
     ) -> ExecuteAction<M> {
         let DigestRetryState {
             hop,

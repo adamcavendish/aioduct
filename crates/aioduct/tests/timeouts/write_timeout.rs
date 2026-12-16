@@ -59,12 +59,15 @@ async fn write_timeout_per_request_overrides_client_default() {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
-        Some((Ok(Frame::data(Bytes::from_static(b"x"))), index + 1))
+        Some((
+            Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"x"))),
+            index + 1,
+        ))
     });
     let resp = client
         .post(&format!("http://{addr}/"))
         .unwrap()
-        .body_stream(StreamBody::new(chunks).boxed_unsync())
+        .body_stream(aioduct::body::StreamingBody::new(StreamBody::new(chunks)))
         .write_timeout(Duration::from_millis(100))
         .send()
         .await

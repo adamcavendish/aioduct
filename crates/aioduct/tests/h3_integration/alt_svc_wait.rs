@@ -15,7 +15,7 @@ use aioduct_test_server::h3::h3_server_streaming;
 use aioduct_test_server::tls::tls_server_with;
 use bytes::{Buf, Bytes};
 use http::{Response, Version, header::ALT_SVC};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 
@@ -414,9 +414,7 @@ async fn check_rerouted_upload(wait: DestinationWait) {
         _ = p.gates.arrived.notified() => {}
         result = &mut held => panic!("expected held request, got {result:?}"),
     }
-    let body = Full::new(Bytes::from_static(b"one-shot upload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
     let started = Instant::now();
     let mut upload = Box::pin(
         client

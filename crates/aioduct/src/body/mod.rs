@@ -1,6 +1,6 @@
 //! HTTP request and response body types.
 //!
-//! This module provides the [`StreamingBody`](crate::body::StreamingBody) boxed body alias, the
+//! This module provides the mode-parameterized [`StreamingBody`](crate::body::StreamingBody) wrapper, the
 //! [`RequestBody`] enum (buffered vs streaming), and (on native targets) the
 //! `BodyStream` async byte-stream iterator.
 
@@ -13,23 +13,22 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod next_tests;
 
-use bytes::Bytes;
-
+use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
-use std::pin::Pin;
-#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 
 use crate::error::AioductError;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-use crate::mode::ExecutionMode;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{BodyNext, BodyStream};
@@ -150,28 +149,188 @@ impl Drop for SendObservationHandle {
     }
 }
 
-// ── Boxed body type aliases ──────────────────────────────────────────────────
-
-/// Boxed streaming request body (`Send`, `!Sync`).
-///
-/// Wraps any `http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static`
-/// via [`http_body_util::BodyExt::boxed_unsync`] for use with
-/// [`Part::stream`](crate::Part::stream) and (on native targets)
-/// `RequestBody::Streaming` and `RequestBuilder::body_stream`.
-pub type StreamingBody = http_body_util::combinators::UnsyncBoxBody<Bytes, AioductError>;
+// ── Boxed body types ─────────────────────────────────────────────────────────
 
 /// Internal alias for the `Send` boxed body used across the dispatch, pool,
 /// and response pipelines.
-pub(crate) type BoxBodySend = StreamingBody;
+pub(crate) type BoxBodySend =
+    Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static>>;
 
 /// Boxed `!Send` body for completion-based runtimes (`compio`).
 ///
 /// Used in the Local execution path where the body may contain `!Send` state
 /// (e.g. compio futures). The body is created, polled, and dropped on the
 /// same thread — no cross-thread migration occurs.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type BoxBodyLocal =
     Pin<Box<dyn http_body::Body<Data = Bytes, Error = AioductError> + 'static>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn box_send_body<B>(body: B) -> BoxBodySend
+where
+    B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static,
+{
+    Box::pin(body)
+}
+
+pin_project_lite::pin_project! {
+    /// Thin error-mapping adapter that preserves exact `is_end_stream` and
+    /// `size_hint` metadata without adding a second heap allocation.
+    struct MapErrBody<B> {
+        #[pin]
+        inner: B,
+    }
+}
+
+impl<B> http_body::Body for MapErrBody<B>
+where
+    B: http_body::Body<Data = Bytes>,
+    B::Error: Into<AioductError>,
+{
+    type Data = Bytes;
+    type Error = AioductError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.project()
+            .inner
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(Into::into)))
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Type-erased streaming request body parameterized by [`ExecutionMode`].
+///
+/// - `StreamingBody` (default [`SendMode`]) is `Send` (`!Sync`) and wraps any
+///   `http_body::Body<Data = Bytes> + Send + 'static` whose error converts into
+///   [`AioductError`].
+/// - `StreamingBody<LocalMode>` is `!Send` and wraps any
+///   `http_body::Body<Data = Bytes> + 'static` (including bodies holding
+///   thread-local state such as `Rc` or `compio` futures) whose error converts
+///   into [`AioductError`].
+///
+/// Constructed with [`StreamingBody::new`] for [`SendMode`] or
+/// [`StreamingBody::local`] for [`LocalMode`], and used with
+/// [`Part::stream`](crate::Part::stream), [`RequestBody::Streaming`], and
+/// `RequestBuilder::body_stream`.
+pub struct StreamingBody<M: ExecutionMode = SendMode> {
+    inner: M::BoxBody,
+}
+
+impl<M: ExecutionMode> StreamingBody<M> {
+    #[inline]
+    pub(crate) fn from_box_body(inner: M::BoxBody) -> Self {
+        Self { inner }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn into_box_body(self) -> M::BoxBody {
+        self.inner
+    }
+}
+
+impl StreamingBody<SendMode> {
+    /// Box any `Send` [`http_body::Body`] whose data is [`Bytes`] and whose
+    /// error converts into [`AioductError`].
+    #[inline]
+    pub fn new<B>(body: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<AioductError>,
+    {
+        Self {
+            inner: Box::pin(MapErrBody { inner: body }),
+        }
+    }
+
+    /// Create an empty [`SendMode`] streaming body.
+    #[inline]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Widen a [`SendMode`] streaming body into a [`LocalMode`] streaming body
+    /// without reallocating or re-boxing.
+    #[inline]
+    pub fn into_local(self) -> StreamingBody<LocalMode> {
+        let inner: BoxBodyLocal = self.inner;
+        StreamingBody { inner }
+    }
+}
+
+impl StreamingBody<LocalMode> {
+    /// Box any thread-local (`!Send`) [`http_body::Body`] whose data is
+    /// [`Bytes`] and whose error converts into [`AioductError`].
+    #[inline]
+    pub fn local<B>(body: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes> + 'static,
+        B::Error: Into<AioductError>,
+    {
+        Self {
+            inner: Box::pin(MapErrBody { inner: body }),
+        }
+    }
+}
+
+impl From<StreamingBody<SendMode>> for StreamingBody<LocalMode> {
+    #[inline]
+    fn from(body: StreamingBody<SendMode>) -> Self {
+        body.into_local()
+    }
+}
+
+impl Default for StreamingBody<SendMode> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inner: <SendMode as crate::mode::sealed::Sealed>::empty_body(),
+        }
+    }
+}
+
+impl<M: ExecutionMode> std::fmt::Debug for StreamingBody<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingBody").finish_non_exhaustive()
+    }
+}
+
+impl<M: ExecutionMode> http_body::Body for StreamingBody<M> {
+    type Data = Bytes;
+    type Error = AioductError;
+
+    #[inline]
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 /// Observer hooks for low-frequency request-body byte counting and completion.
 #[cfg(not(target_arch = "wasm32"))]
@@ -303,7 +462,7 @@ pub(crate) fn observe_request_body_send(
     body: BoxBodySend,
     observer: crate::observer::SendAttemptObserver,
 ) -> BoxBodySend {
-    http_body_util::BodyExt::boxed_unsync(ObservedRequestBody::new(body, observer))
+    Box::pin(ObservedRequestBody::new(body, observer))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -432,30 +591,31 @@ impl Drop for LocalObservationHandle {
 // ── Request body enum ────────────────────────────────────────────────────────
 
 /// HTTP request body, either buffered in memory or streaming.
-pub enum RequestBody {
+///
+/// Defaults to [`SendMode`]; use `RequestBody<LocalMode>` for `!Send`
+/// streaming bodies on completion-based runtimes (`compio`).
+pub enum RequestBody<M: ExecutionMode = SendMode> {
     /// Fully buffered body from bytes.
     Buffered(Bytes),
-    /// Streaming body from a boxed hyper body.
-    #[cfg(not(target_arch = "wasm32"))]
-    Streaming(StreamingBody),
+    /// Streaming body producing chunks on demand.
+    Streaming(StreamingBody<M>),
 }
 
-impl std::fmt::Debug for RequestBody {
+impl<M: ExecutionMode> std::fmt::Debug for RequestBody<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RequestBody::Buffered(_) => f.debug_tuple("Buffered").field(&"..").finish(),
-            #[cfg(not(target_arch = "wasm32"))]
             RequestBody::Streaming(_) => f.debug_tuple("Streaming").field(&"..").finish(),
         }
     }
 }
 
-impl RequestBody {
+impl<M: ExecutionMode> RequestBody<M> {
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn into_box_body<M: ExecutionMode>(self) -> M::BoxBody {
+    pub(crate) fn into_box_body(self) -> M::BoxBody {
         match self {
             RequestBody::Buffered(b) => M::full_body(b),
-            RequestBody::Streaming(body) => M::box_streaming_body(body),
+            RequestBody::Streaming(body) => body.into_box_body(),
         }
     }
 
@@ -463,45 +623,61 @@ impl RequestBody {
     pub fn try_clone(&self) -> Option<Self> {
         match self {
             RequestBody::Buffered(b) => Some(RequestBody::Buffered(b.clone())),
-            #[cfg(not(target_arch = "wasm32"))]
             RequestBody::Streaming(_) => None,
         }
     }
 }
 
-impl From<Bytes> for RequestBody {
+impl RequestBody<SendMode> {
+    /// Widen a [`SendMode`] request body into a [`LocalMode`] request body.
+    #[inline]
+    pub fn into_local(self) -> RequestBody<LocalMode> {
+        match self {
+            RequestBody::Buffered(b) => RequestBody::Buffered(b),
+            RequestBody::Streaming(body) => RequestBody::Streaming(body.into_local()),
+        }
+    }
+}
+
+impl From<RequestBody<SendMode>> for RequestBody<LocalMode> {
+    #[inline]
+    fn from(body: RequestBody<SendMode>) -> Self {
+        body.into_local()
+    }
+}
+
+impl<M: ExecutionMode> From<Bytes> for RequestBody<M> {
     fn from(b: Bytes) -> Self {
         RequestBody::Buffered(b)
     }
 }
 
-impl From<Vec<u8>> for RequestBody {
+impl<M: ExecutionMode> From<Vec<u8>> for RequestBody<M> {
     fn from(v: Vec<u8>) -> Self {
         RequestBody::Buffered(Bytes::from(v))
     }
 }
 
-impl From<String> for RequestBody {
+impl<M: ExecutionMode> From<String> for RequestBody<M> {
     fn from(s: String) -> Self {
         RequestBody::Buffered(Bytes::from(s))
     }
 }
 
-impl From<&'static str> for RequestBody {
+impl<M: ExecutionMode> From<&'static str> for RequestBody<M> {
     fn from(s: &'static str) -> Self {
         RequestBody::Buffered(Bytes::from_static(s.as_bytes()))
     }
 }
 
-impl From<&'static [u8]> for RequestBody {
+impl<M: ExecutionMode> From<&'static [u8]> for RequestBody<M> {
     fn from(s: &'static [u8]) -> Self {
         RequestBody::Buffered(Bytes::from_static(s))
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl From<StreamingBody> for RequestBody {
-    fn from(body: StreamingBody) -> Self {
+impl<M: ExecutionMode> From<StreamingBody<M>> for RequestBody<M> {
+    fn from(body: StreamingBody<M>) -> Self {
         RequestBody::Streaming(body)
     }
 }

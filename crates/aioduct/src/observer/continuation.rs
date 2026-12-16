@@ -1235,10 +1235,9 @@ impl SendRequestObservationHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(snapshot.clone());
         response.map_body(|body| {
-            use http_body_util::BodyExt;
             let (body, owner) = body.into_parts();
             crate::response::ResponseBody::<crate::mode::SendMode>::with_owner(
-                original_data::OriginalDataBody::new(body, snapshot).boxed_unsync(),
+                Box::pin(original_data::OriginalDataBody::new(body, snapshot)),
                 owner,
             )
         })

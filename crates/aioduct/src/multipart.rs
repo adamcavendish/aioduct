@@ -1,73 +1,98 @@
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body::Body;
-use http_body_util::{BodyExt, StreamBody};
 
+use crate::body::StreamingBody;
 use crate::error::AioductError;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 
 /// Builder for multipart request bodies (default subtype `form-data`).
-pub struct Multipart {
+///
+/// Defaults to [`SendMode`]; use [`Multipart::local`] for `!Send` streaming
+/// parts on completion-based runtimes (`compio`).
+pub struct Multipart<M: ExecutionMode = SendMode> {
     boundary: String,
     subtype: String,
-    parts: Vec<Part>,
+    parts: Vec<Part<M>>,
 }
 
 /// A single part in a multipart body.
-pub struct Part {
+///
+/// Defaults to [`SendMode`]; use `Part<LocalMode>` (via [`Part::stream`] with
+/// [`StreamingBody<LocalMode>`](crate::body::StreamingBody)) for `!Send` streaming parts.
+pub struct Part<M: ExecutionMode = SendMode> {
     name: String,
     filename: Option<String>,
     content_type: Option<String>,
     headers: Vec<(String, String)>,
-    body: PartBody,
+    body: PartBody<M>,
 }
 
-enum PartBody {
+enum PartBody<M: ExecutionMode> {
     Buffered(Bytes),
-    Streaming(crate::body::StreamingBody),
+    Streaming(StreamingBody<M>),
 }
 
-impl std::fmt::Debug for Multipart {
+impl<M: ExecutionMode> std::fmt::Debug for Multipart<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Multipart").finish()
     }
 }
 
-impl std::fmt::Debug for Part {
+impl<M: ExecutionMode> std::fmt::Debug for Part<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part").field("name", &self.name).finish()
     }
 }
 
-impl Part {
+impl Part<SendMode> {
     /// Create a new part with the given field name and text body.
     pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            filename: None,
-            content_type: None,
-            headers: Vec::new(),
-            body: PartBody::Buffered(Bytes::from(value.into())),
-        }
+        Self::buffered(name, Bytes::from(value.into()))
     }
 
     /// Create a new part with the given field name and bytes body.
     pub fn bytes(name: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::buffered(name, data.into())
+    }
+
+    /// Widen a [`SendMode`] part into a [`LocalMode`] part.
+    pub fn into_local(self) -> Part<LocalMode> {
+        Part {
+            name: self.name,
+            filename: self.filename,
+            content_type: self.content_type,
+            headers: self.headers,
+            body: match self.body {
+                PartBody::Buffered(bytes) => PartBody::Buffered(bytes),
+                PartBody::Streaming(body) => PartBody::Streaming(body.into_local()),
+            },
+        }
+    }
+}
+
+impl From<Part<SendMode>> for Part<LocalMode> {
+    #[inline]
+    fn from(part: Part<SendMode>) -> Self {
+        part.into_local()
+    }
+}
+
+impl<M: ExecutionMode> Part<M> {
+    fn buffered(name: impl Into<String>, data: Bytes) -> Self {
         Self {
             name: name.into(),
             filename: None,
             content_type: None,
             headers: Vec::new(),
-            body: PartBody::Buffered(data.into()),
+            body: PartBody::Buffered(data),
         }
     }
 
     /// Create a new part with a streaming body.
-    pub fn stream(name: impl Into<String>, body: crate::body::StreamingBody) -> Self {
+    pub fn stream(name: impl Into<String>, body: StreamingBody<M>) -> Self {
         Self {
             name: name.into(),
             filename: None,
@@ -100,15 +125,45 @@ impl Part {
     }
 }
 
-impl Default for Multipart {
+impl Default for Multipart<SendMode> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Multipart {
-    /// Create an empty multipart body.
+impl Multipart<SendMode> {
+    /// Create an empty [`SendMode`] multipart body.
     pub fn new() -> Self {
+        Self::empty()
+    }
+
+    /// Widen a [`SendMode`] multipart body into a [`LocalMode`] multipart body.
+    pub fn into_local(self) -> Multipart<LocalMode> {
+        Multipart {
+            boundary: self.boundary,
+            subtype: self.subtype,
+            parts: self.parts.into_iter().map(Part::into_local).collect(),
+        }
+    }
+}
+
+impl Multipart<LocalMode> {
+    /// Create an empty [`LocalMode`] multipart body that accepts `!Send`
+    /// streaming parts.
+    pub fn local() -> Self {
+        Self::empty()
+    }
+}
+
+impl From<Multipart<SendMode>> for Multipart<LocalMode> {
+    #[inline]
+    fn from(multipart: Multipart<SendMode>) -> Self {
+        multipart.into_local()
+    }
+}
+
+impl<M: ExecutionMode> Multipart<M> {
+    fn empty() -> Self {
         Self {
             boundary: generate_boundary(),
             subtype: "form-data".to_owned(),
@@ -156,7 +211,8 @@ impl Multipart {
 
     /// Add a text field.
     pub fn text(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.parts.push(Part::text(name, value));
+        self.parts
+            .push(Part::buffered(name, Bytes::from(value.into())));
         self
     }
 
@@ -169,7 +225,7 @@ impl Multipart {
         data: impl Into<Bytes>,
     ) -> Self {
         self.parts.push(
-            Part::bytes(name, data)
+            Part::buffered(name, data.into())
                 .file_name(filename)
                 .mime_str(content_type),
         );
@@ -177,7 +233,7 @@ impl Multipart {
     }
 
     /// Add a pre-built [`Part`].
-    pub fn part(mut self, part: Part) -> Self {
+    pub fn part(mut self, part: impl Into<Part<M>>) -> Self {
         //= references/rfc/rfc7578.txt#section-4.3
         //# To match widely deployed implementations, multiple files MUST be sent
         //# by supplying each file in a separate part but all with the same
@@ -186,7 +242,7 @@ impl Multipart {
         //= references/rfc/rfc7578.txt#section-5.2
         //# Form parts with identical field names MUST NOT be
         //# coalesced.
-        self.parts.push(part);
+        self.parts.push(part.into());
         self
     }
 
@@ -284,104 +340,141 @@ impl Multipart {
         buf.freeze()
     }
 
-    pub(crate) fn into_streaming_body(self) -> crate::body::StreamingBody {
-        let stream = AsyncStream {
-            boundary: self.boundary,
-            parts: self.parts.into_iter(),
-            state: StreamState::NextPart,
-            current_body: None,
-        };
-        StreamBody::new(stream).boxed_unsync()
+    pub(crate) fn into_streaming_body(self) -> StreamingBody<M> {
+        let body = MultipartBody::new(self.boundary, self.parts);
+        StreamingBody::from_box_body(M::box_multipart_body(body))
     }
 }
 
-enum StreamState {
-    NextPart,
-    Body,
-    Done,
-}
+mod streaming {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
-struct AsyncStream {
-    boundary: String,
-    parts: std::vec::IntoIter<Part>,
-    state: StreamState,
-    current_body: Option<crate::body::StreamingBody>,
-}
+    use bytes::{BufMut, Bytes, BytesMut};
+    use http_body::Body;
 
-impl Unpin for AsyncStream {}
+    use super::{Part, PartBody, write_part_headers};
+    use crate::body::StreamingBody;
+    use crate::error::AioductError;
+    use crate::mode::ExecutionMode;
 
-impl futures_core::Stream for AsyncStream {
-    type Item = Result<hyper::body::Frame<Bytes>, AioductError>;
+    enum StreamState {
+        NextPart,
+        Body,
+        Done,
+    }
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        loop {
-            match this.state {
-                StreamState::NextPart => {
-                    if let Some(part) = this.parts.next() {
-                        let mut header_buf = BytesMut::new();
-                        write_part_headers(&mut header_buf, &this.boundary, &part);
+    pub struct MultipartBody<M: ExecutionMode> {
+        boundary: String,
+        parts: std::vec::IntoIter<Part<M>>,
+        state: StreamState,
+        current_body: Option<StreamingBody<M>>,
+    }
 
-                        match part.body {
-                            PartBody::Buffered(data) => {
-                                header_buf.put_slice(&data);
-                                header_buf.put_slice(b"\r\n");
-                                return Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                                    header_buf.freeze(),
-                                ))));
-                            }
-                            PartBody::Streaming(body) => {
-                                this.current_body = Some(body);
-                                this.state = StreamState::Body;
-                                return Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                                    header_buf.freeze(),
-                                ))));
-                            }
-                        }
-                    } else {
-                        this.state = StreamState::Done;
-                        let mut trailer = BytesMut::with_capacity(this.boundary.len() + 6);
-                        trailer.put_slice(b"--");
-                        trailer.put_slice(this.boundary.as_bytes());
-                        trailer.put_slice(b"--\r\n");
-                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(trailer.freeze()))));
-                    }
-                }
-                StreamState::Body => {
-                    if let Some(ref mut body) = this.current_body {
-                        match Pin::new(body).poll_frame(cx) {
-                            Poll::Ready(Some(Ok(frame))) => {
-                                if let Ok(data) = frame.into_data()
-                                    && !data.is_empty()
-                                {
-                                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+    impl<M: ExecutionMode> MultipartBody<M> {
+        pub(super) fn new(boundary: String, parts: Vec<Part<M>>) -> Self {
+            Self {
+                boundary,
+                parts: parts.into_iter(),
+                state: StreamState::NextPart,
+                current_body: None,
+            }
+        }
+    }
+
+    impl<M: ExecutionMode> Unpin for MultipartBody<M> {}
+
+    impl<M: ExecutionMode> Body for MultipartBody<M> {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            let this = &mut *self;
+            loop {
+                match this.state {
+                    StreamState::NextPart => {
+                        if let Some(part) = this.parts.next() {
+                            let mut header_buf = BytesMut::new();
+                            write_part_headers(&mut header_buf, &this.boundary, &part);
+
+                            match part.body {
+                                PartBody::Buffered(data) => {
+                                    header_buf.put_slice(&data);
+                                    header_buf.put_slice(b"\r\n");
+                                    return Poll::Ready(Some(Ok(http_body::Frame::data(
+                                        header_buf.freeze(),
+                                    ))));
                                 }
-                                continue;
+                                PartBody::Streaming(body) => {
+                                    this.current_body = Some(body);
+                                    this.state = StreamState::Body;
+                                    return Poll::Ready(Some(Ok(http_body::Frame::data(
+                                        header_buf.freeze(),
+                                    ))));
+                                }
                             }
-                            Poll::Ready(Some(Err(e))) => {
-                                this.state = StreamState::Done;
-                                return Poll::Ready(Some(Err(e)));
-                            }
-                            Poll::Ready(None) => {
-                                this.current_body = None;
-                                this.state = StreamState::NextPart;
-                                return Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                                    Bytes::from_static(b"\r\n"),
-                                ))));
-                            }
-                            Poll::Pending => return Poll::Pending,
+                        } else {
+                            this.state = StreamState::Done;
+                            let mut trailer = BytesMut::with_capacity(this.boundary.len() + 6);
+                            trailer.put_slice(b"--");
+                            trailer.put_slice(this.boundary.as_bytes());
+                            trailer.put_slice(b"--\r\n");
+                            return Poll::Ready(Some(Ok(http_body::Frame::data(trailer.freeze()))));
                         }
-                    } else {
-                        this.state = StreamState::NextPart;
                     }
+                    StreamState::Body => {
+                        if let Some(ref mut body) = this.current_body {
+                            match Pin::new(body).poll_frame(cx) {
+                                Poll::Ready(Some(Ok(frame))) => {
+                                    if let Ok(data) = frame.into_data()
+                                        && !data.is_empty()
+                                    {
+                                        return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
+                                    }
+                                    continue;
+                                }
+                                Poll::Ready(Some(Err(e))) => {
+                                    this.state = StreamState::Done;
+                                    return Poll::Ready(Some(Err(e)));
+                                }
+                                Poll::Ready(None) => {
+                                    this.current_body = None;
+                                    this.state = StreamState::NextPart;
+                                    return Poll::Ready(Some(Ok(http_body::Frame::data(
+                                        Bytes::from_static(b"\r\n"),
+                                    ))));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        } else {
+                            this.state = StreamState::NextPart;
+                        }
+                    }
+                    StreamState::Done => return Poll::Ready(None),
                 }
-                StreamState::Done => return Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            matches!(self.state, StreamState::Done)
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            if matches!(self.state, StreamState::Done) {
+                http_body::SizeHint::with_exact(0)
+            } else {
+                http_body::SizeHint::new()
             }
         }
     }
 }
 
-fn write_part_headers(buf: &mut BytesMut, boundary: &str, part: &Part) {
+pub(crate) use streaming::MultipartBody;
+
+fn write_part_headers<M: ExecutionMode>(buf: &mut BytesMut, boundary: &str, part: &Part<M>) {
     //= references/rfc/rfc2046.txt#section-5.1.1
     //# transport-padding := *LWSP-char
     //#                      ; Composers MUST NOT generate
@@ -583,12 +676,12 @@ pub(crate) mod fuzz_harness {
 
     use bytes::{BufMut, Bytes, BytesMut};
     use http_body::Body;
-    use http_body_util::BodyExt;
 
     use super::{
         Multipart, Part, escape_quote, validate_boundary, validate_header_value,
         validate_part_content_type, validate_token,
     };
+    use crate::body::StreamingBody;
     use crate::error::AioductError;
 
     struct ChunkListBody {
@@ -602,19 +695,18 @@ pub(crate) mod fuzz_harness {
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, AioductError>>> {
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
             match self.chunks.next() {
-                Some(chunk) => Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
+                Some(chunk) => Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
                 None => Poll::Ready(None),
             }
         }
     }
 
     pub fn stream_part_from_chunks(name: String, chunks: Vec<Bytes>) -> Part {
-        let body = ChunkListBody {
+        let body = StreamingBody::new(ChunkListBody {
             chunks: chunks.into_iter(),
-        }
-        .boxed_unsync();
+        });
         Part::stream(name, body)
     }
 
@@ -878,9 +970,7 @@ mod tests {
 
     #[test]
     fn has_streaming_parts_true_for_stream() {
-        let body: crate::body::BoxBodySend = http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = StreamingBody::empty();
         let mp = Multipart::new().part(Part::stream("f", body));
         assert!(mp.has_streaming_parts());
     }
@@ -1044,9 +1134,7 @@ mod tests {
 
     #[test]
     fn part_stream_creates_streaming() {
-        let body: crate::body::BoxBodySend = http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = StreamingBody::empty();
         let part = Part::stream("s", body);
         assert!(part.is_streaming());
         assert_eq!(part.name, "s");
@@ -1066,9 +1154,7 @@ mod tests {
     #[test]
     fn into_bytes_skips_streaming_parts() {
         let data = bytes::Bytes::from("streamed data that should be absent");
-        let stream_body: crate::body::BoxBodySend = http_body_util::Full::new(data)
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let stream_body = StreamingBody::new(http_body_util::Full::new(data));
         let part = Part::stream("field", stream_body);
         let mp = Multipart::new().part(part);
         let bytes = mp.into_bytes();
@@ -1389,6 +1475,12 @@ mod tests {
 
 #[cfg(all(test, feature = "tokio"))]
 mod streaming_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use http_body::Body;
+    use http_body_util::BodyExt as _;
+
     use super::*;
 
     async fn collect_streaming(mp: Multipart) -> String {
@@ -1417,10 +1509,8 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn streaming_honors_custom_boundary() {
-        let stream_body: crate::body::BoxBodySend =
-            http_body_util::Full::new(Bytes::from("streamed-value"))
-                .map_err(|never| match never {})
-                .boxed_unsync();
+        let stream_body =
+            StreamingBody::new(http_body_util::Full::new(Bytes::from("streamed-value")));
         let mp = Multipart::new()
             .with_boundary("CustomStreamBoundary123")
             .unwrap()
@@ -1508,9 +1598,7 @@ mod streaming_tests {
     #[tokio::test]
     async fn streaming_with_stream_body() {
         let data = bytes::Bytes::from("streamed data");
-        let stream_body: crate::body::BoxBodySend = http_body_util::Full::new(data)
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let stream_body = StreamingBody::new(http_body_util::Full::new(data));
 
         let part = Part::stream("file", stream_body)
             .file_name("stream.bin")
@@ -1525,10 +1613,9 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn streaming_mixed_buffered_and_stream() {
-        let stream_body: crate::body::BoxBodySend =
-            http_body_util::Full::new(bytes::Bytes::from("stream content"))
-                .map_err(|never| match never {})
-                .boxed_unsync();
+        let stream_body = StreamingBody::new(http_body_util::Full::new(bytes::Bytes::from(
+            "stream content",
+        )));
 
         let mp = Multipart::new()
             .text("text_field", "text_value")
@@ -1599,11 +1686,10 @@ mod streaming_tests {
             }
         }
 
-        let body: crate::body::BoxBodySend = TrailerThenDataBody {
+        let body = StreamingBody::new(TrailerThenDataBody {
             sent_trailer: false,
             sent_data: false,
-        }
-        .boxed_unsync();
+        });
 
         let part = Part::stream("field", body);
         let mp = Multipart::new().part(part);
@@ -1635,7 +1721,7 @@ mod streaming_tests {
             }
         }
 
-        let error_body: crate::body::BoxBodySend = ErrorBody.boxed_unsync();
+        let error_body = StreamingBody::new(ErrorBody);
         let part = Part::stream("err", error_body);
         let mp = Multipart::new().part(part);
         let body = mp.into_streaming_body();
@@ -1701,7 +1787,7 @@ mod streaming_tests {
             .unwrap()
             .part(Part::stream(
                 "s",
-                EmptyThenDataBody { step: 0 }.boxed_unsync(),
+                StreamingBody::new(EmptyThenDataBody { step: 0 }),
             ));
         let mut body = mp.into_streaming_body();
         let mut collected = BytesMut::new();
@@ -1730,7 +1816,7 @@ mod streaming_tests {
         }
 
         let err = Multipart::new()
-            .part(Part::stream("t", TimeoutBody.boxed_unsync()))
+            .part(Part::stream("t", StreamingBody::new(TimeoutBody)))
             .into_streaming_body()
             .collect()
             .await
@@ -1738,6 +1824,114 @@ mod streaming_tests {
         assert!(
             matches!(err, AioductError::Timeout),
             "expected Timeout error preserved directly, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn local_multipart_streams_non_send_and_widened_parts() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::Waker;
+
+        struct LocalChunksBody {
+            chunks: std::vec::IntoIter<Bytes>,
+            emitted: Rc<Cell<usize>>,
+        }
+
+        impl Body for LocalChunksBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                match self.chunks.next() {
+                    Some(chunk) => {
+                        self.emitted.set(self.emitted.get() + 1);
+                        Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let emitted = Rc::new(Cell::new(0));
+        let local_stream = StreamingBody::local(LocalChunksBody {
+            chunks: vec![Bytes::from_static(b"hello "), Bytes::from_static(b"local")].into_iter(),
+            emitted: Rc::clone(&emitted),
+        });
+        let send_stream =
+            StreamingBody::new(http_body_util::Full::new(Bytes::from_static(b"from-send")));
+
+        let mp = Multipart::local()
+            .with_boundary("LOCAL_BOUNDARY")
+            .unwrap()
+            .text("meta", "v1")
+            .part(Part::bytes("buf", "bytes-part"))
+            .part(
+                Part::stream("local_file", local_stream)
+                    .file_name("local.txt")
+                    .mime_str("text/plain"),
+            )
+            .part(Part::stream("send_file", send_stream));
+        assert!(mp.has_streaming_parts());
+
+        let mut body = mp.into_streaming_body();
+        assert!(!body.is_end_stream());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = BytesMut::new();
+        loop {
+            match Pin::new(&mut body).poll_frame(&mut cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    out.put_slice(&frame.into_data().unwrap());
+                }
+                Poll::Ready(None) => break,
+                other => panic!("unexpected poll result: {other:?}"),
+            }
+        }
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(emitted.get(), 2);
+        assert_eq!(
+            String::from_utf8(out.to_vec()).unwrap(),
+            concat!(
+                "--LOCAL_BOUNDARY\r\n",
+                "Content-Disposition: form-data; name=\"meta\"\r\n\r\nv1\r\n",
+                "--LOCAL_BOUNDARY\r\n",
+                "Content-Disposition: form-data; name=\"buf\"\r\n\r\nbytes-part\r\n",
+                "--LOCAL_BOUNDARY\r\n",
+                "Content-Disposition: form-data; name=\"local_file\"; filename=\"local.txt\"\r\n",
+                "Content-Type: text/plain\r\n\r\nhello local\r\n",
+                "--LOCAL_BOUNDARY\r\n",
+                "Content-Disposition: form-data; name=\"send_file\"\r\n\r\nfrom-send\r\n",
+                "--LOCAL_BOUNDARY--\r\n",
+            )
+        );
+
+        // Multipart<SendMode>::into_local widens buffered + streaming parts cleanly.
+        let widened: Multipart<LocalMode> = Multipart::new()
+            .with_boundary("WIDEN")
+            .unwrap()
+            .text("a", "1")
+            .part(Part::stream(
+                "s",
+                StreamingBody::new(http_body_util::Full::new(Bytes::from_static(b"2"))),
+            ))
+            .into_local();
+        let mut body = widened.into_streaming_body();
+        let mut out = BytesMut::new();
+        while let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut cx) {
+            out.put_slice(&frame.into_data().unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(out.to_vec()).unwrap(),
+            concat!(
+                "--WIDEN\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n",
+                "--WIDEN\r\nContent-Disposition: form-data; name=\"s\"\r\n\r\n2\r\n",
+                "--WIDEN--\r\n",
+            )
         );
     }
 }

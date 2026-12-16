@@ -850,9 +850,7 @@ async fn upload(
     tag: &str,
     verify: bool,
 ) -> Result<String, String> {
-    let body = PatternBody::new(bytes, pattern)
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(PatternBody::new(bytes, pattern));
     let response = client
         .post(url)
         .map_err(|e| format!("{tag} request: {e}"))?

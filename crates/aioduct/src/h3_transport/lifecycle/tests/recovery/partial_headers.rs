@@ -150,7 +150,10 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
     let post = |path: &str, polls: Arc<AtomicUsize>| {
         let url = format!("{origin}{path}");
         let upload = request(&url.parse().unwrap(), Arc::new(()), polls).into_body();
-        client.post(&url).unwrap().body_stream(upload)
+        client
+            .post(&url)
+            .unwrap()
+            .body_stream(crate::body::StreamingBody::from_box_body(upload))
     };
     let ((peer, mut h3), warm) = futures_util::future::join(
         async {

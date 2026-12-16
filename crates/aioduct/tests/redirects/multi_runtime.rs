@@ -404,9 +404,7 @@ async fn put_303_changes_to_get_and_strips_content_headers(client: impl HttpClie
 }
 
 fn one_shot_body(payload: &'static [u8]) -> aioduct::body::StreamingBody {
-    Full::new(Bytes::from_static(payload))
-        .map_err(|never| match never {})
-        .boxed_unsync()
+    aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(payload)))
 }
 
 pub(super) fn redirect(status: StatusCode, location: String) -> H1Server {

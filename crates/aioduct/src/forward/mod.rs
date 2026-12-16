@@ -15,7 +15,6 @@ use bytes::Bytes;
 use http::Uri;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Body;
-use http_body_util::BodyExt;
 
 use crate::body::BoxBodySend;
 use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngine};
@@ -818,10 +817,11 @@ where
         let request_trailer_policy = plan.request_trailer_policy();
 
         let mut boxed_body: BoxBodySend =
-            TrailerSanitizedBody::new(body, request_trailer_policy).boxed_unsync();
+            Box::pin(TrailerSanitizedBody::new(body, request_trailer_policy));
         if let Some(duration) = write_timeout {
-            boxed_body =
-                crate::timeout::WriteTimeoutBody::<_, R>::new(boxed_body, duration).boxed_unsync();
+            boxed_body = Box::pin(crate::timeout::WriteTimeoutBody::<_, R>::new(
+                boxed_body, duration,
+            ));
         }
 
         let mut request = http::Request::from_parts(parts, boxed_body);

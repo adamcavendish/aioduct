@@ -1001,11 +1001,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn request_body_streaming_try_clone_returns_none() {
-        use crate::body::RequestBody;
-        use http_body_util::BodyExt;
-        let streaming_body: crate::body::BoxBodySend = http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        use crate::body::{RequestBody, StreamingBody};
+        let streaming_body = StreamingBody::empty();
         let body = RequestBody::Streaming(streaming_body);
         assert!(body.try_clone().is_none());
     }

@@ -173,9 +173,8 @@ async fn streaming_request_body_limit_notifies_rejection() {
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
-    let body: crate::body::BoxBodySend = full_body(b"abcd")
-        .map_err(map_wasi_body_error)
-        .boxed_unsync();
+    let body: crate::body::BoxBodySend =
+        crate::body::box_send_body(full_body(b"abcd").map_err(map_wasi_body_error));
     let err = RequestLimitBody::new_policy(body, policy.body_limit, &policy)
         .collect()
         .await

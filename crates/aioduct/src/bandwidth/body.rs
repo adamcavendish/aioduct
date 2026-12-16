@@ -194,7 +194,7 @@ mod tokio_tests {
     }
 
     fn boxed_body(chunk: Bytes) -> BoxBodySend {
-        OneChunkBody { data: Some(chunk) }.boxed_unsync()
+        crate::body::box_send_body(OneChunkBody { data: Some(chunk) })
     }
 
     fn local_body(chunk: Bytes) -> crate::response::ResponseBody<crate::mode::LocalMode> {
@@ -357,7 +357,7 @@ mod tokio_tests {
             }
         }
 
-        let body: BoxBodySend = TrailerBody { sent_data: false }.boxed_unsync();
+        let body: BoxBodySend = crate::body::box_send_body(TrailerBody { sent_data: false });
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -399,7 +399,7 @@ mod tokio_tests {
             }
         }
 
-        let body: BoxBodySend = ErrorBody.boxed_unsync();
+        let body: BoxBodySend = crate::body::box_send_body(ErrorBody);
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -427,7 +427,7 @@ mod tokio_tests {
             }
         }
 
-        let body: BoxBodySend = PendingBody.boxed_unsync();
+        let body: BoxBodySend = crate::body::box_send_body(PendingBody);
         let bw = BandwidthLimiter::new(1024);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
         let mut cx = Context::from_waker(std::task::Waker::noop());

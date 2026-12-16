@@ -153,3 +153,148 @@ fn explicit_h3_on_local_returns_unsupported_before_dialing() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn compio_uploads_non_send_streaming_body_and_local_multipart_with_write_timeout() {
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll};
+
+    struct LocalChunksBody {
+        chunks: std::vec::IntoIter<Bytes>,
+        polls: Rc<Cell<usize>>,
+    }
+
+    impl http_body::Body for LocalChunksBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            self.polls.set(self.polls.get() + 1);
+            match self.chunks.next() {
+                Some(chunk) => Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    struct LocalPendingBody(Rc<Cell<usize>>);
+
+    impl http_body::Body for LocalPendingBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            self.0.set(self.0.get() + 1);
+            Poll::Pending
+        }
+    }
+
+    let addr = start_server_with_tokio(|req| async move {
+        let content_type = req
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let mut resp = Response::new(Full::new(body));
+        if !content_type.is_empty() {
+            resp.headers_mut().insert(
+                "x-echo-content-type",
+                http::HeaderValue::from_str(&content_type).unwrap(),
+            );
+        }
+        Ok::<_, Infallible>(resp)
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let client = CompioClient::new();
+
+        // 1. Direct !Send StreamingBody<LocalMode> upload (with write_timeout enabled).
+        let polls = Rc::new(Cell::new(0));
+        let body = aioduct::body::StreamingBody::local(LocalChunksBody {
+            chunks: vec![
+                Bytes::from_static(b"compio-"),
+                Bytes::from_static(b"local-"),
+                Bytes::from_static(b"stream"),
+            ]
+            .into_iter(),
+            polls: Rc::clone(&polls),
+        });
+        let resp = client
+            .post(&format!("http://{addr}/upload"))
+            .unwrap()
+            .write_timeout(Duration::from_secs(5))
+            .body_stream(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "compio-local-stream");
+        assert!(polls.get() >= 3);
+
+        // 2. LocalMode Multipart mixing buffered parts + !Send streaming part.
+        let mp_polls = Rc::new(Cell::new(0));
+        let part_stream = aioduct::body::StreamingBody::local(LocalChunksBody {
+            chunks: vec![Bytes::from_static(b"part-one-"), Bytes::from_static(b"two")].into_iter(),
+            polls: Rc::clone(&mp_polls),
+        });
+        let form = aioduct::Multipart::local()
+            .with_boundary("COMPIO_LOCAL_MP")
+            .unwrap()
+            .text("field", "hello")
+            .part(
+                aioduct::Part::stream("upload", part_stream)
+                    .file_name("local.bin")
+                    .mime_str("application/octet-stream"),
+            );
+        let resp = client
+            .post(&format!("http://{addr}/multipart"))
+            .unwrap()
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-echo-content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "multipart/form-data; boundary=\"COMPIO_LOCAL_MP\""
+        );
+        let echoed = resp.text().await.unwrap();
+        assert!(echoed.contains("name=\"field\"\r\n\r\nhello\r\n"), "{echoed}");
+        assert!(
+            echoed.contains("name=\"upload\"; filename=\"local.bin\"\r\nContent-Type: application/octet-stream\r\n\r\npart-one-two\r\n"),
+            "{echoed}"
+        );
+        assert!(mp_polls.get() >= 2);
+
+        // 3. Stalled !Send StreamingBody<LocalMode> triggers WriteTimeout.
+        let stalled_polls = Rc::new(Cell::new(0));
+        let stalled = aioduct::body::StreamingBody::local(LocalPendingBody(Rc::clone(&stalled_polls)));
+        let err = client
+            .post(&format!("http://{addr}/stalled"))
+            .unwrap()
+            .write_timeout(Duration::from_millis(80))
+            .body_stream(stalled)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.inner().unwrap_or(&err).is_write_timeout(),
+            "expected WriteTimeout, got {err:?}"
+        );
+        assert!(stalled_polls.get() >= 1);
+    });
+}

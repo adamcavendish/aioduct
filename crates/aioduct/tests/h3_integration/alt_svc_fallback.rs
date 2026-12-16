@@ -295,9 +295,7 @@ async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: us
     } else {
         None
     };
-    let body = Full::new(Bytes::from_static(b"one-shot upload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
     let mut held = Box::pin(client.post(&url("/held")).unwrap().body_stream(body).send());
     tokio::select! {
         result = &mut held => panic!("first peer closed before rotation: {result:?}"),
@@ -532,9 +530,7 @@ async fn check_one_shot_fallback(capped: bool) {
     let client = builder.build().unwrap();
     let url = format!("https://localhost:{}/fallback", tcp_addr.port());
     seed_alt_svc(&client, &url).await;
-    let body = Full::new(Bytes::from_static(b"one-shot upload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
 
     let response = client
         .post(&url)
@@ -652,9 +648,9 @@ async fn version_fallback_requires_both_an_idempotent_method_and_a_reproducible_
             let request = if buffered {
                 client.post(&url).unwrap().body("one-shot upload")
             } else {
-                let body = Full::new(Bytes::from_static(b"one-shot upload"))
-                    .map_err(|never| match never {})
-                    .boxed_unsync();
+                let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(
+                    b"one-shot upload",
+                )));
                 client.put(&url).unwrap().body_stream(body)
             };
             let error = request.send().await.unwrap_err();
@@ -1457,9 +1453,9 @@ async fn peer_close_codes_reach_the_caller_and_preserve_the_advertisement() {
                 assert_eq!(response.text().await.unwrap(), "h3");
             }
 
-            let body = Full::new(Bytes::from_static(b"one-shot upload"))
-                .map_err(|never| match never {})
-                .boxed_unsync();
+            let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(
+                b"one-shot upload",
+            )));
             let error = client
                 .post(&format!("{origin}/close"))
                 .unwrap()

@@ -5,7 +5,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http_body_util::BodyExt as _;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -108,11 +107,12 @@ async fn h3_no_reuse_returns_early_response_and_continues_upload() {
         }
     })
     .await;
-    let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
-        let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
-    }))
-    .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(
+        futures_util::stream::once(async move {
+            let data = release_rx.await.expect("upload release sender dropped");
+            Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
+        }),
+    ));
 
     let sending = tokio::spawn(async move {
         no_reuse_client()
@@ -170,11 +170,12 @@ async fn h3_completed_upload_keeps_pending_response_read_alive() {
         }
     })
     .await;
-    let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
-        let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
-    }))
-    .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(
+        futures_util::stream::once(async move {
+            let data = release_rx.await.expect("upload release sender dropped");
+            Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
+        }),
+    ));
     let request = tokio::spawn(async move {
         client(None)
             .post(&format!("https://127.0.0.1:{}/complete", addr.port()))
@@ -215,10 +216,9 @@ async fn h3_dropping_early_response_cancels_pending_upload() {
     })
     .await;
     let dropped = Arc::new(AtomicBool::new(false));
-    let body = PendingBody {
+    let body = aioduct::body::StreamingBody::new(PendingBody {
         dropped: dropped.clone(),
-    }
-    .boxed_unsync();
+    });
 
     let response = client(None)
         .post(&format!("https://127.0.0.1:{}/cancel", addr.port()))
@@ -254,10 +254,9 @@ async fn h3_request_timeout_cancels_pending_upload() {
     })
     .await;
     let dropped = Arc::new(AtomicBool::new(false));
-    let body = PendingBody {
+    let body = aioduct::body::StreamingBody::new(PendingBody {
         dropped: dropped.clone(),
-    }
-    .boxed_unsync();
+    });
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
@@ -311,11 +310,12 @@ async fn early_response_after_stop(code: h3::error::Code) {
             stream.stop_sending(code);
         })
         .await;
-    let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
-        let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
-    }))
-    .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(
+        futures_util::stream::once(async move {
+            let data = release_rx.await.expect("upload release sender dropped");
+            Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
+        }),
+    ));
 
     let client = client(None);
     let response = client
@@ -357,10 +357,9 @@ async fn h3_detached_producer_timeout_resets_upload_without_replacing_response()
     })
     .await;
     let dropped = Arc::new(AtomicBool::new(false));
-    let body = PendingBody {
+    let body = aioduct::body::StreamingBody::new(PendingBody {
         dropped: dropped.clone(),
-    }
-    .boxed_unsync();
+    });
 
     let response = client(Some(Duration::from_millis(100)))
         .post(&format!("https://127.0.0.1:{}/queued", addr.port()))

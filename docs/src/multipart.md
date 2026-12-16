@@ -99,6 +99,19 @@ async fn main() -> Result<(), aioduct::AioductError> {
 }
 ```
 
+## Streaming Parts and Execution Modes
+
+Use `Part::stream(name, body)` to stream large part payloads without buffering
+them in memory:
+
+- `Multipart::new()` constructs a `Multipart<SendMode>` for poll-based clients
+  (`TokioClient`, `SmolClient`) using `StreamingBody::new(...)`.
+- `Multipart::local()` constructs a `Multipart<LocalMode>` for thread-local
+  clients (`CompioClient`) so `!Send` parts wrapped with
+  `StreamingBody::local(...)` can be combined freely with buffered parts and
+  `SendMode` parts. `CompioClient::multipart(...)` also accepts a `Multipart<SendMode>`
+  directly via `From`.
+
 ## Wire Format
 
 The generated body follows RFC 2046 multipart encoding:

@@ -2,11 +2,9 @@ use super::*;
 use http_body_util::BodyExt;
 
 fn empty_body() -> ResponseBody {
-    ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::new())
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    )
+    ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+    ))
 }
 
 fn make_response(status: u16) -> Response {
@@ -364,11 +362,9 @@ fn links_parsed_from_header() {
 
 #[tokio::test]
 async fn bytes_returns_body() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("hello"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("hello")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let bytes = resp.bytes().await.unwrap();
@@ -377,11 +373,9 @@ async fn bytes_returns_body() {
 
 #[tokio::test]
 async fn text_returns_string() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("world"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("world")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let text = resp.text().await.unwrap();
@@ -390,9 +384,9 @@ async fn text_returns_string() {
 
 #[test]
 fn from_boxed_constructor() {
-    let boxed_body: BoxBodySend = http_body_util::Full::new(bytes::Bytes::new())
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let boxed_body: BoxBodySend = crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+    );
     let inner = http::Response::builder().body(boxed_body).unwrap();
     let resp: Response = Response::from_boxed(inner, "http://example.com".parse().unwrap());
     assert_eq!(resp.status(), StatusCode::OK);
@@ -412,42 +406,34 @@ fn error_for_status_ref_5xx() {
 
 #[test]
 fn is_end_stream_empty_boxed() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Empty::new().map_err(|never| match never {}),
+    ));
     assert!(http_body::Body::is_end_stream(&body));
 }
 
 #[test]
 fn is_end_stream_non_empty_boxed() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("data"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("data")).map_err(|never| match never {}),
+    ));
     assert!(!http_body::Body::is_end_stream(&body));
 }
 
 #[test]
 fn size_hint_empty_boxed() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Empty::new().map_err(|never| match never {}),
+    ));
     let hint = http_body::Body::size_hint(&body);
     assert_eq!(hint.exact(), Some(0));
 }
 
 #[test]
 fn size_hint_full_boxed() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("hello"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("hello")).map_err(|never| match never {}),
+    ));
     let hint = http_body::Body::size_hint(&body);
     assert_eq!(hint.exact(), Some(5));
 }
@@ -467,11 +453,10 @@ fn error_for_status_ref_1xx_is_ok() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_valid() {
-    let body = ResponseBody::<SendMode>::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from(r#"{"key":"value"}"#))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+            .map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let result: Result<serde_json::Value, _> = resp.json().await;
@@ -482,11 +467,9 @@ async fn json_valid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_invalid() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("not json"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("not json")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let result: Result<serde_json::Value, _> = resp.json().await;
@@ -496,13 +479,12 @@ async fn json_invalid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_matching_content_type() {
-    let body = ResponseBody::<SendMode>::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from(
             r#"{"type":"about:blank","title":"Not Found","status":404}"#,
         ))
-        .map_err(|never| match never {})
-        .boxed_unsync(),
-    );
+        .map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder()
         .header("content-type", "application/problem+json")
         .body(body)
@@ -517,11 +499,9 @@ async fn problem_details_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_non_matching_content_type() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("{}"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("{}")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder()
         .header("content-type", "application/json")
         .body(body)
@@ -533,11 +513,9 @@ async fn problem_details_non_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_no_content_type() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("{}"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("{}")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     assert!(resp.problem_details().await.is_none());
@@ -545,11 +523,10 @@ async fn problem_details_no_content_type() {
 
 #[tokio::test]
 async fn text_non_utf8() {
-    let body = ResponseBody::<SendMode>::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from(vec![0xff, 0xfe, 0x41]))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+            .map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let result = resp.text().await;
@@ -612,11 +589,10 @@ fn tls_info_initially_none_and_remote_addr_none() {
 #[tokio::test]
 async fn text_with_charset_latin1() {
     // Latin-1 encoded byte 0xe9 is 'e' with acute accent
-    let body = ResponseBody::<SendMode>::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+            .map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder()
         .header("content-type", "text/plain; charset=iso-8859-1")
         .body(body)
@@ -629,11 +605,9 @@ async fn text_with_charset_latin1() {
 #[cfg(feature = "charset")]
 #[tokio::test]
 async fn text_with_charset_defaults_to_utf8() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("hello utf8"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("hello utf8")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder()
         .header("content-type", "text/plain")
         .body(body)
@@ -647,9 +621,9 @@ async fn text_with_charset_defaults_to_utf8() {
 fn into_boxed_from_incoming_variant() {
     // Test the Incoming variant's into_boxed() path
     // We can't easily create a real Incoming, so test via from_boxed path
-    let boxed: BoxBodySend = http_body_util::Full::new(bytes::Bytes::from("test"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let boxed: BoxBodySend = crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("test")).map_err(|never| match never {}),
+    );
     let body = ResponseBody::<SendMode>::from_boxed(boxed);
     // Verify the body has data
     assert!(!http_body::Body::is_end_stream(&body));
@@ -659,11 +633,9 @@ fn into_boxed_from_incoming_variant() {
 
 #[test]
 fn decompress_passthrough_no_encoding() {
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("raw"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("raw")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let accept = crate::decompress::AcceptEncoding::default();
@@ -686,11 +658,9 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
     let encoded = encoder.finish().unwrap();
     let slice = bytes::Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
 
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(slice.clone())
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(slice.clone()).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
         .header(http::header::CONTENT_ENCODING, "gzip")
@@ -727,11 +697,9 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
 fn decompress_skips_204_and_304_and_preserves_headers() {
     let accept = crate::decompress::AcceptEncoding::default();
     for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
-        let body = ResponseBody::<SendMode>::from_boxed(
-            http_body_util::Empty::new()
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        );
+        let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+            http_body_util::Empty::new().map_err(|never| match never {}),
+        ));
         let inner = http::Response::builder()
             .status(status)
             .header(http::header::CONTENT_ENCODING, "gzip")
@@ -761,11 +729,9 @@ fn decompress_skips_204_and_304_and_preserves_headers() {
 #[test]
 fn apply_read_timeout_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("timeout"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("timeout")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let resp = resp.apply_read_timeout::<TokioRuntime>(std::time::Duration::from_secs(5));
@@ -776,11 +742,9 @@ fn apply_read_timeout_wraps_body() {
 #[test]
 fn apply_bandwidth_limit_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBody::<SendMode>::from_boxed(
-        http_body_util::Full::new(bytes::Bytes::from("limited"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
+    let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from("limited")).map_err(|never| match never {}),
+    ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let limiter = crate::bandwidth::BandwidthLimiter::new(1024);

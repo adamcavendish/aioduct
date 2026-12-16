@@ -6,7 +6,6 @@ use std::task::Poll;
 use aioduct_test_server::ConnectionCounter;
 use bytes::Bytes;
 use futures_util::future::{Either, select};
-use http_body_util::BodyExt;
 
 use super::super::poll;
 use super::*;
@@ -182,11 +181,11 @@ async fn poll_through_submission<F: Future>(request: Pin<&mut F>, acquired: ones
     ));
 }
 
-fn upload() -> (crate::body::BoxBodySend, std::sync::Weak<[u8]>) {
+fn upload() -> (crate::body::StreamingBody, std::sync::Weak<[u8]>) {
     let data: Arc<[u8]> = Arc::from(&b"one-shot upload"[..]);
     let owner = Arc::downgrade(&data);
-    let body = http_body_util::Full::new(Bytes::from_owner(data)).map_err(|never| match never {});
-    (body.boxed_unsync(), owner)
+    let body = crate::body::StreamingBody::new(http_body_util::Full::new(Bytes::from_owner(data)));
+    (body, owner)
 }
 
 fn assert_request_timeout(error: impl Into<crate::AioductError>) {

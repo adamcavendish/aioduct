@@ -15,6 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::Uri;
 #[cfg(feature = "compio")]
 use http_body::{Body, Frame};
+#[cfg(feature = "compio")]
 use http_body_util::BodyExt;
 #[cfg(feature = "compio")]
 use pin_project_lite::pin_project;
@@ -145,7 +146,7 @@ where
             let (parts, body) = response.into_http_response().into_parts();
             Ok(HostResponse::new(http::Response::from_parts(
                 parts,
-                body.boxed_unsync(),
+                Box::pin(body),
             )))
         })
     }
@@ -339,7 +340,7 @@ where
     );
     Ok(HostResponse::new(http::Response::from_parts(
         parts,
-        ChannelBody::new(body_receiver, false).boxed_unsync(),
+        Box::pin(ChannelBody::new(body_receiver, false)),
     )))
 }
 

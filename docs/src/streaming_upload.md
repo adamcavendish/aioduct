@@ -4,10 +4,12 @@ aioduct supports streaming request bodies for large file uploads without bufferi
 
 ## RequestBody
 
-Internally, request bodies are represented as `RequestBody`, which has two variants:
+Internally, request bodies are represented as `RequestBody<M = SendMode>`, which has two variants:
 
-- **Buffered** — an in-memory `Bytes` buffer (used by `.body()`, `.json()`, `.form()`, `.multipart()`)
-- **Streaming** — a `StreamingBody` that produces chunks on demand
+- **Buffered** — an in-memory `Bytes` buffer (used by `.body()`, `.json()`, `.form()`, and buffered `.multipart()`)
+- **Streaming** — a `StreamingBody<M>` that produces chunks on demand:
+  - `StreamingBody::new(body)` boxes any `Send` `http_body::Body<Data = Bytes>` whose error converts into `AioductError` (including `Infallible`, `std::io::Error`, `hyper::Error`, and `AioductError`) for `SendMode` runtimes (`TokioClient`, `SmolClient`).
+  - `StreamingBody::local(body)` boxes any thread-local (`!Send`) `http_body::Body<Data = Bytes>` for `LocalMode` runtimes (`CompioClient`). `CompioClient::body_stream` also accepts `StreamingBody<SendMode>` via `From` / `.into_local()`.
 
 Buffered bodies can be retried and redirected automatically. Streaming bodies are consumed on first use — retries and 307/308 redirects that preserve the body will send an empty body on subsequent attempts.
 
@@ -32,7 +34,7 @@ let client = TokioClient::builder()
 ```rust,no_run
 use aioduct::{TokioClient, body::StreamingBody};
 use bytes::Bytes;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::StreamBody;
 use futures_util::stream;
 
 #[tokio::main]
@@ -41,11 +43,11 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
     // Create a stream of body frames
     let chunks = vec![
-        Ok(hyper::body::Frame::data(Bytes::from("chunk 1 "))),
+        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from("chunk 1 "))),
         Ok(hyper::body::Frame::data(Bytes::from("chunk 2 "))),
         Ok(hyper::body::Frame::data(Bytes::from("chunk 3"))),
     ];
-    let body: StreamingBody = StreamBody::new(stream::iter(chunks)).boxed_unsync();
+    let body = StreamingBody::new(StreamBody::new(stream::iter(chunks)));
 
     let resp = client
         .post("http://httpbin.org/post")?
@@ -62,9 +64,7 @@ async fn main() -> Result<(), aioduct::AioductError> {
 
 ```rust,no_run
 use aioduct::{TokioClient, body::StreamingBody};
-use bytes::Bytes;
-use http_body_util::{BodyExt, StreamBody};
-use tokio::io::AsyncReadExt;
+use http_body_util::StreamBody;
 
 #[tokio::main]
 async fn main() -> Result<(), aioduct::AioductError> {
@@ -76,11 +76,9 @@ async fn main() -> Result<(), aioduct::AioductError> {
     let reader = tokio::io::BufReader::new(file);
     let stream = tokio_util::io::ReaderStream::new(reader);
     let mapped = futures_util::StreamExt::map(stream, |result| {
-        result
-            .map(|bytes| hyper::body::Frame::data(bytes))
-            .map_err(|e| aioduct::AioductError::Io(e))
+        result.map(hyper::body::Frame::data)
     });
-    let body: StreamingBody = StreamBody::new(mapped).boxed_unsync();
+    let body = StreamingBody::new(StreamBody::new(mapped));
 
     let resp = client
         .put("https://httpbin.org/put")?

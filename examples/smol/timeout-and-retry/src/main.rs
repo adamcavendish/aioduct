@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use aioduct::{RetryConfig, RetryDecision, SmolClient};
+use aioduct::{RetryConfig, RetryDecision, SmolClient, body::StreamingBody};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::Full;
 
 fn observed_retries(attempts: Arc<AtomicU32>) -> RetryConfig {
     RetryConfig::default()
@@ -78,9 +78,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         // Streaming bodies are one-shot. A retryable response is returned without
         // replaying the request with an empty or partially consumed body.
         let one_shot_attempts = Arc::new(AtomicU32::new(0));
-        let body = Full::new(Bytes::from_static(b"one-shot upload"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
         let one_shot = client
             .put("https://httpbin.org/status/503")?
             .body_stream(body)

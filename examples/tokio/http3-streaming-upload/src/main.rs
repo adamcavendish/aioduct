@@ -1,8 +1,7 @@
 use std::time::Duration;
 
-use aioduct::TokioClient;
+use aioduct::{TokioClient, body::StreamingBody};
 use bytes::{Buf as _, Bytes};
-use http_body_util::BodyExt as _;
 
 fn h3_client(write_timeout: Duration) -> Result<TokioClient, aioduct::AioductError> {
     TokioClient::builder()
@@ -36,7 +35,7 @@ async fn stream_ordered_chunks() -> Result<(), aioduct::AioductError> {
             &index.to_be_bytes(),
         )))
     }));
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = StreamingBody::new(http_body_util::StreamBody::new(frames));
     let url = format!("https://127.0.0.1:{}/upload", address.port());
     let response = h3_client(Duration::from_secs(1))?
         .post(&url)?
@@ -60,7 +59,7 @@ async fn demonstrate_write_timeout() -> Result<(), aioduct::AioductError> {
         .await;
     let frames =
         futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>>();
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = StreamingBody::new(http_body_util::StreamBody::new(frames));
     let url = format!("https://127.0.0.1:{}/stalled", address.port());
     let error = h3_client(Duration::from_millis(100))?
         .post(&url)?
@@ -88,7 +87,7 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
     let frames = futures_util::stream::iter([Ok::<_, aioduct::AioductError>(
         hyper::body::Frame::trailers(trailers),
     )]);
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = StreamingBody::new(http_body_util::StreamBody::new(frames));
     let url = format!("https://127.0.0.1:{}/trailers", address.port());
     let error = h3_client(Duration::from_secs(1))?
         .post(&url)?

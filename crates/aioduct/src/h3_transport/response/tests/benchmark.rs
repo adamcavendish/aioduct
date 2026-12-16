@@ -26,10 +26,10 @@ fn measure(managed: bool, frames: usize, requests: usize) -> f64 {
     let mut cx = Context::from_waker(&waker);
     let start = Instant::now();
     for _ in 0..requests {
-        let mut body = if managed {
-            owners.register(Frames(black_box(frames))).boxed_unsync()
+        let mut body: crate::body::BoxBodySend = if managed {
+            crate::body::box_send_body(owners.register(Frames(black_box(frames))))
         } else {
-            Frames(black_box(frames)).boxed_unsync()
+            crate::body::box_send_body(Frames(black_box(frames)))
         };
         for _ in 0..frames {
             assert!(matches!(

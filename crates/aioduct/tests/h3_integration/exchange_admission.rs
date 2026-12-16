@@ -548,8 +548,6 @@ async fn finite_h3_budget_reuses_remaining_slots_then_retires_without_a_waiter()
 
 #[tokio::test]
 async fn one_shot_post_completes_beside_live_sse_on_the_same_connection() {
-    use http_body_util::BodyExt as _;
-
     let (server, count, release) = gated_sse_server().await;
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -572,9 +570,8 @@ async fn one_shot_post_completes_beside_live_sse_on_the_same_connection() {
     assert!(
         matches!(events.next().await.unwrap().unwrap(), SseEvent::Message(m) if m.data == "first")
     );
-    let body = http_body_util::Full::new(Bytes::from_static(b"once"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body =
+        aioduct::body::StreamingBody::new(http_body_util::Full::new(Bytes::from_static(b"once")));
     let upload = client
         .post(&format!("https://{server}/upload"))
         .unwrap()
@@ -646,7 +643,6 @@ async fn forwarded_streaming_post_uses_a_fresh_connection_beside_live_sse() {
 #[tokio::test]
 async fn response_eof_keeps_a_detached_upload_live_while_a_fresh_dial_waits() {
     use bytes::Buf as _;
-    use http_body_util::BodyExt as _;
 
     let (received, mut peer_data) = tokio::sync::mpsc::unbounded_channel();
     let (server, _, count) = h3_server_streaming(move |request, mut stream| {
@@ -673,19 +669,22 @@ async fn response_eof_keeps_a_detached_upload_live_while_a_fresh_dial_waits() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let (body, frames) = futures_channel::mpsc::unbounded();
+    let (body, frames) = futures_channel::mpsc::unbounded::<
+        Result<http_body::Frame<Bytes>, aioduct::AioductError>,
+    >();
     let response = client
         .post(&format!("https://{server}/early"))
         .unwrap()
-        .body_stream(http_body_util::StreamBody::new(frames).boxed_unsync())
+        .body_stream(aioduct::body::StreamingBody::new(
+            http_body_util::StreamBody::new(frames),
+        ))
         .send()
         .await
         .unwrap();
     assert!(response.bytes().await.unwrap().is_empty());
 
-    let one_shot = http_body_util::Full::new(Bytes::from_static(b"once"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let one_shot =
+        aioduct::body::StreamingBody::new(http_body_util::Full::new(Bytes::from_static(b"once")));
     let mut fresh = Box::pin(
         client
             .post(&format!("https://{server}/next"))

@@ -167,8 +167,7 @@ impl SseStream<SendMode> {
     pub(crate) fn new<B: Body<Data = bytes::Bytes, Error = AioductError> + Send + 'static>(
         body: B,
     ) -> Self {
-        use http_body_util::BodyExt;
-        Self::from_response_body(ResponseBody::from_boxed(body.boxed_unsync()))
+        Self::from_response_body(ResponseBody::from_boxed(crate::body::box_send_body(body)))
     }
 }
 
@@ -204,9 +203,10 @@ mod tests {
     }
 
     fn send_body(data: &[u8]) -> crate::body::BoxBodySend {
-        http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
-            .map_err(|never| match never {})
-            .boxed_unsync()
+        crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
+                .map_err(|never| match never {}),
+        )
     }
 
     fn local_body(data: &[u8]) -> crate::response::ResponseBody<crate::mode::LocalMode> {
@@ -322,7 +322,7 @@ mod tests {
             }
         }
 
-        let body: crate::body::BoxBodySend = http_body_util::BodyExt::boxed_unsync(ErrorBody);
+        let body: crate::body::BoxBodySend = crate::body::box_send_body(ErrorBody);
         let mut stream = SseStream::new(body);
         let result = stream.next().await;
         assert!(result.is_some());

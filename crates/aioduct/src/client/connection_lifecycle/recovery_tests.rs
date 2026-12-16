@@ -17,9 +17,9 @@ use std::task::Poll;
 type Core = HttpEngineCore<BoxBodySend>;
 
 fn test_request_body(bytes: &'static [u8]) -> BoxBodySend {
-    http_body_util::Full::new(bytes::Bytes::from_static(bytes))
-        .map_err(|never| match never {})
-        .boxed_unsync()
+    crate::body::box_send_body(
+        http_body_util::Full::new(bytes::Bytes::from_static(bytes)).map_err(|never| match never {}),
+    )
 }
 
 async fn assert_recovered_request(
@@ -377,7 +377,9 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
         .post(&url)
         .unwrap()
         .h2c_prior_knowledge()
-        .body_stream(test_request_body(b"one shot"))
+        .body_stream(crate::body::StreamingBody::from_box_body(
+            test_request_body(b"one shot"),
+        ))
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
@@ -444,7 +446,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     let stream = futures_util::stream::iter([Ok::<_, crate::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from_static(b"one-shot-upload")),
     )]);
-    let body: BoxBodySend = http_body_util::StreamBody::new(stream).boxed_unsync();
+    let body: BoxBodySend = crate::body::box_send_body(http_body_util::StreamBody::new(stream));
     let request = http::Request::post("/upload")
         .header(http::header::HOST, addr.to_string())
         .header(http::header::CONTENT_LENGTH, "15")

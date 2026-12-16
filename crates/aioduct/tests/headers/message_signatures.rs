@@ -542,9 +542,7 @@ async fn automatic_content_digest_rejects_streaming_body_without_manual_digest()
         .automatic_content_digest(true)
         .build()
         .unwrap();
-    let stream_body = Full::new(Bytes::from_static(b"hello"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream_body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"hello")));
     let err = client
         .post(&format!("http://{addr}/digest"))
         .unwrap()
@@ -594,9 +592,7 @@ async fn automatic_content_digest_accepts_streaming_body_with_explicit_helper_va
         0x98, 0x24,
     ])
     .unwrap();
-    let stream_body = Full::new(Bytes::from_static(b"hello"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream_body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"hello")));
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)

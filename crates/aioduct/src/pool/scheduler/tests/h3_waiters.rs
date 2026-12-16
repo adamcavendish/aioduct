@@ -3,7 +3,6 @@ use crate::h3_transport::test_peer::{accept_sse, endpoint};
 use crate::{AioductError, Response, SseEvent, TokioClient};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
-use http_body_util::BodyExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Peer = h3::server::Connection<h3_quinn::Connection, Bytes>;
@@ -21,12 +20,16 @@ fn post<'a>(
     let count = polls.clone();
     let body = futures_util::stream::once(async move {
         count.fetch_add(1, Ordering::SeqCst);
-        Ok(http_body::Frame::data(Bytes::from_static(path.as_bytes())))
+        Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from_static(
+            path.as_bytes(),
+        )))
     });
     let request = client
         .post(&format!("{origin}{path}"))
         .unwrap()
-        .body_stream(http_body_util::StreamBody::new(body).boxed_unsync())
+        .body_stream(crate::body::StreamingBody::new(
+            http_body_util::StreamBody::new(body),
+        ))
         .timeout(timeout);
     (request.send(), polls)
 }

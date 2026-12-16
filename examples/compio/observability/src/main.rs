@@ -5,7 +5,7 @@ use std::time::Duration;
 use aioduct::{CompioClient, RetryConfig};
 use bytes::Bytes;
 use futures_util::stream;
-use http_body_util::{BodyExt as _, StreamBody};
+use http_body_util::StreamBody;
 use hyper::body::Frame;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,13 +85,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         observer.application_line("HTTP", format!("body · {}", response.text().await?));
 
         observer.section(6, "failed upload · body error before response selection");
-        let request_body = StreamBody::new(stream::iter(vec![Err::<Frame<Bytes>, _>(
-            aioduct::AioductError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "intentional upload fixture failure",
-            )),
-        )]))
-        .boxed_unsync();
+        let request_body =
+            aioduct::body::StreamingBody::local(StreamBody::new(stream::iter(vec![Err::<
+                Frame<Bytes>,
+                _,
+            >(
+                aioduct::AioductError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "intentional upload fixture failure",
+                )),
+            )])));
         let result = client
             .post(&fixture.url("/upload"))?
             .observation_context(6)

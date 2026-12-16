@@ -27,7 +27,7 @@ where
         method: Method,
         original_uri: Uri,
         headers: HeaderMap,
-        body: Option<RequestBody>,
+        body: Option<RequestBody<LocalMode>>,
         version: Option<Version>,
         timeouts: AttemptTimeouts,
         write_timeout: Option<Duration>,
@@ -83,8 +83,7 @@ where
                     force_addr,
                     body_replayability,
                 }) => {
-                    let request =
-                        request.map(|body| body.into_box_body::<R, LocalMode>(write_timeout));
+                    let request = request.map(|body| body.into_box_body::<R>(write_timeout));
                     let result = self
                         .execute_single_local(
                             request,

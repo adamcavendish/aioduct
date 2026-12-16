@@ -65,16 +65,14 @@ async fn start_h1_forwarder(
                                 }
                                 let response: http::Response<StreamingBody> =
                                     match forward.send().await {
-                                        Ok(response) => response
-                                            .into_http_response()
-                                            .map(|body| body.boxed_unsync()),
+                                        Ok(response) => {
+                                            response.into_http_response().map(StreamingBody::new)
+                                        }
                                         Err(error) => Response::builder()
                                             .status(http::StatusCode::BAD_GATEWAY)
-                                            .body(
-                                                Full::new(Bytes::from(error.to_string()))
-                                                    .map_err(|never| match never {})
-                                                    .boxed_unsync(),
-                                            )
+                                            .body(StreamingBody::new(Full::new(Bytes::from(
+                                                error.to_string(),
+                                            ))))
                                             .unwrap(),
                                     };
                                 Ok::<_, Infallible>(response)
@@ -110,16 +108,14 @@ async fn start_h2_forwarder(
                             async move {
                                 let response: http::Response<StreamingBody> =
                                     match client.forward(request).upstream(upstream).send().await {
-                                        Ok(response) => response
-                                            .into_http_response()
-                                            .map(|body| body.boxed_unsync()),
+                                        Ok(response) => {
+                                            response.into_http_response().map(StreamingBody::new)
+                                        }
                                         Err(error) => Response::builder()
                                             .status(http::StatusCode::BAD_GATEWAY)
-                                            .body(
-                                                Full::new(Bytes::from(error.to_string()))
-                                                    .map_err(|never| match never {})
-                                                    .boxed_unsync(),
-                                            )
+                                            .body(StreamingBody::new(Full::new(Bytes::from(
+                                                error.to_string(),
+                                            ))))
                                             .unwrap(),
                                     };
                                 Ok::<_, Infallible>(response)

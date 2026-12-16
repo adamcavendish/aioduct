@@ -442,9 +442,9 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::BoxBodySend = http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Empty::new().map_err(|never| match never {}),
+        );
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
         assert!(body.is_end_stream());
     }
@@ -455,9 +455,9 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("hello"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("hello")).map_err(|never| match never {}),
+        );
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
         assert_eq!(body.size_hint().exact(), Some(5));
     }
@@ -468,9 +468,9 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
         let waker = std::task::Waker::noop();
@@ -508,8 +508,7 @@ mod tests {
             }
         }
 
-        use http_body_util::BodyExt;
-        let inner: crate::body::BoxBodySend = PendingBody.boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
         let mut boxed = Box::pin(body);
 
@@ -537,9 +536,9 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
         let resp_body = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(inner);
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(resp_body, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
@@ -631,9 +630,9 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
         let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
         let waker = std::task::Waker::noop();
@@ -671,8 +670,7 @@ mod tests {
             }
         }
 
-        use http_body_util::BodyExt;
-        let inner: crate::body::BoxBodySend = PendingBody.boxed_unsync();
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
         let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
         let mut boxed = Box::pin(body);
 

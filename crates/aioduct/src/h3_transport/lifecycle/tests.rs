@@ -98,7 +98,7 @@ async fn completed_response_survives_driver_close<R: RuntimePoll>(
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
-    let body = PendingBody(dropped.clone()).boxed_unsync();
+    let body = crate::body::box_send_body(PendingBody(dropped.clone()));
     let uri: http::Uri = "https://localhost/response".parse().unwrap();
     let request = http::Request::post(uri.clone()).body(body).unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
@@ -255,7 +255,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post("https://localhost/pending")
-        .body(PendingBody(dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -336,7 +336,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post("https://localhost/events")
-        .body(PendingBody(dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()

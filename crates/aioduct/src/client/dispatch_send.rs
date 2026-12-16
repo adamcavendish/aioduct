@@ -1308,10 +1308,10 @@ where
             request,
             conn.version(),
             write_timeout,
-            http_body_util::BodyExt::boxed_unsync,
+            crate::body::box_send_body,
         );
         let request = match first_byte_timeout {
-            Some(clock) => clock.prepare(request, http_body_util::BodyExt::boxed_unsync),
+            Some(clock) => clock.prepare(request, crate::body::box_send_body),
             None => request,
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -1347,10 +1347,10 @@ where
             request,
             conn.version(),
             write_timeout,
-            http_body_util::BodyExt::boxed_unsync,
+            crate::body::box_send_body,
         );
         let request = match first_byte_timeout {
-            Some(clock) => clock.prepare(request, http_body_util::BodyExt::boxed_unsync),
+            Some(clock) => clock.prepare(request, crate::body::box_send_body),
             None => request,
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]

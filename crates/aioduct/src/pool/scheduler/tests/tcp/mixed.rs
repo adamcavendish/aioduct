@@ -468,7 +468,7 @@ macro_rules! mixed {
                 assert_eq!(get().await.unwrap().version(), http::Version::HTTP_2);
                 let (dispose, disposed) = oneshot::channel();
                 let body = Upload { data: Some(Bytes::from(vec![0x42; UPLOAD])), disposed: Some(dispose) };
-                let response = client.post(&url).unwrap().body_stream(http_body_util::BodyExt::boxed_unsync(body)).send().await.unwrap();
+                let response = client.post(&url).unwrap().body_stream(crate::body::StreamingBody::new(body)).send().await.unwrap();
                 crate::timeout::race_deadline(disposed, $rt::sleep(Duration::from_secs(3))).await.unwrap().unwrap();
                 assert!(response.bytes().await.unwrap().is_empty());
                 let mut b = Box::pin(get());

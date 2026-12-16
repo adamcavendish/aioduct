@@ -214,6 +214,13 @@ pub enum AioductError {
     },
 }
 
+impl From<std::convert::Infallible> for AioductError {
+    #[inline]
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
 /// Cloneable error recorded by fluent builders whose setter methods return
 /// `Self` and therefore cannot fail immediately.
 #[derive(Debug, Clone)]

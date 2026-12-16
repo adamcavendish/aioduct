@@ -17,11 +17,9 @@ impl WasiHostTransport for RecordingTransport {
         let worker = self.worker.lock().expect("worker lock").take();
         Box::pin(async move {
             Ok(HostResponse {
-                response: http::Response::new(
-                    Empty::<Bytes>::new()
-                        .map_err(|never| match never {})
-                        .boxed_unsync(),
-                ),
+                response: http::Response::new(crate::body::box_send_body(
+                    Empty::<Bytes>::new().map_err(|never| match never {}),
+                )),
                 worker,
             })
         })

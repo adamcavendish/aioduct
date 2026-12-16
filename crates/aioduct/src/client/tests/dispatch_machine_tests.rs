@@ -169,9 +169,7 @@ impl RuntimeCompletion for SyncTestRuntime {
 }
 
 fn empty_send_body() -> BoxBodySend {
-    Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed_unsync()
+    crate::body::box_send_body(Empty::<Bytes>::new().map_err(|never| match never {}))
 }
 
 fn make_send_request(method: Method, uri: &str) -> Request<BoxBodySend> {
@@ -183,9 +181,7 @@ fn make_send_request(method: Method, uri: &str) -> Request<BoxBodySend> {
 }
 
 fn make_test_response(status: StatusCode) -> Response {
-    let body = Full::new(Bytes::new())
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = crate::body::box_send_body(Full::new(Bytes::new()).map_err(|never| match never {}));
     let raw = http::Response::builder().status(status).body(body).unwrap();
     Response::from_boxed(raw, Uri::from_static("https://example.com/resource"))
 }
@@ -218,7 +214,7 @@ fn sync_h2_conn() -> (
 fn expired_first_byte() -> FirstByte {
     let clock = FirstByte::new(Duration::ZERO);
     let req = make_send_request(Method::GET, "https://example.com/resource");
-    let _prepared = clock.prepare(req, BodyExt::boxed_unsync);
+    let _prepared = clock.prepare(req, crate::body::box_send_body);
     clock
 }
 

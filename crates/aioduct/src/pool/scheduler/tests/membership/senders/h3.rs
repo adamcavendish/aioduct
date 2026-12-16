@@ -11,7 +11,7 @@ use std::pin::pin;
 use aioduct_test_server::h3::H3RequestStream;
 use bytes::{Buf, Bytes};
 use futures_util::future::join;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::StreamBody;
 
 use super::balance::{balanced_ticket, deadlines, next, poll_across_cutoff, reused, scheduler};
 use super::*;
@@ -177,7 +177,7 @@ async fn accept(peer: &mut Peer, path: &str) -> H3RequestStream {
 async fn send(mut conn: Connection, path: &str, body: RequestBody) -> Response {
     let uri: http::Uri = format!("https://localhost/{path}").parse().unwrap();
     let request = http::Request::post(&uri)
-        .body(body.into_box_body::<crate::mode::SendMode>())
+        .body(body.into_box_body())
         .unwrap();
     let Some(ActiveStreamPermit::H3(lease)) = conn.take_active_stream_permit() else {
         panic!("expected a reserved exchange");
@@ -534,11 +534,14 @@ async fn tokio_h3_withdrawal_allows_upload_after_an_early_response() {
             .await
             .unwrap();
         let (release, wait) = futures_channel::oneshot::channel();
-        let body = StreamBody::new(futures_util::stream::once(async move {
-            wait.await.unwrap();
-            Ok(http_body::Frame::data(Bytes::from_static(b"upload")))
-        }))
-        .boxed_unsync();
+        let body = crate::body::StreamingBody::new(StreamBody::new(futures_util::stream::once(
+            async move {
+                wait.await.unwrap();
+                Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from_static(
+                    b"upload",
+                )))
+            },
+        )));
         let (response, mut stream) =
             join(send(first, "upload", RequestBody::Streaming(body)), async {
                 let mut stream = accept(&mut h3, "/upload").await;

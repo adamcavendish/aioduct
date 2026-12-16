@@ -129,9 +129,12 @@ impl WasiHttpHost {
         }
         self.policy.check_request_header_limit(&parts.headers)?;
 
-        let mut body: crate::body::BoxBodySend = body.map_err(map_wasi_body_error).boxed_unsync();
-        body =
-            RequestLimitBody::new_policy(body, self.policy.body_limit, &self.policy).boxed_unsync();
+        let mut body: crate::body::BoxBodySend = Box::pin(body.map_err(map_wasi_body_error));
+        body = Box::pin(RequestLimitBody::new_policy(
+            body,
+            self.policy.body_limit,
+            &self.policy,
+        ));
 
         Ok(http::Request::from_parts(parts, body))
     }

@@ -571,9 +571,9 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
     }
 
     let make_send_resp = |observer: &UpgradeObserver, pending: Option<PendingUpgrade>| {
-        let body = http_body_util::Empty::<bytes::Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Empty::<bytes::Bytes>::new().map_err(|never| match never {}),
+        );
         let mut inner = http::Response::builder()
             .status(http::StatusCode::SWITCHING_PROTOCOLS)
             .body(body)
