@@ -1,26 +1,28 @@
 use std::borrow::Cow;
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use crate::body::BoxBodySend;
 use crate::endpoint_discovery::membership::canonical_address;
 use crate::error::AioductError;
-use crate::observer::{
-    ConnectAttempt, ConnectAttemptObserver, ConnectionObservationOwner, TransportKind,
-};
-use crate::pool::{DialCandidates, PooledConnection};
+use crate::observer::{ConnectionObservationOwner, TransportKind};
+use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, PooledConnection};
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::TaskGroup;
 
 mod admission;
 mod driver;
 mod endpoint;
+mod handshake;
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) use endpoint::ClientEndpoint;
 pub use endpoint::H3UdpSocketFactory;
 use endpoint::SharedEndpoints;
+use handshake::finish_connect;
 
 mod lifecycle;
 mod ownership;
@@ -126,7 +128,7 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     let driver = async move {
         let result = lifecycle::until_quinn_ends(
             &quinn,
-            futures_util::future::poll_fn(|cx| {
+            poll_fn(|cx| {
                 use h3::ConnectionState as _;
                 admission.drive(|| (driver.poll_close(cx), driver.is_closing()))
             }),
@@ -205,33 +207,36 @@ pub(crate) struct DialTarget<'a, F> {
     pub(crate) is_current: F,
 }
 
-/// A changed route returns `None` before a new address starts QUIC. A handshake
-/// already in progress can still win, subject to the final membership check.
+/// Only a fresh sender still needs publication and an exchange tracker.
+pub(crate) enum H3Acquisition {
+    Fresh(PooledConnection<BoxBodySend>),
+    Reuse(PooledConnection<BoxBodySend>),
+}
+
+/// An ordinary Alt-Svc handshake can finish after the advertisement expires.
+/// Managed races stop on route loss and skip individual withdrawn generations.
 pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     endpoints: &Endpoints,
-    dials: DialCandidates<PooledConnection<BoxBodySend>>,
+    mut dials: DialCandidates<PooledConnection<BoxBodySend>>,
+    active: &mut ActiveReservation<BoxBodySend>,
     target: DialTarget<'_, impl Fn() -> bool>,
     retain_peer_chain: bool,
     observation: Option<ConnectionObservationOwner>,
     on_quic_complete: impl FnOnce(),
-) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
-    let route_is_current = target.is_current;
-    // A member reservation only authorizes its own address. Ordinary
-    // dials still race the complete route.
+) -> Result<Option<H3Acquisition>, AioductError> {
+    let route_is_current = &target.is_current;
+    // The initial reservation authorizes only the selected address. Each
+    // additional member must obtain its own slot before touching a socket.
     let member = dials.member_address();
-    let candidates = match &member {
-        Some(addr)
-            if target
-                .addrs
-                .iter()
-                .any(|&peer| canonical_address(peer) == *addr) =>
-        {
-            std::slice::from_ref(addr)
-        }
-        Some(_) => return Ok(None),
-        None => target.addrs,
-    };
-    let addrs = match h3_candidate_addrs(endpoints, candidates) {
+    if let Some(addr) = member
+        && !target
+            .addrs
+            .iter()
+            .any(|&peer| canonical_address(peer) == addr)
+    {
+        return Ok(None);
+    }
+    let addrs = match h3_candidate_addrs(endpoints, target.addrs) {
         Ok(addrs) => addrs,
         Err(_) if !route_is_current() => return Ok(None),
         Err(error) => {
@@ -253,30 +258,8 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
         });
     }
     let server_name = target.server_name;
-    let start = || async {
-        let (candidate, ticket, observe) = dials.start::<R>().await?;
-        R::spawn_send(observe.run());
-        Ok::<_, io::Error>((candidate, ticket))
-    };
-    let connected = if let Some(addr) = member {
-        // The pool has already reserved this address. A publication during
-        // route validation can revoke it before the first transport poll.
-        if !route_is_current() {
-            return Ok(None);
-        }
-        let (candidate, ticket) = match start().await {
-            Ok(parts) => parts,
-            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let mut scope = observation.as_ref().and_then(|owner| {
-            owner.connect_attempt_scope(ConnectAttempt {
-                sequence: 0,
-                kind: TransportKind::Quic,
-                remote_addr: addr,
-            })
-        });
-        let connect = async {
+    let connected = if member.is_some() {
+        let connect = |ticket, addr| async move {
             match endpoints {
                 Endpoints::Shared(shared) => shared.connect::<R>(ticket, addr, server_name).await,
                 Endpoints::Exclusive(config) => {
@@ -284,19 +267,28 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
                 }
             }
         };
-        // Check after observer callbacks and leave the attempt cancelled on
-        // withdrawal. A transport failure is still a real failure.
-        let Some(result) = dials.while_current::<R, _>(pin!(connect)).await else {
-            return Ok(None);
-        };
-        if let Some(scope) = &mut scope {
-            match &result {
-                Ok(_) => scope.succeeded(),
-                Err(error) => scope.failed(error),
+        let race = dials.race_quic::<R, _, _>(
+            active,
+            &addrs,
+            route_is_current,
+            observation.as_ref(),
+            connect,
+            handshake::retryable,
+        );
+        match pin!(race).await {
+            Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
+                Ok(Some(((handshake, candidate), addr)))
             }
+            Ok(BalancedDial::Reuse(sender)) => return Ok(Some(H3Acquisition::Reuse(*sender))),
+            Ok(BalancedDial::Reroute) => return Ok(None),
+            Err(error) => Err(error),
         }
-        result.map(|connection| Some(((connection, candidate), addr)))
     } else {
+        let start = || async {
+            let (candidate, ticket, observe) = dials.start::<R>().await?;
+            R::spawn_send(observe.run());
+            Ok::<_, io::Error>((candidate, ticket))
+        };
         match endpoints {
             // An older dial can win before the race first polls the next address.
             // On a shared endpoint, start its record in the dial itself.
@@ -370,16 +362,33 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     } else {
         None
     };
+    // Ordinary Alt-Svc freshness only governs the start of a dial. A managed
+    // route must also survive H3 setup and the final observer callback.
+    let route_lost = || member.is_some() && !route_is_current();
     let setup = connect_h3_with_group::<R>(handshake, observation, candidate.group());
-    let Some(result) = dials.while_current::<R, _>(pin!(setup)).await else {
+    let mut setup = pin!(dials.while_current::<R, _>(setup));
+    let Some(result) = poll_fn(|cx| {
+        if route_lost() {
+            Poll::Ready(None)
+        } else {
+            setup.as_mut().poll(cx)
+        }
+    })
+    .await
+    else {
         return Ok(None);
     };
     let mut pooled = result?;
+    if route_lost() {
+        return Ok(None);
+    }
     pooled.peer_chain = peer_chain;
     // Attaching claims the first exchange under the publication lock.
     // An expired or replaced generation must never publish a sender.
     pooled.remote_addr = Some(addr);
-    Ok(candidate.attach(&mut pooled).then_some(pooled))
+    Ok(candidate
+        .attach(&mut pooled)
+        .then_some(H3Acquisition::Fresh(pooled)))
 }
 
 fn h3_candidate_addrs<'a>(
@@ -393,11 +402,11 @@ fn h3_candidate_addrs<'a>(
             config.local.is_none_or(|ip| ip.is_ipv6()),
         ),
     };
-    // The membership table stores canonical addresses. Keep single-address
-    // dials borrowed unless we need to normalize a mapped AAAA record.
-    if let [addr] = addrs
-        && (if addr.is_ipv4() { ipv4 } else { ipv6 })
-        && transport_addr(*addr) == *addr
+    // Borrow the route when it needs neither filtering nor normalization.
+    if !addrs.is_empty()
+        && addrs
+            .iter()
+            .all(|&addr| (if addr.is_ipv4() { ipv4 } else { ipv6 }) && transport_addr(addr) == addr)
     {
         return Ok(Cow::Borrowed(addrs));
     }
@@ -427,21 +436,6 @@ fn filter_h3_addrs(addrs: &[SocketAddr], ipv4: bool, ipv6: bool) -> Vec<SocketAd
         .map(transport_addr)
         .filter(|addr| if addr.is_ipv4() { ipv4 } else { ipv6 })
         .collect()
-}
-
-async fn finish_connect(
-    connecting: endpoint::Connecting,
-) -> Result<endpoint::Connection, AioductError> {
-    let driver = connecting.driver.clone();
-    match lifecycle::until_quinn_ends(&driver, connecting).await {
-        Ok(result) => result.map_err(|error| match driver.outcome() {
-            Some(outcome) if !matches!(*outcome, driver::DriverExit::Finished(_)) => {
-                AioductError::Other(Box::new(outcome))
-            }
-            _ => AioductError::Other(Box::new(error)),
-        }),
-        Err(outcome) => Err(AioductError::Other(Box::new(outcome))),
-    }
 }
 
 fn ensure_h3_alpn(config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {

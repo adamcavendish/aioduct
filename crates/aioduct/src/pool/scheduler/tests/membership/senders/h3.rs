@@ -1,5 +1,7 @@
 //! Exercise the scheduler below dispatch. Managed HTTP/3 requests remain disabled.
 
+mod race;
+
 use std::cell::Cell;
 use std::future::{Future, pending};
 use std::io;
@@ -15,10 +17,17 @@ use super::balance::{balanced_ticket, deadlines, next, poll_across_cutoff, reuse
 use super::*;
 use crate::body::RequestBody;
 use crate::h3_transport::test_peer::{endpoint, endpoint_on};
-use crate::h3_transport::{self, DialTarget, Endpoints};
+use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
 use crate::pool::scheduler::{AcquireError, SpareDemand};
 use crate::pool::{ActiveStreamPermit, HttpConnection, ProxyRoute};
 use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioClient};
+
+fn fresh(result: H3Acquisition) -> Connection {
+    match result {
+        H3Acquisition::Fresh(conn) => conn,
+        H3Acquisition::Reuse(_) => panic!("unexpected warm sender"),
+    }
+}
 
 fn h3_key(authority: &str) -> PoolKey {
     let authority: http::uri::Authority = authority.parse().unwrap();
@@ -128,6 +137,7 @@ impl Service {
             h3_transport::connect_h3_addrs::<TokioRuntime>(
                 endpoints,
                 dials,
+                &mut active,
                 DialTarget {
                     addrs: &[self.a.address],
                     server_name: "localhost",
@@ -140,7 +150,7 @@ impl Service {
             async { self.peer.accept().await.unwrap().await.unwrap() },
         )
         .await;
-        let mut conn = client.unwrap();
+        let mut conn = client.unwrap().map(fresh);
         if let Some(conn) = &mut conn {
             self.pool().attach_active_reservation(conn, &mut active);
         }
@@ -203,12 +213,13 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
     for cap in [0, 1] {
         let service = Service::new(cap, 1, 1);
         let pool = service.pool();
-        let TcpAdmission::Dial(dials, _active) = next(pool, &service.key).await else {
+        let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
             panic!("expected a fresh H3 dial");
         };
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             service.client.core.h3_endpoint.as_ref().unwrap(),
             dials,
+            &mut active,
             DialTarget {
                 addrs: &[service.a.address],
                 server_name: "localhost",
@@ -232,13 +243,14 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
 async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
     let service = Service::new(1, 1, 1);
     let pool = service.pool();
-    let TcpAdmission::Dial(dials, _active) = next(pool, &service.key).await else {
+    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
         panic!("expected a fresh H3 dial");
     };
     let other = SocketAddr::from(([127, 0, 0, 2], service.a.address.port()));
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
         service.client.core.h3_endpoint.as_ref().unwrap(),
         dials,
+        &mut active,
         DialTarget {
             addrs: &[other],
             server_name: "localhost",
@@ -271,7 +283,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         (SocketAddrV6::new(ip, 443, 0, 8), false),
         (SocketAddrV6::new(ip, 8443, 0, 7), false),
     ] {
-        let TcpAdmission::Dial(dials, _active) = next(&pool, &key).await else {
+        let TcpAdmission::Dial(dials, mut active) = next(&pool, &key).await else {
             panic!("expected a fresh H3 dial");
         };
         // Only an authorized address reaches route validation. Stop there so
@@ -280,6 +292,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             &endpoints,
             dials,
+            &mut active,
             DialTarget {
                 addrs: &[peer.into()],
                 server_name: "service.test",
@@ -554,7 +567,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
         let service = Service::new(cap, 1, 1);
         let pool = service.pool();
         let key = &service.key;
-        let TcpAdmission::Dial(dials, _active) = next(pool, key).await else {
+        let TcpAdmission::Dial(dials, mut active) = next(pool, key).await else {
             panic!("expected fresh H3");
         };
         // A mapped AAAA answer authorizes the same physical IPv4 peer.
@@ -565,6 +578,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
         let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
             service.client.core.h3_endpoint.as_ref().unwrap(),
             dials,
+            &mut active,
             DialTarget {
                 addrs: &addresses,
                 server_name: "localhost",

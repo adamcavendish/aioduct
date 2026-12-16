@@ -700,6 +700,14 @@ impl<T> State<T> {
         id
     }
 
+    fn has_physical_capacity(&self, capacity: &CapacityKey) -> bool {
+        self.limits.connections == 0
+            || self
+                .counts
+                .get(capacity)
+                .is_none_or(|usage| usage.total < self.limits.connections)
+    }
+
     fn reserve(
         &mut self,
         key: &PoolKey,
@@ -709,8 +717,7 @@ impl<T> State<T> {
         effects: &mut Effects<T>,
     ) -> Option<PhysicalId> {
         let capacity = CapacityKey::from(key);
-        let count = self.counts.get(&capacity).map_or(0, |usage| usage.total);
-        if self.limits.connections != 0 && count >= self.limits.connections {
+        if !self.has_physical_capacity(&capacity) {
             return None;
         }
         let id = PhysicalId(self.next_id());
@@ -824,7 +831,7 @@ impl<T> State<T> {
         effects: &mut Effects<T>,
     ) -> Result<Assignment<T>, usize> {
         #[cfg(not(feature = "rustls"))]
-        let _ = (now, effects);
+        let _ = now;
         let native = self
             .native
             .as_ref()
@@ -853,7 +860,21 @@ impl<T> State<T> {
                 let source = &self.cached[&owner][i].connection;
                 if ready(source) {
                     match stream(source, ticket) {
-                        Ok(stream) => return Ok(Assignment::Stream(id, stream)),
+                        Ok(stream) => {
+                            // A racing QUIC handshake may be relying on this
+                            // sender's last free stream as its warm fallback.
+                            if member.is_some()
+                                && key.h3_endpoint.is_some()
+                                && !self.dial_capacity.is_empty()
+                                && let Some(record) = self.physical.get(&id)
+                                && self.dial_capacity.contains_key(&record.capacity)
+                                && let HttpUse::Multiplex(budget) = &record.http
+                                && budget.availability(None).is_err()
+                            {
+                                effects.extend_notify(self.dial_capacity.remove(&record.capacity));
+                            }
+                            return Ok(Assignment::Stream(id, stream));
+                        }
                         Err(ExchangeUnavailable::Full) => eligible += 1,
                         Err(ExchangeUnavailable::Ineligible) => continue,
                     }
@@ -967,6 +988,9 @@ impl<T> State<T> {
             return;
         }
         let capacity = record.capacity.clone();
+        if record.member.is_some() && capacity.endpoint.is_some() {
+            effects.extend_notify(self.dial_capacity.remove(&capacity));
+        }
         #[cfg(feature = "rustls")]
         self.withdraw_aliases(id, effects);
         if let Some(ids) = self.waiting.get(&capacity) {
@@ -1108,7 +1132,12 @@ impl<T> State<T> {
 
     fn cancel_waiter(&mut self, id: WaiterId, wake: bool, effects: &mut Effects<T>) {
         if let Some(waiter) = self.remove_waiter(id) {
-            effects.insert_changed(CapacityKey::from(&waiter.key));
+            let capacity = CapacityKey::from(&waiter.key);
+            if waiter.key.h3_endpoint.is_some() && waiter.assignment.is_none() {
+                // A queued H3 ticket can block a backup without holding a slot.
+                effects.extend_notify(self.dial_capacity.remove(&capacity));
+            }
+            effects.insert_changed(capacity);
             if let Some(waker) = waiter.waker {
                 if wake {
                     effects.push_wake(waker);
@@ -1278,7 +1307,10 @@ impl<T> State<T> {
                     &key,
                     capacity,
                     balance?,
-                    Candidates::Warm { exclude: None },
+                    Candidates::Warm {
+                        exclude: None,
+                        within: None,
+                    },
                     Some(id),
                     now,
                 )
@@ -1711,9 +1743,7 @@ impl<T> Acquire<T> {
                 }
             } else if self.reuse
                 && self.key.allows_tcp_h2()
-                && (state.limits.connections == 0
-                    || state.counts.get(&capacity).map_or(0, |usage| usage.total)
-                        < state.limits.connections)
+                && state.has_physical_capacity(&capacity)
             {
                 Poll::Ready(Err(AcquireError::Http2Busy))
             } else {

@@ -2,11 +2,15 @@ use std::error::Error as _;
 use std::sync::Barrier;
 use std::time::Duration;
 
-use super::*;
-use crate::h3_transport::test_peer::endpoint;
-use crate::runtime::{RuntimePoll, TokioRuntime};
 use futures_util::future::join;
 use quinn::Runtime as _;
+
+use super::*;
+use crate::h3_transport::endpoint::SharedEndpoints;
+use crate::h3_transport::test_peer::endpoint;
+use crate::h3_transport::{finish_connect, handshake, quinn_client_config};
+use crate::runtime::{RuntimePoll, TokioRuntime};
+use crate::tls::RustlsConnector;
 
 async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn::SendStream) {
     let (send, mut recv) = peer.accept_bi().await.unwrap();
@@ -194,4 +198,39 @@ fn cancellation_wakes_parked_work_before_a_blocked_driver_destructor_returns() {
     release.send(()).unwrap();
     stopping.join().unwrap();
     assert!(disposed.as_mut().poll(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
+    aioduct_test_server::tls::install_crypto_provider();
+    let tls = RustlsConnector::with_webpki_roots();
+    let config = quinn_client_config(tls.config().clone()).unwrap();
+    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+    let remote = server.local_addr().unwrap();
+    let shared =
+        SharedEndpoints::bind(Arc::new(quinn::TokioRuntime), &config, Some(remote.ip())).unwrap();
+    let client = shared.for_addr(remote).unwrap();
+    let connecting = client.connect(remote, "localhost").unwrap();
+    // Leave Connecting unpolled until the peer sees the certificate alert.
+    let peer_error = tokio::time::timeout(Duration::from_secs(5), async {
+        server.accept().await.unwrap().await.unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(peer_error, quinn::ConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
+    );
+    assert!(connecting.driver.outcome().is_none());
+    POLLING.set(&client.driver, || {
+        let _ = SocketOperation::Receive.record(io::Error::from(io::ErrorKind::ConnectionRefused));
+    });
+    let error = finish_connect(connecting).await.unwrap_err();
+    assert!(
+        !handshake::retryable(&error),
+        "retryable TLS failure: {error:?}"
+    );
+    assert!(matches!(
+        error.root_cause().downcast_ref::<quinn::ConnectionError>(),
+        Some(quinn::ConnectionError::TransportError(e)) if (0x100..0x200).contains(&u64::from(e.code))
+    ));
 }

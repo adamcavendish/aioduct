@@ -1,5 +1,8 @@
-use http::Uri;
 use std::net::SocketAddr;
+#[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
+use std::{error::Error, io, sync::Arc};
+
+use http::Uri;
 
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -747,6 +750,34 @@ fn context_message(
         message.push_str(&format!(" for url ({})", redact_url(url)));
     }
     message
+}
+
+/// Check wrapped protocol errors before allowing an address switch based on
+/// the outer socket error kind. Both Box and Arc forward past their payload.
+#[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
+pub(crate) fn io_error_contains<E: Error + 'static>(error: &io::Error) -> bool {
+    // io::Error::source skips the immediate payload, even in nested wrappers.
+    let mut cause = error.get_ref().map(|inner| inner as &dyn Error);
+    while let Some(err) = cause {
+        if err.is::<E>() || err.is::<Box<E>>() || err.is::<Arc<E>>() {
+            return true;
+        }
+        // Arc::source forwards past the erased payload, including a
+        // terminal protocol error with no source of its own.
+        if let Some(shared) = err.downcast_ref::<Arc<dyn Error + Send + Sync>>() {
+            cause = Some(shared.as_ref());
+            continue;
+        }
+        let io = err
+            .downcast_ref::<io::Error>()
+            .or_else(|| err.downcast_ref::<Box<io::Error>>().map(Box::as_ref))
+            .or_else(|| err.downcast_ref::<Arc<io::Error>>().map(Arc::as_ref));
+        cause = match io {
+            Some(io) => io.get_ref().map(|inner| inner as &dyn Error),
+            None => err.source(),
+        };
+    }
+    false
 }
 
 /// Transport failures for which a pre-request attempt may try another endpoint.

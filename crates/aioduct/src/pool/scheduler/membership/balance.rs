@@ -1,7 +1,7 @@
 //! Least outstanding requests for a single direct origin. Selection,
 //! reservation and cursor advancement all run under the scheduler lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::time::Instant;
 
@@ -17,13 +17,16 @@ use crate::pool::{IdleConnection, PoolKey};
 
 /// A reserved expansion can only be displaced by an immediately usable sender.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::pool::scheduler) enum Candidates {
+pub(in crate::pool::scheduler) enum Candidates<'a> {
     Fresh,
     All,
-    Warm { exclude: Option<PoolMember> },
+    Warm {
+        exclude: Option<PoolMember>,
+        within: Option<&'a HashSet<PoolMember>>,
+    },
 }
 
-impl Candidates {
+impl Candidates<'_> {
     pub(in crate::pool::scheduler) fn for_request(reuse: bool) -> Self {
         if reuse { Self::All } else { Self::Fresh }
     }
@@ -222,6 +225,7 @@ impl<T> State<T> {
         key: &PoolKey,
         first: PoolMember,
         reuse: bool,
+        mut include_backup: impl FnMut(PoolMember) -> bool,
     ) -> (Vec<PoolMember>, bool) {
         let now = Instant::now();
         let mut order = vec![first];
@@ -234,15 +238,18 @@ impl<T> State<T> {
         let mut warm = false;
         let mut scope = (CapacityKey::from(key), None);
         for (&member, permit) in &view.permits {
-            if member.address == first.address || !permit.valid(now) {
+            if member.address == first.address || !permit.valid(now) || !include_backup(member) {
                 continue;
             }
             let available = &permit.slot.available;
             if available.warm {
-                // Keep cold backups for a retryable failure if the warm
-                // sender is claimed by another request in the meantime.
                 warm = true;
-                continue;
+                // QUIC can outlive a warm sender's credit or admission.
+                // Keep its generation for a fresh dial once the gate opens.
+                // TCP handles warm fallback separately on its SYN timer.
+                if key.h3_endpoint.is_none() {
+                    continue;
+                }
             }
             scope.1 = Some(member);
             if reuse
@@ -253,7 +260,11 @@ impl<T> State<T> {
             }
             order.push(member);
         }
-        order[1..].sort_unstable_by_key(|member| view.permits[member].position);
+        // Prefer cold backups within each family before expanding a sender.
+        order[1..].sort_unstable_by_key(|member| {
+            let permit = &view.permits[member];
+            (permit.slot.available.warm, permit.position)
+        });
         (order, warm)
     }
 
@@ -328,16 +339,12 @@ impl<T> State<T> {
         key: &PoolKey,
         capacity: &CapacityKey,
         family: AddressFamily,
-        candidates: Candidates,
+        candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
         now: Instant,
     ) -> Result<PoolMember, AcquireError> {
         let reuse = candidates != Candidates::Fresh;
-        let free = self.limits.connections == 0
-            || self
-                .counts
-                .get(capacity)
-                .is_none_or(|usage| usage.total < self.limits.connections);
+        let free = self.has_physical_capacity(capacity);
         self.mark_available(key, reuse, ticket, now)?;
         let h2 = reuse && key.allows_tcp_h2();
         let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
@@ -364,7 +371,11 @@ impl<T> State<T> {
             (h2 && !warm_only && !self.negotiating.is_empty()).then(|| (capacity.clone(), None));
         eligible
             .filter(|(member, slot)| match candidates {
-                Candidates::Warm { exclude } => slot.available.warm && exclude != Some(*member),
+                Candidates::Warm { exclude, within } => {
+                    slot.available.warm
+                        && exclude != Some(*member)
+                        && within.is_none_or(|allowed| allowed.contains(member))
+                }
                 _ => true,
             })
             .min_by_key(|(member, slot)| {

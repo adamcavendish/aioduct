@@ -19,7 +19,7 @@
 //! Dropping the race withdraws interest in its candidates. Each native dial
 //! stays supervised until the connector returns and unclaimed I/O is disposed.
 
-use std::future::{Future, poll_fn};
+use std::future::{Future, poll_fn, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -249,9 +249,17 @@ pub(crate) enum Attempt<T> {
     Fatal(AioductError),
 }
 
+/// Capacity can become available after a candidate or its entire route
+/// has disappeared. Only a single-member skip preserves previous failures.
+pub(crate) enum Admission<A> {
+    Ready(A),
+    SkipMember,
+    Reroute,
+}
+
 enum RaceEvent<T, A> {
     Completed(usize, Attempt<T>),
-    Admitted(io::Result<Option<A>>),
+    Admitted(io::Result<Admission<A>>),
 }
 
 /// An address waiting for a physical slot must never stall a viable dial.
@@ -293,8 +301,8 @@ where
 {
     race_candidates::<R, _, _, _, _, _>(
         addrs,
-        /* solo_first */ false,
-        |_| async { reserve().await.map(Some) },
+        ready(()),
+        |_| async { reserve().await.map(Admission::Ready) },
         |slot, addr, index, started| {
             let route_is_current = &route_is_current;
             let connect = &connect;
@@ -317,16 +325,20 @@ where
     .await
 }
 
+/// Open the scope now so a withdrawal triggered by the start callback can
+/// cancel the attempt before its first transport poll.
+///
 /// # Panics
 ///
 /// The connection attempt sequence must fit the observer's 32-bit counter.
-pub(crate) async fn observed<T>(
+#[must_use = "dropping the attempt cancels it without polling the transport"]
+pub(crate) fn observed<T>(
     observer: Option<&impl ConnectAttemptObserver>,
     kind: TransportKind,
     addr: SocketAddr,
     index: usize,
     connect: impl Future<Output = Result<T, AioductError>>,
-) -> Result<T, AioductError> {
+) -> impl Future<Output = Result<T, AioductError>> {
     let mut scope = observer.and_then(|observer| {
         observer.connect_attempt_scope(ConnectAttempt {
             sequence: u32::try_from(index)
@@ -335,28 +347,32 @@ pub(crate) async fn observed<T>(
             remote_addr: addr,
         })
     });
-    let result = connect.await;
-    if let Some(scope) = &mut scope {
-        match &result {
-            Ok(_) => scope.succeeded(),
-            Err(error) => scope.failed(error),
+    async move {
+        let result = connect.await;
+        if let Some(scope) = &mut scope {
+            match &result {
+                Ok(_) => scope.succeeded(),
+                Err(error) => scope.failed(error),
+            }
         }
+        result
     }
-    result
 }
 
 /// Keep the full identity, including any membership generation, through
 /// interleaving and capacity admission. A skipped slot never starts a timer.
+/// After the stagger, a warm alternative may still defer parallel attempts.
+/// Once the first attempt ends, subsequent addresses need no such permission.
 pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
     addrs: &[M],
-    solo_first: bool,
+    allow_parallel: impl Future<Output = ()>,
     reserve: impl Fn(M) -> Reserve,
     dial: impl Fn(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
 ) -> Result<Option<(T, M)>, AioductError>
 where
     R: RuntimeCompletion,
     M: Copy + Into<SocketAddr>,
-    Reserve: Future<Output = io::Result<Option<A>>>,
+    Reserve: Future<Output = io::Result<Admission<A>>>,
     Dial: Future<Output = Attempt<T>>,
 {
     let Some(&first) = addrs.first() else {
@@ -367,7 +383,7 @@ where
         .into());
     };
     if addrs.len() == 1 {
-        let Some(slot) = reserve(first).await? else {
+        let Admission::Ready(slot) = reserve(first).await? else {
             return Ok(None);
         };
         let attempt = match dial(slot, first, 0, AttemptStart::default()) {
@@ -390,6 +406,7 @@ where
     let mut last_start = None;
     let mut delay = pin!(None::<R::Sleep>);
     let mut admission = pin!(None::<Reserve>);
+    let mut allow_parallel = pin!(allow_parallel);
     loop {
         if attempts.is_empty() && next == addrs.len() {
             return failure.map_or(Ok(None), Err);
@@ -431,8 +448,7 @@ where
             //# address is started first, followed by the others in the list, one at
             //# a time.  Starting a new connection attempt does not affect previous
             //# attempts, as multiple connection attempts may occur in parallel.
-            let waiting_for_first = solo_first && next == 1 && !attempts.is_empty();
-            if next < addrs.len() && starting.is_none() && !waiting_for_first {
+            if next < addrs.len() && starting.is_none() {
                 if admission.is_none()
                     && delay
                         .as_mut()
@@ -440,6 +456,12 @@ where
                         .is_none_or(|timer| timer.poll(cx).is_ready())
                 {
                     delay.set(None);
+                    if next == 1
+                        && !attempts.is_empty()
+                        && allow_parallel.as_mut().poll(cx).is_pending()
+                    {
+                        return Poll::Pending;
+                    }
                     admission.set(Some(reserve(addrs[next])));
                 }
                 if let Some(slot) = admission.as_mut().as_pin_mut()
@@ -489,9 +511,13 @@ where
                 //# If the removed address had not yet
                 //# had a connection attempt started, it SHOULD be removed from the list
                 //# of addresses to try.
-                let Some(slot) = slot? else {
-                    next += 1;
-                    continue;
+                let slot = match slot? {
+                    Admission::Ready(slot) => slot,
+                    Admission::SkipMember => {
+                        next += 1;
+                        continue;
+                    }
+                    Admission::Reroute => return Ok(None),
                 };
                 let id = next;
                 let addr = addrs[next];
@@ -1116,21 +1142,21 @@ mod tests {
     #[tokio::test]
     async fn tokio_a_claimed_sender_wins_before_repolling_an_older_dial() {
         let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
-        let ready = std::cell::Cell::new(false);
+        let first_ready = std::cell::Cell::new(false);
         let winner = race_candidates::<crate::runtime::TokioRuntime, _, _, _, _, _>(
             &addrs,
-            /* solo_first */ false,
+            ready(()),
             |addr| {
                 // The first candidate becomes ready during the warm claim.
-                ready.set(addr == addrs[1]);
-                std::future::ready(Ok(Some(())))
+                first_ready.set(addr == addrs[1]);
+                ready(Ok(Admission::Ready(())))
             },
             |(), addr, _, started| {
                 if addr == addrs[1] {
                     return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(started.observe(poll_fn(|_| {
-                    if ready.get() {
+                    if first_ready.get() {
                         Poll::Ready(Attempt::Connected(()))
                     } else {
                         Poll::Pending
@@ -1188,10 +1214,14 @@ mod tests {
         let order = Mutex::new(Vec::new());
         let result = race_candidates::<crate::runtime::TokioRuntime, _, _, (), _, _>(
             &addrs,
-            /* solo_first */ false,
+            ready(()),
             |addr| {
                 order.lock().unwrap().push(addr);
-                std::future::ready(Ok((addr != addrs[1]).then_some(())))
+                ready(Ok(if addr == addrs[1] {
+                    Admission::SkipMember
+                } else {
+                    Admission::Ready(())
+                }))
             },
             |(), addr, _, started| {
                 let outcome = if addr == addrs[0] {
@@ -2444,10 +2474,10 @@ mod tests {
         let reserved = Arc::new(Mutex::new(Vec::new()));
         let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
             &addrs,
-            /* solo_first */ false,
+            ready(()),
             |addr| {
                 reserved.lock().unwrap().push(addr);
-                std::future::ready(Ok(Some(())))
+                ready(Ok(Admission::Ready(())))
             },
             |(), addr, _, started| {
                 let both_ready = Arc::clone(&both_ready);
@@ -2484,10 +2514,10 @@ mod tests {
         let reserved = Arc::new(Mutex::new(Vec::new()));
         let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
             &addrs,
-            /* solo_first */ false,
+            ready(()),
             |addr| {
                 reserved.lock().unwrap().push(addr);
-                std::future::ready(Ok(Some(())))
+                ready(Ok(Admission::Ready(())))
             },
             |(), addr, _, started| {
                 let trigger = Arc::clone(&trigger);
