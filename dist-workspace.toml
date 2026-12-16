@@ -19,3 +19,20 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# Share the runner matrix between Release and Nightly, one job per target.
+[dist.github-custom-runners]
+global = "ubuntu-24.04"
+aarch64-apple-darwin = "macos-latest"
+x86_64-apple-darwin = "macos-latest"
+aarch64-unknown-linux-gnu = "ubuntu-24.04"
+aarch64-unknown-linux-musl = "ubuntu-24.04"
+x86_64-unknown-linux-gnu = "ubuntu-24.04"
+x86_64-unknown-linux-musl = "ubuntu-24.04"
+x86_64-pc-windows-msvc = "ubuntu-24.04"
+
+# cargo-xwin needs clang-cl, lld-link and LLVM tools for native dependencies.
+[dist.dependencies.apt]
+clang = { targets = ["x86_64-pc-windows-msvc"] }
+lld = { targets = ["x86_64-pc-windows-msvc"] }
+llvm = { targets = ["x86_64-pc-windows-msvc"] }
