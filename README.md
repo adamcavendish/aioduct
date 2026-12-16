@@ -42,7 +42,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 - **HTTP Message Signatures** — RFC 9421 request/response signing and verification, `Accept-Signature`, `Content-Digest`, trailer components, async signers, and forwarded message signing
 - **Wasmtime host adapter** — host-owned WASI HTTP forwarding via `aioduct::wasmtime`, with Tokio, smol, and compio transports plus explicit header policy controls
 - **Blocking client** — synchronous wrapper for non-async contexts (`BlockingTokioClient`, `BlockingSmolClient`, `BlockingCompioClient`)
-- **Custom DNS** — pluggable resolver via the `Resolve` trait; hickory-dns integration; DNS-over-HTTPS (`doh` feature) and DNS-over-TLS (`dot` feature)
+- **Custom & Encrypted DNS** — pluggable resolver via the `Resolve` trait; built-in runtime-agnostic Sans-IO `DnsResolver` (`dns`), DNS-over-HTTPS (`doh`), and DNS-over-TLS (`dot`) across Tokio, smol, compio, and blocking; optional hickory-dns integration
 - **HTTP/2 tuning** — configurable window sizes, frame size, adaptive window, keepalive PINGs
 - **Per-request h2c** — `RequestBuilder` exposes `h2c_prior_knowledge()`, while adaptive h2c probes and caches by effective route and endpoint so one client can mix h1 and h2c targets
 - **Connection coalescing** — reuses h2/h3 connections whose TLS certificate SANs cover the target domain (RFC 7540 §9.1.1), matching browser behavior
@@ -136,9 +136,10 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `brotli`  | Brotli response decompression          | Stable       |
 | `zstd`    | Zstd response decompression            | Stable       |
 | `blocking`| Synchronous wrapper for Tokio, smol, or compio clients | Stable |
+| `dns`     | Runtime-agnostic Sans-IO DNS resolver (UDP/TCP, all native runtimes) | Stable |
 | `hickory-dns` | DNS via hickory-resolver (requires tokio) | Stable |
-| `doh`     | DNS-over-HTTPS (implies `hickory-dns`)  | Stable       |
-| `dot`     | DNS-over-TLS (implies `hickory-dns`)    | Stable       |
+| `doh`     | Runtime-agnostic DNS-over-HTTPS (implies `dns`, `rustls`) | Stable |
+| `dot`     | Runtime-agnostic DNS-over-TLS (implies `dns`, `rustls`)   | Stable |
 | `tower`   | Tower `Service` and `Layer` integration | Stable      |
 | `tracing` | Transport tracing diagnostics         | Stable       |
 | `precise-timing` | Use `std::time::Instant` for sub-millisecond timing | Stable |

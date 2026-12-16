@@ -4,7 +4,7 @@ use std::task::{Poll, ready};
 use hyper::rt::ReadBufCursor;
 
 /// Adapt a reader that requires initialized bytes to Hyper's unfilled cursor.
-pub(super) fn poll_initialized(
+pub(crate) fn poll_initialized(
     mut buf: ReadBufCursor<'_>,
     read: impl FnOnce(&mut [u8]) -> Poll<io::Result<usize>>,
 ) -> Poll<io::Result<()>> {

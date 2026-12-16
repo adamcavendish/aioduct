@@ -38,14 +38,6 @@ impl HickoryResolver {
         Self::dual_stack(config, opts)
     }
 
-    #[cfg(any(feature = "doh", feature = "dot"))]
-    pub(crate) fn from_name_server(
-        server: hickory_resolver::config::NameServerConfig,
-    ) -> Result<Self, crate::AioductError> {
-        let config = ResolverConfig::from_name_servers(vec![server]);
-        Self::dual_stack(config, ResolverOpts::default())
-    }
-
     fn dual_stack(
         config: ResolverConfig,
         mut opts: ResolverOpts,
@@ -175,35 +167,6 @@ mod tests {
     #[tokio::test]
     async fn hickory_system_config_uses_parallel_aaaa_then_a() {
         let resolver = HickoryResolver::new().unwrap();
-        assert_eq!(
-            resolver.resolver.options().ip_strategy,
-            LookupIpStrategy::Ipv6AndIpv4
-        );
-    }
-
-    #[cfg(feature = "doh")]
-    #[tokio::test]
-    async fn dns_over_https_uses_parallel_aaaa_then_a() {
-        let server = hickory_resolver::config::NameServerConfig::https(
-            Ipv4Addr::LOCALHOST.into(),
-            Arc::from("dns.test"),
-            None,
-        );
-        let resolver = HickoryResolver::from_name_server(server).unwrap();
-        assert_eq!(
-            resolver.resolver.options().ip_strategy,
-            LookupIpStrategy::Ipv6AndIpv4
-        );
-    }
-
-    #[cfg(feature = "dot")]
-    #[tokio::test]
-    async fn dns_over_tls_uses_parallel_aaaa_then_a() {
-        let server = hickory_resolver::config::NameServerConfig::tls(
-            Ipv4Addr::LOCALHOST.into(),
-            Arc::from("dns.test"),
-        );
-        let resolver = HickoryResolver::from_name_server(server).unwrap();
         assert_eq!(
             resolver.resolver.options().ip_strategy,
             LookupIpStrategy::Ipv6AndIpv4

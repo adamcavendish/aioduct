@@ -498,21 +498,40 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Use DNS-over-HTTPS with parallel AAAA and A queries, starting with AAAA.
+    /// Use native runtime-agnostic DNS-over-HTTPS (RFC 8484) with parallel AAAA
+    /// and A queries.
     ///
-    /// Requires the `doh` feature. The `server_ip` should be the resolver's IP
-    /// address (e.g., `"1.1.1.1"` for Cloudflare, `"8.8.8.8"` for Google).
-    /// The `server_name` is the TLS hostname (e.g., `"cloudflare-dns.com"`).
+    /// Requires the `doh` feature (and a `rustls` crypto provider). Works across
+    /// `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients without
+    /// requiring Tokio. Connects to `server_ip` on port 443 and sends `POST`
+    /// queries to `https://<server_name>/dns-query` using standard WebPKI root
+    /// certificates (independent of origin TLS settings such as
+    /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
+    ///
+    /// For custom DoH ports, endpoint paths, or trust roots, build a
+    /// [`DnsResolver`](crate::DnsResolver) from [`NameServer::doh`](crate::dns::NameServer::doh)
+    /// with [`DnsResolver::with_tls`](crate::DnsResolver::with_tls) and pass it
+    /// to [`resolver`](Self::resolver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`](crate::AioductError::InvalidUrl) if
+    /// `server_ip` is unspecified or `server_name` is empty or not a valid TLS
+    /// hostname or IP address.
     ///
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "doh"))]
     /// # fn main() -> Result<(), aioduct::AioductError> {
     /// let client = aioduct::TokioClient::builder()
     ///     .dns_over_https("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?
     ///     .build()?;
+    /// # let _ = client;
     /// # Ok(())
     /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "doh")))]
+    /// # fn main() {}
     /// ```
     #[cfg(feature = "doh")]
     pub fn dns_over_https(
@@ -520,29 +539,55 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        let server = hickory_resolver::config::NameServerConfig::https(
-            server_ip,
-            Arc::from(server_name),
-            None,
-        );
-        Ok(self.resolver(crate::HickoryResolver::from_name_server(server)?))
+        let normalized_host = crate::dns::config::normalize_tls_server_name(server_name)?;
+        let url_host = if normalized_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{normalized_host}]")
+        } else {
+            normalized_host
+        };
+        let endpoint_url = format!("https://{url_host}/dns-query");
+        let server = crate::dns::NameServer::doh(
+            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOH_PORT),
+            endpoint_url,
+        )?;
+        let config = crate::dns::DnsConfig::from_name_servers([server]);
+        Ok(self.resolver(crate::dns::DnsResolver::from_config(config)))
     }
 
-    /// Use DNS-over-TLS with parallel AAAA and A queries, starting with AAAA.
+    /// Use native runtime-agnostic DNS-over-TLS (RFC 7858) with parallel AAAA
+    /// and A queries.
     ///
-    /// Requires the `dot` feature. The `server_ip` should be the resolver's IP
-    /// address (e.g., `"1.1.1.1"` for Cloudflare, `"8.8.8.8"` for Google).
-    /// The `server_name` is the TLS hostname for certificate verification.
+    /// Requires the `dot` feature (and a `rustls` crypto provider). Works across
+    /// `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients without
+    /// requiring Tokio. Connects to `server_ip` on port 853 using ALPN `"dot"`
+    /// and verifies the server certificate against `server_name` with standard
+    /// WebPKI root certificates (independent of origin TLS settings such as
+    /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
+    ///
+    /// For custom DoT ports or trust roots, build a
+    /// [`DnsResolver`](crate::DnsResolver) from [`NameServer::dot`](crate::dns::NameServer::dot)
+    /// with [`DnsResolver::with_tls`](crate::DnsResolver::with_tls) and pass it
+    /// to [`resolver`](Self::resolver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`](crate::AioductError::InvalidUrl) if
+    /// `server_ip` is unspecified or `server_name` is empty or not a valid TLS
+    /// hostname or IP address.
     ///
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "dot"))]
     /// # fn main() -> Result<(), aioduct::AioductError> {
     /// let client = aioduct::TokioClient::builder()
     ///     .dns_over_tls("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?
     ///     .build()?;
+    /// # let _ = client;
     /// # Ok(())
     /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "dot")))]
+    /// # fn main() {}
     /// ```
     #[cfg(feature = "dot")]
     pub fn dns_over_tls(
@@ -550,9 +595,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        let server =
-            hickory_resolver::config::NameServerConfig::tls(server_ip, Arc::from(server_name));
-        Ok(self.resolver(crate::HickoryResolver::from_name_server(server)?))
+        let server = crate::dns::NameServer::dot(
+            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOT_PORT),
+            server_name,
+        )?;
+        let config = crate::dns::DnsConfig::from_name_servers([server]);
+        Ok(self.resolver(crate::dns::DnsResolver::from_config(config)))
     }
 
     /// Configure HTTP/2 connection parameters (window sizes, keepalive, frame size).

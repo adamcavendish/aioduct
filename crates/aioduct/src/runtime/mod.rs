@@ -1,8 +1,14 @@
 pub(crate) mod endpoint_resolution;
 pub(crate) mod executor;
 mod fallback_resolver;
-#[cfg(any(test, feature = "smol", feature = "compio"))]
-mod read_buf;
+#[cfg(any(
+    test,
+    feature = "smol",
+    feature = "compio",
+    feature = "dot",
+    feature = "doh"
+))]
+pub(crate) mod read_buf;
 pub(crate) mod resolve_plan;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub(crate) mod system_resolver;

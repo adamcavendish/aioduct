@@ -1,0 +1,2019 @@
+//! Multi-runtime integration contract tests for native Sans-IO DNS-over-TLS
+//! (RFC 7858) and DNS-over-HTTPS (RFC 8484).
+//!
+//! Exercises identical scenarios symmetrically across `TokioRuntime`,
+//! `SmolRuntime`, `CompioRuntime`, all three `Blocking*Client` wrappers, and
+//! custom `SendMode`/`LocalMode` `RuntimeCompletion` runtimes (`AsyncIoTransport`)
+//! against hermetic self-signed loopback TLS servers.
+
+use std::time::{Duration, Instant};
+
+use aioduct::{AddressFamily, EndpointQuery, EndpointSelection};
+
+#[cfg(feature = "dot")]
+use super::mock_server::TransportKind;
+#[cfg(feature = "doh")]
+use super::mock_tls_server::RecordedDohRequest;
+#[cfg(feature = "dot")]
+use super::mock_tls_server::RecordedDotQuery;
+
+fn endpoint_query(host: &str) -> EndpointQuery {
+    EndpointQuery {
+        host: host.to_owned(),
+        port: 8443,
+        address_family: AddressFamily::Any,
+        selection: EndpointSelection::Initial,
+        deadline: Some(Instant::now() + Duration::from_secs(5)),
+    }
+}
+
+#[cfg(feature = "dot")]
+fn assert_dot_happy_oracle(recorded: &[RecordedDotQuery], expected_sni: &str) {
+    //= references/rfc/rfc7858.txt#section-3.1
+    //= type=test
+    //# By default, a DNS client desiring privacy from DNS over TLS from a
+    //# particular server MUST establish a TCP connection to port 853 on the
+    //# server, unless it has mutual agreement with its server to use a port
+    //# other than port 853 for DNS over TLS.  Such another port MUST NOT be
+    //# port 53 but MAY be from the "first-come, first-served" port range.
+    //= references/rfc/rfc7858.txt#section-3.1
+    //= type=test
+    //# The first data exchange on this TCP
+    //# connection MUST be the client and server initiating a TLS handshake
+    //# using the procedure described in [RFC5246].
+    //= references/rfc/rfc7858.txt#section-3.3
+    //= type=test
+    //# All messages (requests and responses) in the established TLS session
+    //# MUST use the two-octet length field described in Section 4.2.2 of
+    //# [RFC1035].  For reasons of efficiency, DNS clients and servers SHOULD
+    //# pass the two-octet length field, and the message described by that
+    //# length field, to the TCP layer at the same time (e.g., in a single
+    //# "write" system call) to make it more likely that all the data will be
+    //# transmitted in a single TCP segment ([RFC7766], Section 8).
+    assert!(!recorded.is_empty(), "expected at least one DoT query");
+    for entry in recorded {
+        assert_eq!(entry.query.transport, TransportKind::Dot);
+        assert_eq!(entry.sni.as_deref(), Some(expected_sni));
+        assert_eq!(entry.alpn.as_deref(), Some(b"dot".as_slice()));
+    }
+}
+
+#[cfg(feature = "dot")]
+fn assert_dot_no_cleartext_oracle(
+    accepted_connections: usize,
+    cleartext_connections: usize,
+    query_count: usize,
+) {
+    //= references/rfc/rfc7858.txt#section-3.1
+    //= type=test
+    //# DNS clients MUST NOT send and DNS servers MUST NOT
+    //# respond to cleartext DNS messages on any port used for DNS over TLS
+    //# (including, for example, after a failed TLS handshake).
+    assert!(
+        accepted_connections >= 1,
+        "expected TLS connection attempt to be observed by server"
+    );
+    assert_eq!(
+        cleartext_connections, 0,
+        "client must never send cleartext DNS bytes on a DoT port"
+    );
+    assert_eq!(
+        query_count, 0,
+        "no DNS query may be sent after TLS verification fails"
+    );
+}
+
+#[cfg(feature = "doh")]
+fn assert_doh_request_oracle(
+    recorded: &[RecordedDohRequest],
+    expected_version: http::Version,
+    expected_sni: &str,
+    expected_path_and_query: &str,
+) {
+    //= references/rfc/rfc8484.txt#section-4.1
+    //= type=test
+    //# When using the POST method, the DNS query is included as the message
+    //# body of the HTTP request, and the Content-Type request header field
+    //# indicates the media type of the message.
+    //= references/rfc/rfc8484.txt#section-4.1
+    //= type=test
+    //# The DoH client SHOULD include an HTTP Accept request header field to
+    //# indicate what type of content can be understood in response.
+    //= references/rfc/rfc8484.txt#section-5
+    //= type=test
+    //# This protocol MUST be used with the https URI scheme [RFC7230].
+    //= references/rfc/rfc8484.txt#section-5.4
+    //= type=test
+    //# In order to maximize interoperability, DoH clients and DoH servers
+    //# MUST support the "application/dns-message" media type.
+    //= references/rfc/rfc8484.txt#section-6
+    //= type=test
+    //# When using the POST method, the data payload for this media type MUST
+    //# NOT be encoded and is used directly as the HTTP message body.
+    //= references/rfc/rfc8484.txt#section-8.2
+    //= type=test
+    //# HTTP cookies SHOULD
+    //# NOT be accepted by DOH clients unless they are explicitly required by
+    //# a use case.
+    assert!(!recorded.is_empty(), "expected at least one DoH request");
+    for req in recorded {
+        assert_eq!(req.version, expected_version);
+        assert_eq!(req.method, http::Method::POST);
+        assert_eq!(req.path_and_query, expected_path_and_query);
+        assert_eq!(req.sni.as_deref(), Some(expected_sni));
+        assert_eq!(req.content_type.as_deref(), Some("application/dns-message"));
+        assert_eq!(req.accept.as_deref(), Some("application/dns-message"));
+        assert_eq!(
+            req.query.txid, 0,
+            "DoH queries should use DNS message ID 0 (RFC 8484 §4.1)"
+        );
+        assert!(!req.has_cookie, "DoH client must not send Cookie headers");
+        assert!(
+            !req.has_user_agent,
+            "DoH client should not leak User-Agent header"
+        );
+        assert!(
+            !req.has_accept_language,
+            "DoH client should not leak Accept-Language header"
+        );
+    }
+}
+
+#[cfg(feature = "doh")]
+fn assert_doh_no_redirect_oracle(redirect_trap_hits: usize) {
+    //= references/rfc/rfc8484.txt#section-3
+    //= type=test
+    //# A DoH client MUST NOT use a different URI simply because it was
+    //# discovered outside of the client's configuration (such as through
+    //# HTTP/2 server push) or because a server offers an unsolicited
+    //# response that appears to be a valid answer to a DNS query.
+    assert_eq!(
+        redirect_trap_hits, 0,
+        "DoH client must never follow HTTP 3xx redirects to unconfigured URIs"
+    );
+}
+
+#[cfg(feature = "doh")]
+fn assert_doh_oversized_stream_oracle(streamed_chunks_sent: usize, total_chunks_offered: usize) {
+    //= references/rfc/rfc8484.txt#section-6
+    //= type=test
+    //# This media type
+    //# restricts the maximum size of the DNS message to 65535 bytes.
+    assert!(
+        streamed_chunks_sent < total_chunks_offered,
+        "DoH client must abort oversized streamed response incrementally ({streamed_chunks_sent}/{total_chunks_offered})"
+    );
+}
+
+#[cfg(feature = "doh")]
+fn assert_doh_age_ttl_oracle(
+    valid_until: Option<Instant>,
+    before: Instant,
+    after: Instant,
+    expected_remaining_secs: u64,
+) {
+    let expiry = valid_until.expect("aged positive DoH answer should carry valid_until");
+    let min_expected = before + Duration::from_secs(expected_remaining_secs.saturating_sub(2));
+    let max_expected = after + Duration::from_secs(expected_remaining_secs + 2);
+    assert!(
+        expiry >= min_expected && expiry <= max_expected,
+        "expected valid_until within ~{expected_remaining_secs}s of lookup, got {:?}",
+        expiry.saturating_duration_since(before)
+    );
+}
+
+#[cfg(feature = "dot")]
+macro_rules! dot_contract_mod {
+    ($runtime:ident, $client:ident) => {
+        pub(super) mod dot {
+            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+            use std::time::{Duration, Instant};
+
+            use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+            use aioduct::runtime::$runtime;
+            use aioduct::{
+                AddressFamily, AioductError, EndpointOutcome, Resolve, ResolveRequest,
+                RuntimeCompletion, $client as Client,
+            };
+            use aioduct_test_server::h1::{H1Server, hello};
+            use futures_util::StreamExt;
+            use http::StatusCode;
+
+            use super::super::super::super::mock_server::{
+                MockRecord, MockReply, TYPE_A, TYPE_AAAA,
+            };
+            use super::super::super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
+            use super::super::super::{
+                assert_dot_happy_oracle, assert_dot_no_cleartext_oracle, endpoint_query,
+            };
+
+            #[test]
+            fn dot_happy_path_a_aaaa_cname_nxdomain_discovery_alpn_and_split_chunks() {
+                let server = MockDotServer::spawn(&["dot.example.test"], DotAlpnMode::Dot, |q| {
+                    match (q.qname_lower.as_str(), q.qtype) {
+                        ("dual.dot.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "dual.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 20),
+                        }])
+                        .with_tcp_split_chunks(),
+                        ("dual.dot.test.", TYPE_AAAA) => {
+                            MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "dual.dot.test.".to_owned(),
+                                ttl: 60,
+                                ip: "2001:db8::20".parse::<Ipv6Addr>().unwrap(),
+                            }])
+                        }
+                        ("alias.dot.test.", TYPE_A) => MockReply::noerror(vec![
+                            MockRecord::Cname {
+                                name: "alias.dot.test.".to_owned(),
+                                ttl: 60,
+                                target: "target.dot.test.".to_owned(),
+                            },
+                            MockRecord::A {
+                                name: "target.dot.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 20),
+                            },
+                        ]),
+                        _ => MockReply::nxdomain_with_soa("dot.test.", 30),
+                    }
+                });
+
+                let no_alpn_server =
+                    MockDotServer::spawn(&["noalpn.example.test"], DotAlpnMode::None, |q| {
+                        match (q.qname_lower.as_str(), q.qtype) {
+                            ("plain-alpn.dot.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "plain-alpn.dot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(203, 0, 113, 20),
+                                }])
+                            }
+                            _ => MockReply::nxdomain_with_soa("dot.test.", 30),
+                        }
+                    });
+
+                let ns = NameServer::dot(server.addr(), "dot.example.test").unwrap();
+                assert!(ns.is_dot());
+                assert_eq!(ns.tls_server_name(), Some("dot.example.test"));
+
+                let cfg = DnsConfig::from_name_servers([ns])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                let resolver = DnsResolver::from_config(cfg).with_tls(server.trusted_connector());
+
+                let no_alpn_cfg = DnsConfig::from_name_servers([NameServer::dot(
+                    no_alpn_server.addr(),
+                    "noalpn.example.test",
+                )
+                .unwrap()])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(3))
+                .with_attempts(1)
+                .with_cache_max_entries(0);
+                let no_alpn_resolver = DnsResolver::from_config(no_alpn_cfg)
+                    .with_tls(no_alpn_server.trusted_connector());
+
+                $runtime::block_on(async {
+                    // Dual-stack A + AAAA (including split-chunk DoT frame).
+                    let addrs = resolver
+                        .resolve(
+                            ResolveRequest::new("dual.dot.test.", 443)
+                                .with_address_family(AddressFamily::PreferIpv4),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        addrs,
+                        vec![
+                            "192.0.2.20:443".parse::<SocketAddr>().unwrap(),
+                            "[2001:db8::20]:443".parse::<SocketAddr>().unwrap(),
+                        ]
+                    );
+
+                    // CNAME chain.
+                    let alias_addrs = resolver
+                        .resolve(
+                            ResolveRequest::new("alias.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        alias_addrs,
+                        vec!["198.51.100.20:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // Streaming endpoint discovery emits Addresses + NxDomain.
+                    let mut stream = resolver
+                        .resolve_endpoints(endpoint_query("dual.dot.test."))
+                        .drive::<$runtime>();
+                    let mut saw_v4 = false;
+                    let mut saw_v6 = false;
+                    while let Some(item) = stream.next().await {
+                        if let EndpointOutcome::Addresses(found) = item.unwrap().outcome {
+                            for addr in found {
+                                if addr.is_ipv4() {
+                                    saw_v4 = true;
+                                } else {
+                                    saw_v6 = true;
+                                }
+                            }
+                        }
+                    }
+                    assert!(saw_v4 && saw_v6);
+
+                    let mut nx_stream = resolver
+                        .resolve_endpoints(endpoint_query("missing.dot.test."))
+                        .drive::<$runtime>();
+                    let mut saw_nx = false;
+                    while let Some(item) = nx_stream.next().await {
+                        if matches!(item.unwrap().outcome, EndpointOutcome::NxDomain) {
+                            saw_nx = true;
+                        }
+                    }
+                    assert!(saw_nx);
+
+                    // Server that omits ALPN echo is accepted cleanly.
+                    let no_alpn_addrs = no_alpn_resolver
+                        .resolve(
+                            ResolveRequest::new("plain-alpn.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        no_alpn_addrs,
+                        vec!["203.0.113.20:443".parse::<SocketAddr>().unwrap()]
+                    );
+                })
+                .unwrap();
+
+                assert_dot_happy_oracle(&server.queries(), "dot.example.test");
+                assert_eq!(server.cleartext_connections(), 0);
+                assert_eq!(no_alpn_server.queries()[0].alpn, None);
+            }
+
+            #[test]
+            fn dot_strict_tls_verification_wrong_alpn_and_zero_plaintext_fallback() {
+                let server = MockDotServer::spawn(&["dot.example.test"], DotAlpnMode::Dot, |_| {
+                    MockReply::noerror(vec![MockRecord::A {
+                        name: "secure.dot.test.".to_owned(),
+                        ttl: 60,
+                        ip: Ipv4Addr::new(192, 0, 2, 21),
+                    }])
+                });
+                let wrong_alpn =
+                    MockDotServer::spawn(&["dot.example.test"], DotAlpnMode::WrongH2, |_| {
+                        MockReply::noerror(vec![MockRecord::A {
+                            name: "secure.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 22),
+                        }])
+                    });
+                let tc_dot = MockDotServer::spawn(&["tc.dot.test"], DotAlpnMode::Dot, |_| {
+                    MockReply::truncated()
+                });
+                let healthy_dot =
+                    MockDotServer::spawn(&["healthy.dot.test"], DotAlpnMode::Dot, |_| {
+                        MockReply::noerror(vec![MockRecord::A {
+                            name: "tc-failover.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 23),
+                        }])
+                    });
+
+                $runtime::block_on(async {
+                    // 1. Untrusted CA (default WebPKI roots) fails TLS verification with zero cleartext fallback.
+                    let untrusted_cfg = DnsConfig::from_name_servers([NameServer::dot(
+                        server.addr(),
+                        "dot.example.test",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                    let untrusted = DnsResolver::from_config(untrusted_cfg);
+                    let err = untrusted
+                        .resolve(
+                            ResolveRequest::new("secure.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(err, AioductError::Timeout),
+                        "untrusted CA must fail immediately on TLS error, got {err:?}"
+                    );
+                    assert!(
+                        err.to_string().contains("handshake"),
+                        "expected TLS handshake failure details, got {err}"
+                    );
+                    assert_dot_no_cleartext_oracle(
+                        server.accepted_connections(),
+                        server.cleartext_connections(),
+                        server.queries().len(),
+                    );
+
+                    // 2. Trusted CA but wrong SNI hostname is rejected.
+                    let wrong_sni_cfg = DnsConfig::from_name_servers([NameServer::dot(
+                        server.addr(),
+                        "wrong-host.example.test",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                    let wrong_sni = DnsResolver::from_config(wrong_sni_cfg)
+                        .with_tls(server.trusted_connector());
+                    let wrong_sni_err = wrong_sni
+                        .resolve(
+                            ResolveRequest::new("secure.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(wrong_sni_err, AioductError::Timeout),
+                        "wrong SNI must fail immediately on TLS verification, got {wrong_sni_err:?}"
+                    );
+                    assert!(
+                        wrong_sni_err.to_string().contains("handshake"),
+                        "expected TLS handshake error for wrong SNI, got {wrong_sni_err}"
+                    );
+                    assert_eq!(server.queries().len(), 0);
+                    assert_eq!(server.cleartext_connections(), 0);
+
+                    // 3. Wrong negotiated ALPN (`h2` instead of `dot`) is rejected.
+                    let wrong_alpn_cfg = DnsConfig::from_name_servers([NameServer::dot(
+                        wrong_alpn.addr(),
+                        "dot.example.test",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                    let wrong_alpn_resolver = DnsResolver::from_config(wrong_alpn_cfg)
+                        .with_tls(wrong_alpn.trusted_connector());
+                    let wrong_alpn_err = wrong_alpn_resolver
+                        .resolve(
+                            ResolveRequest::new("secure.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(wrong_alpn_err, AioductError::Timeout),
+                        "wrong ALPN must fail immediately, got {wrong_alpn_err:?}"
+                    );
+                    let wrong_alpn_msg = wrong_alpn_err.to_string();
+                    assert!(
+                        wrong_alpn_msg.contains("NoApplicationProtocol")
+                            || (wrong_alpn_msg.contains("ALPN") && wrong_alpn_msg.contains("h2")),
+                        "expected ALPN rejection (`NoApplicationProtocol` or `ALPN`/`h2`), got {wrong_alpn_msg}"
+                    );
+                    assert_eq!(wrong_alpn.queries().len(), 0);
+
+                    // 4. TC=1 on DoT fails over to next DoT server (never downgrades to plaintext TCP/UDP).
+                    let failover_cfg = DnsConfig::from_name_servers([
+                        NameServer::dot(tc_dot.addr(), "tc.dot.test").unwrap(),
+                        NameServer::dot(healthy_dot.addr(), "healthy.dot.test").unwrap(),
+                    ])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0);
+                    let combined_tls = aioduct::tls::RustlsConnector::with_extra_roots(&[
+                        aioduct::tls::Certificate::from_der(tc_dot.cert_der().to_vec()),
+                        aioduct::tls::Certificate::from_der(healthy_dot.cert_der().to_vec()),
+                    ]);
+                    let failover = DnsResolver::from_config(failover_cfg).with_tls(combined_tls);
+                    let addrs = failover
+                        .resolve(
+                            ResolveRequest::new("tc-failover.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(addrs, vec!["192.0.2.23:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(tc_dot.cleartext_connections(), 0);
+                    assert_eq!(tc_dot.queries().len(), 1);
+                    assert_eq!(healthy_dot.queries().len(), 1);
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn dot_framing_hardening_and_deadline_cancellation() {
+                let zero_len = MockDotServer::spawn(&["bad.dot.test"], DotAlpnMode::Dot, |_| {
+                    MockReply::noerror(vec![]).with_tcp_zero_length_frame()
+                });
+                let mid_eof = MockDotServer::spawn(&["eof.dot.test"], DotAlpnMode::Dot, |_| {
+                    MockReply::noerror(vec![MockRecord::A {
+                        name: "eof.dot.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 24),
+                    }])
+                    .with_tcp_mid_frame_eof()
+                });
+                let stalled_hs = MockDotServer::spawn_stalled_handshake(&["slow.dot.test"]);
+                let stalled_reply =
+                    MockDotServer::spawn(&["silent.dot.test"], DotAlpnMode::Dot, |_| {
+                        MockReply::drop_silently()
+                    });
+
+                $runtime::block_on(async {
+                    // Zero-length frame rejected.
+                    let zero_err = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            zero_len.addr(),
+                            "bad.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(2))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(zero_len.trusted_connector())
+                    .resolve(
+                        ResolveRequest::new("zero.dot.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<$runtime>()
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        !matches!(zero_err, AioductError::Timeout),
+                        "zero-length DoT frame must fail immediately, got {zero_err:?}"
+                    );
+                    assert!(
+                        zero_err.to_string().contains("zero-length"),
+                        "expected zero-length framing error, got {zero_err}"
+                    );
+                    assert_eq!(zero_len.queries().len(), 1);
+
+                    // Mid-frame premature EOF rejected.
+                    let eof_err = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            mid_eof.addr(),
+                            "eof.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(2))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(mid_eof.trusted_connector())
+                    .resolve(
+                        ResolveRequest::new("eof.dot.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<$runtime>()
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        !matches!(eof_err, AioductError::Timeout),
+                        "mid-frame DoT EOF must fail immediately, got {eof_err:?}"
+                    );
+                    assert!(
+                        eof_err.to_string().contains("prematurely"),
+                        "expected premature EOF error, got {eof_err}"
+                    );
+                    assert_eq!(mid_eof.queries().len(), 1);
+
+                    // Stalled TLS handshake bounded by overall deadline.
+                    let hs_start = Instant::now();
+                    let hs_err = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            stalled_hs.addr(),
+                            "slow.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(5))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(stalled_hs.trusted_connector())
+                    .resolve(
+                        ResolveRequest::new("hang-hs.dot.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only)
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(200))),
+                    )
+                    .drive::<$runtime>()
+                    .await
+                    .unwrap_err();
+                    assert!(matches!(hs_err, AioductError::Timeout));
+                    assert!(hs_start.elapsed() < Duration::from_secs(5));
+
+                    // Stalled DNS reply after TLS handshake bounded by attempt timeout.
+                    let reply_queries_before = stalled_reply.queries().len();
+                    let reply_start = Instant::now();
+                    let reply_err = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            stalled_reply.addr(),
+                            "silent.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_millis(1000))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(stalled_reply.trusted_connector())
+                    .resolve(
+                        ResolveRequest::new("hang-reply.dot.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<$runtime>()
+                    .await
+                    .unwrap_err();
+                    assert!(matches!(reply_err, AioductError::Timeout));
+                    assert!(reply_start.elapsed() < Duration::from_secs(5));
+                    assert!(
+                        stalled_reply.queries().len() > reply_queries_before,
+                        "expected stalled DoT query to reach server before timing out"
+                    );
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn dot_end_to_end_http_request_and_builder_validation() {
+                // Constructor validation on HttpEngineBuilder::dns_over_tls.
+                assert!(
+                    Client::builder()
+                        .dns_over_tls(IpAddr::V4(Ipv4Addr::UNSPECIFIED), "dns.google")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_tls(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_tls(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "bad/host")
+                        .is_err()
+                );
+                let _valid_v4 = Client::builder()
+                    .dns_over_tls(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "one.one.one.one")
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let _valid_v6 = Client::builder()
+                    .dns_over_tls("2606:4700:4700::1111".parse().unwrap(), "one.one.one.one")
+                    .unwrap()
+                    .build()
+                    .unwrap();
+
+                let origin = H1Server::spawn(hello);
+                let origin_port = origin.addr.port();
+
+                let dot =
+                    MockDotServer::spawn(&["resolver.dot.test"], DotAlpnMode::Dot, |q| {
+                        match (q.qname_lower.as_str(), q.qtype) {
+                            ("service.dot.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "service.dot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }])
+                            }
+                            ("service.dot.test.", TYPE_AAAA) => {
+                                MockReply::nodata_with_soa("dot.test.", 60)
+                            }
+                            _ => MockReply::nxdomain_with_soa("dot.test.", 60),
+                        }
+                    });
+
+                let resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::dot(
+                        dot.addr(),
+                        "resolver.dot.test",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1),
+                )
+                .with_tls(dot.trusted_connector());
+
+                let client = Client::builder()
+                    .resolver(resolver)
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+
+                $runtime::block_on(async {
+                    let resp = client
+                        .get(&format!("http://service.dot.test:{origin_port}/hello"))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+
+                assert_dot_happy_oracle(&dot.queries(), "resolver.dot.test");
+            }
+        }
+    };
+}
+
+#[cfg(feature = "doh")]
+macro_rules! doh_contract_mod {
+    ($runtime:ident, $client:ident) => {
+        pub(super) mod doh {
+            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+
+            use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+            use aioduct::runtime::$runtime;
+            use aioduct::{
+                AddressFamily, AioductError, EndpointOutcome, Resolve, ResolveRequest,
+                RuntimeCompletion, $client as Client,
+            };
+            use aioduct_test_server::h1::{H1Server, hello};
+            use futures_util::StreamExt;
+            use http::{StatusCode, Version};
+
+            use super::super::super::super::mock_server::{
+                MockRecord, MockReply, TYPE_A, TYPE_AAAA,
+            };
+            use super::super::super::super::mock_tls_server::{
+                DohAlpnMode, MockDohReply, MockDohServer,
+            };
+            use super::super::super::{
+                assert_doh_age_ttl_oracle, assert_doh_no_redirect_oracle,
+                assert_doh_oversized_stream_oracle, assert_doh_request_oracle, endpoint_query,
+            };
+
+            #[test]
+            fn doh_http2_and_http1_happy_path_cname_nxdomain_discovery_custom_path_and_age() {
+                let h2_server = MockDohServer::spawn(
+                    &["doh2.example.test"],
+                    DohAlpnMode::Http2AndHttp1,
+                    |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("dual.doh.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "dual.doh.test.".to_owned(),
+                                ttl: 100,
+                                ip: Ipv4Addr::new(192, 0, 2, 40),
+                            }]))
+                            .with_content_type(Some("Application/DNS-Message; charset=binary"))
+                            .with_set_cookie("tracker=forbidden; Path=/")
+                            .with_age("40")
+                        }
+                        ("dual.doh.test.", TYPE_AAAA) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "dual.doh.test.".to_owned(),
+                                ttl: 120,
+                                ip: "2001:db8::40".parse::<Ipv6Addr>().unwrap(),
+                            }]))
+                        }
+                        ("alias.doh.test.", TYPE_A) => MockDohReply::ok(MockReply::noerror(vec![
+                            MockRecord::Cname {
+                                name: "alias.doh.test.".to_owned(),
+                                ttl: 60,
+                                target: "target.doh.test.".to_owned(),
+                            },
+                            MockRecord::A {
+                                name: "target.doh.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 40),
+                            },
+                        ])),
+                        ("stale-aged.doh.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "stale-aged.doh.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 40),
+                            }]))
+                            .with_age("120")
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("doh.test.", 30)),
+                    },
+                );
+
+                let h1_server =
+                    MockDohServer::spawn(&["doh1.example.test"], DohAlpnMode::Http1Only, |req| {
+                        match (req.query.qname_lower.as_str(), req.query.qtype) {
+                            ("h1.doh.test.", TYPE_A) => {
+                                MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "h1.doh.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 41),
+                                }]))
+                            }
+                            _ => MockDohReply::ok(MockReply::nxdomain_with_soa("doh.test.", 30)),
+                        }
+                    });
+
+                let no_alpn_server =
+                    MockDohServer::spawn(&["noalpn.doh.test"], DohAlpnMode::NoAlpn, |_| {
+                        MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "noalpn.doh.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 42),
+                        }]))
+                    });
+
+                let h2_url = "https://doh2.example.test/custom/dns-query?profile=strict";
+                let h2_ns = NameServer::doh(h2_server.addr(), h2_url).unwrap();
+                assert!(h2_ns.is_doh());
+                assert_eq!(h2_ns.doh_endpoint_url(), Some(h2_url));
+
+                let h2_resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([h2_ns])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(64),
+                )
+                .with_tls(h2_server.trusted_connector());
+
+                let h1_resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        h1_server.addr(),
+                        "https://doh1.example.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(h1_server.trusted_connector());
+
+                let no_alpn_resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        no_alpn_server.addr(),
+                        "https://noalpn.doh.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(no_alpn_server.trusted_connector());
+
+                $runtime::block_on(async {
+                    // 1. Streaming endpoint discovery over HTTP/2 verifies Age=40 reduces 100s TTL to ~60s.
+                    let before = Instant::now();
+                    let mut stream = h2_resolver
+                        .resolve_endpoints(endpoint_query("dual.doh.test."))
+                        .drive::<$runtime>();
+                    let mut v4_valid_until = None;
+                    let mut saw_v6 = false;
+                    while let Some(item) = stream.next().await {
+                        let ans = item.unwrap();
+                        if let EndpointOutcome::Addresses(addrs) = ans.outcome {
+                            if addrs.iter().any(SocketAddr::is_ipv4) {
+                                v4_valid_until = ans.valid_until;
+                            }
+                            if addrs.iter().any(SocketAddr::is_ipv6) {
+                                saw_v6 = true;
+                            }
+                        }
+                    }
+                    let after = Instant::now();
+                    assert!(saw_v6);
+                    assert_doh_age_ttl_oracle(v4_valid_until, before, after, 60);
+
+                    // 2. CNAME chain over HTTP/2 (also proves Set-Cookie from query 1 was NOT echoed!).
+                    let alias = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("alias.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        alias,
+                        vec!["198.51.100.40:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // 3. Age >= TTL resolves cleanly without caching (2 calls -> 2 upstream queries).
+                    let before_aged = h2_server.requests().len();
+                    for _ in 0..2 {
+                        let addrs = h2_resolver
+                            .resolve(
+                                ResolveRequest::new("stale-aged.doh.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            addrs,
+                            vec!["203.0.113.40:443".parse::<SocketAddr>().unwrap()]
+                        );
+                    }
+                    assert_eq!(h2_server.requests().len(), before_aged + 2);
+
+                    // 4. NXDOMAIN over HTTP/2.
+                    let mut nx_stream = h2_resolver
+                        .resolve_endpoints(endpoint_query("missing.doh.test."))
+                        .drive::<$runtime>();
+                    let mut saw_nx = false;
+                    while let Some(item) = nx_stream.next().await {
+                        if matches!(item.unwrap().outcome, EndpointOutcome::NxDomain) {
+                            saw_nx = true;
+                        }
+                    }
+                    assert!(saw_nx);
+
+                    // 5. HTTP/1.1 fallback when server negotiates `http/1.1` ALPN.
+                    let h1_addrs = h1_resolver
+                        .resolve(
+                            ResolveRequest::new("h1.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        h1_addrs,
+                        vec!["192.0.2.41:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // 6. HTTP/1.1 fallback when server omits ALPN echo.
+                    let no_alpn_addrs = no_alpn_resolver
+                        .resolve(
+                            ResolveRequest::new("noalpn.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        no_alpn_addrs,
+                        vec!["192.0.2.42:443".parse::<SocketAddr>().unwrap()]
+                    );
+                })
+                .unwrap();
+
+                assert_doh_request_oracle(
+                    &h2_server.requests(),
+                    Version::HTTP_2,
+                    "doh2.example.test",
+                    "/custom/dns-query?profile=strict",
+                );
+                assert_doh_request_oracle(
+                    &h1_server.requests(),
+                    Version::HTTP_11,
+                    "doh1.example.test",
+                    "/dns-query",
+                );
+                assert_eq!(
+                    h1_server.requests()[0].host_or_authority.as_deref(),
+                    Some("doh1.example.test")
+                );
+                assert_eq!(no_alpn_server.requests()[0].alpn, None);
+                assert_eq!(no_alpn_server.requests()[0].version, Version::HTTP_11);
+            }
+
+            #[test]
+            fn doh_strict_tls_wrong_alpn_and_no_redirect_follow() {
+                let server =
+                    MockDohServer::spawn(&["doh.example.test"], DohAlpnMode::Http2AndHttp1, |_| {
+                        MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "secure.doh.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 50),
+                        }]))
+                    });
+                let wrong_alpn =
+                    MockDohServer::spawn(&["doh.example.test"], DohAlpnMode::WrongDot, |_| {
+                        MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                            name: "secure.doh.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 51),
+                        }]))
+                    });
+
+                // Plain HTTP trap server: DoH must NEVER follow a 302 redirect to it.
+                let trap_hits = Arc::new(AtomicUsize::new(0));
+                let trap_hits_bg = Arc::clone(&trap_hits);
+                let trap_server = H1Server::spawn(move |req| {
+                    let hits = Arc::clone(&trap_hits_bg);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        hello(req).await
+                    }
+                });
+                let trap_url = format!("http://{}/dns-query", trap_server.addr);
+                let redirect_server =
+                    MockDohServer::spawn(&["redir.doh.test"], DohAlpnMode::Http1Only, move |_| {
+                        MockDohReply::Redirect {
+                            status: StatusCode::FOUND,
+                            location: trap_url.clone(),
+                        }
+                    });
+
+                $runtime::block_on(async {
+                    // 1. Untrusted CA rejected with zero cleartext traffic.
+                    let untrusted = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            server.addr(),
+                            "https://doh.example.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    );
+                    let err = untrusted
+                        .resolve(
+                            ResolveRequest::new("secure.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(err, AioductError::Timeout),
+                        "untrusted CA must fail immediately on TLS error, got {err:?}"
+                    );
+                    assert!(
+                        err.to_string().contains("handshake"),
+                        "expected TLS handshake failure details, got {err}"
+                    );
+                    assert!(server.accepted_connections() >= 1);
+                    assert_eq!(server.cleartext_connections(), 0);
+                    assert!(server.requests().is_empty());
+
+                    // 2. Wrong SNI hostname rejected.
+                    let wrong_sni = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            server.addr(),
+                            "https://wrong.example.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(server.trusted_connector());
+                    let wrong_sni_err = wrong_sni
+                        .resolve(
+                            ResolveRequest::new("secure.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(wrong_sni_err, AioductError::Timeout),
+                        "wrong SNI must fail immediately on TLS verification, got {wrong_sni_err:?}"
+                    );
+                    assert!(
+                        wrong_sni_err.to_string().contains("handshake"),
+                        "expected TLS handshake error for wrong SNI, got {wrong_sni_err}"
+                    );
+                    assert!(server.requests().is_empty());
+
+                    // 3. Wrong ALPN (`dot`) rejected.
+                    let bad_alpn = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            wrong_alpn.addr(),
+                            "https://doh.example.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(wrong_alpn.trusted_connector());
+                    let bad_alpn_err = bad_alpn
+                        .resolve(
+                            ResolveRequest::new("secure.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(bad_alpn_err, AioductError::Timeout),
+                        "wrong DoH ALPN must fail immediately, got {bad_alpn_err:?}"
+                    );
+                    let bad_alpn_msg = bad_alpn_err.to_string();
+                    assert!(
+                        bad_alpn_msg.contains("NoApplicationProtocol")
+                            || (bad_alpn_msg.contains("ALPN") && bad_alpn_msg.contains("dot")),
+                        "expected ALPN rejection (`NoApplicationProtocol` or `ALPN`/`dot`), got {bad_alpn_msg}"
+                    );
+                    assert!(wrong_alpn.requests().is_empty());
+
+                    // 4. 302 redirect rejected without contacting trap URL.
+                    let redir_resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            redirect_server.addr(),
+                            "https://redir.doh.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(redirect_server.trusted_connector());
+                    let redir_err = redir_resolver
+                        .resolve(
+                            ResolveRequest::new("redir.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(redir_err, AioductError::Timeout),
+                        "302 redirect must fail immediately, got {redir_err:?}"
+                    );
+                    assert!(
+                        redir_err.to_string().contains("302"),
+                        "expected non-200 HTTP 302 error, got {redir_err}"
+                    );
+                    assert_doh_no_redirect_oracle(trap_hits.load(Ordering::SeqCst));
+                })
+                .unwrap();
+            }
+
+            #[test]
+            fn doh_protocol_hardening_status_content_type_oversized_body_and_deadlines() {
+                const STREAM_CHUNK_SIZE: usize = 4096;
+                const STREAM_CHUNK_COUNT: usize = 80; // 327,680 bytes >> 65,535 limit
+
+                let bad_h1 = MockDohServer::spawn(
+                    &["hard.doh.test"],
+                    DohAlpnMode::Http1Only,
+                    |req| match req.query.qname_lower.as_str() {
+                        "status503.doh.test." => MockDohReply::ok(MockReply::noerror(vec![]))
+                            .with_status(StatusCode::SERVICE_UNAVAILABLE),
+                        "wrong-ct.doh.test." => MockDohReply::ok(MockReply::noerror(vec![]))
+                            .with_content_type(Some("application/dns-json")),
+                        "missing-ct.doh.test." => {
+                            MockDohReply::ok(MockReply::noerror(vec![])).with_content_type(None)
+                        }
+                        "empty.doh.test." => MockDohReply::EmptyBody {
+                            status: StatusCode::OK,
+                            content_type: "application/dns-message".to_owned(),
+                        },
+                        "huge-cl.doh.test." => MockDohReply::OversizedContentLength {
+                            total_bytes: 70_000,
+                        },
+                        "huge-stream.doh.test." => MockDohReply::OversizedStreamed {
+                            chunk_size: STREAM_CHUNK_SIZE,
+                            chunk_count: STREAM_CHUNK_COUNT,
+                        },
+                        _ => MockDohReply::HangBeforeHeaders { gate: None },
+                    },
+                );
+
+                let huge_h2 =
+                    MockDohServer::spawn(&["huge-h2.doh.test"], DohAlpnMode::Http2Only, |req| {
+                        match req.query.qname_lower.as_str() {
+                            "huge-stream.doh.test." => MockDohReply::OversizedStreamed {
+                                chunk_size: STREAM_CHUNK_SIZE,
+                                chunk_count: STREAM_CHUNK_COUNT,
+                            },
+                            "status503.doh.test." => {
+                                MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "status503.doh.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 55),
+                                }]))
+                            }
+                            _ => MockDohReply::HangBeforeHeaders { gate: None },
+                        }
+                    });
+
+                let stalled_hs = MockDohServer::spawn_stalled_handshake(&["slow.doh.test"]);
+
+                let h1_resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        bad_h1.addr(),
+                        "https://hard.doh.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(bad_h1.trusted_connector());
+
+                let h2_resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        huge_h2.addr(),
+                        "https://huge-h2.doh.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(huge_h2.trusted_connector());
+
+                $runtime::block_on(async {
+                    for (host, expected_cause) in [
+                        ("status503.doh.test.", "503"),
+                        ("wrong-ct.doh.test.", "Content-Type"),
+                        ("missing-ct.doh.test.", "Content-Type"),
+                        ("empty.doh.test.", "zero-byte"),
+                        ("huge-cl.doh.test.", "65535"),
+                        ("huge-stream.doh.test.", "65535"),
+                    ] {
+                        let err = h1_resolver
+                            .resolve(
+                                ResolveRequest::new(host, 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            !matches!(err, AioductError::Timeout),
+                            "DoH hardening case {host} must fail immediately, got {err:?}"
+                        );
+                        assert!(
+                            err.to_string().contains(expected_cause),
+                            "expected DoH hardening error for {host} containing `{expected_cause}`, got {err}"
+                        );
+                    }
+
+                    // Oversized streamed body over HTTP/2 also aborts incrementally.
+                    let h2_stream_err = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("huge-stream.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(h2_stream_err, AioductError::Timeout),
+                        "oversized H2 stream must fail immediately, got {h2_stream_err:?}"
+                    );
+                    assert!(
+                        h2_stream_err.to_string().contains("65535"),
+                        "expected 65535-byte limit error on H2 stream, got {h2_stream_err}"
+                    );
+
+                    // Non-200 HTTP 503 on primary DoH server fails over cleanly to healthy H2 DoH server.
+                    let failover_tls = aioduct::tls::RustlsConnector::with_extra_roots(&[
+                        aioduct::tls::Certificate::from_der(bad_h1.cert_der().to_vec()),
+                        aioduct::tls::Certificate::from_der(huge_h2.cert_der().to_vec()),
+                    ]);
+                    let failover_resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([
+                            NameServer::doh(bad_h1.addr(), "https://hard.doh.test/dns-query")
+                                .unwrap(),
+                            NameServer::doh(huge_h2.addr(), "https://huge-h2.doh.test/dns-query")
+                                .unwrap(),
+                        ])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(failover_tls);
+                    let failover_addrs = failover_resolver
+                        .resolve(
+                            ResolveRequest::new("status503.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        failover_addrs,
+                        vec!["192.0.2.55:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    // 1. Deterministic mid-flight HTTP/2 cancellation: wait until the server
+                    //    confirms receipt of the H2 POST request inside `execute_doh_http2`,
+                    //    then drop the resolve future and verify prompt TCP/TLS teardown.
+                    let h2_reqs_before_cancel = huge_h2.requests().len();
+                    let h2_accepted_before_cancel = huge_h2.accepted_connections();
+                    {
+                        let resolve_fut = std::pin::pin!(
+                            h2_resolver
+                                .resolve(
+                                    ResolveRequest::new("hang-h2.doh.test.", 443)
+                                        .with_address_family(AddressFamily::Ipv4Only),
+                                )
+                                .drive::<$runtime>()
+                        );
+                        let arrive_fut = std::pin::pin!(async {
+                            let arrival_deadline = Instant::now() + Duration::from_secs(5);
+                            while huge_h2.requests().len() <= h2_reqs_before_cancel
+                                && Instant::now() < arrival_deadline
+                            {
+                                $runtime::sleep(Duration::from_millis(5)).await;
+                            }
+                            assert!(
+                                huge_h2.requests().len() > h2_reqs_before_cancel,
+                                "timed out waiting for mid-flight H2 DoH request to arrive"
+                            );
+                        });
+                        match futures_util::future::select(resolve_fut, arrive_fut).await {
+                            futures_util::future::Either::Right(((), _dropped_resolve)) => {}
+                            futures_util::future::Either::Left((early, _)) => {
+                                panic!("stalled H2 DoH query finished unexpectedly: {early:?}");
+                            }
+                        }
+                    }
+                    let h2_accepted_after_cancel = huge_h2.accepted_connections();
+                    assert!(h2_accepted_after_cancel > h2_accepted_before_cancel);
+                    let close_deadline = Instant::now() + Duration::from_secs(5);
+                    while huge_h2.closed_connections() < h2_accepted_after_cancel
+                        && Instant::now() < close_deadline
+                    {
+                        // Yield to the active async runtime (never block a single-threaded
+                        // completion runtime like compio with `std::thread::sleep`).
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        huge_h2.closed_connections() >= h2_accepted_after_cancel,
+                        "cancelled mid-flight DoH HTTP/2 exchange must close its TCP/TLS connection promptly ({}/{})",
+                        huge_h2.closed_connections(),
+                        h2_accepted_after_cancel
+                    );
+
+                    // 2. Stalled HTTP/2 response bounded by deadline and releases socket on timeout.
+                    let h2_reqs_before_dl = huge_h2.requests().len();
+                    let h2_accepted_before = huge_h2.accepted_connections();
+                    let h2_start = Instant::now();
+                    let h2_err = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("hang-h2.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only)
+                                .with_deadline(Some(Instant::now() + Duration::from_millis(1000))),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(h2_err, AioductError::Timeout));
+                    assert!(h2_start.elapsed() < Duration::from_secs(5));
+                    assert!(
+                        huge_h2.requests().len() > h2_reqs_before_dl,
+                        "expected deadline-timed-out H2 query to reach server inside execute_doh_http2"
+                    );
+                    let h2_accepted_after = huge_h2.accepted_connections();
+                    assert!(h2_accepted_after > h2_accepted_before);
+                    let close_deadline = Instant::now() + Duration::from_secs(5);
+                    while huge_h2.closed_connections() < h2_accepted_after
+                        && Instant::now() < close_deadline
+                    {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        huge_h2.closed_connections() >= h2_accepted_after,
+                        "timed-out DoH HTTP/2 exchange must close its TCP/TLS connection promptly ({}/{})",
+                        huge_h2.closed_connections(),
+                        h2_accepted_after
+                    );
+
+                    // Stalled TLS handshake bounded by deadline.
+                    let hs_start = Instant::now();
+                    let hs_err = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            stalled_hs.addr(),
+                            "https://slow.doh.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(5))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(stalled_hs.trusted_connector())
+                    .resolve(
+                        ResolveRequest::new("hang-hs.doh.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only)
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(200))),
+                    )
+                    .drive::<$runtime>()
+                    .await
+                    .unwrap_err();
+                    assert!(matches!(hs_err, AioductError::Timeout));
+                    assert!(hs_start.elapsed() < Duration::from_secs(5));
+                })
+                .unwrap();
+
+                assert_doh_oversized_stream_oracle(bad_h1.streamed_chunks_sent(), STREAM_CHUNK_COUNT);
+                assert_doh_oversized_stream_oracle(
+                    huge_h2.streamed_chunks_sent(),
+                    STREAM_CHUNK_COUNT,
+                );
+            }
+
+            #[test]
+            fn doh_end_to_end_http_request_and_builder_validation() {
+                // Constructor validation on HttpEngineBuilder::dns_over_https.
+                assert!(
+                    Client::builder()
+                        .dns_over_https(IpAddr::V4(Ipv4Addr::UNSPECIFIED), "cloudflare-dns.com")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_https(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "")
+                        .is_err()
+                );
+                assert!(
+                    Client::builder()
+                        .dns_over_https(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "bad/path")
+                        .is_err()
+                );
+                let _valid_v4 = Client::builder()
+                    .dns_over_https(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "cloudflare-dns.com")
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let _valid_v6_literal = Client::builder()
+                    .dns_over_https(
+                        "2606:4700:4700::1111".parse().unwrap(),
+                        "2606:4700:4700::1111",
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+
+                let origin = H1Server::spawn(hello);
+                let origin_port = origin.addr.port();
+
+                let doh = MockDohServer::spawn(
+                    &["resolver.doh.test"],
+                    DohAlpnMode::Http2AndHttp1,
+                    |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("service.doh.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "service.doh.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::LOCALHOST,
+                            }]))
+                        }
+                        ("service.doh.test.", TYPE_AAAA) => {
+                            MockDohReply::ok(MockReply::nodata_with_soa("doh.test.", 60))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("doh.test.", 60)),
+                    },
+                );
+
+                let resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        doh.addr(),
+                        "https://resolver.doh.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1),
+                )
+                .with_tls(doh.trusted_connector());
+
+                let client = Client::builder()
+                    .resolver(resolver)
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+
+                $runtime::block_on(async {
+                    let resp = client
+                        .get(&format!("http://service.doh.test:{origin_port}/hello"))
+                        .unwrap()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+                })
+                .unwrap();
+
+                assert_doh_request_oracle(
+                    &doh.requests(),
+                    Version::HTTP_2,
+                    "resolver.doh.test",
+                    "/dns-query",
+                );
+            }
+        }
+    };
+}
+
+macro_rules! encrypted_runtime_suite {
+    ($name:ident, $runtime:ident, $client:ident) => {
+        mod $name {
+            #[cfg(feature = "dot")]
+            dot_contract_mod!($runtime, $client);
+            #[cfg(feature = "doh")]
+            doh_contract_mod!($runtime, $client);
+        }
+    };
+}
+
+mod contract {
+    #[cfg(feature = "tokio")]
+    encrypted_runtime_suite!(tokio, TokioRuntime, TokioClient);
+
+    #[cfg(feature = "smol")]
+    encrypted_runtime_suite!(smol, SmolRuntime, SmolClient);
+
+    #[cfg(feature = "compio")]
+    encrypted_runtime_suite!(compio, CompioRuntime, CompioClient);
+}
+
+#[cfg(feature = "blocking")]
+mod blocking_encrypted {
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+    use aioduct_test_server::h1::{H1Server, hello};
+    use http::StatusCode;
+
+    use super::super::mock_server::{MockRecord, MockReply, TYPE_A, TYPE_AAAA};
+    #[cfg(feature = "doh")]
+    use super::super::mock_tls_server::{DohAlpnMode, MockDohReply, MockDohServer};
+    #[cfg(feature = "dot")]
+    use super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
+
+    macro_rules! blocking_encrypted_test {
+        ($name:ident, $async_client:ident, $blocking_client:ident) => {
+            #[test]
+            fn $name() {
+                let origin = H1Server::spawn(hello);
+                let origin_port = origin.addr.port();
+
+                #[cfg(feature = "dot")]
+                {
+                    let dot =
+                        MockDotServer::spawn(&["blocking.dot.test"], DotAlpnMode::Dot, |q| match (
+                            q.qname_lower.as_str(),
+                            q.qtype,
+                        ) {
+                            ("app.blocking-dot.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "app.blocking-dot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }])
+                            }
+                            ("app.blocking-dot.test.", TYPE_AAAA) => {
+                                MockReply::nodata_with_soa("blocking-dot.test.", 60)
+                            }
+                            ("hang.blocking-dot.test.", _) => MockReply::drop_silently(),
+                            _ => MockReply::nxdomain_with_soa("blocking-dot.test.", 60),
+                        });
+                    let resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            dot.addr(),
+                            "blocking.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(dot.trusted_connector());
+
+                    // Session 1: resolves cleanly, then cancels a stalled DoT lookup via timeout.
+                    let session1 = aioduct::$blocking_client::new(
+                        aioduct::$async_client::builder()
+                            .resolver(resolver.clone())
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+
+                    for i in 0..2 {
+                        let resp = session1
+                            .get(&format!("http://app.blocking-dot.test:{origin_port}/s1/{i}"))
+                            .unwrap()
+                            .send()
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().unwrap(), "hello aioduct");
+                    }
+
+                    let dot_queries_before_hang = dot.queries().len();
+                    let t0 = Instant::now();
+                    let err = session1
+                        .get(&format!("http://hang.blocking-dot.test:{origin_port}/hang"))
+                        .unwrap()
+                        .timeout(Duration::from_millis(1000))
+                        .send()
+                        .unwrap_err();
+                    assert!(
+                        err.is_timeout(),
+                        "expected timeout on stalled DoT blocking session, got {err:?}"
+                    );
+                    assert!(t0.elapsed() < Duration::from_secs(5));
+                    assert!(
+                        dot.queries().len() > dot_queries_before_hang,
+                        "expected stalled blocking DoT query to reach server before timing out"
+                    );
+                    drop(session1);
+
+                    // Session 2: reuses the same shared DnsResolver cleanly after Session 1 drop.
+                    let session2 = aioduct::$blocking_client::new(
+                        aioduct::$async_client::builder()
+                            .resolver(resolver)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+
+                    for i in 0..2 {
+                        let resp = session2
+                            .get(&format!("http://app.blocking-dot.test:{origin_port}/s2/{i}"))
+                            .unwrap()
+                            .send()
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().unwrap(), "hello aioduct");
+                    }
+
+                    let dot_queries = dot.queries();
+                    assert!(!dot_queries.is_empty());
+                    assert_eq!(dot.cleartext_connections(), 0);
+                    for entry in &dot_queries {
+                        assert_eq!(entry.sni.as_deref(), Some("blocking.dot.test"));
+                        assert_eq!(entry.alpn.as_deref(), Some(b"dot".as_slice()));
+                    }
+                }
+
+                #[cfg(feature = "doh")]
+                {
+                    // Repeated blocking DoH HTTP/2 sessions + timeout cancellation prove zero
+                    // leaked background tasks or TCP/TLS sockets across blocking sessions.
+                    let doh = MockDohServer::spawn(
+                        &["blocking.doh.test"],
+                        DohAlpnMode::Http2AndHttp1,
+                        |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                            ("app.blocking-doh.test.", TYPE_A) => {
+                                MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                    name: "app.blocking-doh.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::LOCALHOST,
+                                }]))
+                            }
+                            ("app.blocking-doh.test.", TYPE_AAAA) => MockDohReply::ok(
+                                MockReply::nodata_with_soa("blocking-doh.test.", 60),
+                            ),
+                            ("hang.blocking-doh.test.", _) => {
+                                MockDohReply::HangBeforeHeaders { gate: None }
+                            }
+                            _ => MockDohReply::ok(MockReply::nxdomain_with_soa(
+                                "blocking-doh.test.",
+                                60,
+                            )),
+                        },
+                    );
+                    let resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            doh.addr(),
+                            "https://blocking.doh.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(doh.trusted_connector());
+
+                    // Session 1: resolves over H2, cancels a stalled H2 lookup, then drops.
+                    let session1 = aioduct::$blocking_client::new(
+                        aioduct::$async_client::builder()
+                            .resolver(resolver.clone())
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+
+                    for i in 0..2 {
+                        let resp = session1
+                            .get(&format!("http://app.blocking-doh.test:{origin_port}/s1/{i}"))
+                            .unwrap()
+                            .send()
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().unwrap(), "hello aioduct");
+                    }
+
+                    let reqs_before_hang = doh.requests().len();
+                    let accepted_before_hang = doh.accepted_connections();
+                    let t0 = Instant::now();
+                    let err = session1
+                        .get(&format!("http://hang.blocking-doh.test:{origin_port}/hang"))
+                        .unwrap()
+                        .timeout(Duration::from_millis(1000))
+                        .send()
+                        .unwrap_err();
+                    assert!(
+                        err.is_timeout(),
+                        "expected timeout error on stalled DoH blocking session, got {err:?}"
+                    );
+                    assert!(t0.elapsed() < Duration::from_secs(5));
+                    assert!(
+                        doh.requests().len() > reqs_before_hang,
+                        "expected stalled blocking H2 DoH query to arrive at server before timing out"
+                    );
+                    drop(session1);
+                    let accepted_after_hang = doh.accepted_connections();
+                    assert!(
+                        accepted_after_hang > accepted_before_hang,
+                        "expected stalled blocking H2 query to establish a server connection"
+                    );
+                    assert!(
+                        doh.wait_for_closed_connections(
+                            accepted_after_hang,
+                            Duration::from_secs(5),
+                        ),
+                        "cancelled blocking DoH HTTP/2 session must tear down peer connection promptly ({}/{})",
+                        doh.closed_connections(),
+                        accepted_after_hang
+                    );
+
+                    // Session 2: reuses the same shared DnsResolver cleanly after Session 1 drop.
+                    let session2 = aioduct::$blocking_client::new(
+                        aioduct::$async_client::builder()
+                            .resolver(resolver)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+
+                    for i in 0..2 {
+                        let resp = session2
+                            .get(&format!("http://app.blocking-doh.test:{origin_port}/s2/{i}"))
+                            .unwrap()
+                            .send()
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().unwrap(), "hello aioduct");
+                    }
+
+                    let doh_reqs = doh.requests();
+                    assert!(!doh_reqs.is_empty());
+                    assert_eq!(doh.cleartext_connections(), 0);
+                    for req in &doh_reqs {
+                        assert_eq!(req.version, http::Version::HTTP_2);
+                        assert_eq!(req.sni.as_deref(), Some("blocking.doh.test"));
+                    }
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    blocking_encrypted_test!(
+        tokio_blocking_dot_doh_sessions_and_cancellation,
+        TokioClient,
+        BlockingTokioClient
+    );
+
+    #[cfg(feature = "smol")]
+    blocking_encrypted_test!(
+        smol_blocking_dot_doh_sessions_and_cancellation,
+        SmolClient,
+        BlockingSmolClient
+    );
+
+    #[cfg(feature = "compio")]
+    blocking_encrypted_test!(
+        compio_blocking_dot_doh_sessions_and_cancellation,
+        CompioClient,
+        BlockingCompioClient
+    );
+}
+
+mod custom_runtime_encrypted {
+    use std::future::Future;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+    use aioduct::{
+        AddressFamily, AioductError, LocalMode, Resolve, ResolveRequest, RuntimeCompletion,
+        SendMode,
+    };
+
+    use super::super::mock_server::{MockRecord, MockReply, TYPE_A};
+    #[cfg(feature = "doh")]
+    use super::super::mock_tls_server::{DohAlpnMode, MockDohReply, MockDohServer};
+    #[cfg(feature = "dot")]
+    use super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
+
+    struct BoxSleep(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+    impl Future for BoxSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.0.as_mut().poll(cx)
+        }
+    }
+
+    struct CustomSendRuntime;
+
+    impl RuntimeCompletion for CustomSendRuntime {
+        type Mode = SendMode;
+        type Sleep = BoxSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    struct CustomLocalRuntime;
+
+    impl RuntimeCompletion for CustomLocalRuntime {
+        type Mode = LocalMode;
+        type Sleep = BoxSleep;
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    #[test]
+    fn custom_send_and_local_runtimes_drive_async_io_dot_and_doh_h1_h2() {
+        #[cfg(feature = "dot")]
+        {
+            let dot = MockDotServer::spawn(&["custom.dot.test"], DotAlpnMode::Dot, |q| {
+                match (q.qname_lower.as_str(), q.qtype) {
+                    ("dot.custom.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                        name: "dot.custom.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 160),
+                    }]),
+                    _ => MockReply::nxdomain_with_soa("custom.test.", 30),
+                }
+            });
+            let resolver = DnsResolver::from_config(
+                DnsConfig::from_name_servers([
+                    NameServer::dot(dot.addr(), "custom.dot.test").unwrap()
+                ])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(3))
+                .with_attempts(1)
+                .with_cache_max_entries(0),
+            )
+            .with_tls(dot.trusted_connector());
+
+            let send_addrs = CustomSendRuntime::block_on(
+                resolver
+                    .resolve(
+                        ResolveRequest::new("dot.custom.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomSendRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                send_addrs,
+                vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let local_addrs = CustomLocalRuntime::block_on(
+                resolver
+                    .resolve(
+                        ResolveRequest::new("dot.custom.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomLocalRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                local_addrs,
+                vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+            );
+            let dot_queries = dot.queries();
+            assert_eq!(dot_queries.len(), 2);
+            for entry in &dot_queries {
+                assert_eq!(entry.sni.as_deref(), Some("custom.dot.test"));
+                assert_eq!(entry.alpn.as_deref(), Some(b"dot".as_slice()));
+            }
+        }
+
+        #[cfg(feature = "doh")]
+        {
+            for (mode, expected_version) in [
+                (DohAlpnMode::Http1Only, http::Version::HTTP_11),
+                (DohAlpnMode::Http2Only, http::Version::HTTP_2),
+            ] {
+                let doh = MockDohServer::spawn(&["custom.doh.test"], mode, |req| {
+                    match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("doh.custom.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "doh.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 161),
+                            }]))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("custom.test.", 30)),
+                    }
+                });
+                let resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::doh(
+                        doh.addr(),
+                        "https://custom.doh.test/dns-query",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(doh.trusted_connector());
+
+                let send_addrs = CustomSendRuntime::block_on(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("doh.custom.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<CustomSendRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    send_addrs,
+                    vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                );
+
+                let local_addrs = CustomLocalRuntime::block_on(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("doh.custom.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<CustomLocalRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    local_addrs,
+                    vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                );
+                let doh_reqs = doh.requests();
+                assert_eq!(doh_reqs.len(), 2);
+                for req in &doh_reqs {
+                    assert_eq!(req.version, expected_version);
+                    assert_eq!(req.sni.as_deref(), Some("custom.doh.test"));
+                }
+            }
+        }
+    }
+}

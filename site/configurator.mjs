@@ -2,7 +2,7 @@ const nativeRuntimes = ['tokio', 'smol', 'compio'];
 const providers = ['rustls-ring', 'rustls-aws-lc-rs'];
 
 const nativeOnly = [
-    ...nativeRuntimes, 'wasmtime', 'blocking', 'hickory-dns', 'doh', 'dot',
+    ...nativeRuntimes, 'wasmtime', 'blocking', 'dns', 'hickory-dns', 'doh', 'dot',
     'http3', 'rustls', ...providers,
 ];
 
@@ -29,7 +29,15 @@ export function setFeature(selected, name, checked) {
         selected.add(name);
     } else {
         selected.delete(name);
-        if (name === 'rustls') selected.delete('http3');
+        if (name === 'rustls') {
+            selected.delete('http3');
+            selected.delete('doh');
+            selected.delete('dot');
+        }
+        if (name === 'dns') {
+            selected.delete('doh');
+            selected.delete('dot');
+        }
     }
 }
 
@@ -42,7 +50,10 @@ export function resolveFeatures(selected) {
     if (features.has('wasi-p2')) {
         for (const name of nativeOnly) disabled.add(name);
     } else {
-        if (features.has('doh') || features.has('dot')) features.add('hickory-dns');
+        if (features.has('doh') || features.has('dot')) {
+            features.add('dns');
+            features.add('rustls');
+        }
         if (features.has('hickory-dns')) features.add('tokio');
         if (features.has('http3')) features.add('rustls');
 

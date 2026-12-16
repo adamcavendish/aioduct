@@ -6,6 +6,7 @@ use super::header::{HEADER_LEN, Header, Rcode, decode_header, read_be_u16, read_
 use super::name::Name;
 use super::record::{
     DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
+    effective_ttl,
 };
 use super::validate::negative_ttl;
 
@@ -75,6 +76,29 @@ impl Message {
             })
             .filter_map(|record| negative_ttl(record, target_name))
             .min()
+    }
+
+    /// Subtract an HTTP `Age` header value (in seconds) from all RR TTLs and
+    /// SOA `MINIMUM` fields in this response per RFC 8484 §5.1, normalizing
+    /// RFC 2181 §8 MSB-set values first and saturating at zero.
+    pub(crate) fn apply_age_secs(&mut self, age_secs: u32) {
+        if age_secs == 0 {
+            return;
+        }
+        //= references/rfc/rfc8484.txt#section-5.1
+        //# DoH clients MUST account for the Age response header field's value
+        //# [RFC7234] when calculating the DNS TTL of a response.
+        for record in self
+            .answers
+            .iter_mut()
+            .chain(self.authorities.iter_mut())
+            .chain(self.additionals.iter_mut())
+        {
+            record.raw_ttl = record.ttl().saturating_sub(age_secs);
+            if let Rdata::Soa(soa) = &mut record.rdata {
+                soa.minimum = effective_ttl(soa.minimum).saturating_sub(age_secs);
+            }
+        }
     }
 }
 

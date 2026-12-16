@@ -191,6 +191,15 @@ pub(crate) enum LookupEvent<'a> {
         packet: &'a [u8],
         now: Instant,
     },
+    /// DNS-over-HTTPS wire response arrived for `id` with HTTP `Age` value
+    /// `age_secs` (RFC 8484 §5.1).
+    ExchangeDohResponse {
+        id: ExchangeId,
+        from: SocketAddr,
+        packet: &'a [u8],
+        age_secs: u32,
+        now: Instant,
+    },
     /// Per-attempt timeout elapsed for `id` at `now`.
     ExchangeTimeout { id: ExchangeId, now: Instant },
     /// Transport-layer failure occurred for `id` at `now`.
@@ -613,6 +622,31 @@ impl LookupMachine {
                         from,
                         transport,
                         packet,
+                        now,
+                    },
+                    now,
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+            LookupEvent::ExchangeDohResponse {
+                id,
+                from,
+                packet,
+                age_secs,
+                now,
+            } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::DohResponse {
+                        from,
+                        packet,
+                        age_secs,
                         now,
                     },
                     now,

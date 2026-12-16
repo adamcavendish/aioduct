@@ -1579,3 +1579,70 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
         .unwrap();
     }
 }
+
+#[test]
+fn apply_age_secs_reduces_positive_and_soa_negative_ttls_and_saturates_at_zero() {
+    //= references/rfc/rfc8484.txt#section-5.1
+    //= type=test
+    //# DoH clients MUST account for the Age response header field's value
+    //# [RFC7234] when calculating the DNS TTL of a response.
+    let target = Name::from_ascii("www.example.com.").unwrap();
+    let zone = Name::from_ascii("example.com.").unwrap();
+    let mut msg = Message {
+        header: Header::new_query(0),
+        questions: vec![Question::new(target.clone(), RecordType::A, DnsClass::In)],
+        answers: vec![
+            Record::new(
+                target.clone(),
+                DnsClass::In,
+                600,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 1)),
+            ),
+            // MSB-set TTL normalizes to 0 per RFC 2181 §8 before subtraction.
+            Record::new(
+                target.clone(),
+                DnsClass::In,
+                0x8000_0300,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 2)),
+            ),
+        ],
+        authorities: vec![Record::new(
+            zone.clone(),
+            DnsClass::In,
+            3600,
+            Rdata::Soa(SoaRecord {
+                mname: Name::from_ascii("ns1.example.com.").unwrap(),
+                rname: Name::from_ascii("hostmaster.example.com.").unwrap(),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            }),
+        )],
+        additionals: vec![Record::new(
+            zone,
+            DnsClass::In,
+            100,
+            Rdata::A(Ipv4Addr::new(192, 0, 2, 53)),
+        )],
+        edns: None,
+    };
+
+    // Age 0 is a no-op.
+    msg.apply_age_secs(0);
+    assert_eq!(msg.answers[0].ttl(), 600);
+    assert_eq!(msg.negative_ttl(&target), Some(300));
+
+    // Age 250 reduces 600 -> 350, min(3600, 300) -> 50, additional 100 -> 0.
+    msg.apply_age_secs(250);
+    assert_eq!(msg.answers[0].ttl(), 350);
+    assert_eq!(msg.answers[1].ttl(), 0);
+    assert_eq!(msg.negative_ttl(&target), Some(50));
+    assert_eq!(msg.additionals[0].ttl(), 0);
+
+    // Subtracting beyond remaining TTL saturates cleanly at 0.
+    msg.apply_age_secs(10_000);
+    assert_eq!(msg.answers[0].ttl(), 0);
+    assert_eq!(msg.negative_ttl(&target), Some(0));
+}

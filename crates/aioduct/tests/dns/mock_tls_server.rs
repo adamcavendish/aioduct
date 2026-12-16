@@ -1,0 +1,785 @@
+//! Self-signed local TLS mock DNS-over-TLS (RFC 7858) and DNS-over-HTTPS
+//! (RFC 8484) test servers running on an isolated Tokio thread so every
+//! runtime (`tokio`, `smol`, `compio`, `blocking`, and custom
+//! `RuntimeCompletion`) can exercise encrypted DNS hermetically on loopback.
+
+#[cfg(feature = "doh")]
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use aioduct::tls::{Certificate, RustlsConnector};
+use aioduct_test_server::tls::{TlsCert, crypto_provider, generate_self_signed};
+#[cfg(feature = "doh")]
+use aioduct_test_server::{TokioExec, TokioIo};
+#[cfg(feature = "doh")]
+use bytes::Bytes;
+#[cfg(feature = "doh")]
+use http::StatusCode;
+#[cfg(feature = "doh")]
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+#[cfg(feature = "doh")]
+use hyper::body::Frame;
+#[cfg(feature = "doh")]
+use hyper::service::service_fn;
+#[cfg(feature = "doh")]
+use hyper::{Request, Response};
+#[cfg(feature = "dot")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_rustls::TlsAcceptor;
+
+#[cfg(feature = "doh")]
+use super::mock_server::ReplyGate;
+#[cfg(feature = "dot")]
+use super::mock_server::TcpDelivery;
+use super::mock_server::{MockReply, ParsedQuery, TransportKind, parse_query};
+
+fn make_server_config(cert: &TlsCert, alpns: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+    let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("configured test crypto provider supports TLS 1.2/1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+        .unwrap();
+    cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+    Arc::new(cfg)
+}
+
+pub(crate) fn connector_trusting(cert_der: &[u8]) -> RustlsConnector {
+    RustlsConnector::with_extra_roots(&[Certificate::from_der(cert_der.to_vec())])
+}
+
+// ── Mock DoT (RFC 7858) Server ───────────────────────────────────────────────
+
+#[cfg(feature = "dot")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DotAlpnMode {
+    Dot,
+    None,
+    WrongH2,
+}
+
+#[cfg(feature = "dot")]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedDotQuery {
+    pub(crate) query: ParsedQuery,
+    pub(crate) sni: Option<String>,
+    pub(crate) alpn: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "dot")]
+pub(crate) struct MockDotServer {
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+    queries: Arc<Mutex<Vec<RecordedDotQuery>>>,
+    accepted_connections: Arc<AtomicUsize>,
+    cleartext_connections: Arc<AtomicUsize>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "dot")]
+impl MockDotServer {
+    pub(crate) fn spawn<F>(domains: &[&str], alpn_mode: DotAlpnMode, handler: F) -> Self
+    where
+        F: Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
+    {
+        Self::spawn_inner(domains, alpn_mode, false, Arc::new(handler))
+    }
+
+    pub(crate) fn spawn_stalled_handshake(domains: &[&str]) -> Self {
+        Self::spawn_inner(
+            domains,
+            DotAlpnMode::Dot,
+            true,
+            Arc::new(|_| MockReply::drop_silently()),
+        )
+    }
+
+    fn spawn_inner(
+        domains: &[&str],
+        alpn_mode: DotAlpnMode,
+        stall_handshake: bool,
+        handler: Arc<dyn Fn(&ParsedQuery) -> MockReply + Send + Sync>,
+    ) -> Self {
+        let cert = generate_self_signed(domains);
+        let cert_der = cert.cert_der.as_ref().to_vec();
+        let alpns: &[&[u8]] = match alpn_mode {
+            DotAlpnMode::Dot => &[b"dot"],
+            DotAlpnMode::None => &[],
+            DotAlpnMode::WrongH2 => &[b"h2"],
+        };
+        let tls_cfg = make_server_config(&cert, alpns);
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let cleartext_connections = Arc::new(AtomicUsize::new(0));
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+
+        let queries_bg = Arc::clone(&queries);
+        let accepted_bg = Arc::clone(&accepted_connections);
+        let cleartext_bg = Arc::clone(&cleartext_connections);
+
+        let join = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let _ = addr_tx.send(addr);
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((tcp, peer)) = accepted else {
+                                break;
+                            };
+                            let _ = tcp.set_nodelay(true);
+                            accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            if stall_handshake {
+                                tokio::spawn(async move {
+                                    // Hold socket open without replying to TLS ClientHello.
+                                    let _keep = tcp;
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                });
+                                continue;
+                            }
+                            let acceptor = acceptor.clone();
+                            let handler = Arc::clone(&handler);
+                            let queries = Arc::clone(&queries_bg);
+                            let cleartext = Arc::clone(&cleartext_bg);
+                            tokio::spawn(async move {
+                                // Peek first byte: TLS record layer always starts with 0x16 (Handshake).
+                                let mut peek = [0u8; 1];
+                                if let Ok(1) = tcp.peek(&mut peek).await
+                                    && peek[0] != 0x16
+                                {
+                                    cleartext.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                                    return;
+                                };
+                                let sni = tls.get_ref().1.server_name().map(str::to_owned);
+                                let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+
+                                let mut len_buf = [0u8; 2];
+                                if tls.read_exact(&mut len_buf).await.is_err() {
+                                    return;
+                                }
+                                let frame_len = usize::from(u16::from_be_bytes(len_buf));
+                                if frame_len == 0 {
+                                    return;
+                                }
+                                let mut packet = vec![0u8; frame_len];
+                                if tls.read_exact(&mut packet).await.is_err() {
+                                    return;
+                                }
+                                let Some(parsed) = parse_query(&packet, TransportKind::Dot, peer) else {
+                                    return;
+                                };
+                                queries.lock().unwrap().push(RecordedDotQuery {
+                                    query: parsed.clone(),
+                                    sni,
+                                    alpn,
+                                });
+                                let reply = handler(&parsed);
+                                if let Some(gate) = &reply.gate {
+                                    gate.wait().await;
+                                }
+                                if reply.drop_silently {
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    return;
+                                }
+                                let wire = reply.encode(&parsed, None, None);
+                                let len_bytes = (wire.len() as u16).to_be_bytes();
+                                match reply.tcp_delivery {
+                                    TcpDelivery::SingleWrite => {
+                                        let mut framed = Vec::with_capacity(2 + wire.len());
+                                        framed.extend_from_slice(&len_bytes);
+                                        framed.extend_from_slice(&wire);
+                                        let _ = tls.write_all(&framed).await;
+                                        let _ = tls.flush().await;
+                                    }
+                                    TcpDelivery::SplitHeaderAndChunks => {
+                                        let _ = tls.write_all(&len_bytes[..1]).await;
+                                        let _ = tls.flush().await;
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        let _ = tls.write_all(&len_bytes[1..]).await;
+                                        let _ = tls.flush().await;
+                                        for chunk in wire.chunks(7) {
+                                            tokio::time::sleep(Duration::from_millis(2)).await;
+                                            let _ = tls.write_all(chunk).await;
+                                            let _ = tls.flush().await;
+                                        }
+                                    }
+                                    TcpDelivery::TruncatedMidFrameEof => {
+                                        let _ = tls.write_all(&len_bytes).await;
+                                        let half = (wire.len() / 2).max(1);
+                                        let _ = tls.write_all(&wire[..half]).await;
+                                        let _ = tls.flush().await;
+                                    }
+                                    TcpDelivery::ZeroLengthFrame => {
+                                        let _ = tls.write_all(&[0u8, 0u8]).await;
+                                        let _ = tls.flush().await;
+                                    }
+                                }
+                                let _ = tls.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            cert_der,
+            queries,
+            accepted_connections,
+            cleartext_connections,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn trusted_connector(&self) -> RustlsConnector {
+        connector_trusting(&self.cert_der)
+    }
+
+    pub(crate) fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub(crate) fn queries(&self) -> Vec<RecordedDotQuery> {
+        self.queries.lock().unwrap().clone()
+    }
+
+    pub(crate) fn accepted_connections(&self) -> usize {
+        self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cleartext_connections(&self) -> usize {
+        self.cleartext_connections.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "dot")]
+impl Drop for MockDotServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+// ── Mock DoH (RFC 8484) Server ───────────────────────────────────────────────
+
+#[cfg(feature = "doh")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DohAlpnMode {
+    Http1Only,
+    Http2Only,
+    Http2AndHttp1,
+    NoAlpn,
+    WrongDot,
+}
+
+#[cfg(feature = "doh")]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedDohRequest {
+    pub(crate) version: http::Version,
+    pub(crate) method: http::Method,
+    pub(crate) path_and_query: String,
+    pub(crate) host_or_authority: Option<String>,
+    pub(crate) content_type: Option<String>,
+    pub(crate) accept: Option<String>,
+    pub(crate) has_cookie: bool,
+    pub(crate) has_user_agent: bool,
+    pub(crate) has_accept_language: bool,
+    pub(crate) sni: Option<String>,
+    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) query: ParsedQuery,
+}
+
+#[cfg(feature = "doh")]
+#[derive(Clone, Debug)]
+pub(crate) enum MockDohReply {
+    Dns {
+        reply: MockReply,
+        status: StatusCode,
+        content_type: Option<String>,
+        age: Option<String>,
+        set_cookie: Option<String>,
+    },
+    Redirect {
+        status: StatusCode,
+        location: String,
+    },
+    EmptyBody {
+        status: StatusCode,
+        content_type: String,
+    },
+    OversizedContentLength {
+        total_bytes: usize,
+    },
+    OversizedStreamed {
+        chunk_size: usize,
+        chunk_count: usize,
+    },
+    HangBeforeHeaders {
+        gate: Option<ReplyGate>,
+    },
+}
+
+#[cfg(feature = "doh")]
+impl MockDohReply {
+    pub(crate) fn ok(reply: MockReply) -> Self {
+        Self::Dns {
+            reply,
+            status: StatusCode::OK,
+            content_type: Some("application/dns-message".to_owned()),
+            age: None,
+            set_cookie: None,
+        }
+    }
+
+    pub(crate) fn with_content_type(mut self, ct: Option<&str>) -> Self {
+        if let Self::Dns { content_type, .. } = &mut self {
+            *content_type = ct.map(str::to_owned);
+        }
+        self
+    }
+
+    pub(crate) fn with_status(mut self, code: StatusCode) -> Self {
+        if let Self::Dns { status, .. } = &mut self {
+            *status = code;
+        }
+        self
+    }
+
+    pub(crate) fn with_age(mut self, age_val: &str) -> Self {
+        if let Self::Dns { age, .. } = &mut self {
+            *age = Some(age_val.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_set_cookie(mut self, cookie: &str) -> Self {
+        if let Self::Dns { set_cookie, .. } = &mut self {
+            *set_cookie = Some(cookie.to_owned());
+        }
+        self
+    }
+}
+
+#[cfg(feature = "doh")]
+pub(crate) struct MockDohServer {
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+    requests: Arc<Mutex<Vec<RecordedDohRequest>>>,
+    accepted_connections: Arc<AtomicUsize>,
+    closed_connections: Arc<AtomicUsize>,
+    cleartext_connections: Arc<AtomicUsize>,
+    streamed_chunks_sent: Arc<AtomicUsize>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "doh")]
+impl MockDohServer {
+    pub(crate) fn spawn<F>(domains: &[&str], alpn_mode: DohAlpnMode, handler: F) -> Self
+    where
+        F: Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync + 'static,
+    {
+        Self::spawn_inner(domains, alpn_mode, false, Arc::new(handler))
+    }
+
+    pub(crate) fn spawn_stalled_handshake(domains: &[&str]) -> Self {
+        Self::spawn_inner(
+            domains,
+            DohAlpnMode::Http2AndHttp1,
+            true,
+            Arc::new(|_| MockDohReply::HangBeforeHeaders { gate: None }),
+        )
+    }
+
+    fn spawn_inner(
+        domains: &[&str],
+        alpn_mode: DohAlpnMode,
+        stall_handshake: bool,
+        handler: Arc<dyn Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync>,
+    ) -> Self {
+        let cert = generate_self_signed(domains);
+        let cert_der = cert.cert_der.as_ref().to_vec();
+        let alpns: &[&[u8]] = match alpn_mode {
+            DohAlpnMode::Http1Only => &[b"http/1.1"],
+            DohAlpnMode::Http2Only => &[b"h2"],
+            DohAlpnMode::Http2AndHttp1 => &[b"h2", b"http/1.1"],
+            DohAlpnMode::NoAlpn => &[],
+            DohAlpnMode::WrongDot => &[b"dot"],
+        };
+        let tls_cfg = make_server_config(&cert, alpns);
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let closed_connections = Arc::new(AtomicUsize::new(0));
+        let cleartext_connections = Arc::new(AtomicUsize::new(0));
+        let streamed_chunks_sent = Arc::new(AtomicUsize::new(0));
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+
+        let requests_bg = Arc::clone(&requests);
+        let accepted_bg = Arc::clone(&accepted_connections);
+        let closed_bg = Arc::clone(&closed_connections);
+        let cleartext_bg = Arc::clone(&cleartext_connections);
+        let chunks_bg = Arc::clone(&streamed_chunks_sent);
+
+        let join = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let _ = addr_tx.send(addr);
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((tcp, peer)) = accepted else {
+                                break;
+                            };
+                            let _ = tcp.set_nodelay(true);
+                            accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            if stall_handshake {
+                                let closed = Arc::clone(&closed_bg);
+                                tokio::spawn(async move {
+                                    // Hold socket open without replying to TLS ClientHello.
+                                    let _keep = tcp;
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                });
+                                continue;
+                            }
+                            let acceptor = acceptor.clone();
+                            let handler = Arc::clone(&handler);
+                            let requests = Arc::clone(&requests_bg);
+                            let closed = Arc::clone(&closed_bg);
+                            let cleartext = Arc::clone(&cleartext_bg);
+                            let chunks_sent = Arc::clone(&chunks_bg);
+                            tokio::spawn(async move {
+                                struct CountClose(Arc<AtomicUsize>);
+                                impl Drop for CountClose {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                let _on_close = CountClose(closed);
+
+                                let mut peek = [0u8; 1];
+                                if let Ok(1) = tcp.peek(&mut peek).await
+                                    && peek[0] != 0x16
+                                {
+                                    cleartext.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let Ok(tls) = acceptor.accept(tcp).await else {
+                                    return;
+                                };
+                                let sni = tls.get_ref().1.server_name().map(str::to_owned);
+                                let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                                let use_h2 = alpn.as_deref() == Some(b"h2");
+                                let io = TokioIo::new(tls);
+
+                                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                    let handler = Arc::clone(&handler);
+                                    let requests = Arc::clone(&requests);
+                                    let chunks_sent = Arc::clone(&chunks_sent);
+                                    let sni = sni.clone();
+                                    let alpn = alpn.clone();
+                                    async move {
+                                        handle_doh_http_request(
+                                            req,
+                                            peer,
+                                            sni,
+                                            alpn,
+                                            handler,
+                                            requests,
+                                            chunks_sent,
+                                        )
+                                        .await
+                                    }
+                                });
+
+                                if use_h2 {
+                                    let _ = hyper::server::conn::http2::Builder::new(TokioExec)
+                                        .serve_connection(io, svc)
+                                        .await;
+                                } else {
+                                    let _ = hyper::server::conn::http1::Builder::new()
+                                        .serve_connection(io, svc)
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            cert_der,
+            requests,
+            accepted_connections,
+            closed_connections,
+            cleartext_connections,
+            streamed_chunks_sent,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn trusted_connector(&self) -> RustlsConnector {
+        connector_trusting(&self.cert_der)
+    }
+
+    pub(crate) fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub(crate) fn requests(&self) -> Vec<RecordedDohRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn accepted_connections(&self) -> usize {
+        self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn closed_connections(&self) -> usize {
+        self.closed_connections.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "blocking")]
+    pub(crate) fn wait_for_closed_connections(&self, min_closed: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.closed_connections() >= min_closed {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn cleartext_connections(&self) -> usize {
+        self.cleartext_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn streamed_chunks_sent(&self) -> usize {
+        self.streamed_chunks_sent.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "doh")]
+impl Drop for MockDohServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(feature = "doh")]
+async fn handle_doh_http_request(
+    req: Request<hyper::body::Incoming>,
+    peer: SocketAddr,
+    sni: Option<String>,
+    alpn: Option<Vec<u8>>,
+    handler: Arc<dyn Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync>,
+    requests: Arc<Mutex<Vec<RecordedDohRequest>>>,
+    streamed_chunks_sent: Arc<AtomicUsize>,
+) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+    let version = req.version();
+    let method = req.method().clone();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let host_or_authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        });
+    let content_type = req
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let accept = req
+        .headers()
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let has_cookie = req.headers().contains_key(http::header::COOKIE);
+    let has_user_agent = req.headers().contains_key(http::header::USER_AGENT);
+    let has_accept_language = req.headers().contains_key(http::header::ACCEPT_LANGUAGE);
+
+    let body_bytes = match req.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::new()).boxed())
+                .unwrap());
+        }
+    };
+    let Some(parsed) = parse_query(&body_bytes, TransportKind::Doh, peer) else {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap());
+    };
+
+    let recorded = RecordedDohRequest {
+        version,
+        method,
+        path_and_query,
+        host_or_authority,
+        content_type,
+        accept,
+        has_cookie,
+        has_user_agent,
+        has_accept_language,
+        sni,
+        alpn,
+        query: parsed.clone(),
+    };
+    requests.lock().unwrap().push(recorded.clone());
+
+    match handler(&recorded) {
+        MockDohReply::Dns {
+            reply,
+            status,
+            content_type,
+            age,
+            set_cookie,
+        } => {
+            if let Some(gate) = &reply.gate {
+                gate.wait().await;
+            }
+            if reply.drop_silently {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            let wire = reply.encode(&parsed, None, None);
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = content_type {
+                builder = builder.header(http::header::CONTENT_TYPE, ct);
+            }
+            if let Some(age_val) = age {
+                builder = builder.header(http::header::AGE, age_val);
+            }
+            if let Some(cookie) = set_cookie {
+                builder = builder.header(http::header::SET_COOKIE, cookie);
+            }
+            Ok(builder.body(Full::new(Bytes::from(wire)).boxed()).unwrap())
+        }
+        MockDohReply::Redirect { status, location } => Ok(Response::builder()
+            .status(status)
+            .header(http::header::LOCATION, location)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap()),
+        MockDohReply::EmptyBody {
+            status,
+            content_type,
+        } => Ok(Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, content_type)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap()),
+        MockDohReply::OversizedContentLength { total_bytes } => {
+            let payload = vec![0x42u8; total_bytes];
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                .header(http::header::CONTENT_LENGTH, total_bytes.to_string())
+                .body(Full::new(Bytes::from(payload)).boxed())
+                .unwrap())
+        }
+        MockDohReply::OversizedStreamed {
+            chunk_size,
+            chunk_count,
+        } => {
+            let counter = Arc::clone(&streamed_chunks_sent);
+            let stream = futures_util::stream::unfold(0usize, move |idx| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    if idx >= chunk_count {
+                        return None;
+                    }
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let chunk = Bytes::from(vec![0x5Au8; chunk_size]);
+                    Some((Ok::<_, Infallible>(Frame::data(chunk)), idx + 1))
+                }
+            });
+            let body = StreamBody::new(stream).boxed();
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                .body(body)
+                .unwrap())
+        }
+        MockDohReply::HangBeforeHeaders { gate } => {
+            if let Some(gate) = gate {
+                gate.wait().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Full::new(Bytes::new()).boxed())
+                .unwrap())
+        }
+    }
+}

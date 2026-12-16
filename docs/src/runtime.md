@@ -119,6 +119,16 @@ pulling in Tokio:
 - On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
   each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
   `!Send` on `CompioRuntime`). Custom runtimes use `async-io` sockets.
+- Enable `dot` (DNS-over-TLS, RFC 7858) or `doh` (DNS-over-HTTPS, RFC 8484)
+  with either `rustls-ring` or `rustls-aws-lc-rs` for encrypted DNS on every
+  native runtime (`TokioClient`, `SmolClient`, `CompioClient`, and blocking
+  clients) without pulling in Tokio. Use `HttpEngineBuilder::dns_over_tls` /
+  `dns_over_https` for default WebPKI roots, or construct `NameServer::dot` /
+  `NameServer::doh` with `DnsResolver::with_tls(RustlsConnector)` for custom
+  ports, DoH paths, or trust roots. DoT uses ALPN `"dot"` and forbids port 53;
+  DoH uses `POST` with `application/dns-message` over HTTP/2 (with HTTP/1.1
+  fallback) inline with zero detached background tasks, honors HTTP `Age`
+  headers on DNS TTLs, ignores cookies, and never falls back to plaintext DNS.
 
 ### RuntimePoll (Send-capable runtimes)
 
@@ -358,8 +368,7 @@ A selected or pinned source reports each scoped
 ### Hickory endpoint discovery
 
 With `hickory-dns`, `HickoryResolver::new()` starts AAAA first and A
-immediately afterwards (RFC 8305 §3). The `dns_over_https` and
-`dns_over_tls` builder methods use the same parallel strategy.
+immediately afterwards (RFC 8305 §3).
 `resolve_endpoints` can return a usable family while the other is pending.
 
 For a custom DNS configuration, use

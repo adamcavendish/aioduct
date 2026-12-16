@@ -76,9 +76,10 @@ pub(crate) enum NameServerProtocol {
 /// Configuration for a single upstream DNS name server.
 ///
 /// Construct a UDP or TCP endpoint with [`NameServer::udp`] or
-/// [`NameServer::tcp`], and optionally configure whether negative answers
-/// (`NXDOMAIN` / `NODATA`) from this server are trusted via
-/// [`NameServer::with_trust_negative_responses`].
+/// [`NameServer::tcp`], or an encrypted endpoint with `NameServer::dot` (with
+/// the `dot` feature) or `NameServer::doh` (with the `doh` feature), and
+/// optionally configure whether negative answers (`NXDOMAIN` / `NODATA`) from
+/// this server are trusted via [`NameServer::with_trust_negative_responses`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NameServer {
     /// Target socket address (IP + port) of the upstream server.
@@ -111,14 +112,67 @@ impl NameServer {
         Self::new(addr, NameServerProtocol::Tcp)
     }
 
-    /// Create a DNS-over-TLS name server entry.
-    pub(crate) fn dot(addr: SocketAddr, tls_server_name: String) -> Self {
-        Self::new(addr, NameServerProtocol::DoT { tls_server_name })
+    /// Create a DNS-over-TLS upstream name server entry (RFC 7858).
+    ///
+    /// Requires the `dot` feature (and a `rustls` crypto provider). Connections
+    /// always establish TLS immediately using ALPN `"dot"` and verify the
+    /// server certificate against `tls_server_name` without falling back to
+    /// cleartext DNS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has an unspecified IP,
+    /// port `0`, or port `53` (forbidden by RFC 7858 §3.1), or if
+    /// `tls_server_name` is empty or not a valid TLS server name (DNS name or
+    /// IP address).
+    #[cfg(feature = "dot")]
+    pub fn dot(addr: SocketAddr, tls_server_name: impl AsRef<str>) -> Result<Self, AioductError> {
+        //= references/rfc/rfc7858.txt#section-3.1
+        //# By default, a DNS client desiring privacy from DNS over TLS from a
+        //# particular server MUST establish a TCP connection to port 853 on the
+        //# server, unless it has mutual agreement with its server to use a port
+        //# other than port 853 for DNS over TLS.  Such another port MUST NOT be
+        //# port 53 but MAY be from the "first-come, first-served" port range.
+        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+            return Err(AioductError::InvalidUrl(format!(
+                "invalid DoT name server address `{addr}`"
+            )));
+        }
+        if addr.port() == DEFAULT_DNS_PORT {
+            return Err(AioductError::InvalidUrl(
+                "DNS-over-TLS must not use port 53 (RFC 7858 §3.1)".to_owned(),
+            ));
+        }
+        let tls_server_name = normalize_tls_server_name(tls_server_name.as_ref())?;
+        Ok(Self::new(addr, NameServerProtocol::DoT { tls_server_name }))
     }
 
-    /// Create a DNS-over-HTTPS name server entry.
-    pub(crate) fn doh(addr: SocketAddr, endpoint_url: String) -> Self {
-        Self::new(addr, NameServerProtocol::DoH { endpoint_url })
+    /// Create a DNS-over-HTTPS upstream name server entry (RFC 8484).
+    ///
+    /// Requires the `doh` feature (and a `rustls` crypto provider). Queries are
+    /// sent via `POST` with `Content-Type: application/dns-message` over HTTPS
+    /// (preferring HTTP/2 with HTTP/1.1 fallback) to `addr`, verifying the TLS
+    /// certificate against the host in `endpoint_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has an unspecified IP or
+    /// port `0`, or if `endpoint_url` is not a valid `https://` URL without
+    /// userinfo or fragments (RFC 8484 §5).
+    #[cfg(feature = "doh")]
+    pub fn doh(addr: SocketAddr, endpoint_url: impl AsRef<str>) -> Result<Self, AioductError> {
+        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+            return Err(AioductError::InvalidUrl(format!(
+                "invalid DoH name server address `{addr}`"
+            )));
+        }
+        let validated = parse_doh_endpoint_url(endpoint_url.as_ref())?;
+        Ok(Self::new(
+            addr,
+            NameServerProtocol::DoH {
+                endpoint_url: validated.normalized_url,
+            },
+        ))
     }
 
     /// Create a DNS-over-QUIC name server entry.
@@ -157,6 +211,44 @@ impl NameServer {
     /// Return `true` if this server uses TCP transport directly.
     pub fn is_tcp(&self) -> bool {
         matches!(self.protocol, NameServerProtocol::Tcp)
+    }
+
+    /// Return `true` if this server uses DNS-over-TLS (RFC 7858).
+    pub fn is_dot(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::DoT { .. })
+    }
+
+    /// Return `true` if this server uses DNS-over-HTTPS (RFC 8484).
+    pub fn is_doh(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::DoH { .. })
+    }
+
+    /// Return the configured TLS server name when this server uses
+    /// DNS-over-TLS (RFC 7858).
+    ///
+    /// Returns `Some` for DoT name servers and `None` for UDP, TCP, and DoH
+    /// (for DoH, the TLS certificate identity comes from the host in
+    /// [`Self::doh_endpoint_url`]).
+    pub fn tls_server_name(&self) -> Option<&str> {
+        match &self.protocol {
+            NameServerProtocol::DoT { tls_server_name }
+            | NameServerProtocol::DoQ { tls_server_name } => Some(tls_server_name.as_str()),
+            NameServerProtocol::Udp | NameServerProtocol::Tcp | NameServerProtocol::DoH { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Return the configured HTTPS endpoint URL when this server uses
+    /// DNS-over-HTTPS (RFC 8484).
+    pub fn doh_endpoint_url(&self) -> Option<&str> {
+        match &self.protocol {
+            NameServerProtocol::DoH { endpoint_url } => Some(endpoint_url.as_str()),
+            NameServerProtocol::Udp
+            | NameServerProtocol::Tcp
+            | NameServerProtocol::DoT { .. }
+            | NameServerProtocol::DoQ { .. } => None,
+        }
     }
 }
 
@@ -790,6 +882,144 @@ fn domain_matches_suffix(canonical_host: &str, canonical_suffix: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+/// Normalizes and validates a TLS server name (DNS hostname or IP literal)
+/// against `rustls::pki_types::ServerName`.
+///
+/// Unbrackets valid IPv6 literals (`[2001:db8::1]` -> `2001:db8::1`) and
+/// strips at most one trailing dot from DNS hostnames so TLS SNI never carries
+/// a trailing dot (RFC 6066 §3). Rejects empty strings, multiple trailing
+/// dots, IP addresses with trailing dots, ports, paths, and invalid syntax.
+#[cfg(any(feature = "dot", feature = "doh"))]
+pub(crate) fn normalize_tls_server_name(raw: &str) -> Result<String, AioductError> {
+    let unbracketed = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or(raw);
+
+    let candidate = if let Some(stripped) = unbracketed.strip_suffix('.') {
+        // Reject root-only ".", double trailing dots "a.b..", and IP literals with trailing dot.
+        if stripped.is_empty()
+            || stripped.ends_with('.')
+            || stripped.parse::<IpAddr>().is_ok()
+            || unbracketed.parse::<IpAddr>().is_ok()
+        {
+            return Err(AioductError::InvalidUrl(format!(
+                "invalid DNS TLS server name `{raw}`"
+            )));
+        }
+        stripped
+    } else {
+        unbracketed
+    };
+
+    match rustls::pki_types::ServerName::try_from(candidate)
+        .map_err(|_| AioductError::InvalidUrl(format!("invalid DNS TLS server name `{raw}`")))?
+    {
+        rustls::pki_types::ServerName::IpAddress(ip) => Ok(IpAddr::from(ip).to_string()),
+        _ => Ok(candidate.to_ascii_lowercase()),
+    }
+}
+
+/// Validated DNS-over-HTTPS endpoint components parsed once and reused by
+/// both [`NameServer::doh`] and the DoH exchange driver.
+#[cfg(feature = "doh")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedDohEndpoint {
+    pub(crate) normalized_url: String,
+    pub(crate) tls_server_name: String,
+    pub(crate) authority: String,
+    pub(crate) http1_uri: http::Uri,
+    pub(crate) http2_uri: http::Uri,
+}
+
+/// Validates and parses an `https://` DNS-over-HTTPS endpoint URL
+/// (RFC 8484 §5), rejecting non-HTTPS schemes, userinfo, fragments, port `0`,
+/// missing or invalid hosts, and malformed HTTP authorities or request targets.
+#[cfg(feature = "doh")]
+pub(crate) fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, AioductError> {
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AioductError::InvalidUrl(format!(
+            "DoH endpoint URL `{raw}` must not contain ASCII whitespace or control characters"
+        )));
+    }
+    let parsed = url::Url::parse(raw).map_err(|err| {
+        AioductError::InvalidUrl(format!("invalid DoH endpoint URL `{raw}`: {err}"))
+    })?;
+
+    //= references/rfc/rfc8484.txt#section-5
+    //# This protocol MUST be used with the https URI scheme [RFC7230].
+    if parsed.scheme() != "https" {
+        return Err(AioductError::InvalidUrl(format!(
+            "DoH endpoint URL must use the https scheme, got `{}`",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AioductError::InvalidUrl(
+            "DoH endpoint URL must not include userinfo".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(AioductError::InvalidUrl(
+            "DoH endpoint URL must not include a fragment".to_owned(),
+        ));
+    }
+    if parsed.port() == Some(0) {
+        return Err(AioductError::InvalidUrl(
+            "DoH endpoint URL port must be non-zero".to_owned(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        AioductError::InvalidUrl("DoH endpoint URL must include a host".to_owned())
+    })?;
+    let tls_server_name = normalize_tls_server_name(host)?;
+
+    let authority_str = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let authority = http::uri::Authority::try_from(authority_str.as_str()).map_err(|err| {
+        AioductError::InvalidUrl(format!("invalid DoH authority `{authority_str}`: {err}"))
+    })?;
+
+    let path_and_query_str = match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_owned(),
+    };
+    let path_and_query =
+        http::uri::PathAndQuery::try_from(path_and_query_str.as_str()).map_err(|err| {
+            AioductError::InvalidUrl(format!(
+                "invalid DoH request target `{path_and_query_str}`: {err}"
+            ))
+        })?;
+
+    let mut h1_parts = http::uri::Parts::default();
+    h1_parts.path_and_query = Some(path_and_query.clone());
+    let http1_uri = http::Uri::from_parts(h1_parts).map_err(|err| {
+        AioductError::InvalidUrl(format!("invalid DoH HTTP/1.1 request target: {err}"))
+    })?;
+
+    let mut h2_parts = http::uri::Parts::default();
+    h2_parts.scheme = Some(http::uri::Scheme::HTTPS);
+    h2_parts.authority = Some(authority);
+    h2_parts.path_and_query = Some(path_and_query);
+    let http2_uri = http::Uri::from_parts(h2_parts).map_err(|err| {
+        AioductError::InvalidUrl(format!("invalid DoH HTTP/2 request URI: {err}"))
+    })?;
+
+    Ok(ValidatedDohEndpoint {
+        normalized_url: parsed.to_string(),
+        tls_server_name,
+        authority: authority_str,
+        http1_uri,
+        http2_uri,
+    })
+}
+
 /// Parses an IPv4 or IPv6 address string, safely stripping an IPv6 `%zone`
 /// scope identifier if present.
 ///
@@ -969,9 +1199,11 @@ mod tests {
         assert_eq!(tcp.protocol, NameServerProtocol::Tcp);
         assert!(tcp.trust_negative_responses);
 
-        let dot = NameServer::dot(
+        let dot = NameServer::new(
             SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOT_PORT),
-            "cloudflare-dns.com".to_owned(),
+            NameServerProtocol::DoT {
+                tls_server_name: "cloudflare-dns.com".to_owned(),
+            },
         );
         assert_eq!(
             dot.protocol,
@@ -979,16 +1211,29 @@ mod tests {
                 tls_server_name: "cloudflare-dns.com".to_owned()
             }
         );
+        assert!(dot.is_dot());
+        assert!(!dot.is_doh());
+        assert_eq!(dot.tls_server_name(), Some("cloudflare-dns.com"));
+        assert_eq!(dot.doh_endpoint_url(), None);
 
-        let doh = NameServer::doh(
+        let doh = NameServer::new(
             SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOH_PORT),
-            "https://cloudflare-dns.com/dns-query".to_owned(),
+            NameServerProtocol::DoH {
+                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+            },
         );
         assert_eq!(
             doh.protocol,
             NameServerProtocol::DoH {
                 endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned()
             }
+        );
+        assert!(doh.is_doh());
+        assert!(!doh.is_dot());
+        assert_eq!(doh.tls_server_name(), None);
+        assert_eq!(
+            doh.doh_endpoint_url(),
+            Some("https://cloudflare-dns.com/dns-query")
         );
 
         let doq = NameServer::doq(
@@ -1001,6 +1246,8 @@ mod tests {
                 tls_server_name: "dns.quad9.net".to_owned()
             }
         );
+        assert_eq!(doq.tls_server_name(), Some("dns.quad9.net"));
+        assert_eq!(doq.doh_endpoint_url(), None);
     }
 
     #[test]
@@ -1186,6 +1433,10 @@ mod tests {
         assert!(!udp.trust_negative_responses());
         assert!(udp.is_udp());
         assert!(!udp.is_tcp());
+        assert!(!udp.is_dot());
+        assert!(!udp.is_doh());
+        assert_eq!(udp.tls_server_name(), None);
+        assert_eq!(udp.doh_endpoint_url(), None);
 
         let tcp = NameServer::tcp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353)));
         assert_eq!(
@@ -1195,6 +1446,10 @@ mod tests {
         assert!(tcp.trust_negative_responses());
         assert!(tcp.is_tcp());
         assert!(!tcp.is_udp());
+        assert!(!tcp.is_dot());
+        assert!(!tcp.is_doh());
+        assert_eq!(tcp.tls_server_name(), None);
+        assert_eq!(tcp.doh_endpoint_url(), None);
 
         assert!(DomainRoute::new("", [tcp.clone()]).is_err());
         assert!(DomainRoute::new("corp.internal", []).is_err());
@@ -1304,5 +1559,165 @@ mod tests {
         {
             assert!(matches!(res, Err(AioductError::Unsupported(_))));
         }
+    }
+
+    #[cfg(feature = "dot")]
+    #[test]
+    fn name_server_dot_validates_target_port_and_tls_server_name() {
+        //= references/rfc/rfc7858.txt#section-3.1
+        //= type=test
+        //# By default, a DNS client desiring privacy from DNS over TLS from a
+        //# particular server MUST establish a TCP connection to port 853 on the
+        //# server, unless it has mutual agreement with its server to use a port
+        //# other than port 853 for DNS over TLS.  Such another port MUST NOT be
+        //# port 53 but MAY be from the "first-come, first-served" port range.
+        let valid = NameServer::dot("1.1.1.1:853".parse().unwrap(), "cloudflare-dns.com.").unwrap();
+        assert!(valid.is_dot());
+        assert_eq!(valid.tls_server_name(), Some("cloudflare-dns.com"));
+        assert_eq!(valid.doh_endpoint_url(), None);
+
+        // ASCII case normalization matches URL host normalization so Eq/Hash/TopologyFingerprint agree.
+        let mixed_case =
+            NameServer::dot("1.1.1.1:853".parse().unwrap(), "CloudFlare-DNS.COM.").unwrap();
+        assert_eq!(mixed_case, valid);
+        assert_eq!(mixed_case.tls_server_name(), Some("cloudflare-dns.com"));
+
+        let v6_bracketed = NameServer::dot(
+            "[2001:4860:4860::8888]:853".parse().unwrap(),
+            "[2001:4860:4860::8888]",
+        )
+        .unwrap();
+        assert_eq!(v6_bracketed.tls_server_name(), Some("2001:4860:4860::8888"));
+
+        // Non-canonical IPv6 literals canonicalize to the same ServerName string.
+        let v6_expanded = NameServer::dot("[::1]:853".parse().unwrap(), "0:0:0:0:0:0:0:1").unwrap();
+        let v6_canonical = NameServer::dot("[::1]:853".parse().unwrap(), "::1").unwrap();
+        let v6_bracketed_expanded =
+            NameServer::dot("[::1]:853".parse().unwrap(), "[0:0:0:0:0:0:0:1]").unwrap();
+        assert_eq!(v6_expanded, v6_canonical);
+        assert_eq!(v6_bracketed_expanded, v6_canonical);
+        assert_eq!(v6_expanded.tls_server_name(), Some("::1"));
+
+        let v4_ip = NameServer::dot("1.1.1.1:8853".parse().unwrap(), "1.1.1.1").unwrap();
+        assert_eq!(v4_ip.tls_server_name(), Some("1.1.1.1"));
+
+        // Port 53 is explicitly forbidden by RFC 7858 §3.1; port 0 and unspecified IPs (incl. IPv4-mapped) rejected.
+        for bad_addr in [
+            "1.1.1.1:53",
+            "1.1.1.1:0",
+            "0.0.0.0:853",
+            "[::]:853",
+            "[::ffff:0.0.0.0]:853",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::dot(bad_addr.parse().unwrap(), "dns.example"),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoT addr {bad_addr}"
+            );
+        }
+
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "dns.example..",
+            "1.1.1.1.",
+            "bad host",
+            "dns.example:853",
+            "https://dns.example",
+            "[127.0.0.1]",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::dot("1.1.1.1:853".parse().unwrap(), bad_name),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoT server name {bad_name:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "doh")]
+    #[test]
+    fn name_server_doh_enforces_https_scheme_and_url_hygiene() {
+        //= references/rfc/rfc8484.txt#section-5
+        //= type=test
+        //# This protocol MUST be used with the https URI scheme [RFC7230].
+        let default_path =
+            NameServer::doh("1.1.1.1:443".parse().unwrap(), "https://cloudflare-dns.com").unwrap();
+        assert!(default_path.is_doh());
+        assert_eq!(
+            default_path.doh_endpoint_url(),
+            Some("https://cloudflare-dns.com/")
+        );
+        assert_eq!(default_path.tls_server_name(), None);
+
+        let with_query = NameServer::doh(
+            "127.0.0.1:8443".parse().unwrap(),
+            "https://dns.test:8443/custom/dns-query?v=1",
+        )
+        .unwrap();
+        assert_eq!(
+            with_query.doh_endpoint_url(),
+            Some("https://dns.test:8443/custom/dns-query?v=1")
+        );
+
+        let v6_url = NameServer::doh(
+            "[2001:4860:4860::8888]:443".parse().unwrap(),
+            "https://[2001:4860:4860::8888]/dns-query",
+        )
+        .unwrap();
+        assert_eq!(
+            v6_url.doh_endpoint_url(),
+            Some("https://[2001:4860:4860::8888]/dns-query")
+        );
+
+        for bad_addr in [
+            "1.1.1.1:0",
+            "0.0.0.0:443",
+            "[::]:443",
+            "[::ffff:0.0.0.0]:443",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::doh(
+                        bad_addr.parse().unwrap(),
+                        "https://cloudflare-dns.com/dns-query"
+                    ),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoH addr {bad_addr}"
+            );
+        }
+
+        for bad_url in [
+            "http://cloudflare-dns.com/dns-query",
+            "ftp://cloudflare-dns.com/dns-query",
+            "not-a-url",
+            "https://user:pass@cloudflare-dns.com/dns-query",
+            "https://user@cloudflare-dns.com/dns-query",
+            "https://cloudflare-dns.com/dns-query#frag",
+            "https://cloudflare-dns.com:0/dns-query",
+            "https://dns.ex\tample/dns-query",
+            "https://dns.example/dns-\r\nquery",
+            " https://dns.example/dns-query ",
+        ] {
+            assert!(
+                matches!(
+                    NameServer::doh("1.1.1.1:443".parse().unwrap(), bad_url),
+                    Err(AioductError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for DoH URL {bad_url:?}"
+            );
+        }
+
+        // Overlong request target (> u16::MAX) is rejected by PathAndQuery validation.
+        let overlong = format!("https://cloudflare-dns.com/{}", "a".repeat(70_000));
+        assert!(matches!(
+            NameServer::doh("1.1.1.1:443".parse().unwrap(), &overlong),
+            Err(AioductError::InvalidUrl(_))
+        ));
     }
 }

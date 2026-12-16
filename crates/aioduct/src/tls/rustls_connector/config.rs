@@ -385,6 +385,20 @@ where
 }
 
 impl RustlsConnector {
+    /// Perform an async TLS handshake over `stream` using an explicit
+    /// `rustls::ClientConfig` without requiring `S: Send`.
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pub(crate) async fn connect_with_config<S>(
+        config: Arc<rustls::ClientConfig>,
+        server_name: String,
+        stream: S,
+    ) -> io::Result<TlsStream<S>>
+    where
+        S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    {
+        connect_stream(config, server_name, stream, false).await
+    }
+
     pub(crate) fn preflight_https_proxy(&self, server_name: &str) -> io::Result<()> {
         let mut config = self.config.as_ref().clone();
         // A validation-only connection must not consume a cached origin session ticket.

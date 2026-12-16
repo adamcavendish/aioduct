@@ -24,8 +24,8 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
 | `dns`                 | getrandom                                   | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
 | `hickory-dns`         | hickory-resolver, tokio                     | Stable       | DNS resolution via hickory                                                                                         |
-| `doh`                 | hickory-resolver (https)                    | Stable       | DNS-over-HTTPS (implies `hickory-dns`)                                                                             |
-| `dot`                 | hickory-resolver (tls)                      | Stable       | DNS-over-TLS (implies `hickory-dns`)                                                                               |
+| `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
+| `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
 | `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
 | `precise-timing`      | none                                        | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
@@ -102,11 +102,11 @@ aioduct = { version = "0.2.6", features = ["smol", "dns"] }
 # Hickory DNS resolver
 aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "hickory-dns"] }
 
-# DNS-over-HTTPS
-aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "doh"] }
+# DNS-over-HTTPS (works with tokio, smol, or compio and either rustls provider)
+aioduct = { version = "0.2.6", features = ["smol", "rustls-ring", "doh"] }
 
-# DNS-over-TLS
-aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "dot"] }
+# DNS-over-TLS (works with tokio, smol, or compio and either rustls provider)
+aioduct = { version = "0.2.6", features = ["compio", "rustls-aws-lc-rs", "dot"] }
 
 # HTTP/3 with ring
 aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-ring"] }

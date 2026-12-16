@@ -203,8 +203,9 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
   ```
 
   where `<runtime>` is `tokio`, `smol`, or `compio`, and `<capability>` maps to
-  feature gates (`core`, `tls`, `blocking`, `http3`, `dns`, `hickory_dns`, `json`,
-  `gzip`, `brotli`, `zstd`, `deflate`, `tower`, `wasmtime`).
+  feature gates (`core`, `tls`, `blocking`, `http3`, `dns`, `dot`, `doh`,
+  `hickory_dns`, `json`, `gzip`, `brotli`, `zstd`, `deflate`, `tower`,
+  `wasmtime`).
   - Share server fixtures, wire recorders, and protocol assertions across
     runtimes while letting `TokioClient` / `SmolClient` (`SendMode`) and
     `CompioClient` (`LocalMode`) exercise their real public APIs.

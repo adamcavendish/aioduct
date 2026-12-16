@@ -262,6 +262,16 @@ pub(crate) enum ExchangeTransportError {
     /// Stream framing failure (such as a zero-length TCP DNS frame).
     #[error("DNS stream framing error: {message}")]
     Framing { message: String },
+    /// TLS handshake, certificate verification, or ALPN negotiation failure.
+    #[error("DNS over TLS/HTTPS handshake error: {message}")]
+    Tls { message: String },
+    /// HTTP protocol error on a DNS-over-HTTPS exchange (non-200 status,
+    /// invalid `Content-Type`, oversized body, or HTTP transport error).
+    #[error("DNS over HTTPS protocol error: {message}")]
+    Http {
+        status: Option<u16>,
+        message: String,
+    },
     /// Requested transport protocol is unsupported by the active driver.
     #[error("DNS transport protocol is unsupported")]
     Unsupported,
@@ -356,6 +366,14 @@ pub(crate) enum ExchangeEvent<'a> {
         from: SocketAddr,
         transport: QueryTransportKind,
         packet: &'a [u8],
+        now: Instant,
+    },
+    /// A DNS-over-HTTPS wire message arrived from `from` with an HTTP `Age`
+    /// header value `age_secs` (RFC 8484 §5.1) at `now`.
+    DohResponse {
+        from: SocketAddr,
+        packet: &'a [u8],
+        age_secs: u32,
         now: Instant,
     },
     /// The active attempt deadline elapsed at `now`.
@@ -526,15 +544,31 @@ impl ExchangeMachine {
                 transport,
                 packet,
                 now,
-            } => self.handle_response(from, transport, packet, now, tracker, rng),
+            } => self.handle_response(from, transport, packet, 0, now, tracker, rng),
+            ExchangeEvent::DohResponse {
+                from,
+                packet,
+                age_secs,
+                now,
+            } => self.handle_response(
+                from,
+                QueryTransportKind::DoH,
+                packet,
+                age_secs,
+                now,
+                tracker,
+                rng,
+            ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_response(
         &mut self,
         from: SocketAddr,
         transport: QueryTransportKind,
         packet: &[u8],
+        age_secs: u32,
         now: Instant,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -575,7 +609,7 @@ impl ExchangeMachine {
             return None;
         }
 
-        let response = match decode_message(packet, self.config.wire_mode) {
+        let mut response = match decode_message(packet, self.config.wire_mode) {
             Ok(msg) => msg,
             Err(wire_err) => {
                 if attempt.transport.is_datagram() {
@@ -590,9 +624,17 @@ impl ExchangeMachine {
             }
         };
 
-        if let Err(mismatch) =
-            validate_exchange_response(&attempt.query, &response, self.config.use_0x20)
-        {
+        //= references/rfc/rfc7858.txt#section-3.3
+        //# Since pipelined responses can arrive out of order, clients MUST match
+        //# responses to outstanding queries on the same TLS connection using the
+        //# Message ID.  If the response contains a Question Section, the client
+        //# MUST match the QNAME, QCLASS, and QTYPE fields.
+        // Outbound DoH queries intentionally skip 0x20 randomization for HTTP
+        // cache friendliness (RFC 8484 §4.1), so DoH responses only enforce
+        // standard RFC 4343 case-insensitive QNAME matching.
+        let enforce_0x20 =
+            self.config.use_0x20 && !matches!(attempt.transport, QueryTransport::DoH { .. });
+        if let Err(mismatch) = validate_exchange_response(&attempt.query, &response, enforce_0x20) {
             if attempt.transport.is_datagram() {
                 return None;
             }
@@ -602,6 +644,10 @@ impl ExchangeMachine {
                 ServerFailureKind::MismatchedResponse(mismatch),
             );
             return Some(self.dispatch_next_server(tracker, rng, now));
+        }
+
+        if age_secs > 0 {
+            response.apply_age_secs(age_secs);
         }
 
         let sent_at = attempt.sent_at;
@@ -791,11 +837,21 @@ impl ExchangeMachine {
             unicast_response: false,
         };
 
-        let txid = rng.next_u16();
-        let qname = if self.config.use_0x20 {
-            randomize_name_case(&self.name, rng)
+        let (txid, qname) = if matches!(plan.transport, QueryTransport::DoH { .. }) {
+            //= references/rfc/rfc8484.txt#section-4.1
+            //# In order to maximize HTTP cache friendliness, DoH clients using media
+            //# formats that include the ID field from the DNS message header, such
+            //# as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
+            //# request.
+            (0, self.name.clone())
         } else {
-            self.name.clone()
+            let txid = rng.next_u16();
+            let qname = if self.config.use_0x20 {
+                randomize_name_case(&self.name, rng)
+            } else {
+                self.name.clone()
+            };
+            (txid, qname)
         };
 
         let query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
@@ -1922,7 +1978,12 @@ mod tests {
     fn stream_transport_malformed_or_mismatched_reply_fails_attempt_and_advances() {
         let t0 = Instant::now();
         let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
-        let s2 = NameServer::dot("8.8.8.8:853".parse().unwrap(), "dns.google".to_owned());
+        let s2 = NameServer::new(
+            "8.8.8.8:853".parse().unwrap(),
+            NameServerProtocol::DoT {
+                tls_server_name: "dns.google".to_owned(),
+            },
+        );
         let mut tracker = ServerTracker::new();
         let mut rng = SeededDnsRng::new(30);
 
@@ -2547,10 +2608,17 @@ mod tests {
         let mut rng = SeededDnsRng::new(70);
 
         let servers = vec![
-            NameServer::dot("1.1.1.1:853".parse().unwrap(), "one.one.one.one".to_owned()),
-            NameServer::doh(
+            NameServer::new(
+                "1.1.1.1:853".parse().unwrap(),
+                NameServerProtocol::DoT {
+                    tls_server_name: "one.one.one.one".to_owned(),
+                },
+            ),
+            NameServer::new(
                 "1.1.1.1:443".parse().unwrap(),
-                "https://cloudflare-dns.com/dns-query".to_owned(),
+                NameServerProtocol::DoH {
+                    endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+                },
             ),
             NameServer::doq("9.9.9.9:853".parse().unwrap(), "dns.quad9.net".to_owned()),
         ];
@@ -3266,5 +3334,530 @@ mod tests {
         assert_eq!(resp.server, s1);
         assert!(!resp.server.trust_negative_responses);
         assert_eq!(resp.message.rcode(), Rcode::NxDomain);
+    }
+
+    #[test]
+    fn doh_uses_zero_txid_canonical_qname_and_applies_http_age_to_positive_and_negative_ttls() {
+        //= references/rfc/rfc8484.txt#section-4.1
+        //= type=test
+        //# In order to maximize HTTP cache friendliness, DoH clients using media
+        //# formats that include the ID field from the DNS message header, such
+        //# as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
+        //# request.
+        //= references/rfc/rfc8484.txt#section-5.1
+        //= type=test
+        //# DoH clients MUST account for the Age response header field's value
+        //# [RFC7234] when calculating the DNS TTL of a response.
+        let t0 = Instant::now();
+        let doh = NameServer::new(
+            "1.1.1.1:443".parse().unwrap(),
+            NameServerProtocol::DoH {
+                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+            },
+        );
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x00D0_4001);
+
+        // Positive response with Age=250 reduces 600s TTL to 350s.
+        let cfg = ExchangeConfig {
+            use_0x20: true,
+            ..Default::default()
+        };
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![doh.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (_, transport, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert!(matches!(transport, QueryTransport::DoH { .. }));
+        let decoded_q = decode_message(&pkt, WireMode::Unicast).unwrap();
+        assert_eq!(decoded_q.header.id, 0);
+        assert!(decoded_q.questions[0].qname.eq_exact_case(&example_name()));
+
+        let reply = build_matching_response(
+            &pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(93, 184, 216, 34),
+                600,
+            )],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: doh.addr,
+                        packet: &reply,
+                        age_secs: 250,
+                        now: t0 + Duration::from_millis(12),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.message.answers[0].ttl(), 350);
+
+        // Negative NXDOMAIN with SOA(ttl=300, minimum=120) and Age=50 yields effective 70s.
+        let mut neg_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![doh.clone()],
+            cfg,
+            None,
+        );
+        let (_, _, neg_pkt, _) = expect_send(neg_machine.start(&mut tracker, &mut rng, t0));
+        let neg_reply = build_matching_response(
+            &neg_pkt,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            vec![soa_record("example.com.")],
+            None,
+        );
+        let neg_resp = expect_complete(
+            neg_machine
+                .handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: doh.addr,
+                        packet: &neg_reply,
+                        age_secs: 50,
+                        now: t0 + Duration::from_millis(15),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(neg_resp.message.authorities[0].ttl(), 250);
+        let Rdata::Soa(soa) = &neg_resp.message.authorities[0].rdata else {
+            panic!("expected SOA record");
+        };
+        assert_eq!(soa.minimum, 70);
+
+        // RFC 4343 case-variant QNAME echoed by a DoH cache/upstream is accepted
+        // even when use_0x20 is enabled, while wrong TXID/QNAME/QTYPE/QCLASS are rejected.
+        let mut case_cfg = ExchangeConfig {
+            use_0x20: true,
+            ..Default::default()
+        };
+        case_cfg.options.attempts = 1;
+        let mut case_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![doh.clone()],
+            case_cfg.clone(),
+            None,
+        );
+        let (_, _, case_pkt, _) = expect_send(case_machine.start(&mut tracker, &mut rng, t0));
+        let mut case_msg = decode_message(&case_pkt, WireMode::Unicast).unwrap();
+        case_msg.header.qr = true;
+        case_msg.header.ra = true;
+        case_msg.questions[0].qname = Name::from_ascii("WwW.ExAmPlE.CoM.").unwrap();
+        case_msg.answers.push(a_record(
+            &Name::from_ascii("WwW.ExAmPlE.CoM.").unwrap(),
+            Ipv4Addr::new(93, 184, 216, 35),
+            120,
+        ));
+        case_msg.header.ancount = 1;
+        let case_wire = encode_message(&case_msg, WireMode::Unicast).unwrap();
+        let case_resp = expect_complete(
+            case_machine
+                .handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: doh.addr,
+                        packet: &case_wire,
+                        age_secs: 0,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(case_resp.message.answers.len(), 1);
+
+        // Wrong TXID (!= 0), wrong QNAME, wrong QTYPE, and wrong QCLASS still fail on DoH.
+        type MismatchCase = (fn(&mut Message), fn(&ResponseMismatch) -> bool);
+        let doh_mismatch_cases: [MismatchCase; 4] = [
+            (
+                |m| m.header.id = 0x1234,
+                |mm| {
+                    matches!(
+                        mm,
+                        ResponseMismatch::IdMismatch {
+                            expected: 0,
+                            actual: 0x1234
+                        }
+                    )
+                },
+            ),
+            (
+                |m| m.questions[0].qname = Name::from_ascii("other.example.com.").unwrap(),
+                |mm| matches!(mm, ResponseMismatch::QnameMismatch),
+            ),
+            (
+                |m| m.questions[0].qtype = RecordType::Aaaa,
+                |mm| {
+                    matches!(
+                        mm,
+                        ResponseMismatch::QtypeMismatch {
+                            expected: RecordType::A,
+                            actual: RecordType::Aaaa,
+                        }
+                    )
+                },
+            ),
+            (
+                |m| m.questions[0].qclass = DnsClass::Ch,
+                |mm| {
+                    matches!(
+                        mm,
+                        ResponseMismatch::QclassMismatch {
+                            expected: DnsClass::In,
+                            actual: DnsClass::Ch,
+                        }
+                    )
+                },
+            ),
+        ];
+        for (mutate, expect_kind) in doh_mismatch_cases {
+            let mut local_tracker = ServerTracker::new();
+            let mut m = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![doh.clone()],
+                case_cfg.clone(),
+                None,
+            );
+            let (_, _, qp, _) = expect_send(m.start(&mut local_tracker, &mut rng, t0));
+            let mut bad = decode_message(&qp, WireMode::Unicast).unwrap();
+            bad.header.qr = true;
+            bad.header.ra = true;
+            mutate(&mut bad);
+            let bad_wire = encode_message(&bad, WireMode::Unicast).unwrap();
+            let err = expect_complete(
+                m.handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: doh.addr,
+                        packet: &bad_wire,
+                        age_secs: 0,
+                        now: t0 + Duration::from_millis(25),
+                    },
+                    &mut local_tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ExchangeError::AllServersFailed {
+                        last_failure: ServerFailureKind::MismatchedResponse(ref mm),
+                        ..
+                    } if expect_kind(mm)
+                ),
+                "unexpected DoH mismatch error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_matches_message_id_and_question_fields_and_fails_over_on_mismatch() {
+        //= references/rfc/rfc7858.txt#section-3.3
+        //= type=test
+        //# Since pipelined responses can arrive out of order, clients MUST match
+        //# responses to outstanding queries on the same TLS connection using the
+        //# Message ID.  If the response contains a Question Section, the client
+        //# MUST match the QNAME, QCLASS, and QTYPE fields.
+        let t0 = Instant::now();
+        let dot_primary = NameServer::new(
+            "1.1.1.1:853".parse().unwrap(),
+            NameServerProtocol::DoT {
+                tls_server_name: "one.one.one.one".to_owned(),
+            },
+        );
+        let dot_backup = NameServer::new(
+            "9.9.9.9:853".parse().unwrap(),
+            NameServerProtocol::DoT {
+                tls_server_name: "dns.quad9.net".to_owned(),
+            },
+        );
+        let mut cfg = ExchangeConfig {
+            use_0x20: false,
+            ..Default::default()
+        };
+        cfg.options.attempts = 1;
+        let mut rng = SeededDnsRng::new(0x00D0_7033);
+
+        type MismatchCase = (fn(&mut Message), fn(&ResponseMismatch) -> bool);
+        let dot_mismatch_cases: [MismatchCase; 4] = [
+            (
+                |m| m.header.id = m.header.id.wrapping_add(1),
+                |mm| matches!(mm, ResponseMismatch::IdMismatch { .. }),
+            ),
+            (
+                |m| m.questions[0].qname = Name::from_ascii("spoofed.example.com.").unwrap(),
+                |mm| matches!(mm, ResponseMismatch::QnameMismatch),
+            ),
+            (
+                |m| m.questions[0].qtype = RecordType::Aaaa,
+                |mm| {
+                    matches!(
+                        mm,
+                        ResponseMismatch::QtypeMismatch {
+                            expected: RecordType::A,
+                            actual: RecordType::Aaaa,
+                        }
+                    )
+                },
+            ),
+            (
+                |m| m.questions[0].qclass = DnsClass::Ch,
+                |mm| {
+                    matches!(
+                        mm,
+                        ResponseMismatch::QclassMismatch {
+                            expected: DnsClass::In,
+                            actual: DnsClass::Ch,
+                        }
+                    )
+                },
+            ),
+        ];
+        for (mutate, expect_kind) in dot_mismatch_cases {
+            // 1. Single-server DoT surfaces exact ServerFailureKind::MismatchedResponse and backs off.
+            let mut tracker_single = ServerTracker::new();
+            let mut single = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![dot_primary.clone()],
+                cfg.clone(),
+                None,
+            );
+            let (_, _, qp, _) = expect_send(single.start(&mut tracker_single, &mut rng, t0));
+            let mut bad = decode_message(&qp, WireMode::Unicast).unwrap();
+            bad.header.qr = true;
+            bad.header.ra = true;
+            mutate(&mut bad);
+            let bad_wire = encode_message(&bad, WireMode::Unicast).unwrap();
+            let err = expect_complete(
+                single
+                    .handle_event(
+                        ExchangeEvent::Response {
+                            from: dot_primary.addr,
+                            transport: QueryTransportKind::DoT,
+                            packet: &bad_wire,
+                            now: t0 + Duration::from_millis(5),
+                        },
+                        &mut tracker_single,
+                        &mut rng,
+                    )
+                    .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ExchangeError::AllServersFailed {
+                        last_server,
+                        last_failure: ServerFailureKind::MismatchedResponse(ref mm),
+                    } if last_server == dot_primary.addr && expect_kind(mm)
+                ),
+                "unexpected DoT mismatch error: {err:?}"
+            );
+            assert!(tracker_single.is_backed_off(&dot_primary, t0 + Duration::from_millis(5)));
+
+            // 2. Multi-server DoT backs off primary and fails over to backup DoT server.
+            let mut tracker_failover = ServerTracker::new();
+            let mut multi = ExchangeMachine::new(
+                example_name(),
+                RecordType::A,
+                DnsClass::In,
+                vec![dot_primary.clone(), dot_backup.clone()],
+                cfg.clone(),
+                None,
+            );
+            let (_, _, qp2, _) = expect_send(multi.start(&mut tracker_failover, &mut rng, t0));
+            let mut bad2 = decode_message(&qp2, WireMode::Unicast).unwrap();
+            bad2.header.qr = true;
+            bad2.header.ra = true;
+            mutate(&mut bad2);
+            let bad_wire2 = encode_message(&bad2, WireMode::Unicast).unwrap();
+            let (next_srv, next_tr, _, _) = expect_send(
+                multi
+                    .handle_event(
+                        ExchangeEvent::Response {
+                            from: dot_primary.addr,
+                            transport: QueryTransportKind::DoT,
+                            packet: &bad_wire2,
+                            now: t0 + Duration::from_millis(5),
+                        },
+                        &mut tracker_failover,
+                        &mut rng,
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(next_srv, dot_backup);
+            assert!(matches!(next_tr, QueryTransport::DoT { .. }));
+            assert!(tracker_failover.is_backed_off(&dot_primary, t0 + Duration::from_millis(5)));
+        }
+    }
+
+    #[test]
+    fn dot_and_doh_never_downgrade_to_plaintext_on_tc_use_vc_or_tls_http_errors() {
+        let t0 = Instant::now();
+        let dot = NameServer::new(
+            "1.1.1.1:853".parse().unwrap(),
+            NameServerProtocol::DoT {
+                tls_server_name: "one.one.one.one".to_owned(),
+            },
+        );
+        let doh = NameServer::new(
+            "8.8.8.8:443".parse().unwrap(),
+            NameServerProtocol::DoH {
+                endpoint_url: "https://dns.google/dns-query".to_owned(),
+            },
+        );
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x00D0_7002);
+
+        // Even with use_vc=true, DoT and DoH stay encrypted (never plain TCP/UDP).
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.use_vc = true;
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![dot.clone(), doh.clone()],
+            cfg.clone(),
+            None,
+        );
+
+        let (s1, t1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(s1, dot);
+        assert!(matches!(t1, QueryTransport::DoT { .. }));
+
+        // TC=1 on DoT fails the DoT attempt and advances to DoH — never falls back to TCP/UDP.
+        let tc_dot =
+            build_matching_response(&pkt1, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let (s2, t2, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: dot.addr,
+                        transport: QueryTransportKind::DoT,
+                        packet: &tc_dot,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(s2, doh);
+        assert!(matches!(t2, QueryTransport::DoH { .. }));
+        assert!(tracker.is_backed_off(&dot, t0 + Duration::from_millis(5)));
+
+        // TC=1 on DoH also fails without plaintext fallback.
+        let tc_doh =
+            build_matching_response(&pkt2, Rcode::NoError, true, Vec::new(), Vec::new(), None);
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: doh.addr,
+                        packet: &tc_doh,
+                        age_secs: 0,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExchangeError::AllServersFailed {
+                last_server,
+                last_failure: ServerFailureKind::TruncatedTcpResponse,
+            } if last_server == doh.addr
+        ));
+
+        // Tls and Http transport errors trigger failover and record backoff cleanly.
+        let mut tracker2 = ServerTracker::new();
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![dot.clone(), doh.clone()],
+            cfg,
+            None,
+        );
+        let _ = expect_send(m2.start(&mut tracker2, &mut rng, t0));
+        let (next_srv, next_tr, _, _) = expect_send(
+            m2.handle_event(
+                ExchangeEvent::TransportError {
+                    server: dot.addr,
+                    transport: QueryTransportKind::DoT,
+                    error: ExchangeTransportError::Tls {
+                        message: "certificate verify failed".to_owned(),
+                    },
+                    now: t0 + Duration::from_millis(4),
+                },
+                &mut tracker2,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        assert_eq!(next_srv, doh);
+        assert!(matches!(next_tr, QueryTransport::DoH { .. }));
+        assert!(tracker2.is_backed_off(&dot, t0 + Duration::from_millis(4)));
+
+        let err2 = expect_complete(
+            m2.handle_event(
+                ExchangeEvent::TransportError {
+                    server: doh.addr,
+                    transport: QueryTransportKind::DoH,
+                    error: ExchangeTransportError::Http {
+                        status: Some(503),
+                        message: "upstream unavailable".to_owned(),
+                    },
+                    now: t0 + Duration::from_millis(9),
+                },
+                &mut tracker2,
+                &mut rng,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err2,
+            ExchangeError::AllServersFailed {
+                last_server,
+                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Http {
+                    status: Some(503),
+                    ..
+                }),
+            } if last_server == doh.addr
+        ));
     }
 }

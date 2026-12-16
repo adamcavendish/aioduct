@@ -40,8 +40,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HttpEngineBuilder::{dns, dns_from_system}` backed by native UDP/TCP drivers
   across `TokioRuntime`, `SmolRuntime`, `CompioRuntime`, and `blocking`
   clients.
+- Add native, `#![forbid(unsafe_code)]`, runtime-agnostic Sans-IO
+  DNS-over-TLS (RFC 7858, `dot`) and DNS-over-HTTPS (RFC 8484, `doh`) across
+  `TokioRuntime`, `SmolRuntime`, `CompioRuntime`, `blocking`, and custom
+  `RuntimeCompletion` runtimes with either `rustls-ring` or `rustls-aws-lc-rs`:
+  `NameServer::dot`, `NameServer::doh`, `NameServer::{is_dot, is_doh, tls_server_name, doh_endpoint_url}`,
+  and `DnsResolver::with_tls(RustlsConnector)`.
 
 ### Changed
+- **Breaking** Rebind the `dot` and `doh` Cargo features to `["dns", "rustls"]`
+  (removing their `hickory-dns`, `tokio`, and `rustls-ring` implications —
+  callers must select a runtime and a `rustls` crypto provider explicitly) and
+  switch `HttpEngineBuilder::{dns_over_tls, dns_over_https}` to the native
+  `DnsResolver` with eager endpoint validation.
 - **Breaking** Rename `body::RequestBodySend` to `body::StreamingBody` and
   narrow the unused `body::RequestBodyLocal` and `HttpEngineCore` internal
   types to `pub(crate)`; align `ConnectorService<R, C, M = SendMode>` generic
