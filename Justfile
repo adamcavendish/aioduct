@@ -204,10 +204,12 @@ coverage-lcov:
 
 # ---------- Miri ----------
 
-# Run Miri on unsafe code paths
+# Run Miri on unsafe code paths and deterministic runtime/clock primitives
 miri:
     cargo +nightly miri test -p aioduct --features tokio,json,precise-timing --lib -- \
         client::h2_peer_settings::tests runtime::read_buf::tests \
+        runtime::fake::tests runtime::time::tests \
+        clock::tests::virtual_clock_hook clock::tests::runtime_clock_tracker \
         observer::transport::tests observer::continuation::tests
 
 # Run Miri on all tests (comprehensive, slow)

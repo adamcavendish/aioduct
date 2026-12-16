@@ -13,6 +13,7 @@ use futures_core::Stream;
 use futures_util::stream;
 use pin_project_lite::pin_project;
 
+use super::time::poll_until_deadline;
 use super::{EndpointPlan, RuntimeCompletion};
 use crate::AioductError;
 
@@ -116,58 +117,16 @@ pub(super) trait Clock: Copy + Unpin + 'static {
 pub(super) fn poll_until<Cl: Clock>(
     clock: Cl,
     end: Instant,
-    mut timer: Pin<&mut Option<Cl::Sleep>>,
+    timer: Pin<&mut Option<Cl::Sleep>>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
-    let mut rearmed = false;
-    loop {
-        if clock.now() >= end {
-            timer.set(None);
-            return Poll::Ready(());
-        }
-        if timer.is_none() {
-            timer.set(Some(clock.until(end)));
-        }
-        if let Some(sleep) = timer.as_mut().as_pin_mut() {
-            if sleep.poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            timer.set(None);
-            if clock.now() >= end {
-                return Poll::Ready(());
-            }
-            if rearmed {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            rearmed = true;
-        }
-    }
-}
-
-pin_project! {
-    /// Sleep until an absolute monotonic instant on runtime `R`, re-arming if
-    /// `R::sleep` wakes early before `end`.
-    pub(super) struct SleepUntil<R: RuntimeCompletion> {
-        end: Instant,
-        #[pin]
-        sleep: Option<R::Sleep>,
-    }
-}
-
-impl<R: RuntimeCompletion> SleepUntil<R> {
-    pub(super) fn new(end: Instant) -> Self {
-        Self { end, sleep: None }
-    }
-}
-
-impl<R: RuntimeCompletion> Future for SleepUntil<R> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        poll_until(RuntimeClock::<R>::new(), *this.end, this.sleep, cx)
-    }
+    poll_until_deadline(
+        || clock.now(),
+        |deadline| clock.until(deadline),
+        end,
+        timer,
+        cx,
+    )
 }
 
 pub(super) struct RuntimeClock<R>(PhantomData<fn() -> R>);
@@ -191,11 +150,11 @@ impl<R: RuntimeCompletion> Clock for RuntimeClock<R> {
     type Sleep = R::Sleep;
 
     fn now(self) -> Instant {
-        Instant::now()
+        R::now()
     }
 
     fn until(self, end: Instant) -> Self::Sleep {
-        R::sleep(end.saturating_duration_since(Instant::now()))
+        R::sleep_until(end)
     }
 
     fn runtime_type_id(self) -> TypeId {

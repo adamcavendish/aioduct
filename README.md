@@ -435,7 +435,7 @@ HttpEngine<R, C, O, LocalMode>  ← compio (R: RuntimeLocal, C: ConnectorLocal, 
   ├── TLS (rustls)            ← async handshake, ALPN → h1/h2; Quinn for h3
   ├── ConnectorSend / ConnectorLocal  ← pre-resolved socket connection and config
   └── Runtime traits
-       ├── RuntimeCompletion  ← base: sleep and block_on
+       ├── RuntimeCompletion  ← base: now, sleep, sleep_until, and block_on
        ├── RuntimePoll        ← Send spawn (tokio, smol)
        └── RuntimeLocal       ← !Send spawn (compio)
 
@@ -452,11 +452,13 @@ it after releasing the socket and its pending operations, including when a
 dial fails before it returns a stream. [Connector contract](docs/src/runtime.md#connectorsend)
 
 ```rust
-/// Base runtime: execution mode, timing, and synchronous entry.
+/// Base runtime: execution mode, coherent monotonic clock/timers, and synchronous entry.
 pub trait RuntimeCompletion: 'static {
     type Mode: ExecutionMode;
     type Sleep: Future<Output = ()>;
+    fn now() -> std::time::Instant;
     fn sleep(duration: Duration) -> Self::Sleep;
+    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep;
     fn block_on<F: Future>(future: F) -> Result<F::Output, aioduct::AioductError>;
 }
 

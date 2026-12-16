@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `DnsResolver::with_tls(RustlsConnector)`.
 
 ### Changed
+- **Breaking** Require `RuntimeCompletion::now() -> std::time::Instant` and
+  `RuntimeCompletion::sleep_until(deadline: std::time::Instant) -> Self::Sleep`
+  alongside `sleep(duration)` with no default implementations so every runtime
+  exposes a single coherent monotonic clock across timers and deadline checks
+  (`TokioRuntime` uses `tokio::time::{Instant::now, sleep, sleep_until}`,
+  staying synchronized with paused Tokio time; `SmolRuntime` and `CompioRuntime`
+  pair `std::time::Instant::now` with `async_io::Timer::{after, at}`).
 - **Breaking** Rebind the `dot` and `doh` Cargo features to `["dns", "rustls"]`
   (removing their `hickory-dns`, `tokio`, and `rustls-ring` implications —
   callers must select a runtime and a `rustls` crypto provider explicitly) and

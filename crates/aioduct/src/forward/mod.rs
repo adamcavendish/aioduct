@@ -1074,7 +1074,7 @@ where
         // Bound the stack footprint of concurrent broker handlers. The
         // forwarding lifecycle includes dispatch and response finalization,
         // but callers should retain only one pointer per in-flight request.
-        let timeouts = AttemptTimeouts::new(connect_timeout, timeout);
+        let timeouts = AttemptTimeouts::for_runtime::<R>(connect_timeout, timeout);
         let send_fut = Box::pin(async move {
             sign_final_forward_request::<SendMode>(
                 &client.core,
@@ -1117,7 +1117,10 @@ where
         let result = if let Some(duration) = timeout {
             crate::timeout::Timeout::WithTimeout {
                 future: send_fut,
-                sleep: R::sleep(duration),
+                sleep: crate::runtime::time::DeadlineSleep::<R>::new(
+                    timeouts.request_deadline().end,
+                    duration,
+                ),
             }
             .await
         } else {

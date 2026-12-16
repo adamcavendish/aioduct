@@ -14,6 +14,7 @@ use pin_project_lite::pin_project;
 
 use crate::error::AioductError;
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::DeadlineSleep;
 
 #[derive(Clone, Copy)]
 enum Progress {
@@ -26,13 +27,14 @@ enum Progress {
 }
 
 pub(crate) struct UploadProgress {
+    now: fn() -> Instant,
     duration: Duration,
     state: Mutex<Progress>,
     changed: event_listener::Event,
 }
 
 impl UploadProgress {
-    pub(crate) fn prepare<B: Body>(
+    pub(crate) fn prepare<R: RuntimeCompletion, B: Body>(
         mut request: http::Request<B>,
         version: http::Version,
         timeout: Option<Duration>,
@@ -47,12 +49,13 @@ impl UploadProgress {
         // An intact request returned before submission already owns the
         // wrapper. Exclude time spent acquiring its replacement connection.
         if let Some(clock) = request.extensions().get::<Arc<Self>>().cloned() {
-            *clock.state.lock() = Progress::Uploading(Instant::now());
+            *clock.state.lock() = Progress::Uploading((clock.now)());
             return (request, Some(clock));
         }
         let clock = Arc::new(Self {
+            now: R::now,
             duration,
-            state: Mutex::new(Progress::Uploading(Instant::now())),
+            state: Mutex::new(Progress::Uploading(R::now())),
             changed: Default::default(),
         });
         request.extensions_mut().insert(clock.clone());
@@ -81,11 +84,10 @@ impl UploadProgress {
             let progress = *self.state.lock();
             match progress {
                 Progress::Uploading(at) => {
-                    let remaining = self.duration.saturating_sub(at.elapsed());
-                    if remaining.is_zero() {
+                    let Some(sleep) = DeadlineSleep::<R>::for_elapsed(at, self.duration) else {
                         return;
-                    }
-                    R::sleep(remaining).await;
+                    };
+                    sleep.await;
                 }
                 Progress::Producing => {
                     let changed = self.changed.listen();
@@ -177,7 +179,7 @@ impl<B: Body<Data = Bytes, Error = AioductError>> Body for TrackedUpload<B> {
         if this.remaining.is_empty() && this.inner.is_end_stream() {
             this.clock.record(Progress::Finished);
         } else if !data.is_empty() {
-            this.clock.record(Progress::Uploading(Instant::now()));
+            this.clock.record(Progress::Uploading((this.clock.now)()));
         }
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
@@ -194,5 +196,124 @@ impl<B: Body<Data = Bytes, Error = AioductError>> Body for TrackedUpload<B> {
         }
         hint.set_lower(hint.lower().saturating_add(remaining));
         hint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http_body::{Body, Frame};
+
+    use super::{TrackedUpload, UploadProgress};
+    use crate::error::AioductError;
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::FakeRuntime;
+
+    type FramePoll = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
+
+    struct QueueBody {
+        frames: VecDeque<FramePoll>,
+    }
+
+    impl Body for QueueBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> FramePoll {
+            self.frames.pop_front().unwrap_or(Poll::Pending)
+        }
+    }
+
+    #[test]
+    fn upload_progress_tracks_virtual_clock_resets_on_progress_and_times_out_on_stall() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let body = QueueBody {
+                frames: VecDeque::from([
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"chunk-1"))))),
+                    Poll::Pending,
+                ]),
+            };
+            let req = http::Request::new(body);
+            let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
+            let (mut req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+                req,
+                http::Version::HTTP_11,
+                Some(Duration::from_secs(5)),
+                |tracked: TrackedUpload<QueueBody>| {
+                    tracked_slot = Some(tracked);
+                    QueueBody {
+                        frames: VecDeque::new(),
+                    }
+                },
+            );
+            let clock = clock.expect("upload clock must be installed");
+            {
+                let mut tracked = pin!(tracked_slot.take().unwrap());
+
+                // Advance 3s and emit a data frame; this must reset the stall clock
+                // against `FakeRuntime::now()` (`t = 3s`), pushing expiry from `t = 5s`
+                // out to `t = 8s`.
+                rt.advance(Duration::from_secs(3));
+                let frame_at = FakeRuntime::now();
+                let mut noop_cx = Context::from_waker(Waker::noop());
+                let first = tracked.as_mut().poll_frame(&mut noop_cx);
+                assert!(matches!(first, Poll::Ready(Some(Ok(_)))));
+
+                // Verify `watch` stays Pending past `start + 5s` (`t = 7s`), proving
+                // the progress reset actually used `FakeRuntime::now()`, then fires
+                // at the exact `frame_at + 5s` (`t = 8s`) virtual deadline.
+                let mut watch = pin!(UploadProgress::watch::<FakeRuntime, (), AioductError>(
+                    Some(Arc::clone(&clock)),
+                    std::future::pending(),
+                ));
+                assert!(watch.as_mut().poll(&mut noop_cx).is_pending());
+                rt.advance(Duration::from_secs(4)); // t = 7s (> start + 5s, < frame_at + 5s)
+                assert!(watch.as_mut().poll(&mut noop_cx).is_pending());
+                rt.advance(Duration::from_secs(1)); // t = 8s == frame_at + 5s
+                assert!(matches!(
+                    watch.as_mut().poll(&mut noop_cx),
+                    Poll::Ready(Err(AioductError::WriteTimeout))
+                ));
+                assert_eq!(FakeRuntime::now(), frame_at + Duration::from_secs(5));
+            }
+
+            // Re-preparing a returned request resets its stall timestamp on the
+            // same virtual clock without re-wrapping.
+            rt.advance(Duration::from_secs(2)); // t = 10s
+            let reset_at = FakeRuntime::now();
+            let (reprepared, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+                std::mem::replace(
+                    &mut req,
+                    http::Request::new(QueueBody {
+                        frames: VecDeque::new(),
+                    }),
+                ),
+                http::Version::HTTP_11,
+                Some(Duration::from_secs(5)),
+                |_| unreachable!("returned request must not be wrapped twice"),
+            );
+            drop(reprepared);
+
+            let result: Result<(), AioductError> =
+                rt.block_on(UploadProgress::watch::<FakeRuntime, (), AioductError>(
+                    clock,
+                    std::future::pending(),
+                ));
+            assert!(matches!(result, Err(AioductError::WriteTimeout)));
+            assert_eq!(FakeRuntime::now(), reset_at + Duration::from_secs(5));
+            assert_eq!(
+                FakeRuntime::now().duration_since(start),
+                Duration::from_secs(15)
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 }

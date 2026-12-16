@@ -82,7 +82,7 @@ where
         } = self.prepare_request(ForwardH3Policy::Disabled, |body| Box::pin(body))?;
 
         let read_timeout = finalizer.read_timeout;
-        let first_byte = first_byte_timeout.map(crate::timeout::FirstByte::new);
+        let first_byte = first_byte_timeout.map(crate::timeout::FirstByte::for_runtime::<R>);
         let request_method = finalizer.request_method.clone();
         let mut observation = if observation_disabled {
             None
@@ -108,7 +108,7 @@ where
         let response_observer = observation
             .as_ref()
             .map(|observation| observation.response_observer());
-        let timeouts = AttemptTimeouts::new(connect_timeout, timeout);
+        let timeouts = AttemptTimeouts::for_runtime::<R>(connect_timeout, timeout);
         let send_fut = Box::pin(async move {
             sign_final_forward_request::<LocalMode>(
                 &client.core,
@@ -157,7 +157,10 @@ where
         let result = if let Some(duration) = timeout {
             crate::timeout::Timeout::WithTimeout {
                 future: send_fut,
-                sleep: R::sleep(duration),
+                sleep: crate::runtime::time::DeadlineSleep::<R>::new(
+                    timeouts.request_deadline().end,
+                    duration,
+                ),
             }
             .await
         } else {

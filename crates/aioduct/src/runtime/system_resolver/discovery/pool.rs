@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_channel::oneshot;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -40,13 +40,11 @@ struct Lookup {
     client: Option<Arc<Client>>,
     host: String,
     port: u16,
-    deadline: Option<Instant>,
 }
 
 impl Lookup {
     fn cancelled(&self) -> bool {
         self.client.as_ref().is_some_and(|c| c.is_closed())
-            || self.deadline.is_some_and(|end| Instant::now() >= end)
     }
 
     fn eligible(&self, active: &[Arc<Lookup>], per_client: usize) -> bool {
@@ -143,17 +141,11 @@ impl Pool {
         client: Option<Arc<Client>>,
         host: String,
         port: u16,
-        deadline: Option<Instant>,
         operation: impl FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     ) -> io::Result<Vec<SocketAddr>> {
         let (reply, result) = oneshot::channel();
         let mut job = Job {
-            lookup: Arc::new(Lookup {
-                client,
-                host,
-                port,
-                deadline,
-            }),
+            lookup: Arc::new(Lookup { client, host, port }),
             operation: Box::new(operation),
             reply,
         };
@@ -187,7 +179,9 @@ impl Pool {
             return;
         }
         let Some(index) = state.waiting.iter().position(|w| {
-            w.lookup.eligible(&state.active, self.per_client) && !w.lookup.cancelled()
+            !w.wake.is_canceled()
+                && w.lookup.eligible(&state.active, self.per_client)
+                && !w.lookup.cancelled()
         }) else {
             return;
         };
@@ -256,7 +250,7 @@ impl Pool {
                 }
                 let result = operation(&lookup.host, lookup.port);
                 drop(permit);
-                if !lookup.cancelled() {
+                if !reply.is_canceled() && !lookup.cancelled() {
                     let _ = reply.send(result);
                 }
             }));

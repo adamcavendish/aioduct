@@ -373,7 +373,7 @@ where
         let recovery = request
             .extensions_mut()
             .remove::<crate::client::DispatchDeadline>()
-            .unwrap_or_default();
+            .unwrap_or_else(crate::client::DispatchDeadline::none_for_runtime::<R>);
         let lifecycle = connection.lifecycle.clone();
         let connection_owner = connection.send_request.clone();
         let request_streams = connection.request_streams.clone();

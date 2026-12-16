@@ -8,8 +8,6 @@ use std::iter::once;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 use std::net::SocketAddr;
 use std::sync::Arc;
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
-use std::time::Instant;
 
 #[cfg(any(test, feature = "__bench"))]
 use http::uri::Scheme;
@@ -370,7 +368,7 @@ impl<B: 'static> ConnectionPool<B> {
             let pool_weak = Arc::downgrade(&self.inner);
             let ctx = AliasCheckout {
                 target,
-                now: Instant::now(),
+                now: inner.now(),
                 policy: inner.cache_policy(),
                 at_capacity,
                 pool_weak: &pool_weak,

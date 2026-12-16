@@ -658,10 +658,18 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
 
     impl crate::RuntimeCompletion for CustomRuntime {
         type Mode = crate::mode::SendMode;
-        type Sleep = std::future::Ready<()>;
+        type Sleep = <crate::runtime::resolve_plan::TestRuntime as crate::RuntimeCompletion>::Sleep;
 
-        fn sleep(_: std::time::Duration) -> Self::Sleep {
-            std::future::ready(())
+        fn now() -> std::time::Instant {
+            crate::runtime::resolve_plan::TestRuntime::now()
+        }
+
+        fn sleep(duration: std::time::Duration) -> Self::Sleep {
+            crate::runtime::resolve_plan::TestRuntime::sleep(duration)
+        }
+
+        fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+            crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {

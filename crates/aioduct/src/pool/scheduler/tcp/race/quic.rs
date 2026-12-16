@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::task::Poll;
-use std::time::Instant;
 
 use super::{
     Acquired, ActiveReservation, BalancedDial, Candidates, CapacityKey, Change, DialCandidates,
@@ -37,7 +36,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
-                let now = Instant::now();
+                let now = R::now();
                 if state.closed {
                     return;
                 }

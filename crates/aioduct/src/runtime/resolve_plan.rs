@@ -10,10 +10,11 @@ use futures_core::Stream;
 use futures_util::stream;
 use pin_project_lite::pin_project;
 
-use super::endpoint_resolution::{Clock, LimitedStream, RuntimeClock, SleepUntil};
+use super::endpoint_resolution::{Clock, LimitedStream, RuntimeClock};
 use super::fallback_resolver::FallbackStream;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use super::system_resolver::{Client, ClientScopedStream};
+use super::time::SleepUntil;
 use super::{EndpointAnswer, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion};
 use crate::mode::{ExecutionMode, sealed::Sealed};
 use crate::{AddressFamily, AioductError};
@@ -184,7 +185,7 @@ pin_project! {
 
 impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
     fn expire_or_fallback(&mut self) -> Option<Result<Vec<SocketAddr>, AioductError>> {
-        let now = Instant::now();
+        let now = R::now();
         while let Some(pending) = self.fallbacks.pop() {
             if pending.restore_deadline.is_none_or(|outer| now < outer) {
                 *self.deadline = pending.restore_deadline;
@@ -222,7 +223,7 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
                 result = Ok(filtered);
             }
             if let Some(pending) = self.fallbacks.pop() {
-                let now = Instant::now();
+                let now = R::now();
                 if pending.restore_deadline.is_some_and(|outer| now >= outer) {
                     return self.expire_or_fallback();
                 }
@@ -252,7 +253,7 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
         let mut this = self.project();
         loop {
             if let Some(end) = *this.deadline
-                && Instant::now() >= end
+                && R::now() >= end
             {
                 if let Some(outcome) = this.expire_or_fallback() {
                     return Poll::Ready(outcome);
@@ -322,7 +323,7 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                 ResolveState::Future(future) => match Pin::new(future).poll(cx) {
                     Poll::Ready(result) => {
                         if let Some(end) = *this.deadline
-                            && Instant::now() >= end
+                            && R::now() >= end
                         {
                             if let Some(outcome) = this.expire_or_fallback() {
                                 return Poll::Ready(outcome);
@@ -708,8 +709,16 @@ impl RuntimeCompletion for TestRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = TestSleep;
 
+    fn now() -> Instant {
+        Instant::now()
+    }
+
     fn sleep(duration: std::time::Duration) -> Self::Sleep {
         TestSleep(async_io::Timer::after(duration))
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        TestSleep(async_io::Timer::at(deadline))
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {

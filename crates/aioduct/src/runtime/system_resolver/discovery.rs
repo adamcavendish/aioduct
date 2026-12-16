@@ -179,11 +179,10 @@ pub(in crate::runtime) fn discover(mut query: EndpointQuery) -> EndpointPlan {
     let client = CLIENT.is_set().then(|| CLIENT.with(Arc::clone));
     let host = mem::take(&mut query.host);
     let port = query.port;
-    let end = query.deadline;
     #[cfg(test)]
     let gate = tests::gate();
     let lookup = async move {
-        POOL.lookup(client, host, port, end, move |host, port| {
+        POOL.lookup(client, host, port, move |host, port| {
             #[cfg(test)]
             if let Some(gate) = gate {
                 tests::pause(gate);

@@ -157,10 +157,18 @@ struct SyncTestRuntime;
 
 impl RuntimeCompletion for SyncTestRuntime {
     type Mode = crate::mode::SendMode;
-    type Sleep = std::future::Ready<()>;
+    type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-    fn sleep(_duration: Duration) -> Self::Sleep {
-        std::future::ready(())
+    fn now() -> std::time::Instant {
+        crate::runtime::resolve_plan::TestRuntime::now()
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+        crate::runtime::resolve_plan::TestRuntime::sleep(duration)
+    }
+
+    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+        crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
     }
 
     fn block_on<F: Future>(_future: F) -> Result<F::Output, AioductError> {

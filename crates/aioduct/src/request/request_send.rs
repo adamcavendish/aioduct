@@ -91,6 +91,7 @@ where
                             &client.core,
                             pending.response,
                             *processing,
+                            pending.processing_deadline,
                             pending.processing_timeout,
                             max_download_bytes,
                         ))
@@ -127,7 +128,7 @@ where
         attempt_observer: Option<SendAttemptObserver>,
     ) -> Result<PendingResponse, AioductError> {
         let options = self.effective_options();
-        let timeouts = AttemptTimeouts::new(options.connect_timeout, options.timeout);
+        let timeouts = AttemptTimeouts::for_runtime::<R>(options.connect_timeout, options.timeout);
         let execute_fut = self.client.execute_send(
             self.method,
             self.uri,
@@ -148,7 +149,12 @@ where
             attempt_observer.as_ref(),
         );
 
-        let result = with_optional_timeout::<R, _>(execute_fut, options.timeout).await;
+        let result = with_optional_timeout::<R, _>(
+            execute_fut,
+            timeouts.request_deadline().end,
+            options.timeout,
+        )
+        .await;
         if let (Err(error), Some(observer)) = (&result, &attempt_observer) {
             observer.failed(
                 counter.as_ref().map_or(0, RequestAttemptCounter::current),
@@ -167,7 +173,7 @@ where
     ) -> Result<PendingResponse, AioductError> {
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
-        let mut machine = RetryMachine::<SendMode>::new(
+        let mut machine = RetryMachine::<SendMode>::for_runtime::<R>(
             &self.method,
             self.body,
             config,
@@ -203,7 +209,12 @@ where
                 counter.as_ref(),
                 attempt_observer.as_ref(),
             );
-            let result = with_optional_timeout::<R, _>(execute_fut, attempt_timeout).await;
+            let result = with_optional_timeout::<R, _>(
+                execute_fut,
+                active.timeouts().request_deadline().end,
+                attempt_timeout,
+            )
+            .await;
             let outcome = machine.on_attempt_result(active, result, part_attempt.as_deref_mut());
             if let ControlFlow::Break(final_result) =
                 handle_retry_outcome(outcome, counter.as_ref(), attempt_observer.as_ref())

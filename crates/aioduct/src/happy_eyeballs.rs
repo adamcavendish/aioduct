@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use crate::error::AioductError;
 use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::SleepUntil;
 
 //= references/rfc/rfc8305.txt#section-5
 //# A simple implementation can have a fixed delay for how long to wait
@@ -128,11 +129,22 @@ fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
 
 /// The native dialing task reports the first poll that actually invoked its
 /// connector. A singleton or the last candidate has no successor to wake.
-#[derive(Default)]
 pub(crate) struct AttemptStart {
+    now: fn() -> Instant,
     next: Option<futures_channel::oneshot::Sender<Instant>>,
     fallback: Option<futures_channel::oneshot::Sender<Instant>>,
     tcp: Option<PendingTcp>,
+}
+
+impl Default for AttemptStart {
+    fn default() -> Self {
+        Self {
+            now: Instant::now,
+            next: None,
+            fallback: None,
+            tcp: None,
+        }
+    }
 }
 
 /// Only managed TCP attempts need to distinguish a pending socket from
@@ -158,14 +170,35 @@ impl PendingTcp {
 }
 
 impl AttemptStart {
+    pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
+        Self {
+            now: R::now,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn track_tcp(&mut self) -> PendingTcp {
         self.tcp.get_or_insert_default().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn channel() -> (Self, futures_channel::oneshot::Receiver<Instant>) {
         let (tx, rx) = futures_channel::oneshot::channel();
         (
             Self {
+                next: Some(tx),
+                ..Self::default()
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn channel_for<R: RuntimeCompletion>()
+    -> (Self, futures_channel::oneshot::Receiver<Instant>) {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        (
+            Self {
+                now: R::now,
                 next: Some(tx),
                 ..Self::default()
             },
@@ -183,11 +216,12 @@ impl AttemptStart {
         rx
     }
 
-    fn record(self, pending: bool) -> Option<PendingTcp> {
+    fn record(self, pending: bool) -> (Option<PendingTcp>, fn() -> Instant) {
+        let now = self.now;
         if !self.is_observed() {
-            return None;
+            return (None, now);
         }
-        let at = Instant::now();
+        let at = now();
         let tcp = self.tcp.filter(|_| pending);
         if let Some(tcp) = &tcp {
             let _ = tcp.0.start.set(at);
@@ -195,15 +229,15 @@ impl AttemptStart {
         for tx in [self.next, self.fallback].into_iter().flatten() {
             let _ = tx.send(at);
         }
-        tcp
+        (tcp, now)
     }
 
     #[cfg(feature = "smol")]
     pub(crate) fn observe_blocking<T>(self, connect: impl FnOnce() -> T) -> T {
-        let tcp = self.record(true);
+        let (tcp, now) = self.record(true);
         let result = connect();
         if let Some(tcp) = tcp {
-            let _ = tcp.0.end.set(Instant::now());
+            let _ = tcp.0.end.set(now());
         }
         result
     }
@@ -223,15 +257,16 @@ impl AttemptStart {
     ) -> F::Output {
         let mut start = Some(start);
         let mut tcp = None;
+        let mut now: fn() -> Instant = Instant::now;
         let mut future = pin!(future);
         poll_fn(|cx| {
             let result = future.as_mut().poll(cx);
             if let Some(take) = start.take() {
-                tcp = take().record(result.is_pending());
+                (tcp, now) = take().record(result.is_pending());
             } else if result.is_ready()
                 && let Some(tcp) = &tcp
             {
-                let _ = tcp.0.end.set(Instant::now());
+                let _ = tcp.0.end.set(now());
             }
             result
         })
@@ -386,7 +421,7 @@ where
         let Admission::Ready(slot) = reserve(first).await? else {
             return Ok(None);
         };
-        let attempt = match dial(slot, first, 0, AttemptStart::default()) {
+        let attempt = match dial(slot, first, 0, AttemptStart::for_runtime::<R>()) {
             ControlFlow::Break(ready) => return Ok(Some((ready, first))),
             ControlFlow::Continue(attempt) => attempt,
         };
@@ -404,7 +439,7 @@ where
     let mut attempts = Vec::<(usize, M, std::pin::Pin<Box<Dial>>)>::new();
     let mut failure = None;
     let mut last_start = None;
-    let mut delay = pin!(None::<R::Sleep>);
+    let mut delay = pin!(None::<SleepUntil<R>>);
     let mut admission = pin!(None::<Reserve>);
     let mut allow_parallel = pin!(allow_parallel);
     loop {
@@ -434,8 +469,8 @@ where
                     } else {
                         HAPPY_EYEBALLS_DELAY
                     };
-                    let remaining = spacing.saturating_sub(at.elapsed());
-                    delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+                    let deadline = at.checked_add(spacing).filter(|&end| R::now() < end);
+                    delay.set(deadline.map(SleepUntil::<R>::new));
                 }
             }
             if let Some(completed) = completed {
@@ -498,10 +533,10 @@ where
                     Attempt::SkipMember => {}
                 }
                 if was_latest && starting.is_none() && admission.is_none() && next < addrs.len() {
-                    let remaining = last_start.map_or(Duration::ZERO, |at| {
-                        MIN_ATTEMPT_DELAY.saturating_sub(at.elapsed())
-                    });
-                    delay.set((!remaining.is_zero()).then(|| R::sleep(remaining)));
+                    let deadline = last_start
+                        .and_then(|at| at.checked_add(MIN_ATTEMPT_DELAY))
+                        .filter(|&end| R::now() < end);
+                    delay.set(deadline.map(SleepUntil::<R>::new));
                 }
             }
             RaceEvent::Admitted(slot) => {
@@ -522,10 +557,10 @@ where
                 let id = next;
                 let addr = addrs[next];
                 let (started, rx) = if next + 1 < addrs.len() {
-                    let (started, rx) = AttemptStart::channel();
+                    let (started, rx) = AttemptStart::channel_for::<R>();
                     (started, Some(rx))
                 } else {
-                    (AttemptStart::default(), None)
+                    (AttemptStart::for_runtime::<R>(), None)
                 };
                 // Admission may have claimed a sender. Commit that handoff
                 // before polling an older candidate that could now be ready.

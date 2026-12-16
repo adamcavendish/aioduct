@@ -106,7 +106,7 @@ impl DispatchRoutePlan {
         let recovery = if budget.reason().is_some() || has_rejected_alias {
             timeouts.recovery_deadline(first_byte_timeout)
         } else {
-            DispatchDeadline::default()
+            timeouts.no_recovery_deadline()
         };
         recovery.check()?;
 

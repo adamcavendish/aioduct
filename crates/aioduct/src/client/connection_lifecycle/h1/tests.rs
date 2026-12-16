@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_channel::mpsc;
@@ -33,10 +33,18 @@ struct CountingRuntime;
 
 impl RuntimeCompletion for CountingRuntime {
     type Mode = crate::mode::SendMode;
-    type Sleep = std::future::Ready<()>;
+    type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-    fn sleep(_duration: Duration) -> Self::Sleep {
-        std::future::ready(())
+    fn now() -> Instant {
+        crate::runtime::resolve_plan::TestRuntime::now()
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+        crate::runtime::resolve_plan::TestRuntime::sleep(duration)
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
     }
 
     fn block_on<F: Future>(_future: F) -> Result<F::Output, crate::AioductError> {

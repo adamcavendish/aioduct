@@ -22,6 +22,7 @@ use crate::runtime::task_group::{H2DriverState, TaskGroup};
 
 pub(crate) struct ExchangeBudget {
     protocol: http::Version,
+    now: fn() -> Instant,
     group: TaskGroup,
     pub(super) h2_driver: Option<Arc<H2DriverState>>,
     limit: NonZeroUsize,
@@ -71,6 +72,7 @@ struct ReleaseEffects {
 impl ExchangeBudget {
     pub(super) fn new(
         protocol: http::Version,
+        now: fn() -> Instant,
         group: TaskGroup,
         limit: NonZeroUsize,
         expires: Option<Instant>,
@@ -79,6 +81,7 @@ impl ExchangeBudget {
     ) -> (Arc<Self>, ActiveStreamPermit) {
         let budget = Arc::new(Self {
             protocol,
+            now,
             h2_driver: group.h2_driver(),
             group,
             limit,
@@ -91,7 +94,7 @@ impl ExchangeBudget {
                 charged: 1,
                 accepting: true,
                 abandoned: false,
-                idle_since: Instant::now(),
+                idle_since: now(),
                 last_handoff: 0,
                 reconcile_on_idle: true,
             }),
@@ -242,7 +245,7 @@ impl ExchangeBudget {
         if self.expires.is_none() && state.live != 0 {
             return true;
         }
-        let now = now.unwrap_or_else(Instant::now);
+        let now = now.unwrap_or_else(self.now);
         self.expires.is_none_or(|end| now < end)
             && (state.live != 0
                 || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
@@ -282,7 +285,7 @@ impl ExchangeBudget {
             Release::AwaitingRetirement => {}
         }
         if state.live == 0 {
-            state.idle_since = Instant::now();
+            state.idle_since = (self.now)();
             if let Some(sequence) = &self.handoff_only {
                 state.last_handoff = sequence.load(Ordering::Acquire);
             }

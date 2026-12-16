@@ -1827,7 +1827,7 @@ mod custom_runtime_encrypted {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
     use aioduct::{
@@ -1857,9 +1857,19 @@ mod custom_runtime_encrypted {
         type Mode = SendMode;
         type Sleep = BoxSleep;
 
+        fn now() -> Instant {
+            Instant::now()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             BoxSleep(Box::pin(async move {
                 let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::at(deadline).await;
             }))
         }
 
@@ -1874,9 +1884,19 @@ mod custom_runtime_encrypted {
         type Mode = LocalMode;
         type Sleep = BoxSleep;
 
+        fn now() -> Instant {
+            Instant::now()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             BoxSleep(Box::pin(async move {
                 let _ = smol::Timer::after(duration).await;
+            }))
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            BoxSleep(Box::pin(async move {
+                let _ = smol::Timer::at(deadline).await;
             }))
         }
 

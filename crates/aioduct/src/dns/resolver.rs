@@ -5,7 +5,6 @@
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
@@ -72,7 +71,7 @@ impl DnsResolver {
     /// native DNS configuration reader (such as Android and iOS), or
     /// [`AioductError::Io`] if reading required OS DNS configuration fails.
     pub fn from_system() -> Result<Self, AioductError> {
-        let system_config = SystemConfig::from_system(Instant::now())?;
+        let system_config = SystemConfig::from_system()?;
         let cache_max_entries = system_config.current().snapshot.config.cache_max_entries;
         Ok(Self::from_parts(system_config, cache_max_entries))
     }
@@ -89,7 +88,7 @@ impl DnsResolver {
             hosts,
             unhandled_policy: UnhandledOsPolicy::default(),
         };
-        let system_config = SystemConfig::from_snapshot(snapshot, Instant::now());
+        let system_config = SystemConfig::from_snapshot(snapshot);
         Self::from_parts(system_config, cache_max_entries)
     }
 

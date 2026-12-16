@@ -76,10 +76,7 @@ where
             let admission = attempt_observer
                 .as_ref()
                 .and_then(|observer| observer.rate_limit());
-            while !limiter.try_acquire() {
-                let wait = limiter.wait_duration();
-                R::sleep(wait).await;
-            }
+            limiter.acquire::<R>().await;
             if let Some(admission) = admission {
                 admission.admitted();
             }
@@ -556,7 +553,7 @@ where
             handoff.request_started();
         }
         let (request, upload) =
-            UploadProgress::prepare(request, conn.version(), write_timeout, |body| {
+            UploadProgress::prepare::<R, _>(request, conn.version(), write_timeout, |body| {
                 Box::pin(body)
             });
         let request = match first_byte_timeout {
@@ -584,7 +581,7 @@ where
             handoff.request_started();
         }
         let (request, upload) =
-            UploadProgress::prepare(request, conn.version(), write_timeout, |body| {
+            UploadProgress::prepare::<R, _>(request, conn.version(), write_timeout, |body| {
                 Box::pin(body)
             });
         let request = match first_byte_timeout {

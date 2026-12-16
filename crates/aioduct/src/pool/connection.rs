@@ -376,6 +376,11 @@ impl<B> PooledConnection<B> {
         }
     }
 
+    pub(crate) fn with_created_at(mut self, created_at: Instant) -> Self {
+        self.created_at = created_at;
+        self
+    }
+
     pub(super) fn lifetime_deadline(&self, lifetime: Option<Duration>) -> Option<Instant> {
         lifetime.and_then(|limit| self.created_at.checked_add(limit))
     }

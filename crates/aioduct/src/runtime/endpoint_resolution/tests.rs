@@ -1058,8 +1058,8 @@ fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
     assert!(answers.next().now_or_never().unwrap().is_none());
 }
 
-// Only the test clock uses Tokio's paused time. The resolver and the
-// deadline wrapper exercise the same polling paths as the native clock.
+// Lightweight test `Clock` adapter backed by Tokio's paused time for testing
+// `EndpointStream` directly without constructing a full `RuntimeCompletion`.
 #[derive(Clone, Copy)]
 struct PausedClock;
 
@@ -1923,4 +1923,57 @@ fn buffered_incomplete_scope_does_not_drop_subsequent_valid_replacement_scope() 
 #[test]
 fn default_clock_runtime_type_id_matches_clock_type() {
     assert_eq!(PausedClock.runtime_type_id(), TypeId::of::<PausedClock>());
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn tokio_runtime_endpoint_and_resolve_plans_advance_cleanly_under_paused_time() {
+    use crate::runtime::{Resolve, ResolveRequest, RuntimeCompletion, TokioRuntime};
+
+    // Advance paused Tokio clock ahead of wall clock first so any hidden
+    // `std::time::Instant::now()` mismatch would immediately break or busy-spin.
+    time::advance(Duration::from_secs(30)).await;
+
+    let start = TokioRuntime::now();
+    let end = start + Duration::from_secs(10);
+    let fallback_called_at = Arc::new(Mutex::new(None));
+    let fallback_called_at_ref = Arc::clone(&fallback_called_at);
+    let resolver = FallbackResolver::new(
+        source(move |q| {
+            assert_eq!(q.deadline, Some(end));
+            Box::pin(stream::pending())
+        }),
+        source(move |q| {
+            assert_eq!(q.deadline, Some(end));
+            *fallback_called_at_ref.lock().unwrap() = Some(TokioRuntime::now());
+            Box::pin(stream::iter([Ok(v4_answer())]))
+        }),
+    );
+
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
+            deadline: Some(end),
+            ..query()
+        })
+        .drive::<TokioRuntime>();
+    let first = answers.next().await.unwrap().unwrap();
+    assert!(first.scope.view.starts_with_fallback());
+    assert_eq!(
+        *fallback_called_at.lock().unwrap(),
+        Some(start + Duration::from_secs(5))
+    );
+    assert!(answers.next().await.is_none());
+
+    // Pending `ResolvePlan::drive::<TokioRuntime>()` expires cleanly at the
+    // virtual deadline without busy-spinning.
+    let resolve_end = TokioRuntime::now() + Duration::from_secs(15);
+    let pending_resolver =
+        |_req: ResolveRequest| std::future::pending::<Result<Vec<SocketAddr>, AioductError>>();
+    let err = pending_resolver
+        .resolve(ResolveRequest::new("paused.example", 443).with_deadline(Some(resolve_end)))
+        .drive::<TokioRuntime>()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AioductError::Timeout));
+    assert_eq!(TokioRuntime::now(), resolve_end);
 }

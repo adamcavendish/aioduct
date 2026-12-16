@@ -70,7 +70,7 @@ where
                 ExecuteAction::SignRequest(action) => {
                     let result = action
                         .deadline
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| timeouts.no_recovery_deadline())
                         .before_dispatch(action.signature.sign_send())
                         .await
                         .flatten();
@@ -106,7 +106,7 @@ where
                         attempt_observer.and_then(|observer| observer.cleanup(action.attempt));
                     let result = action
                         .deadline
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| timeouts.no_recovery_deadline())
                         .before_dispatch(action.response.discard_body())
                         .await
                         .flatten();

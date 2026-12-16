@@ -13,6 +13,7 @@ use super::{
 use crate::endpoint_discovery::membership::{NextRefresh, Publication, RoundId};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::executor::{Session, yield_once};
+use crate::runtime::time::SleepUntil;
 use crate::timeout::race_deadline;
 use crate::{
     AddressFamily, AioductError, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointQuery,
@@ -62,7 +63,7 @@ impl<B, S: AnswerStream> Lookup<B, S> {
         state: &mut State<B, S>,
         families: EndpointFamilies,
     ) -> Self {
-        let start = Instant::now();
+        let start = (origin.now)();
         let end = start + LOOKUP_TIMEOUT;
         state.schedule.last_start = Some(start);
         let id = state.table.begin(families, Some(end));
@@ -89,7 +90,7 @@ impl<B, S: AnswerStream> Lookup<B, S> {
     }
 
     async fn drive<R: RuntimeCompletion>(mut self) {
-        let timer = R::sleep(self.end.saturating_duration_since(Instant::now()));
+        let timer = SleepUntil::<R>::new(self.end);
         if race_deadline(&mut self.work, timer).await.is_none() {
             self.cancel.abort();
             self.work.await;
@@ -123,7 +124,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             if state.closed {
                 return Poll::Ready(());
             }
-            let now = Instant::now();
+            let now = (origin.now)();
             if now >= this.end {
                 break;
             }
@@ -145,7 +146,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             }
         }
         // The runtime timer can fire independently of the platform clock.
-        let timed_out = answers.is_aborted() || Instant::now() >= this.end;
+        let timed_out = answers.is_aborted() || (origin.now)() >= this.end;
         origin.finish(this.id, timed_out.then_some(AioductError::Timeout));
         Poll::Ready(())
     }
@@ -173,15 +174,16 @@ impl<B, S: AnswerStream> Driver<B, S> {
         loop {
             let idle = self.origin.idle.listen();
             let inactive = self.origin.state.lock().active == 0;
-            let pause = inactive && !cached(self.origin.publisher.origin(), Instant::now());
+            let pause = inactive && !cached(self.origin.publisher.origin(), (self.origin.now)());
             let (lookup, next) = {
                 let mut state = self.origin.state.lock();
                 if state.closed {
                     return;
                 }
-                let next = state
-                    .schedule
-                    .next(&state.table, &self.origin.config, Instant::now());
+                let next =
+                    state
+                        .schedule
+                        .next(&state.table, &self.origin.config, (self.origin.now)());
                 // Even a short warm request can trigger a due refresh on resume.
                 if pause
                     && state.active == 0
@@ -240,7 +242,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
         let route = discovery_route(&uri, None, self.proxy.as_ref())?;
         check_direct(&route)?;
         let destination = route.destination();
-        if Instant::now() >= end {
+        if (self.now)() >= end {
             return Err(AioductError::Timeout);
         }
         let resolver = self
@@ -266,13 +268,13 @@ impl<B, S: AnswerStream> Origin<B, S> {
             return;
         }
         if let Some(error) = error {
-            state.table.observe(id, Instant::now(), Err(error));
+            state.table.observe(id, (self.now)(), Err(error));
         }
         let Some(result) = state.table.finish(id) else {
             return;
         };
         state.lookup = None;
-        let now = Instant::now();
+        let now = (self.now)();
         state.schedule.finish(&result, now);
         let Some(batch) = &state.waiting else {
             return;

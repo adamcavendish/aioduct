@@ -37,6 +37,7 @@ use http::uri::{Authority, Scheme};
 use self::scheduler::{
     CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, PoolMember, SpareDemand,
 };
+use crate::runtime::time::SleepUntil;
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
 
@@ -769,6 +770,7 @@ impl<B> RetiredIdle<B> {
 
 pub(crate) struct PoolInner<B> {
     this: Weak<Mutex<Self>>,
+    now: fn() -> Instant,
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
     next_expiry: Option<Instant>,
@@ -786,6 +788,10 @@ pub(crate) struct PoolInner<B> {
 }
 
 impl<B> PoolInner<B> {
+    pub(super) fn now(&self) -> Instant {
+        (self.now)()
+    }
+
     fn cache_policy(&self) -> CachePolicy {
         CachePolicy {
             idle_timeout: self.idle_timeout,
@@ -966,6 +972,7 @@ impl<B: 'static> ConnectionPool<B> {
             inner: Arc::new_cyclic(|this| {
                 Mutex::new(PoolInner {
                     this: this.clone(),
+                    now: Instant::now,
                     next_expiry: None,
                     counters: counters.clone(),
                     physical: scheduler::Scheduler::new(scheduler::Limits {
@@ -990,6 +997,16 @@ impl<B: 'static> ConnectionPool<B> {
             start_wait_reaper: None,
             counters,
         }
+    }
+
+    /// Configure the monotonic clock shared by idle expiration, connection
+    /// lifetimes, scheduler membership checks, and the background reaper.
+    pub(crate) fn with_clock(self, now: fn() -> Instant) -> Self {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.now = now;
+            inner.physical.set_clock(now);
+        }
+        self
     }
 
     pub(crate) fn discovery_activity(&self) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
@@ -1288,7 +1305,7 @@ impl<B: 'static> ConnectionPool<B> {
 
         let max = inner.max_idle_per_host;
         let multiplexed = connection.exchange_budget.is_some();
-        let now = Instant::now();
+        let now = inner.now();
         let since = previous_idle_since.unwrap_or(now);
         let expired = connection
             .lifetime_deadline(inner.max_lifetime)
@@ -1384,6 +1401,7 @@ impl<B: 'static> ConnectionPool<B> {
         let id = base.physical_id;
         let (budget, first) = ExchangeBudget::new(
             version,
+            inner.now,
             group.clone(),
             self.exchange_limit(version),
             base.lifetime_deadline(inner.max_lifetime),
@@ -1571,7 +1589,7 @@ impl<B: 'static> ConnectionPool<B> {
         counters: &PoolCounters,
         retired: &mut Vec<RetiredIdle<B>>,
     ) {
-        let now = Instant::now();
+        let now = inner.now();
         let mut meta = CacheMetadata::new(inner.cache_policy(), counters, &mut inner.san_index);
         inner.next_expiry = None;
         inner
@@ -1618,21 +1636,21 @@ impl<B: 'static> ConnectionPool<B> {
                     changed.await;
                     continue;
                 };
-                let delay = end.saturating_duration_since(Instant::now());
-                if !delay.is_zero() {
-                    race_deadline(R::sleep(delay), changed).await;
-                    if Instant::now() < end {
+                if R::now() < end {
+                    race_deadline(SleepUntil::<R>::new(end), changed).await;
+                    if R::now() < end {
                         continue;
                     }
                 }
                 let Some(inner) = inner.upgrade() else { return };
                 let mut retired = Vec::new();
                 let mut effects = Effects::default();
-                if sweep.is_some_and(|at| at <= Instant::now()) {
+                let now = R::now();
+                if sweep.is_some_and(|at| at <= now) {
                     let Ok(mut guard) = inner.lock() else { return };
-                    last_sweep = Some(Instant::now());
+                    last_sweep = Some(now);
                     Self::prune_expired(&mut guard, &counters, &mut retired);
-                    let next = guard.physical.expire_handoffs(Instant::now(), &mut effects);
+                    let next = guard.physical.expire_handoffs(now, &mut effects);
                     guard.next_expiry = guard.next_expiry.into_iter().chain(next).min();
                 } else if watch_waiters {
                     let physical = inner
@@ -1640,7 +1658,7 @@ impl<B: 'static> ConnectionPool<B> {
                         .unwrap_or_else(|e| e.into_inner())
                         .physical
                         .clone();
-                    physical.expire_waiters(Instant::now());
+                    physical.expire_waiters(now);
                 }
                 effects.run();
                 for entry in retired {

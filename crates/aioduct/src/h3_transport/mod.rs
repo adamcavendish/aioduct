@@ -120,7 +120,8 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     let mut pooled = PooledConnection::new_h3_with_observation(
         H3Connection::new(send_request, request_streams, lifecycle.clone()),
         observation,
-    );
+    )
+    .with_created_at(R::now());
     pooled.observe_established();
     let metrics = std::sync::Arc::clone(&pooled.metrics);
     let outcome = lifecycle.driver(metrics, driver_connection);

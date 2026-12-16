@@ -27,6 +27,7 @@ use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::SleepUntil;
 use crate::{AddressFamily, NoEndpointsReason};
 
 pub(crate) enum TcpAdmission<B> {
@@ -256,7 +257,7 @@ impl<B: 'static> ConnectionPool<B> {
         acquisition.member = member;
         acquisition.balance = balance;
         let mut wake_at = None;
-        let mut timer = pin!(None::<R::Sleep>);
+        let mut timer = pin!(None::<SleepUntil<R>>);
         #[cfg(feature = "rustls")]
         let mut alias_dns = Some(pin!(alias_dns));
         #[cfg(feature = "rustls")]
@@ -273,7 +274,7 @@ impl<B: 'static> ConnectionPool<B> {
             let initial = mem::take(&mut first_poll);
             let result = loop {
                 if initial
-                    && deadline.is_none_or(|end| Instant::now() < end)
+                    && deadline.is_none_or(|end| R::now() < end)
                     && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
                         self.checkout_locked(
                             &mut inner,
@@ -297,7 +298,7 @@ impl<B: 'static> ConnectionPool<B> {
                     Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
                 let ControlFlow::Break(result) =
-                    acquisition.poll_deferred(Instant::now, &mut waker, &mut effects)
+                    acquisition.poll_deferred(R::now, &mut waker, &mut effects)
                 else {
                     continue;
                 };
@@ -393,9 +394,7 @@ impl<B: 'static> ConnectionPool<B> {
                 let end = deadline.into_iter().chain(acquisition.member_until).min();
                 if end != wake_at {
                     wake_at = end;
-                    timer
-                        .as_mut()
-                        .set(end.map(|at| R::sleep(at.saturating_duration_since(Instant::now()))));
+                    timer.as_mut().set(end.map(SleepUntil::<R>::new));
                 }
                 if let Some(sleep) = timer.as_mut().as_pin_mut()
                     && sleep.poll(cx).is_ready()

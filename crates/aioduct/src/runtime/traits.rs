@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Resolve, TransportLifetime};
 use crate::mode::{ExecutionMode, SendMode};
@@ -23,8 +23,31 @@ pub trait RuntimeCompletion: 'static {
     /// A sleep future returned by the runtime.
     type Sleep: Future<Output = ()>;
 
-    /// Sleep for the given duration.
+    /// Return the current monotonic instant on this runtime's clock.
+    ///
+    /// Implementations must return monotonically nondecreasing instants on the
+    /// exact same clock used by [`Self::sleep`] and [`Self::sleep_until`].
+    /// Callers must derive deadlines passed to [`Self::sleep_until`] from
+    /// `Self::now()` rather than mixing in raw [`std::time::Instant::now()`].
+    fn now() -> Instant;
+
+    /// Sleep for the given duration on this runtime's clock.
+    ///
+    /// A `Duration::ZERO` sleep must complete promptly without stalling.
+    /// Large or overflowing durations (such as [`Duration::MAX`]) must not
+    /// panic; implementations should clamp or park safely instead.
     fn sleep(duration: Duration) -> Self::Sleep;
+
+    /// Sleep until an absolute monotonic `deadline` on this runtime's clock.
+    ///
+    /// Deadlines at or before `Self::now()` must complete promptly without
+    /// stalling. Deadlines near the upper bound of [`Instant`] must not panic;
+    /// implementations should clamp or park safely instead.
+    ///
+    /// Implementations whose underlying timer only accepts a relative duration
+    /// can delegate to
+    /// `Self::sleep(deadline.saturating_duration_since(Self::now()))`.
+    fn sleep_until(deadline: Instant) -> Self::Sleep;
 
     /// Return the resolver used when the builder has no explicit resolver.
     ///
