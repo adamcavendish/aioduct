@@ -132,6 +132,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   key rules, 15-digit integer and 12.3 decimal bounds, unpadded and non-zero
   pad-bit base64 byte sequences, display strings, duplicate last-wins
   overwrites, and strict CTL/escape/non-ASCII rejection.
+- `parse_h2_peer_settings`: fuzzes internal `aioduct::client::h2_peer_settings`
+  (`SettingsFrameDetector` and `PeerFrameObserver`, RFC 9113 §§3.4, 4.1, 6.5,
+  6.8 and RFC 8441 §3) with raw byte streams and structure-aware multi-frame
+  generators verifying chunk-boundary invariance across arbitrary splits,
+  constrained server SETTINGS validation, `SETTINGS_ENABLE_CONNECT_PROTOCOL`
+  `{0, 1}` tracking and `1 -> 0` revert rejection, receive frame-size limits,
+  and connection-scoped `GOAWAY` detection.
+- `parse_connect_handshake`: fuzzes internal `aioduct::client::connect_handshake`
+  (`parse_connect_response`, RFC 9110 §9.3.6 / RFC 9112 §§4–5) with raw
+  response heads and structure-aware HTTP/1.0 and HTTP/1.1 generators verifying
+  strict CRLF framing, 3-digit status-code parsing, NUL/CTL and obs-fold
+  rejection, header-count limits, and trailing-byte smuggling rejection.
+- `parse_socks_wire`: fuzzes internal `aioduct::socks4` and `aioduct::socks5`
+  wire parsers and request encoders (SOCKS4/4a, RFC 1928, RFC 1929) with raw
+  reply streams and structure-aware generators verifying SOCKS4/4a NUL-byte
+  rejection and request round-trips, SOCKS5 method-selection and RFC 1929
+  username/password auth replies, IPv4/IPv6/Domain CONNECT request/reply
+  framing, reserved-byte validation, and retryable vs. fatal error mapping.
 
 ## Common commands
 
@@ -162,6 +180,9 @@ just fuzz-check fuzz_dns_exchange_lookup
 just fuzz-check parse_multipart
 just fuzz-check parse_http_field
 just fuzz-check parse_structured_fields
+just fuzz-check parse_h2_peer_settings
+just fuzz-check parse_connect_handshake
+just fuzz-check parse_socks_wire
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -187,6 +208,9 @@ just fuzz-explore fuzz_dns_exchange_lookup 30
 just fuzz-explore parse_multipart 30
 just fuzz-explore parse_http_field 30
 just fuzz-explore parse_structured_fields 30
+just fuzz-explore parse_h2_peer_settings 30
+just fuzz-explore parse_connect_handshake 30
+just fuzz-explore parse_socks_wire 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

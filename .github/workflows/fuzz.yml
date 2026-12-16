@@ -9,6 +9,8 @@ on:
       - "crates/aioduct/src/__fuzz.rs"
       - "crates/aioduct/src/alt_svc.rs"
       - "crates/aioduct/src/cache/**"
+      - "crates/aioduct/src/client/connect_handshake.rs"
+      - "crates/aioduct/src/client/h2_peer_settings.rs"
       - "crates/aioduct/src/content_range.rs"
       - "crates/aioduct/src/decompress.rs"
       - "crates/aioduct/src/digest_auth.rs"
@@ -35,6 +37,8 @@ on:
       - "crates/aioduct/src/hsts.rs"
       - "crates/aioduct/src/netrc.rs"
       - "crates/aioduct/src/proxy/no_proxy.rs"
+      - "crates/aioduct/src/socks4.rs"
+      - "crates/aioduct/src/socks5.rs"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -105,7 +109,10 @@ jobs:
             fuzz_dns_exchange_lookup \
             parse_multipart \
             parse_http_field \
-            parse_structured_fields
+            parse_structured_fields \
+            parse_h2_peer_settings \
+            parse_connect_handshake \
+            parse_socks_wire
           do
             echo "::group::fuzz-check $target"
             just fuzz-check "$target"
@@ -154,6 +161,9 @@ jobs:
           - parse_multipart
           - parse_http_field
           - parse_structured_fields
+          - parse_h2_peer_settings
+          - parse_connect_handshake
+          - parse_socks_wire
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

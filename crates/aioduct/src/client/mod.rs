@@ -30,8 +30,12 @@ mod resolve;
 mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
+#[cfg(feature = "__fuzz")]
+pub(crate) use connect_handshake::fuzz_harness as connect_handshake_fuzz_harness;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
+#[cfg(feature = "__fuzz")]
+pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.

@@ -1,0 +1,4 @@
+HTTP/1.0 200 OK
+Proxy-Agent: aioduct-proxy/1.0
+Content-Length: 0
+

@@ -172,3 +172,15 @@ pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Aioduc
         .code
         .ok_or_else(|| AioductError::Other("CONNECT response is missing a status code".into()))
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    pub const MAX_CONNECT_RESPONSE_HEAD: usize = super::MAX_CONNECT_RESPONSE_HEAD;
+    pub const MAX_CONNECT_RESPONSE_HEADERS: usize = super::MAX_CONNECT_RESPONSE_HEADERS;
+
+    pub fn parse_connect_response(response_head: &[u8]) -> Result<u16, crate::AioductError> {
+        super::parse_connect_response(response_head)
+    }
+}
