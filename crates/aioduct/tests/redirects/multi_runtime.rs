@@ -3,9 +3,42 @@ use std::sync::{Arc, Mutex};
 use aioduct::{AioductError, HttpClient, RequestBuilderExt, ResponseExt};
 use aioduct_test_server::h1::{H1Server, hello};
 use bytes::Bytes;
-use http::header::{ETAG, IF_NONE_MATCH, LOCATION};
+use http::header::{
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, ETAG,
+    HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
+};
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
+
+const DIGEST: HeaderName = HeaderName::from_static("digest");
+const CONTENT_DISPOSITION: HeaderName = HeaderName::from_static("content-disposition");
+const X_CUSTOM: HeaderName = HeaderName::from_static("x-custom");
+
+const RFC9110_CONTENT_HEADERS: [HeaderName; 7] = [
+    CONTENT_ENCODING,
+    CONTENT_LANGUAGE,
+    CONTENT_LOCATION,
+    CONTENT_TYPE,
+    CONTENT_LENGTH,
+    DIGEST,
+    LAST_MODIFIED,
+];
+
+fn content_header_pairs() -> [(HeaderName, HeaderValue); 8] {
+    [
+        (CONTENT_TYPE, HeaderValue::from_static("text/plain")),
+        (CONTENT_ENCODING, HeaderValue::from_static("identity")),
+        (CONTENT_LANGUAGE, HeaderValue::from_static("en")),
+        (CONTENT_LOCATION, HeaderValue::from_static("/original")),
+        (DIGEST, HeaderValue::from_static("sha-256=abc123")),
+        (
+            LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        ),
+        (CONTENT_DISPOSITION, HeaderValue::from_static("inline")),
+        (X_CUSTOM, HeaderValue::from_static("keep-me")),
+    ]
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedHop {
@@ -17,6 +50,7 @@ struct RecordedHop {
 struct HopRecorder {
     server: H1Server,
     hops: Arc<Mutex<Vec<RecordedHop>>>,
+    headers: Arc<Mutex<Vec<HeaderMap>>>,
 }
 
 impl HopRecorder {
@@ -27,10 +61,13 @@ impl HopRecorder {
         + 'static,
     ) -> Self {
         let hops = Arc::new(Mutex::new(Vec::new()));
+        let headers = Arc::new(Mutex::new(Vec::new()));
         let recorded = hops.clone();
+        let recorded_headers = headers.clone();
         let responder = Arc::new(responder);
         let server = H1Server::spawn(move |req| {
             let recorded = recorded.clone();
+            let recorded_headers = recorded_headers.clone();
             let responder = responder.clone();
             async move {
                 let (parts, body) = req.into_parts();
@@ -42,6 +79,7 @@ impl HopRecorder {
                     path: path.clone(),
                     body: bytes,
                 });
+                recorded_headers.lock().unwrap().push(parts.headers);
                 let (status, location, resp_body) = responder(&path);
                 let mut builder = Response::builder().status(status);
                 if let Some(loc) = location {
@@ -52,7 +90,11 @@ impl HopRecorder {
                     .unwrap())
             }
         });
-        Self { server, hops }
+        Self {
+            server,
+            hops,
+            headers,
+        }
     }
 
     fn spawn_non_replayable(status: StatusCode) -> Self {
@@ -83,7 +125,11 @@ impl HopRecorder {
         self.hops.lock().unwrap().clone()
     }
 
-    fn assert_non_replayable_redirect_error(&self, error: &AioductError) {
+    fn hop_headers(&self) -> Vec<HeaderMap> {
+        self.headers.lock().unwrap().clone()
+    }
+
+    fn assert_non_replayable_redirect_error(&self, expected_method: Method, error: &AioductError) {
         assert!(
             matches!(error.inner().unwrap_or(error), AioductError::Redirect(_)),
             "expected inner AioductError::Redirect, got {error:?}"
@@ -96,7 +142,7 @@ impl HopRecorder {
         assert_eq!(
             self.hops(),
             vec![RecordedHop {
-                method: Method::POST,
+                method: expected_method,
                 path: "/start".into(),
                 body: Bytes::from_static(b"hello"),
             }]
@@ -184,6 +230,177 @@ async fn buffered_post_307_preserves_method_and_body(client: impl HttpClient) {
 //# |  redirects
 async fn buffered_post_308_preserves_method_and_body(client: impl HttpClient) {
     assert_buffered_post_preserves_method_and_body(client, StatusCode::PERMANENT_REDIRECT).await;
+}
+
+async fn assert_buffered_put_preserves_method_body_and_content_headers(
+    client: impl HttpClient,
+    status: StatusCode,
+) {
+    let recorder = HopRecorder::spawn(move |path| match path {
+        "/start" => (status, Some("/dst"), b""),
+        "/dst" => (StatusCode::OK, None, b"updated"),
+        other => panic!("unexpected redirect path {other}"),
+    });
+
+    let mut req = client.put(&recorder.start_url()).unwrap().body("hello");
+    for (name, value) in content_header_pairs() {
+        req = req.header(name, value);
+    }
+
+    let response = req.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "updated");
+    assert_eq!(recorder.requests(), 2);
+    assert_eq!(
+        recorder.hops(),
+        vec![
+            RecordedHop {
+                method: Method::PUT,
+                path: "/start".into(),
+                body: Bytes::from_static(b"hello"),
+            },
+            RecordedHop {
+                method: Method::PUT,
+                path: "/dst".into(),
+                body: Bytes::from_static(b"hello"),
+            },
+        ]
+    );
+    let hop_headers = recorder.hop_headers();
+    assert_eq!(hop_headers.len(), 2);
+    for (index, headers) in hop_headers.iter().enumerate() {
+        assert_eq!(
+            headers.get(&CONTENT_LENGTH).map(HeaderValue::as_bytes),
+            Some(b"5".as_slice()),
+            "{status} hop {index}: expected Content-Length"
+        );
+        for (name, expected) in content_header_pairs() {
+            assert_eq!(
+                headers.get(&name).map(HeaderValue::as_bytes),
+                Some(expected.as_bytes()),
+                "{status} hop {index}: expected {name}"
+            );
+        }
+    }
+}
+
+//= references/rfc/rfc9110.txt#section-15.4.2
+//= reason=Contrast case: 301 only permits POST->GET; non-POST methods preserve method, body, and content headers.
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
+async fn buffered_put_301_preserves_method_body_and_content_headers(client: impl HttpClient) {
+    assert_buffered_put_preserves_method_body_and_content_headers(
+        client,
+        StatusCode::MOVED_PERMANENTLY,
+    )
+    .await;
+}
+
+//= references/rfc/rfc9110.txt#section-15.4.3
+//= reason=Contrast case: 302 only permits POST->GET; non-POST methods preserve method, body, and content headers.
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
+async fn buffered_put_302_preserves_method_body_and_content_headers(client: impl HttpClient) {
+    assert_buffered_put_preserves_method_body_and_content_headers(client, StatusCode::FOUND).await;
+}
+
+async fn bodyless_delete_301_302_307_308_preserves_method(client: impl HttpClient) {
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let recorder = HopRecorder::spawn(move |path| match path {
+            "/start" => (status, Some("/dst"), b""),
+            "/dst" => (StatusCode::OK, None, b"deleted"),
+            other => panic!("unexpected redirect path {other}"),
+        });
+
+        let response = client
+            .delete(&recorder.start_url())
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK, "{status}");
+        assert_eq!(response.text().await.unwrap(), "deleted", "{status}");
+        assert_eq!(recorder.requests(), 2, "{status}");
+        assert_eq!(
+            recorder.hops(),
+            vec![
+                RecordedHop {
+                    method: Method::DELETE,
+                    path: "/start".into(),
+                    body: Bytes::new(),
+                },
+                RecordedHop {
+                    method: Method::DELETE,
+                    path: "/dst".into(),
+                    body: Bytes::new(),
+                },
+            ],
+            "{status}"
+        );
+    }
+}
+
+//= references/rfc/rfc9110.txt#section-15.4.4
+//# A user agent can perform
+//# a retrieval request targeting that URI (a GET or HEAD request if
+//# using HTTP), which might also be redirected, and present the eventual
+//# result as an answer to the original request.
+async fn put_303_changes_to_get_and_strips_content_headers(client: impl HttpClient) {
+    let recorder = HopRecorder::spawn(|path| match path {
+        "/start" => (StatusCode::SEE_OTHER, Some("/dst"), b""),
+        "/dst" => (StatusCode::OK, None, b"fetched"),
+        other => panic!("unexpected redirect path {other}"),
+    });
+
+    let mut req = client.put(&recorder.start_url()).unwrap().body("hello");
+    for (name, value) in content_header_pairs() {
+        req = req.header(name, value);
+    }
+
+    let response = req.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "fetched");
+    assert_eq!(recorder.requests(), 2);
+    assert_eq!(
+        recorder.hops(),
+        vec![
+            RecordedHop {
+                method: Method::PUT,
+                path: "/start".into(),
+                body: Bytes::from_static(b"hello"),
+            },
+            RecordedHop {
+                method: Method::GET,
+                path: "/dst".into(),
+                body: Bytes::new(),
+            },
+        ]
+    );
+    let hop_headers = recorder.hop_headers();
+    assert_eq!(hop_headers.len(), 2);
+    for name in &RFC9110_CONTENT_HEADERS {
+        assert!(
+            !hop_headers[1].contains_key(name),
+            "303 PUT->GET hop 2: expected {name} to be stripped, got {:?}",
+            hop_headers[1].get(name)
+        );
+    }
+    assert_eq!(
+        hop_headers[1]
+            .get(&CONTENT_DISPOSITION)
+            .map(HeaderValue::as_bytes),
+        Some(b"inline".as_slice())
+    );
+    assert_eq!(
+        hop_headers[1].get(&X_CUSTOM).map(HeaderValue::as_bytes),
+        Some(b"keep-me".as_slice())
+    );
 }
 
 fn one_shot_body(payload: &'static [u8]) -> aioduct::body::StreamingBody {
@@ -351,7 +568,7 @@ macro_rules! redirect_contract {
         mod $name {
             mod core {
                 use aioduct::RuntimeCompletion as _;
-                use http::StatusCode;
+                use http::{Method, StatusCode};
 
                 use super::super::super::{HopRecorder, one_shot_body};
 
@@ -364,6 +581,10 @@ macro_rules! redirect_contract {
                     not_modified_is_not_a_redirect,
                     buffered_post_307_preserves_method_and_body,
                     buffered_post_308_preserves_method_and_body,
+                    buffered_put_301_preserves_method_body_and_content_headers,
+                    buffered_put_302_preserves_method_body_and_content_headers,
+                    bodyless_delete_301_302_307_308_preserves_method,
+                    put_303_changes_to_get_and_strips_content_headers,
                 );
 
                 #[test]
@@ -384,7 +605,35 @@ macro_rules! redirect_contract {
                         .send()
                         .await
                         .unwrap_err();
-                    recorder.assert_non_replayable_redirect_error(&error);
+                    recorder.assert_non_replayable_redirect_error(Method::POST, &error);
+                }
+
+                async fn assert_streaming_put_rejects_non_replayable(status: StatusCode) {
+                    let recorder = HopRecorder::spawn_non_replayable(status);
+                    let error = aioduct::$client::new()
+                        .put(&recorder.start_url())
+                        .unwrap()
+                        .body_stream(one_shot_body(b"hello"))
+                        .send()
+                        .await
+                        .unwrap_err();
+                    recorder.assert_non_replayable_redirect_error(Method::PUT, &error);
+                }
+
+                #[test]
+                fn streaming_put_301_rejects_non_replayable_body_without_contacting_target() {
+                    aioduct::runtime::$runtime::block_on(
+                        assert_streaming_put_rejects_non_replayable(StatusCode::MOVED_PERMANENTLY),
+                    )
+                    .unwrap();
+                }
+
+                #[test]
+                fn streaming_put_302_rejects_non_replayable_body_without_contacting_target() {
+                    aioduct::runtime::$runtime::block_on(
+                        assert_streaming_put_rejects_non_replayable(StatusCode::FOUND),
+                    )
+                    .unwrap();
                 }
 
                 #[test]

@@ -5,6 +5,7 @@ use http::header::{
     HeaderValue, LAST_MODIFIED,
 };
 
+use super::super::request_flow::RedirectReplayBody;
 use super::super::*;
 #[cfg(feature = "rustls")]
 use super::builder_tests::install_crypto;
@@ -191,6 +192,10 @@ fn make_test_core() -> HttpEngineCore<crate::body::RequestBodySend> {
     client.core
 }
 
+//= references/rfc/rfc9110.txt#section-15.4.2
+//= type=test
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
 #[test]
 fn process_redirect_301_changes_method_to_get() {
     let core = make_test_core();
@@ -199,7 +204,16 @@ fn process_redirect_301_changes_method_to_get() {
     let mut headers = HeaderMap::new();
 
     let result = core
-        .process_redirect(&resp, &uri, Method::POST, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::POST,
+            RedirectReplayBody::Buffered(crate::body::RequestBody::Buffered(
+                bytes::Bytes::from_static(b"payload"),
+            )),
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (next_uri, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_uri.path(), "/new");
@@ -207,6 +221,10 @@ fn process_redirect_301_changes_method_to_get() {
     assert!(next_body.is_none());
 }
 
+//= references/rfc/rfc9110.txt#section-15.4.3
+//= type=test
+//# For historical reasons, a user agent MAY change the
+//# |  request method from POST to GET for the subsequent request.
 #[test]
 fn process_redirect_302_changes_method_to_get() {
     let core = make_test_core();
@@ -215,13 +233,29 @@ fn process_redirect_302_changes_method_to_get() {
     let mut headers = HeaderMap::new();
 
     let result = core
-        .process_redirect(&resp, &uri, Method::PUT, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::POST,
+            RedirectReplayBody::Buffered(crate::body::RequestBody::Buffered(
+                bytes::Bytes::from_static(b"payload"),
+            )),
+            &mut headers,
+            None,
+        )
         .unwrap();
-    let (next_uri, next_method, _, _frag) = result.unwrap();
+    let (next_uri, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_uri.path(), "/found");
     assert_eq!(next_method, Method::GET);
+    assert!(next_body.is_none());
 }
 
+//= references/rfc/rfc9110.txt#section-15.4.4
+//= type=test
+//# A user agent can perform
+//# a retrieval request targeting that URI (a GET or HEAD request if
+//# using HTTP), which might also be redirected, and present the eventual
+//# result as an answer to the original request.
 #[test]
 fn process_redirect_303_changes_method_to_get() {
     let core = make_test_core();
@@ -230,10 +264,200 @@ fn process_redirect_303_changes_method_to_get() {
     let mut headers = HeaderMap::new();
 
     let result = core
-        .process_redirect(&resp, &uri, Method::POST, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::POST,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
-    let (_, next_method, _, _frag) = result.unwrap();
+    let (_, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_method, Method::GET);
+    assert!(next_body.is_none());
+}
+
+#[test]
+fn process_redirect_301_302_preserves_non_post_method_body_and_content_headers() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+
+    for status in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND] {
+        for method in [Method::PUT, Method::DELETE, Method::PATCH] {
+            let resp = make_redirect_response(status, "http://origin.com/next");
+            let mut headers = make_content_header_map();
+            let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+
+            let (_, next_method, next_body, _) = core
+                .process_redirect(
+                    &resp,
+                    &uri,
+                    method.clone(),
+                    RedirectReplayBody::Buffered(body),
+                    &mut headers,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                next_method, method,
+                "{status} must preserve non-POST method {method}"
+            );
+            assert!(
+                next_body.is_some(),
+                "{status} must preserve buffered body for {method}"
+            );
+            for kept in &RFC9110_CONTENT_HEADERS {
+                assert!(
+                    headers.contains_key(kept),
+                    "{status} {method}: expected {kept} to be preserved"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn process_redirect_301_302_rejects_one_shot_non_post_body() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+
+    for status in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND] {
+        let resp = make_redirect_response(status, "http://origin.com/next");
+        let mut headers = HeaderMap::new();
+
+        let err = core
+            .process_redirect(
+                &resp,
+                &uri,
+                Method::PUT,
+                RedirectReplayBody::OneShot,
+                &mut headers,
+                None,
+            )
+            .unwrap_err();
+        match err {
+            crate::error::AioductError::Redirect(msg) => {
+                assert!(
+                    msg.contains("cannot replay"),
+                    "{status}: expected 'cannot replay' error, got: {msg}"
+                );
+            }
+            other => panic!("{status}: expected Redirect error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn process_redirect_301_302_307_308_allows_bodyless_non_get_methods() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        for method in [Method::DELETE, Method::PUT, Method::OPTIONS] {
+            let resp = make_redirect_response(status, "http://origin.com/next");
+            let mut headers = HeaderMap::new();
+
+            let (_, next_method, next_body, _) = core
+                .process_redirect(
+                    &resp,
+                    &uri,
+                    method.clone(),
+                    RedirectReplayBody::Empty,
+                    &mut headers,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(next_method, method, "{status} {method}");
+            assert!(next_body.is_none(), "{status} {method}");
+        }
+    }
+
+    for status in [
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let resp = make_redirect_response(status, "http://origin.com/next");
+        let mut headers = HeaderMap::new();
+
+        let (_, next_method, next_body, _) = core
+            .process_redirect(
+                &resp,
+                &uri,
+                Method::POST,
+                RedirectReplayBody::Empty,
+                &mut headers,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_method, Method::POST, "{status} bodyless POST");
+        assert!(next_body.is_none(), "{status} bodyless POST");
+    }
+}
+
+#[test]
+fn process_redirect_303_converts_put_and_delete_to_get_and_strips_content_headers() {
+    let core = make_test_core();
+    let uri: Uri = "http://origin.com/old".parse().unwrap();
+    let content_disposition = HeaderName::from_static("content-disposition");
+    let custom = HeaderName::from_static("x-custom");
+
+    for method in [Method::PUT, Method::DELETE, Method::PATCH] {
+        let resp = make_redirect_response(StatusCode::SEE_OTHER, "http://origin.com/next");
+        let mut headers = make_content_header_map();
+        headers.insert(
+            content_disposition.clone(),
+            HeaderValue::from_static("inline"),
+        );
+        headers.insert(custom.clone(), HeaderValue::from_static("keep"));
+        let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+
+        let (_, next_method, next_body, _) = core
+            .process_redirect(
+                &resp,
+                &uri,
+                method.clone(),
+                RedirectReplayBody::Buffered(body),
+                &mut headers,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_method, Method::GET, "303 {method} must become GET");
+        assert!(next_body.is_none(), "303 {method} must drop body");
+        for stripped in &RFC9110_CONTENT_HEADERS {
+            assert!(
+                !headers.contains_key(stripped),
+                "303 {method}: expected {stripped} to be stripped"
+            );
+        }
+        assert_eq!(headers.get(&content_disposition).unwrap(), "inline");
+        assert_eq!(headers.get(&custom).unwrap(), "keep");
+    }
+
+    let resp = make_redirect_response(StatusCode::SEE_OTHER, "http://origin.com/next");
+    let mut headers = HeaderMap::new();
+    let (_, next_method, next_body, _) = core
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::HEAD,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(next_method, Method::HEAD);
+    assert!(next_body.is_none());
 }
 
 const DIGEST_HEADER: HeaderName = HeaderName::from_static("digest");
@@ -290,7 +514,14 @@ fn process_redirect_301_302_303_strips_rfc9110_content_headers_and_keeps_unrelat
         headers.insert(custom.clone(), HeaderValue::from_static("keep"));
 
         let (_, next_method, next_body, _) = core
-            .process_redirect(&resp, &uri, Method::POST, None, &mut headers, None)
+            .process_redirect(
+                &resp,
+                &uri,
+                Method::POST,
+                RedirectReplayBody::Empty,
+                &mut headers,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(next_method, Method::GET);
@@ -328,7 +559,14 @@ fn process_redirect_307_308_preserves_content_headers() {
         let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
 
         let (_, next_method, next_body, _) = core
-            .process_redirect(&resp, &uri, Method::POST, Some(body), &mut headers, None)
+            .process_redirect(
+                &resp,
+                &uri,
+                Method::POST,
+                RedirectReplayBody::Buffered(body),
+                &mut headers,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(next_method, Method::POST);
@@ -358,7 +596,14 @@ fn process_redirect_307_preserves_method_and_body() {
     let body = crate::body::RequestBody::Buffered(bytes::Bytes::from("hello"));
 
     let result = core
-        .process_redirect(&resp, &uri, Method::POST, Some(body), &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::POST,
+            RedirectReplayBody::Buffered(body),
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (next_uri, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_uri.path(), "/temp");
@@ -381,7 +626,14 @@ fn process_redirect_308_preserves_method_and_body() {
     let body = crate::body::RequestBody::Buffered(bytes::Bytes::from("data"));
 
     let result = core
-        .process_redirect(&resp, &uri, Method::PUT, Some(body), &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::PUT,
+            RedirectReplayBody::Buffered(body),
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (_, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_method, Method::PUT);
@@ -397,7 +649,14 @@ fn process_redirect_307_get_without_body_succeeds() {
 
     // GET without body on 307 should succeed (no body needed)
     let result = core
-        .process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (_, next_method, next_body, _frag) = result.unwrap();
     assert_eq!(next_method, Method::GET);
@@ -412,21 +671,35 @@ fn process_redirect_307_head_without_body_succeeds() {
     let mut headers = HeaderMap::new();
 
     let result = core
-        .process_redirect(&resp, &uri, Method::HEAD, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::HEAD,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (_, next_method, _, _frag) = result.unwrap();
     assert_eq!(next_method, Method::HEAD);
 }
 
 #[test]
-fn process_redirect_307_post_without_body_fails() {
+fn process_redirect_307_one_shot_post_fails() {
     let core = make_test_core();
     let resp = make_redirect_response(StatusCode::TEMPORARY_REDIRECT, "http://origin.com/next");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
 
-    // POST without body on 307 - cannot replay streaming body
-    let result = core.process_redirect(&resp, &uri, Method::POST, None, &mut headers, None);
+    // POST with a one-shot streaming body on 307 cannot be replayed.
+    let result = core.process_redirect(
+        &resp,
+        &uri,
+        Method::POST,
+        RedirectReplayBody::OneShot,
+        &mut headers,
+        None,
+    );
     let err = result.unwrap_err();
     match err {
         crate::error::AioductError::Redirect(msg) => {
@@ -458,7 +731,14 @@ fn process_redirect_unexpected_status_returns_error() {
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
 
-    let result = core.process_redirect(&resp, &uri, Method::GET, None, &mut headers, None);
+    let result = core.process_redirect(
+        &resp,
+        &uri,
+        Method::GET,
+        RedirectReplayBody::Empty,
+        &mut headers,
+        None,
+    );
     let err = result.unwrap_err();
     match err {
         crate::error::AioductError::Redirect(msg) => {
@@ -489,7 +769,14 @@ fn process_redirect_cross_origin_strips_sensitive_headers() {
     );
 
     let result = core
-        .process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     assert!(result.is_some());
     // Sensitive headers should be stripped on cross-origin redirect
@@ -518,7 +805,14 @@ fn process_redirect_same_origin_preserves_sensitive_headers() {
     headers.insert(http::header::AUTHORIZATION, "Bearer token".parse().unwrap());
 
     let result = core
-        .process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     assert!(result.is_some());
     // Same-origin redirect should keep Authorization
@@ -537,7 +831,14 @@ fn process_redirect_rewrites_existing_host_header() {
     headers.insert(http::header::HOST, "origin.com".parse().unwrap());
 
     let result = core
-        .process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     let (next_uri, _, _, _frag) = result.unwrap();
     assert_eq!(next_uri.host(), Some("newhost.com"));
@@ -557,7 +858,14 @@ fn process_redirect_with_referer_enabled() {
     let mut headers = HeaderMap::new();
 
     let _ = core
-        .process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
+        .process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
         .unwrap();
     // Referer should be set to the current URI
     let referer = headers
@@ -589,7 +897,14 @@ fn process_redirect_missing_location_returns_error() {
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
 
-    let result = core.process_redirect(&resp, &uri, Method::GET, None, &mut headers, None);
+    let result = core.process_redirect(
+        &resp,
+        &uri,
+        Method::GET,
+        RedirectReplayBody::Empty,
+        &mut headers,
+        None,
+    );
     let err = result.unwrap_err();
     match err {
         crate::error::AioductError::Redirect(msg) => {
@@ -723,7 +1038,14 @@ fn post_execute_done_on_non_redirect() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     assert!(matches!(
         action,
@@ -749,7 +1071,14 @@ fn post_execute_done_on_not_modified() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     assert!(matches!(
         action,
@@ -765,7 +1094,14 @@ fn post_execute_redirect_on_302() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     match action {
         super::request_flow::PostExecuteAction::Redirect {
@@ -816,7 +1152,14 @@ fn post_execute_stores_cookies_and_learns_hsts() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     assert!(matches!(
         action,
@@ -872,7 +1215,14 @@ fn post_execute_ignores_hsts_over_insecure_http() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     assert!(matches!(
         action,
@@ -923,7 +1273,14 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
     let mut headers = HeaderMap::new();
 
     let _ = core
-        .post_execute(&resp, &Method::POST, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::POST,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
 
     let lookup_headers = HeaderMap::new();
@@ -955,7 +1312,14 @@ fn post_execute_redirect_applies_hsts_upgrade() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     match action {
         super::request_flow::PostExecuteAction::Redirect { uri, .. } => {
@@ -982,7 +1346,14 @@ fn post_execute_redirect_https_only_rejects_http_target() {
     let uri: Uri = "https://origin.com/start".parse().unwrap();
     let mut headers = HeaderMap::new();
 
-    let result = core.post_execute(&resp, &Method::GET, &uri, &mut headers, None, None);
+    let result = core.post_execute(
+        &resp,
+        &Method::GET,
+        &uri,
+        &mut headers,
+        RedirectReplayBody::Empty,
+        None,
+    );
     let err = result.unwrap_err();
     assert!(
         matches!(err, crate::error::AioductError::HttpsOnly(_)),
@@ -1003,7 +1374,14 @@ fn post_execute_done_when_redirect_policy_none() {
     let mut headers = HeaderMap::new();
 
     let action = core
-        .post_execute(&resp, &Method::GET, &uri, &mut headers, None, None)
+        .post_execute(
+            &resp,
+            &Method::GET,
+            &uri,
+            &mut headers,
+            RedirectReplayBody::Empty,
+            None,
+        )
         .unwrap();
     assert!(
         matches!(action, super::request_flow::PostExecuteAction::Done),
@@ -1114,8 +1492,15 @@ fn trace_header_sensitivity_uses_scheme_and_effective_port() {
             "traceparent",
             http::HeaderValue::from_static("public-context"),
         );
-        core.process_redirect(&resp, &uri, Method::GET, None, &mut headers, None)
-            .unwrap();
+        core.process_redirect(
+            &resp,
+            &uri,
+            Method::GET,
+            RedirectReplayBody::Empty,
+            &mut headers,
+            None,
+        )
+        .unwrap();
         assert_eq!(headers.contains_key("baggage"), preserved, "{target}");
         assert!(headers.contains_key("traceparent"));
     }

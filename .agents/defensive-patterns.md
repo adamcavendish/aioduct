@@ -73,11 +73,12 @@ reviewing a PR. For general Rust rules, see
 ## Redirects, headers, streaming, and decompression
 
 - **Strip the exact RFC 9110 §15.4 item 5 headers on method rewrite.** When
-  `301`/`302`/`303` rewrites a non-`GET`/`HEAD` request to `GET`, strip
-  `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Type`,
-  `Content-Length`, `Digest`, and `Last-Modified`—never bulk-strip by
-  `Content-*` prefix (which would drop headers like `Content-Disposition`), and
-  keep RFC 3230 `Digest` distinct from per-attempt RFC 9530 `Content-Digest`.
+  `301`/`302` (for `POST`) or `303` (for non-`GET`/`HEAD`) rewrites a request
+  to `GET`, strip `Content-Encoding`, `Content-Language`, `Content-Location`,
+  `Content-Type`, `Content-Length`, `Digest`, and `Last-Modified`—never
+  bulk-strip by `Content-*` prefix (which would drop headers like
+  `Content-Disposition`), and keep RFC 3230 `Digest` distinct from per-attempt
+  RFC 9530 `Content-Digest`.
 - **Strip sensitive headers cross-origin and reject HTTPS downgrades before
   connecting.** Cross-origin redirects must strip `Authorization`, `Cookie`,
   `Proxy-Authorization`, and sensitive header values. `https_only(true)` must

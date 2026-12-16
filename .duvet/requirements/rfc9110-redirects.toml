@@ -37,6 +37,31 @@ quote = '''
 '''
 
 [[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4.2"
+level = "MAY"
+quote = '''
+For historical reasons, a user agent MAY change the
+|  request method from POST to GET for the subsequent request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4.3"
+level = "MAY"
+quote = '''
+For historical reasons, a user agent MAY change the
+|  request method from POST to GET for the subsequent request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.4.4"
+quote = '''
+A user agent can perform
+a retrieval request targeting that URI (a GET or HEAD request if
+using HTTP), which might also be redirected, and present the eventual
+result as an answer to the original request.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9110.txt#section-15.4.8"
 level = "MUST"
 quote = '''

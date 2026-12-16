@@ -742,6 +742,20 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!SHOULD,implementation,test]:        Content-Encoding, Content-Language, Content-Location,
     TEXT[!SHOULD,implementation,test]:        Content-Type, Content-Length, Digest, Last-Modified.
 
+  SECTION: [301 Moved Permanently](#section-15.4.2)
+    TEXT[!MAY,implementation,test]: For historical reasons, a user agent MAY change the
+    TEXT[!MAY,implementation,test]:       |  request method from POST to GET for the subsequent request.
+
+  SECTION: [302 Found](#section-15.4.3)
+    TEXT[!MAY,implementation,test]: For historical reasons, a user agent MAY change the
+    TEXT[!MAY,implementation,test]:       |  request method from POST to GET for the subsequent request.
+
+  SECTION: [303 See Other](#section-15.4.4)
+    TEXT[implementation,test]: A user agent can perform
+    TEXT[implementation,test]:    a retrieval request targeting that URI (a GET or HEAD request if
+    TEXT[implementation,test]:    using HTTP), which might also be redirected, and present the eventual
+    TEXT[implementation,test]:    result as an answer to the original request.
+
   SECTION: [307 Temporary Redirect](#section-15.4.8)
     TEXT[!MUST,implementation,test]:    The 307 (Temporary Redirect) status code indicates that the target
     TEXT[!MUST,implementation,test]:    resource resides temporarily under a different URI and the user agent

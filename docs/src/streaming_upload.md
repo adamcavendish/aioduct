@@ -99,8 +99,9 @@ async fn main() -> Result<(), aioduct::AioductError> {
 |---------|---------------------|------------------------------|
 | Memory  | Entire body in RAM  | Chunk at a time              |
 | Retry   | Full retry support  | First attempt only           |
-| Redirect (307/308) | Body preserved | Body consumed |
-| Redirect (301/302/303) | Body dropped (GET) | Body dropped (GET) |
+| Redirect (307/308) | Body preserved | Error (`AioductError::Redirect`, cannot replay) |
+| Redirect (301/302) | `POST` dropped (`GET`); other methods preserved | `POST` dropped (`GET`); other methods error |
+| Redirect (303) | Body dropped (`GET`, except `HEAD`) | Body dropped (`GET`, except `HEAD`) |
 
 ## When to Use Streaming
 
