@@ -1,9 +1,14 @@
-use super::*;
-use crate::HttpEngine;
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+use std::time::Duration;
+
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
+
+use crate::HttpEngine;
+use crate::body::RequestBody;
+use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+
+use super::*;
 
 fn test_client() -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::new()
@@ -436,7 +441,7 @@ async fn basic_auth_sets_header() {
 
 #[tokio::test]
 async fn send_without_timeout_succeeds() {
-    // Exercises the NoTimeout path in send_once (line 352-356)
+    // Exercises the NoTimeout path in send_once.
     let (addr, _counter) = aioduct_test_server::h1::h1_server().await;
     let client = test_client();
     let resp = client
@@ -452,7 +457,7 @@ async fn send_without_timeout_succeeds() {
 
 #[tokio::test]
 async fn send_with_timeout_succeeds() {
-    // Exercises the WithTimeout path in send_once (line 344-351)
+    // Exercises the WithTimeout path in send_once.
     let (addr, _counter) = aioduct_test_server::h1::h1_server().await;
     let client = test_client();
     let resp = client
@@ -467,7 +472,7 @@ async fn send_with_timeout_succeeds() {
 
 #[tokio::test]
 async fn retry_exhaustion_returns_error() {
-    // Exercises lines 466-471: retry exhaustion path
+    // Exercises the retry exhaustion path.
     // Connect to an address that will always refuse connections.
     // Use port 1 which is unlikely to be open.
     let client = test_client();
@@ -489,7 +494,7 @@ async fn retry_exhaustion_returns_error() {
 #[tokio::test]
 async fn retry_on_server_error_exhausts() {
     // Server always returns 500; retry_on_status causes retries to exhaust.
-    // This exercises the status retry branch (lines 415-432).
+    // This exercises the status retry branch.
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_req| async {
         Ok(hyper::Response::builder()
             .status(500)
@@ -518,7 +523,7 @@ async fn retry_on_server_error_exhausts() {
 
 #[tokio::test]
 async fn retry_without_timeout_uses_no_timeout_path() {
-    // Exercises line 405: the NoTimeout path inside send_with_retry
+    // Exercises the NoTimeout path inside send_with_retry.
     // Connect to a server that fails once then succeeds.
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -832,7 +837,7 @@ async fn digest_retry_respects_configured_retry_budget() {
 
 #[tokio::test]
 async fn send_error_contains_url() {
-    // Exercises the request-context wrapping at line 333
+    // Exercises request-context URL wrapping on send errors.
     let client = test_client();
     let err = client
         .get("http://127.0.0.1:1/specific-path")

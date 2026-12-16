@@ -110,6 +110,8 @@ pub(crate) use replay::{
     BodyReplayability, FinalizedRequestState, FreshConnectionRequired, ReplayReason,
     RequestReplayPolicy, RetryDispatch,
 };
+#[cfg(test)]
+pub(crate) use replay::{FinalizedCacheState, FinalizedRequestSnapshot};
 
 use crate::cache::HttpCache;
 use crate::cookie::CookieJar;

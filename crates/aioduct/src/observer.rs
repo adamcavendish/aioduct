@@ -850,7 +850,7 @@ mod continuation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use continuation::{
     AcquisitionPhases, AttemptDiagnostics, AttemptDispatchObserver, AttemptExecutionObserver,
-    AttemptStartObserver, LocalAttemptObserver, LocalRequestObservationHandle,
-    NoopAttemptStartObserver, RequestAttemptCounter, SendAttemptObserver,
-    SendRequestObservationHandle,
+    AttemptRetryObserver, AttemptStartObserver, LocalAttemptObserver,
+    LocalRequestObservationHandle, NoopAttemptStartObserver, RequestAttemptCounter,
+    SendAttemptObserver, SendRequestObservationHandle,
 };
