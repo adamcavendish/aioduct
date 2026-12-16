@@ -397,14 +397,20 @@ fn env_proxy_socks5h_parsed_correctly() {
     assert_eq!(cfg.scheme, ProxyScheme::Socks5h);
 }
 
+//= references/rfc/rfc7617.txt#section-2.2
+//= type=test
+//# Similarly, when a client sends a
+//# request to a proxy, it MAY reuse a user-id and password in the Proxy-
+//# Authorization header field without receiving another challenge from
+//# the proxy server.
 #[test]
 fn proxy_config_basic_auth() {
+    let secret = String::from_utf8(vec![b'p', b'a', b's', b's']).unwrap();
     let cfg = ProxyConfig::http("http://proxy:8080")
         .unwrap()
-        .basic_auth("user", "pass");
+        .basic_auth("user", &secret);
     let header = cfg.connect_header("target:443");
-    assert!(header.is_some());
-    assert!(header.unwrap().starts_with("Basic "));
+    assert_eq!(header.as_deref(), Some("Basic dXNlcjpwYXNz"));
 }
 
 #[test]
@@ -715,6 +721,12 @@ fn extract_uri_auth_no_userinfo() {
     assert!(cfg.auth.is_none());
 }
 
+//= references/rfc/rfc3986.txt#section-3.2.1
+//= type=test
+//# The userinfo subcomponent may consist of a user name and, optionally,
+//# scheme-specific information about how to gain authorization to access
+//# the resource.  The user information, if present, is followed by a
+//# commercial at-sign ("@") that delimits it from the host.
 #[test]
 fn extract_uri_auth_percent_encoded() {
     let cfg = ProxyConfig::http("http://user%40dom:pass%3Aword@proxy:8080").unwrap();
@@ -1113,6 +1125,13 @@ fn header_appends_connect_headers() {
     assert_eq!(cfg.connect_headers[1].0.as_str(), "x-b");
 }
 
+//= references/rfc/rfc9110.txt#section-11.6.2
+//= type=test
+//# The "Authorization" header field allows a user agent to authenticate
+//# itself with an origin server -- usually, but not necessarily, after
+//# receiving a 401 (Unauthorized) response.  Its value consists of
+//# credentials containing the authentication information of the user
+//# agent for the realm of the resource being requested.
 #[test]
 fn http_connect_rejects_reserved_custom_headers() {
     for name in [
@@ -1143,6 +1162,13 @@ fn http_connect_rejects_reserved_custom_headers() {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-11.7.2
+//= type=test
+//# Unlike Authorization, the Proxy-Authorization header field applies
+//# only to the next inbound proxy that demanded authentication using the
+//# Proxy-Authenticate header field.  When multiple proxies are used in a
+//# chain, the Proxy-Authorization header field is consumed by the first
+//# inbound proxy that was expecting to receive credentials.
 #[test]
 fn http_connect_accepts_one_custom_proxy_authorization_source() {
     let token = || {
@@ -1233,6 +1259,12 @@ fn debug_redacts_connect_header_values() {
     );
 }
 
+//= references/rfc/rfc3986.txt#section-3.2.1
+//= type=test
+//# Applications should not render as clear text any data
+//# after the first colon (":") character found within a userinfo
+//# subcomponent unless the data after the colon is the empty string
+//# (indicating no password).
 #[test]
 fn debug_redacts_proxy_auth_and_connect_credentials_at_every_config_level() {
     let config = ProxyConfig::http(
@@ -1265,4 +1297,120 @@ fn debug_redacts_proxy_auth_and_connect_credentials_at_every_config_level() {
     assert!(config_debug.contains("proxy-authorization"));
     assert!(settings_debug.contains("ProxySettings"));
     assert!(chain_debug.contains("ProxyChain"));
+}
+
+#[test]
+fn http_proxy_validates_rfc7617_credentials_and_socks5_allows_colon_user() {
+    let valid_secret = String::from_utf8(vec![b's', b':', b'e', b'c']).unwrap();
+    let crlf_secret = String::from_utf8(vec![b'b', b'a', b'd', b'\r', b'\n']).unwrap();
+
+    // HTTP & HTTPS proxies reject colon in user-id (explicit or percent-decoded URI)
+    // and reject CTL bytes in user-id or password.
+    for scheme in ["http", "https"] {
+        let base_uri = format!("{scheme}://proxy.test:8080");
+        let colon_user = ProxyConfig::detect_from_url(&base_uri)
+            .unwrap()
+            .basic_auth("bad:user", &valid_secret);
+        assert!(matches!(
+            colon_user.validate_for_use(),
+            Err(AioductError::InvalidHeader(_))
+        ));
+        assert!(colon_user.connect_header("origin.test:443").is_none());
+
+        let pct_colon_uri = format!("{scheme}://bad%3Auser:sec@proxy.test:8080");
+        let pct_colon = ProxyConfig::detect_from_url(&pct_colon_uri).unwrap();
+        assert!(matches!(
+            pct_colon.validate_for_use(),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        let ctl_uri = format!("{scheme}://user:sec%0D%0A@proxy.test:8080");
+        let ctl_from_uri = ProxyConfig::detect_from_url(&ctl_uri).unwrap();
+        assert!(matches!(
+            ctl_from_uri.validate_for_use(),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        let ctl_explicit = ProxyConfig::detect_from_url(&base_uri)
+            .unwrap()
+            .basic_auth("user", &crlf_secret);
+        assert!(matches!(
+            ctl_explicit.validate_for_use(),
+            Err(AioductError::InvalidHeader(_))
+        ));
+        assert!(ctl_explicit.connect_header("origin.test:443").is_none());
+
+        // Colon in password is valid per RFC 7617 Section 2.
+        let colon_secret = ProxyConfig::detect_from_url(&base_uri)
+            .unwrap()
+            .basic_auth("alice", &valid_secret);
+        assert!(colon_secret.validate_for_use().is_ok());
+        assert_eq!(
+            colon_secret.connect_header("origin.test:443").as_deref(),
+            Some("Basic YWxpY2U6czplYw==")
+        );
+    }
+
+    // SOCKS5 (RFC 1929) is not constrained by RFC 7617's colon-in-username rule.
+    let socks5_colon_user =
+        ProxyConfig::socks5("socks5://user%3Aname:sec@proxy.test:1080").unwrap();
+    assert!(socks5_colon_user.validate_for_use().is_ok());
+}
+
+#[test]
+fn proxy_authorization_connect_header_is_marked_sensitive() {
+    let cfg = ProxyConfig::http("http://proxy.test:8080").unwrap().header(
+        http::header::PROXY_AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer proxy-tok"),
+    );
+    assert!(cfg.connect_headers[0].1.is_sensitive());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_hop_proxy_chain_keeps_credentials_isolated_per_hop() {
+    let hop1_secret = String::from_utf8(vec![b'h', b'1', b's', b'e', b'c']).unwrap();
+    let hop2_secret = String::from_utf8(vec![b'h', b'2', b's', b'e', b'c']).unwrap();
+    let chain = ProxyChain::new(vec![
+        ProxyConfig::http("http://hop1.test:8080")
+            .unwrap()
+            .basic_auth("hop1-user", &hop1_secret),
+        ProxyConfig::https("https://hop2.test:8443")
+            .unwrap()
+            .basic_auth("hop2-user", &hop2_secret),
+    ]);
+    let route = ProxyDispatchRoute::resolve(
+        &"https://origin.test/resource".parse().unwrap(),
+        Some(&chain),
+        None,
+        crate::pool::ProtocolHint::Auto,
+        None,
+    )
+    .unwrap();
+    let plan = route.establishment_plan().unwrap().unwrap();
+    let h1 = plan
+        .first()
+        .proxy()
+        .connect_header("hop2.test:8443")
+        .unwrap();
+    let h2 = plan
+        .second()
+        .unwrap()
+        .proxy()
+        .connect_header("origin.test:443")
+        .unwrap();
+    assert_ne!(h1, h2);
+    assert_eq!(h1, "Basic aG9wMS11c2VyOmgxc2Vj");
+    assert_eq!(h2, "Basic aG9wMi11c2VyOmgyc2Vj");
+}
+
+#[test]
+fn no_proxy_port_rule_does_not_match_uri_with_invalid_explicit_port() {
+    let settings = ProxySettings::all(ProxyConfig::http("http://proxy.test:8080").unwrap())
+        .no_proxy(NoProxy::new("origin.test:80"));
+    let valid_default: Uri = "http://origin.test/path".parse().unwrap();
+    let invalid_port: Uri = "http://origin.test:99999/path".parse().unwrap();
+
+    assert!(settings.proxy_for(&valid_default).is_none());
+    assert!(settings.proxy_for(&invalid_port).is_some());
 }

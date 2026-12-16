@@ -1,0 +1,243 @@
+# Curated RFC 7617 Basic authentication, RFC 9110 §4.2.4/§4.3.1/§11 auth & userinfo,
+# RFC 6454 origin comparison, and RFC 3986 URI userinfo/relative-resolution/normalization
+# requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7617.txt#section-2"
+quote = '''
+To receive authorization, the client
+
+1.  obtains the user-id and password from the user,
+
+2.  constructs the user-pass by concatenating the user-id, a single
+    colon (":") character, and the password,
+
+3.  encodes the user-pass into an octet sequence (see below for a
+    discussion of character encoding schemes),
+
+4.  and obtains the basic-credentials by encoding this octet sequence
+    using Base64 ([RFC4648], Section 4) into a sequence of US-ASCII
+    characters ([RFC0020]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7617.txt#section-2"
+level = "MUST"
+quote = '''
+The user-id and password MUST NOT contain any control characters (see
+"CTL" in Appendix B.1 of [RFC5234]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7617.txt#section-2"
+quote = '''
+Furthermore, a user-id containing a colon character is invalid, as
+the first colon in a user-pass string separates user-id and password
+from one another; text after the first colon is part of the password.
+User-ids containing colons cannot be encoded in user-pass strings.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7617.txt#section-2.2"
+level = "MAY"
+quote = '''
+Similarly, when a client sends a
+request to a proxy, it MAY reuse a user-id and password in the Proxy-
+Authorization header field without receiving another challenge from
+the proxy server.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7617.txt#section-4"
+level = "SHOULD"
+quote = '''
+Because Basic authentication involves the cleartext transmission of
+passwords, it SHOULD NOT be used (without enhancements such as HTTPS
+[RFC2818]) to protect sensitive or valuable information.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-4.2.4"
+level = "MUST"
+quote = '''
+A sender MUST NOT generate the userinfo subcomponent (and its "@"
+delimiter) when an "http" or "https" URI reference is generated
+within a message as a target URI or field value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-4.2.4"
+level = "SHOULD"
+quote = '''
+Before making use of an "http" or "https" URI reference received from
+an untrusted source, a recipient SHOULD parse for userinfo and treat
+its presence as an error; it is likely being used to obscure the
+authority for the sake of phishing attacks.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-4.3.1"
+quote = '''
+The "origin" for a given URI is the triple of scheme, host, and port
+after normalizing the scheme and host to lowercase and normalizing
+the port to remove any leading zeros.  If port is elided from the
+URI, the default port for that scheme is used.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-11.6.2"
+quote = '''
+The "Authorization" header field allows a user agent to authenticate
+itself with an origin server -- usually, but not necessarily, after
+receiving a 401 (Unauthorized) response.  Its value consists of
+credentials containing the authentication information of the user
+agent for the realm of the resource being requested.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-11.7.2"
+quote = '''
+Unlike Authorization, the Proxy-Authorization header field applies
+only to the next inbound proxy that demanded authentication using the
+Proxy-Authenticate header field.  When multiple proxies are used in a
+chain, the Proxy-Authorization header field is consumed by the first
+inbound proxy that was expecting to receive credentials.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6454.txt#section-4"
+quote = '''
+1.  If the URI does not use a hierarchical element as a naming
+    authority (see [RFC3986], Section 3.2) or if the URI is not an
+    absolute URI, then generate a fresh globally unique identifier
+    and return that value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6454.txt#section-4"
+quote = '''
+2.  Let uri-scheme be the scheme component of the URI, converted to
+    lowercase.
+
+3.  If the implementation doesn't support the protocol given by uri-
+    scheme, then generate a fresh globally unique identifier and
+    return that value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6454.txt#section-4"
+quote = '''
+5.  Let uri-host be the host component of the URI, converted to lower
+    case (using the i;ascii-casemap collation defined in [RFC4790]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc6454.txt#section-4"
+quote = '''
+6.  If there is no port component of the URI:
+
+    1.  Let uri-port be the default port for the protocol given by
+        uri-scheme.
+
+    Otherwise:
+
+    2.  Let uri-port be the port component of the URI.
+
+7.  Return the triple (uri-scheme, uri-host, uri-port).
+'''
+
+[[spec]]
+target = "references/rfc/rfc6454.txt#section-5"
+quote = '''
+Two origins are "the same" if, and only if, they are identical.  In
+particular:
+
+o  If the two origins are scheme/host/port triples, the two origins
+   are the same if, and only if, they have identical schemes, hosts,
+   and ports.
+
+o  An origin that is a globally unique identifier cannot be the same
+   as an origin that is a scheme/host/port triple.
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-3.2.1"
+quote = '''
+The userinfo subcomponent may consist of a user name and, optionally,
+scheme-specific information about how to gain authorization to access
+the resource.  The user information, if present, is followed by a
+commercial at-sign ("@") that delimits it from the host.
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-3.2.1"
+level = "SHOULD"
+quote = '''
+Applications should not render as clear text any data
+after the first colon (":") character found within a userinfo
+subcomponent unless the data after the colon is the empty string
+(indicating no password).
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-5.2.2"
+quote = '''
+      if defined(R.authority) then
+         T.authority = R.authority;
+         T.path      = remove_dot_segments(R.path);
+         T.query     = R.query;
+      else
+         if (R.path == "") then
+            T.path = Base.path;
+            if defined(R.query) then
+               T.query = R.query;
+            else
+               T.query = Base.query;
+            endif;
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-5.2.3"
+quote = '''
+o  If the base URI has a defined authority component and an empty
+   path, then return a string consisting of "/" concatenated with the
+   reference's path; otherwise,
+
+o  return a string consisting of the reference's path component
+   appended to all but the last segment of the base URI's path (i.e.,
+   excluding any characters after the right-most "/" in the base URI
+   path, or excluding the entire base URI path if it does not contain
+   any "/" characters).
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-5.2.4"
+quote = '''
+The pseudocode also refers to a "remove_dot_segments" routine for
+interpreting and removing the special "." and ".." complete path
+segments from a referenced path.  This is done after the path is
+extracted from a reference, whether or not the path was relative, in
+order to remove any invalid or extraneous dot-segments prior to
+forming the target URI.
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-6.2.2.1"
+level = "SHOULD"
+quote = '''
+When a URI uses components of the generic syntax, the component
+syntax equivalence rules always apply; namely, that the scheme and
+host are case-insensitive and therefore should be normalized to
+lowercase.
+'''
+
+[[spec]]
+target = "references/rfc/rfc3986.txt#section-6.2.3"
+level = "SHOULD"
+quote = '''
+Likewise, an
+explicit ":port", for which the port is empty or the default for the
+scheme, is equivalent to one where the port and its ":" delimiter are
+elided and thus should be removed by scheme-based normalization.
+'''

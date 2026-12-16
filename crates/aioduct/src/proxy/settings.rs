@@ -153,22 +153,36 @@ impl ProxySettings {
     }
 
     fn bypasses_proxy(&self, uri: &Uri) -> bool {
-        let effective_port = uri.port_u16().or_else(|| {
-            if uses_https_proxy(uri) {
-                Some(443)
-            } else if uri
-                .scheme_str()
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
-            {
-                Some(80)
-            } else {
-                None
-            }
-        });
+        let has_invalid_port = uri.port_u16().is_none()
+            && uri.authority().is_some_and(|authority| {
+                super::config::endpoint_without_userinfo(authority) != authority.host()
+            });
+        let effective_port = if has_invalid_port {
+            None
+        } else {
+            uri.port_u16().or_else(|| {
+                if uses_https_proxy(uri) {
+                    Some(443)
+                } else if uri
+                    .scheme_str()
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
+                {
+                    Some(80)
+                } else {
+                    None
+                }
+            })
+        };
         uri.host()
             .is_some_and(|host| self.no_proxy.matches_with_port(host, effective_port))
     }
 
+    //= references/rfc/rfc9110.txt#section-11.7.2
+    //# Unlike Authorization, the Proxy-Authorization header field applies
+    //# only to the next inbound proxy that demanded authentication using the
+    //# Proxy-Authenticate header field.  When multiple proxies are used in a
+    //# chain, the Proxy-Authorization header field is consumed by the first
+    //# inbound proxy that was expecting to receive credentials.
     pub(super) fn resolve_credentials(&self, proxy: &mut ProxyConfig) {
         if proxy.auth.is_none()
             && !proxy

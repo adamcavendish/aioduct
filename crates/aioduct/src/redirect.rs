@@ -1,7 +1,11 @@
-use http::{Method, StatusCode, Uri};
-
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
+
+use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
+use http::{HeaderMap, Method, StatusCode, Uri};
+
+use crate::error::AioductError;
 
 type RedirectFn = dyn Fn(&Uri, &Uri, StatusCode, &Method) -> RedirectAction + Send + Sync;
 
@@ -96,6 +100,293 @@ impl RedirectPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginScheme {
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    scheme: OriginScheme,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    fn from_uri(uri: &Uri) -> Option<Self> {
+        //= references/rfc/rfc6454.txt#section-4
+        //# 1.  If the URI does not use a hierarchical element as a naming
+        //#     authority (see [RFC3986], Section 3.2) or if the URI is not an
+        //#     absolute URI, then generate a fresh globally unique identifier
+        //#     and return that value.
+        let raw_scheme = uri.scheme_str()?;
+        let authority = uri.authority()?;
+        let raw_host = authority.host();
+        if raw_host.is_empty() {
+            return None;
+        }
+
+        //= references/rfc/rfc6454.txt#section-4
+        //# 2.  Let uri-scheme be the scheme component of the URI, converted to
+        //#     lowercase.
+        //#
+        //# 3.  If the implementation doesn't support the protocol given by uri-
+        //#     scheme, then generate a fresh globally unique identifier and
+        //#     return that value.
+        //
+        //= references/rfc/rfc3986.txt#section-6.2.2.1
+        //# When a URI uses components of the generic syntax, the component
+        //# syntax equivalence rules always apply; namely, that the scheme and
+        //# host are case-insensitive and therefore should be normalized to
+        //# lowercase.
+        let (scheme, default_port) = if raw_scheme.eq_ignore_ascii_case("http") {
+            (OriginScheme::Http, 80)
+        } else if raw_scheme.eq_ignore_ascii_case("https") {
+            (OriginScheme::Https, 443)
+        } else {
+            return None;
+        };
+
+        //= references/rfc/rfc6454.txt#section-4
+        //# 5.  Let uri-host be the host component of the URI, converted to lower
+        //#     case (using the i;ascii-casemap collation defined in [RFC4790]).
+        let unbracketed = raw_host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let host = unbracketed
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| raw_host.to_ascii_lowercase());
+
+        //= references/rfc/rfc6454.txt#section-4
+        //# 6.  If there is no port component of the URI:
+        //#
+        //#     1.  Let uri-port be the default port for the protocol given by
+        //#         uri-scheme.
+        //#
+        //#     Otherwise:
+        //#
+        //#     2.  Let uri-port be the port component of the URI.
+        //#
+        //# 7.  Return the triple (uri-scheme, uri-host, uri-port).
+        //
+        //= references/rfc/rfc3986.txt#section-6.2.3
+        //# Likewise, an
+        //# explicit ":port", for which the port is empty or the default for the
+        //# scheme, is equivalent to one where the port and its ":" delimiter are
+        //# elided and thus should be removed by scheme-based normalization.
+        //
+        //= references/rfc/rfc9110.txt#section-4.3.1
+        //# The "origin" for a given URI is the triple of scheme, host, and port
+        //# after normalizing the scheme and host to lowercase and normalizing
+        //# the port to remove any leading zeros.  If port is elided from the
+        //# URI, the default port for that scheme is used.
+        let endpoint = authority
+            .as_str()
+            .rsplit_once('@')
+            .map_or_else(|| authority.as_str(), |(_, host_port)| host_port);
+        let port = match authority.port_u16() {
+            Some(port) => port,
+            None if endpoint == raw_host => default_port,
+            None => return None,
+        };
+
+        Some(Self { scheme, host, port })
+    }
+}
+
+/// Compare two HTTP(S) URIs for same-origin equality per RFC 6454 Sections 4–5
+/// and RFC 9110 Section 4.3.1.
+///
+/// Missing schemes, missing authorities, unsupported schemes, or malformed
+/// ports produce opaque origins that never compare equal, even to themselves.
+/// Trailing dots on DNS hostnames are preserved (never stripped) so distinct
+/// web origins remain isolated.
+//= references/rfc/rfc6454.txt#section-5
+//# Two origins are "the same" if, and only if, they are identical.  In
+//# particular:
+//#
+//# o  If the two origins are scheme/host/port triples, the two origins
+//#    are the same if, and only if, they have identical schemes, hosts,
+//#    and ports.
+//#
+//# o  An origin that is a globally unique identifier cannot be the same
+//#    as an origin that is a scheme/host/port triple.
+pub(crate) fn same_origin(a: &Uri, b: &Uri) -> bool {
+    matches!(
+        (Origin::from_uri(a), Origin::from_uri(b)),
+        (Some(origin_a), Some(origin_b)) if origin_a == origin_b
+    )
+}
+
+/// Strip credential and sensitive headers when following a cross-origin redirect.
+pub(crate) fn strip_cross_origin_headers<'a>(
+    headers: &mut HeaderMap,
+    extra_sensitive: impl IntoIterator<Item = &'a HeaderName>,
+) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove(PROXY_AUTHORIZATION);
+    let sensitive_value_headers: Vec<_> = headers
+        .iter()
+        .filter(|(_, value)| value.is_sensitive())
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in sensitive_value_headers {
+        headers.remove(name);
+    }
+    for name in extra_sensitive {
+        headers.remove(name);
+    }
+}
+
+/// Format a `Referer` header value from `current_uri`, omitting any userinfo
+/// component per RFC 9110 Section 4.2.4 and stripping the path cross-origin.
+pub(crate) fn referer_header_value(current_uri: &Uri, is_same_origin: bool) -> Option<HeaderValue> {
+    let scheme = current_uri.scheme_str().unwrap_or("http");
+    let endpoint = current_uri.authority().map_or("", |authority| {
+        authority
+            .as_str()
+            .rsplit_once('@')
+            .map_or_else(|| authority.as_str(), |(_, host_port)| host_port)
+    });
+    let value = if is_same_origin {
+        format!("{scheme}://{endpoint}{}", current_uri.path())
+    } else {
+        format!("{scheme}://{endpoint}")
+    };
+    HeaderValue::from_str(&value).ok()
+}
+
+fn location_authority_contains_userinfo(location: &str) -> bool {
+    let trimmed = location.trim_matches([' ', '\t']);
+    let after_slashes = if let Some(rest) = trimmed.strip_prefix("//") {
+        Some(rest)
+    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        valid_scheme.then_some(rest)
+    } else {
+        None
+    };
+    after_slashes
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| authority.contains('@'))
+}
+
+/// Resolve a `Location` header URI reference against `base` per RFC 3986
+/// Section 5.2 and RFC 9110 Sections 4.2.4 and 10.2.2.
+pub(crate) fn resolve_redirect(
+    base: &Uri,
+    location: &str,
+    original_fragment: Option<&str>,
+) -> Result<(Uri, Option<String>), AioductError> {
+    base.scheme_str()
+        .ok_or_else(|| AioductError::InvalidUrl("missing scheme in base".into()))?;
+    base.authority()
+        .ok_or_else(|| AioductError::InvalidUrl("missing authority in base".into()))?;
+
+    //= references/rfc/rfc9110.txt#section-4.2.4
+    //# Before making use of an "http" or "https" URI reference received from
+    //# an untrusted source, a recipient SHOULD parse for userinfo and treat
+    //# its presence as an error; it is likely being used to obscure the
+    //# authority for the sake of phishing attacks.
+    if location_authority_contains_userinfo(location) {
+        return Err(AioductError::Redirect(
+            "redirect target must not contain userinfo".into(),
+        ));
+    }
+
+    //= references/rfc/rfc3986.txt#section-5.2.2
+    //#       if defined(R.authority) then
+    //#          T.authority = R.authority;
+    //#          T.path      = remove_dot_segments(R.path);
+    //#          T.query     = R.query;
+    //#       else
+    //#          if (R.path == "") then
+    //#             T.path = Base.path;
+    //#             if defined(R.query) then
+    //#                T.query = R.query;
+    //#             else
+    //#                T.query = Base.query;
+    //#             endif;
+    //
+    //= references/rfc/rfc3986.txt#section-5.2.3
+    //# o  If the base URI has a defined authority component and an empty
+    //#    path, then return a string consisting of "/" concatenated with the
+    //#    reference's path; otherwise,
+    //#
+    //# o  return a string consisting of the reference's path component
+    //#    appended to all but the last segment of the base URI's path (i.e.,
+    //#    excluding any characters after the right-most "/" in the base URI
+    //#    path, or excluding the entire base URI path if it does not contain
+    //#    any "/" characters).
+    //
+    //= references/rfc/rfc3986.txt#section-5.2.4
+    //# The pseudocode also refers to a "remove_dot_segments" routine for
+    //# interpreting and removing the special "." and ".." complete path
+    //# segments from a referenced path.  This is done after the path is
+    //# extracted from a reference, whether or not the path was relative, in
+    //# order to remove any invalid or extraneous dot-segments prior to
+    //# forming the target URI.
+    // Use url::Url for fragment-aware resolution. http::Uri strips fragments
+    // per RFC 9110, so we pass the original fragment explicitly.
+    let base_url =
+        url::Url::parse(&base.to_string()).map_err(|e| AioductError::InvalidUrl(e.to_string()))?;
+    let mut next = base_url
+        .join(location)
+        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
+
+    // Restrict the resolved target to http/https with a host. Without this, a
+    // redirect to a non-http(s) absolute target (e.g. `ftp://host/path`) parses
+    // into a valid `http::Uri` with an authority that dispatch then treats as
+    // non-HTTPS and sends as cleartext HTTP to port 80.
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(AioductError::Redirect(format!(
+            "redirect target scheme must be http or https, got `{}`",
+            next.scheme()
+        )));
+    }
+    if next.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(AioductError::Redirect(
+            "redirect target must include a host".into(),
+        ));
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err(AioductError::Redirect(
+            "redirect target must not contain userinfo".into(),
+        ));
+    }
+
+    //= references/rfc/rfc9110.txt#section-10.2.2
+    //# If the Location value provided in a 3xx (Redirection) response does
+    //# not have a fragment component, a user agent MUST process the
+    //# redirection as if the value inherits the fragment component of the
+    //# URI reference used to generate the target URI (i.e., the redirection
+    //# inherits the original reference's fragment, if any).
+    if next.fragment().is_none()
+        && let Some(frag) = original_fragment
+    {
+        next.set_fragment(Some(frag));
+    }
+
+    let effective_fragment = next.fragment().map(|f| f.to_owned());
+    next.set_fragment(None);
+    let uri: Uri = next
+        .as_str()
+        .parse()
+        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
+    Ok((uri, effective_fragment))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +471,267 @@ mod tests {
         );
         let custom = RedirectPolicy::custom(|_, _, _, _| RedirectAction::Follow);
         assert_eq!(format!("{custom:?}"), "RedirectPolicy::Custom(max=10)");
+    }
+
+    //= references/rfc/rfc6454.txt#section-4
+    //= type=test
+    //# 1.  If the URI does not use a hierarchical element as a naming
+    //#     authority (see [RFC3986], Section 3.2) or if the URI is not an
+    //#     absolute URI, then generate a fresh globally unique identifier
+    //#     and return that value.
+    //
+    //= references/rfc/rfc6454.txt#section-4
+    //= type=test
+    //# 2.  Let uri-scheme be the scheme component of the URI, converted to
+    //#     lowercase.
+    //#
+    //# 3.  If the implementation doesn't support the protocol given by uri-
+    //#     scheme, then generate a fresh globally unique identifier and
+    //#     return that value.
+    //
+    //= references/rfc/rfc6454.txt#section-4
+    //= type=test
+    //# 5.  Let uri-host be the host component of the URI, converted to lower
+    //#     case (using the i;ascii-casemap collation defined in [RFC4790]).
+    //
+    //= references/rfc/rfc6454.txt#section-4
+    //= type=test
+    //# 6.  If there is no port component of the URI:
+    //#
+    //#     1.  Let uri-port be the default port for the protocol given by
+    //#         uri-scheme.
+    //#
+    //#     Otherwise:
+    //#
+    //#     2.  Let uri-port be the port component of the URI.
+    //#
+    //# 7.  Return the triple (uri-scheme, uri-host, uri-port).
+    //
+    //= references/rfc/rfc6454.txt#section-5
+    //= type=test
+    //# Two origins are "the same" if, and only if, they are identical.  In
+    //# particular:
+    //#
+    //# o  If the two origins are scheme/host/port triples, the two origins
+    //#    are the same if, and only if, they have identical schemes, hosts,
+    //#    and ports.
+    //#
+    //# o  An origin that is a globally unique identifier cannot be the same
+    //#    as an origin that is a scheme/host/port triple.
+    //
+    //= references/rfc/rfc3986.txt#section-6.2.2.1
+    //= type=test
+    //# When a URI uses components of the generic syntax, the component
+    //# syntax equivalence rules always apply; namely, that the scheme and
+    //# host are case-insensitive and therefore should be normalized to
+    //# lowercase.
+    //
+    //= references/rfc/rfc3986.txt#section-6.2.3
+    //= type=test
+    //# Likewise, an
+    //# explicit ":port", for which the port is empty or the default for the
+    //# scheme, is equivalent to one where the port and its ":" delimiter are
+    //# elided and thus should be removed by scheme-based normalization.
+    //
+    //= references/rfc/rfc9110.txt#section-4.3.1
+    //= type=test
+    //# The "origin" for a given URI is the triple of scheme, host, and port
+    //# after normalizing the scheme and host to lowercase and normalizing
+    //# the port to remove any leading zeros.  If port is elided from the
+    //# URI, the default port for that scheme is used.
+    #[test]
+    fn same_origin_matches_rfc6454_normalization_and_isolation_rules() {
+        // Equivalent origins: case-insensitive scheme & host, default port,
+        // leading-zero port normalization, and canonical IPv6 compression.
+        for (a, b) in [
+            ("http://example.com/a", "http://example.com:80/b"),
+            ("http://example.com:0080/a", "http://example.com/b"),
+            ("HTTP://EXAMPLE.COM/a", "http://example.com:80/b"),
+            ("HtTpS://Example.Com/a", "https://example.com:443/b"),
+            ("http://[0:0:0:0:0:0:0:1]/a", "http://[::1]:80/b"),
+            ("https://[2001:0DB8::1]:443/a", "https://[2001:db8::1]/b"),
+        ] {
+            let ua: Uri = a.parse().unwrap();
+            let ub: Uri = b.parse().unwrap();
+            assert!(same_origin(&ua, &ub), "expected same origin: {a} vs {b}");
+        }
+
+        // Distinct origins: scheme, host, trailing dot, port, malformed port,
+        // relative URI, or unsupported scheme (opaque origins never match).
+        for (a, b) in [
+            ("http://example.com/", "https://example.com/"),
+            ("http://example.com/", "http://example.com:8080/"),
+            ("https://example.com:80/", "http://example.com:80/"),
+            ("https://example.com/", "https://www.example.com/"),
+            ("https://example.com/", "https://example.com./"),
+            ("http://example.com:99999/", "http://example.com/"),
+            ("http://example.com:/", "http://example.com/"),
+            ("/relative/a", "/relative/a"),
+            ("ftp://example.com/a", "ftp://example.com/a"),
+        ] {
+            let ua: Uri = a.parse().unwrap();
+            let ub: Uri = b.parse().unwrap();
+            assert!(
+                !same_origin(&ua, &ub),
+                "expected different origins: {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_cross_origin_headers_removes_credentials_and_keeps_non_sensitive_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        headers.insert(COOKIE, HeaderValue::from_static("sid=1"));
+        headers.insert(PROXY_AUTHORIZATION, HeaderValue::from_static("Basic dTpz"));
+        headers.insert(
+            http::header::ORIGIN,
+            HeaderValue::from_static("https://app.example"),
+        );
+        let mut marked = HeaderValue::from_static("hidden");
+        marked.set_sensitive(true);
+        headers.insert(HeaderName::from_static("x-marked-secret"), marked);
+        headers.insert(
+            HeaderName::from_static("x-configured-secret"),
+            HeaderValue::from_static("cfg"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-public"),
+            HeaderValue::from_static("keep"),
+        );
+
+        strip_cross_origin_headers(
+            &mut headers,
+            &[HeaderName::from_static("x-configured-secret")],
+        );
+
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert!(!headers.contains_key(COOKIE));
+        assert!(!headers.contains_key(PROXY_AUTHORIZATION));
+        assert!(!headers.contains_key("x-marked-secret"));
+        assert!(!headers.contains_key("x-configured-secret"));
+        assert_eq!(
+            headers.get(http::header::ORIGIN).unwrap(),
+            "https://app.example"
+        );
+        assert_eq!(headers.get("x-public").unwrap(), "keep");
+    }
+
+    //= references/rfc/rfc9110.txt#section-4.2.4
+    //= type=test
+    //# Before making use of an "http" or "https" URI reference received from
+    //# an untrusted source, a recipient SHOULD parse for userinfo and treat
+    //# its presence as an error; it is likely being used to obscure the
+    //# authority for the sake of phishing attacks.
+    #[test]
+    fn resolve_redirect_rejects_userinfo_and_referer_strips_it() {
+        let base: Uri = "https://origin.example/dir/page".parse().unwrap();
+        let secret = String::from_utf8(vec![b's', b'3', b'c']).unwrap();
+        for location in [
+            format!("https://trusted.example:{secret}@evil.example/path"),
+            "https://user@evil.example/path".to_owned(),
+            format!("https://:{secret}@evil.example/path"),
+            "https://@evil.example/path".to_owned(),
+            format!("//user:{secret}@evil.example/path"),
+        ] {
+            let err = resolve_redirect(&base, &location, None).unwrap_err();
+            assert!(
+                matches!(err, AioductError::Redirect(ref msg) if msg.contains("userinfo")),
+                "expected userinfo rejection for {location}, got {err:?}"
+            );
+            assert!(!err.to_string().contains(&secret));
+        }
+
+        // Base URI carrying userinfo must not propagate userinfo across relative redirects.
+        let base_with_userinfo: Uri = format!("https://user:{secret}@origin.example/old")
+            .parse()
+            .unwrap();
+        assert!(resolve_redirect(&base_with_userinfo, "/next", None).is_err());
+
+        // '@' in path or query is NOT userinfo and remains valid.
+        let (path_at, _) = resolve_redirect(&base, "/@handle/profile", None).unwrap();
+        assert_eq!(
+            path_at.to_string(),
+            "https://origin.example/@handle/profile"
+        );
+        let (query_at, _) = resolve_redirect(&base, "/search?email=a@b.example", None).unwrap();
+        assert_eq!(
+            query_at.to_string(),
+            "https://origin.example/search?email=a@b.example"
+        );
+
+        // Referer formatting never emits userinfo.
+        let same = referer_header_value(&base_with_userinfo, true).unwrap();
+        assert_eq!(same.to_str().unwrap(), "https://origin.example/old");
+        let cross = referer_header_value(&base_with_userinfo, false).unwrap();
+        assert_eq!(cross.to_str().unwrap(), "https://origin.example");
+    }
+
+    //= references/rfc/rfc3986.txt#section-5.2.2
+    //= type=test
+    //#       if defined(R.authority) then
+    //#          T.authority = R.authority;
+    //#          T.path      = remove_dot_segments(R.path);
+    //#          T.query     = R.query;
+    //#       else
+    //#          if (R.path == "") then
+    //#             T.path = Base.path;
+    //#             if defined(R.query) then
+    //#                T.query = R.query;
+    //#             else
+    //#                T.query = Base.query;
+    //#             endif;
+    //
+    //= references/rfc/rfc3986.txt#section-5.2.3
+    //= type=test
+    //# o  If the base URI has a defined authority component and an empty
+    //#    path, then return a string consisting of "/" concatenated with the
+    //#    reference's path; otherwise,
+    //#
+    //# o  return a string consisting of the reference's path component
+    //#    appended to all but the last segment of the base URI's path (i.e.,
+    //#    excluding any characters after the right-most "/" in the base URI
+    //#    path, or excluding the entire base URI path if it does not contain
+    //#    any "/" characters).
+    //
+    //= references/rfc/rfc3986.txt#section-5.2.4
+    //= type=test
+    //# The pseudocode also refers to a "remove_dot_segments" routine for
+    //# interpreting and removing the special "." and ".." complete path
+    //# segments from a referenced path.  This is done after the path is
+    //# extracted from a reference, whether or not the path was relative, in
+    //# order to remove any invalid or extraneous dot-segments prior to
+    //# forming the target URI.
+    #[test]
+    fn resolve_redirect_follows_rfc3986_relative_resolution_and_dot_segments() {
+        let base: Uri = "http://a.example/b/c/d;p?q".parse().unwrap();
+        for (location, expected) in [
+            ("g", "http://a.example/b/c/g"),
+            ("./g", "http://a.example/b/c/g"),
+            ("g/", "http://a.example/b/c/g/"),
+            ("/g", "http://a.example/g"),
+            ("//g.example/x/../y", "http://g.example/y"),
+            ("?y", "http://a.example/b/c/d;p?y"),
+            ("", "http://a.example/b/c/d;p?q"),
+            ("../g", "http://a.example/b/g"),
+            ("../../g", "http://a.example/g"),
+            ("../../../g", "http://a.example/g"),
+            ("/a/b/c/./../../g", "http://a.example/a/g"),
+            ("http://a.example/a/b/c/./../../g", "http://a.example/a/g"),
+            ("g?y/../x", "http://a.example/b/c/g?y/../x"),
+        ] {
+            let (resolved, _) = resolve_redirect(&base, location, None).unwrap();
+            assert_eq!(resolved.to_string(), expected, "location={location}");
+        }
+
+        // RFC 3986 Section 5.2.3: defined authority with empty path merges with leading "/".
+        let empty_path_base: Uri = "https://a.example".parse().unwrap();
+        let (merged, _) = resolve_redirect(&empty_path_base, "rel/path", None).unwrap();
+        assert_eq!(merged.to_string(), "https://a.example/rel/path");
+
+        // Uncompressed IPv6 relative redirect stays same-origin after url::Url canonicalization.
+        let ipv6_base: Uri = "http://[0:0:0:0:0:0:0:1]:8080/start".parse().unwrap();
+        let (ipv6_next, _) = resolve_redirect(&ipv6_base, "/next", None).unwrap();
+        assert!(same_origin(&ipv6_base, &ipv6_next));
     }
 }

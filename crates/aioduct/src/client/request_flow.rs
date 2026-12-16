@@ -3,8 +3,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use http::header::{
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
-    HOST, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION,
-    REFERER,
+    HOST, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, LOCATION, REFERER,
 };
 use http::{Method, StatusCode, Uri};
 
@@ -531,45 +530,17 @@ impl<B> HttpEngineCore<B> {
             headers.insert(HOST, host_value);
         }
 
-        let same_origin = same_origin(current_uri, &next_uri);
+        let same_origin = crate::redirect::same_origin(current_uri, &next_uri);
         if !same_origin {
-            headers.remove(http::header::AUTHORIZATION);
-            headers.remove(COOKIE);
-            headers.remove(PROXY_AUTHORIZATION);
-            let sensitive_value_headers: Vec<_> = headers
-                .iter()
-                .filter(|(_, value)| value.is_sensitive())
-                .map(|(name, _)| name.clone())
-                .collect();
-            for name in sensitive_value_headers {
-                headers.remove(name);
-            }
-            for name in &self.sensitive_headers {
-                headers.remove(name);
-            }
+            crate::redirect::strip_cross_origin_headers(headers, &self.sensitive_headers);
         }
 
         if self.referer
             && !(current_uri.scheme() == Some(&http::uri::Scheme::HTTPS)
                 && next_uri.scheme() != Some(&http::uri::Scheme::HTTPS))
+            && let Some(val) = crate::redirect::referer_header_value(current_uri, same_origin)
         {
-            let referer_value = if same_origin {
-                format!(
-                    "{}://{}{}",
-                    current_uri.scheme_str().unwrap_or("http"),
-                    current_uri.authority().map(|a| a.as_str()).unwrap_or(""),
-                    current_uri.path()
-                )
-            } else {
-                format!(
-                    "{}://{}",
-                    current_uri.scheme_str().unwrap_or("http"),
-                    current_uri.authority().map(|a| a.as_str()).unwrap_or("")
-                )
-            };
-            if let Ok(val) = HeaderValue::from_str(&referer_value) {
-                headers.insert(REFERER, val);
-            }
+            headers.insert(REFERER, val);
         }
 
         Ok(Some((next_uri, next_method, next_body, effective_fragment)))
@@ -685,22 +656,4 @@ impl<B> HttpEngineCore<B> {
 
         Ok((resp, false))
     }
-}
-
-fn effective_port(uri: &Uri) -> u16 {
-    uri.port_u16().unwrap_or_else(|| {
-        if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
-            443
-        } else {
-            80
-        }
-    })
-}
-
-fn same_origin(a: &Uri, b: &Uri) -> bool {
-    a.scheme() == b.scheme()
-        && a.host()
-            .map(|h| h.eq_ignore_ascii_case(b.host().unwrap_or("")))
-            == Some(true)
-        && effective_port(a) == effective_port(b)
 }

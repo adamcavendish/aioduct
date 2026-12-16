@@ -705,54 +705,7 @@ fn resolve_redirect(
     location: &str,
     original_fragment: Option<&str>,
 ) -> Result<(Uri, Option<String>), AioductError> {
-    base.scheme_str()
-        .ok_or_else(|| AioductError::InvalidUrl("missing scheme in base".into()))?;
-    base.authority()
-        .ok_or_else(|| AioductError::InvalidUrl("missing authority in base".into()))?;
-
-    // Use url::Url for fragment-aware resolution. http::Uri strips fragments
-    // per RFC 9110, so we pass the original fragment explicitly.
-    let base_url =
-        url::Url::parse(&base.to_string()).map_err(|e| AioductError::InvalidUrl(e.to_string()))?;
-    let mut next = base_url
-        .join(location)
-        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
-
-    // Restrict the resolved target to http/https with a host. Without this, a
-    // redirect to a non-http(s) absolute target (e.g. `ftp://host/path`) parses
-    // into a valid `http::Uri` with an authority that dispatch then treats as
-    // non-HTTPS and sends as cleartext HTTP to port 80.
-    if !matches!(next.scheme(), "http" | "https") {
-        return Err(AioductError::Redirect(format!(
-            "redirect target scheme must be http or https, got `{}`",
-            next.scheme()
-        )));
-    }
-    if next.host_str().is_none_or(|h| h.is_empty()) {
-        return Err(AioductError::Redirect(
-            "redirect target must include a host".into(),
-        ));
-    }
-
-    //= references/rfc/rfc9110.txt#section-10.2.2
-    //# If the Location value provided in a 3xx (Redirection) response does
-    //# not have a fragment component, a user agent MUST process the
-    //# redirection as if the value inherits the fragment component of the
-    //# URI reference used to generate the target URI (i.e., the redirection
-    //# inherits the original reference's fragment, if any).
-    if next.fragment().is_none()
-        && let Some(frag) = original_fragment
-    {
-        next.set_fragment(Some(frag));
-    }
-
-    let effective_fragment = next.fragment().map(|f| f.to_owned());
-    next.set_fragment(None);
-    let uri: Uri = next
-        .as_str()
-        .parse()
-        .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
-    Ok((uri, effective_fragment))
+    crate::redirect::resolve_redirect(base, location, original_fragment)
 }
 
 fn boxed_response_from_bytes<M: ExecutionMode>(
