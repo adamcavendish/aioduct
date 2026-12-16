@@ -12,8 +12,9 @@
 //! 3. Every 250 ms (the Connection Attempt Delay), the next address is tried
 //!    while all previous attempts **stay alive**.
 //! 4. The first attempt to connect wins; the other candidates receive a close request.
-//! 5. If all in-flight attempts fail before the timer fires, the next address
-//!    can start after the RFC 8305 §5 minimum spacing of 10 ms.
+//! 5. If the most recently started attempt fails before the timer fires, the
+//!    next address can start after the RFC 8305 §5 minimum spacing of 10 ms
+//!    while any older in-flight attempts stay alive.
 //!
 //! Dropping the race withdraws interest in its candidates. Each native dial
 //! stays supervised until the connector returns and unclaimed I/O is disposed.
@@ -31,22 +32,81 @@ use crate::error::AioductError;
 use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimeCompletion;
 
+//= references/rfc/rfc8305.txt#section-5
+//# A simple implementation can have a fixed delay for how long to wait
+//# before starting the next connection attempt.  This delay is referred
+//# to as the "Connection Attempt Delay".  One recommended value for a
+//# default delay is 250 milliseconds.
+//= references/rfc/rfc8305.txt#section-8
+//#    o  Connection Attempt Delay (Section 5): The time to wait between
+//#       connection attempts in the absence of RTT data.  Recommended to be
+//#       250 milliseconds.
 pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+//= references/rfc/rfc8305.txt#section-5
+//# The Connection Attempt Delay MUST have a lower bound, especially if
+//# it is computed using historical data.  More specifically, a
+//# subsequent connection MUST NOT be started within 10 milliseconds of
+//# the previous attempt.
+//= references/rfc/rfc8305.txt#section-8
+//#    o  Minimum Connection Attempt Delay (Section 5): The minimum time to
+//#       wait between connection attempts.  Recommended to be 100
+//#       milliseconds.  MUST NOT be less than 10 milliseconds.
 const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+
+//= references/rfc/rfc8305.txt#section-5
+//# The Connection Attempt
+//# Delay SHOULD have an upper bound, referred to as the "Maximum
+//# Connection Attempt Delay".  The current recommended value is 2
+//# seconds.
+//= references/rfc/rfc8305.txt#section-8
+//#    o  Maximum Connection Attempt Delay (Section 5): The maximum time to
+//#       wait between connection attempts.  Recommended to be 2 seconds.
+const MAX_ATTEMPT_DELAY: Duration = Duration::from_secs(2);
+
+//= references/rfc/rfc8305.txt#section-8
+//#    o  First Address Family Count (Section 4): The number of addresses
+//#       belonging to the first address family (such as IPv6) that should
+//#       be attempted before attempting another address family.
+//#       Recommended to be 1; 2 may be used to more aggressively favor a
+//#       particular address family.
+const FIRST_ADDRESS_FAMILY_COUNT: usize = 1;
+
+const _: () = {
+    assert!(HAPPY_EYEBALLS_DELAY.as_millis() >= MIN_ATTEMPT_DELAY.as_millis());
+    assert!(HAPPY_EYEBALLS_DELAY.as_millis() <= MAX_ATTEMPT_DELAY.as_millis());
+    assert!(FIRST_ADDRESS_FAMILY_COUNT >= 1);
+};
 
 #[cfg(test)]
 pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     interleave(addrs)
 }
 
+fn is_canonical_ipv6(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_ipv6()
+}
+
 fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
-    // Interleave by family so neither starves the other. The family of the
-    // first address leads, preserving any caller-expressed preference (e.g.
-    // `AddressFamily::PreferIpv4` puts IPv4 first). RFC 8305 interleaves by
-    // family but does not mandate IPv6-first; leading with the first address's
-    // family keeps the resolver/preference ordering meaningful.
-    let lead_is_v6 = addrs.first().is_none_or(|&a| a.into().is_ipv6());
-    let (v6, v4): (Vec<&M>, Vec<&M>) = addrs.iter().partition(|&&a| a.into().is_ipv6());
+    // Interleave by canonical address family so neither starves the other and
+    // IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) align with
+    // `AddressFamily::apply`. The family of the first address leads,
+    // preserving any caller-expressed preference (e.g.
+    // `AddressFamily::PreferIpv4` puts IPv4 first).
+    //= references/rfc/rfc8305.txt#section-4
+    //# It is important that the ordered list involve all
+    //# addresses from both families that have been received by this point,
+    //# as this allows the client to get the racing effect of Happy Eyeballs
+    //# for the entire list, not just the first IPv4 and first IPv6
+    //# addresses.
+    //= references/rfc/rfc8305.txt#section-4
+    //# Next, the client SHOULD modify the ordered list to interleave address
+    //# families.  Whichever address family is first in the list should be
+    //# followed by an address of the other address family; that is, if the
+    //# first address in the sorted list is IPv6, then the first IPv4 address
+    //# should be moved up in the list to be second in the list.
+    let lead_is_v6 = addrs.first().is_none_or(|&a| is_canonical_ipv6(a.into()));
+    let (v6, v4): (Vec<&M>, Vec<&M>) = addrs.iter().partition(|&&a| is_canonical_ipv6(a.into()));
     let mut result = Vec::with_capacity(addrs.len());
     let (mut first, mut second) = if lead_is_v6 {
         (v6.into_iter(), v4.into_iter())
@@ -54,16 +114,13 @@ fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
         (v4.into_iter(), v6.into_iter())
     };
     loop {
-        let a = first.next();
-        let b = second.next();
-        if a.is_none() && b.is_none() {
+        let before = result.len();
+        result.extend(first.by_ref().take(FIRST_ADDRESS_FAMILY_COUNT).copied());
+        if let Some(&addr) = second.next() {
+            result.push(addr);
+        }
+        if result.len() == before {
             break;
-        }
-        if let Some(addr) = a {
-            result.push(*addr);
-        }
-        if let Some(addr) = b {
-            result.push(*addr);
         }
     }
     result
@@ -327,7 +384,8 @@ where
     let addrs = interleave(addrs);
     let mut next = 0;
     let mut starting = None::<futures_channel::oneshot::Receiver<Instant>>;
-    let mut attempts = Vec::<(M, std::pin::Pin<Box<Dial>>)>::new();
+    let mut latest_id = None::<usize>;
+    let mut attempts = Vec::<(usize, M, std::pin::Pin<Box<Dial>>)>::new();
     let mut failure = None;
     let mut last_start = None;
     let mut delay = pin!(None::<R::Sleep>);
@@ -340,7 +398,7 @@ where
             let completed = attempts
                 .iter_mut()
                 .enumerate()
-                .find_map(|(index, (_, attempt))| match attempt.as_mut().poll(cx) {
+                .find_map(|(index, (_, _, attempt))| match attempt.as_mut().poll(cx) {
                     Poll::Ready(result) => Some(RaceEvent::Completed(index, result)),
                     Poll::Pending => None,
                 });
@@ -350,7 +408,11 @@ where
                 starting = None;
                 if let Ok(at) = result {
                     last_start = Some(at);
-                    let spacing = if attempts.is_empty() {
+                    let latest_completed = matches!(
+                        &completed,
+                        Some(RaceEvent::Completed(index, _)) if latest_id == Some(attempts[*index].0)
+                    );
+                    let spacing = if latest_id.is_none() || latest_completed {
                         MIN_ATTEMPT_DELAY
                     } else {
                         HAPPY_EYEBALLS_DELAY
@@ -362,6 +424,13 @@ where
             if let Some(completed) = completed {
                 return Poll::Ready(completed);
             }
+            //= references/rfc/rfc8305.txt#section-5
+            //# In order
+            //# to avoid unreasonable network load, connection attempts SHOULD NOT be
+            //# made simultaneously.  Instead, one connection attempt to a single
+            //# address is started first, followed by the others in the list, one at
+            //# a time.  Starting a new connection attempt does not affect previous
+            //# attempts, as multiple connection attempts may occur in parallel.
             let waiting_for_first = solo_first && next == 1 && !attempts.is_empty();
             if next < addrs.len() && starting.is_none() && !waiting_for_first {
                 if admission.is_none()
@@ -370,6 +439,7 @@ where
                         .as_pin_mut()
                         .is_none_or(|timer| timer.poll(cx).is_ready())
                 {
+                    delay.set(None);
                     admission.set(Some(reserve(addrs[next])));
                 }
                 if let Some(slot) = admission.as_mut().as_pin_mut()
@@ -385,16 +455,27 @@ where
             RaceEvent::Completed(index, result) => {
                 // A layer can finish before a supervisor on another thread
                 // reports its first poll. Wait for the receipt or revocation.
-                let (addr, finished) = attempts.remove(index);
+                let (id, addr, finished) = attempts.remove(index);
                 drop(finished);
+                let was_latest = latest_id == Some(id);
+                if was_latest {
+                    latest_id = None;
+                }
                 match result {
+                    //= references/rfc/rfc8305.txt#section-5
+                    //# Once one of the connection attempts succeeds (generally when the TCP
+                    //# handshake completes), all other connections attempts that have not
+                    //# yet succeeded SHOULD be canceled.
+                    //= references/rfc/rfc8305.txt#section-5
+                    //# Any address that was not yet
+                    //# attempted as a connection SHOULD be ignored.
                     Attempt::Connected(stream) => return Ok(Some((stream, addr))),
                     Attempt::Reroute => return Ok(None),
                     Attempt::Fatal(error) => return Err(error),
                     Attempt::RetryableFailure(error) => failure = Some(error),
                     Attempt::SkipMember => {}
                 }
-                if attempts.is_empty() && admission.is_none() && next < addrs.len() {
+                if was_latest && starting.is_none() && admission.is_none() && next < addrs.len() {
                     let remaining = last_start.map_or(Duration::ZERO, |at| {
                         MIN_ATTEMPT_DELAY.saturating_sub(at.elapsed())
                     });
@@ -404,10 +485,15 @@ where
             RaceEvent::Admitted(slot) => {
                 admission.set(None);
                 delay.set(None);
+                //= references/rfc/rfc8305.txt#section-6
+                //# If the removed address had not yet
+                //# had a connection attempt started, it SHOULD be removed from the list
+                //# of addresses to try.
                 let Some(slot) = slot? else {
                     next += 1;
                     continue;
                 };
+                let id = next;
                 let addr = addrs[next];
                 let (started, rx) = if next + 1 < addrs.len() {
                     let (started, rx) = AttemptStart::channel();
@@ -422,7 +508,8 @@ where
                     ControlFlow::Continue(attempt) => attempt,
                 };
                 starting = rx;
-                attempts.push((addr, Box::pin(attempt)));
+                latest_id = Some(id);
+                attempts.push((id, addr, Box::pin(attempt)));
                 next += 1;
             }
         }
@@ -762,6 +849,20 @@ mod tests {
         assert!(!pending.stalled_at(end));
     }
 
+    //= references/rfc/rfc8305.txt#section-4
+    //= type=test
+    //# It is important that the ordered list involve all
+    //# addresses from both families that have been received by this point,
+    //# as this allows the client to get the racing effect of Happy Eyeballs
+    //# for the entire list, not just the first IPv4 and first IPv6
+    //# addresses.
+    //= references/rfc/rfc8305.txt#section-4
+    //= type=test
+    //# Next, the client SHOULD modify the ordered list to interleave address
+    //# families.  Whichever address family is first in the list should be
+    //# followed by an address of the other address family; that is, if the
+    //# first address in the sorted list is IPv6, then the first IPv4 address
+    //# should be moved up in the list to be second in the list.
     #[test]
     fn interleave_leads_with_first_family_v6() {
         // First address is IPv6 → IPv6 leads, families interleaved.
@@ -884,6 +985,67 @@ mod tests {
         assert_eq!(v6[1].to_string(), "[2001:db8::2]:80");
         assert_eq!(v4[0].to_string(), "1.0.0.1:80");
         assert_eq!(v4[1].to_string(), "8.8.8.8:80");
+    }
+
+    #[test]
+    fn interleave_treats_ipv4_mapped_ipv6_as_ipv4() {
+        let v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let mapped_1: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        let mapped_2: SocketAddr = "[::ffff:192.0.2.2]:443".parse().unwrap();
+        let v4_1: SocketAddr = "10.0.0.1:443".parse().unwrap();
+
+        assert_eq!(
+            interleave_addrs(&[v6_1, v6_2, mapped_1, mapped_2]),
+            vec![v6_1, mapped_1, v6_2, mapped_2]
+        );
+        assert_eq!(
+            interleave_addrs(&[mapped_1, v4_1, v6_1, v6_2]),
+            vec![mapped_1, v6_1, v4_1, v6_2]
+        );
+    }
+
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# A simple implementation can have a fixed delay for how long to wait
+    //# before starting the next connection attempt.  This delay is referred
+    //# to as the "Connection Attempt Delay".  One recommended value for a
+    //# default delay is 250 milliseconds.
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# The Connection Attempt
+    //# Delay SHOULD have an upper bound, referred to as the "Maximum
+    //# Connection Attempt Delay".  The current recommended value is 2
+    //# seconds.
+    //= references/rfc/rfc8305.txt#section-8
+    //= type=test
+    //#    o  First Address Family Count (Section 4): The number of addresses
+    //#       belonging to the first address family (such as IPv6) that should
+    //#       be attempted before attempting another address family.
+    //#       Recommended to be 1; 2 may be used to more aggressively favor a
+    //#       particular address family.
+    //= references/rfc/rfc8305.txt#section-8
+    //= type=test
+    //#    o  Connection Attempt Delay (Section 5): The time to wait between
+    //#       connection attempts in the absence of RTT data.  Recommended to be
+    //#       250 milliseconds.
+    //= references/rfc/rfc8305.txt#section-8
+    //= type=test
+    //#    o  Minimum Connection Attempt Delay (Section 5): The minimum time to
+    //#       wait between connection attempts.  Recommended to be 100
+    //#       milliseconds.  MUST NOT be less than 10 milliseconds.
+    //= references/rfc/rfc8305.txt#section-8
+    //= type=test
+    //#    o  Maximum Connection Attempt Delay (Section 5): The maximum time to
+    //#       wait between connection attempts.  Recommended to be 2 seconds.
+    #[test]
+    fn delay_constants_match_rfc8305_bounds() {
+        assert_eq!(FIRST_ADDRESS_FAMILY_COUNT, 1);
+        assert_eq!(HAPPY_EYEBALLS_DELAY, Duration::from_millis(250));
+        assert_eq!(MIN_ATTEMPT_DELAY, Duration::from_millis(10));
+        assert_eq!(MAX_ATTEMPT_DELAY, Duration::from_secs(2));
+        assert!(HAPPY_EYEBALLS_DELAY >= MIN_ATTEMPT_DELAY);
+        assert!(HAPPY_EYEBALLS_DELAY <= MAX_ATTEMPT_DELAY);
     }
 
     #[cfg(feature = "tokio")]
@@ -1012,6 +1174,11 @@ mod tests {
         assert!(at.elapsed() >= MIN_ATTEMPT_DELAY);
     }
 
+    //= references/rfc/rfc8305.txt#section-6
+    //= type=test
+    //# If the removed address had not yet
+    //# had a connection attempt started, it SHOULD be removed from the list
+    //# of addresses to try.
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn tokio_skipped_candidates_neither_wait_for_revoked_tickets_nor_hide_the_last_failure() {
@@ -1077,6 +1244,12 @@ mod tests {
         assert!(records.0.lock().unwrap().is_empty());
     }
 
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# The Connection Attempt Delay MUST have a lower bound, especially if
+    //# it is computed using historical data.  More specifically, a
+    //# subsequent connection MUST NOT be started within 10 milliseconds of
+    //# the previous attempt.
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn immediate_failures_preserve_minimum_spacing_between_each_dial() {
@@ -1670,5 +1843,683 @@ mod tests {
         .unwrap();
         assert_eq!(connected_addr, good_addr);
         drop(stream);
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[derive(Clone)]
+    struct ScriptedConnector {
+        started: mpsc::UnboundedSender<ScriptedAttempt>,
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    struct ScriptedAttempt {
+        addr: SocketAddr,
+        started_at: Instant,
+        outcome: oneshot::Sender<io::Result<()>>,
+        cancelled: oneshot::Receiver<()>,
+        finished: oneshot::Receiver<()>,
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    async fn scripted_attempt(
+        connector: ScriptedConnector,
+        addr: SocketAddr,
+        mut lifetime: TransportLifetime,
+    ) -> io::Result<DummyStream> {
+        let started_at = Instant::now();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        connector
+            .started
+            .send(ScriptedAttempt {
+                addr,
+                started_at,
+                outcome: outcome_tx,
+                cancelled: cancel_rx,
+                finished: finish_rx,
+            })
+            .unwrap();
+        let result = match race_deadline(outcome_rx, lifetime.close_requested()).await {
+            Some(Ok(Ok(()))) => {
+                lifetime.finish(Ok(()));
+                Ok(DummyStream)
+            }
+            Some(Ok(Err(error))) => {
+                lifetime.finish(Ok(()));
+                Err(error)
+            }
+            Some(Err(_)) | None => {
+                let _ = cancel_tx.send(());
+                lifetime.finish(Ok(()));
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        };
+        let _ = finish_tx.send(());
+        result
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol"))]
+    impl ConnectorSend for ScriptedConnector {
+        type Stream = DummyStream;
+
+        fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+            scripted_attempt(self.clone(), addr, lifetime)
+        }
+    }
+
+    #[cfg(feature = "compio")]
+    impl ConnectorLocal for ScriptedConnector {
+        type Stream = DummyStream;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            scripted_attempt(self.clone(), addr, lifetime).await
+        }
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol"))]
+    async fn race_scripted_send<R: crate::runtime::RuntimePoll>(
+        connector: &ScriptedConnector,
+        addrs: &[SocketAddr],
+        records: Option<&CandidateRecords>,
+    ) -> Result<(DummyStream, SocketAddr), AioductError> {
+        race::<R, _, _, _, _>(
+            addrs,
+            TransportKind::Tcp,
+            records,
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_send::<R, ScriptedConnector>(
+                    connector, addr, None, ticket,
+                )
+                .await
+                .map_err(AioductError::Io)
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "compio")]
+    async fn race_scripted_local<R: crate::runtime::RuntimeLocal>(
+        connector: &ScriptedConnector,
+        addrs: &[SocketAddr],
+        records: Option<&CandidateRecords>,
+    ) -> Result<(DummyStream, SocketAddr), AioductError> {
+        race::<R, _, _, _, _>(
+            addrs,
+            TransportKind::Tcp,
+            records,
+            test_ticket,
+            |ticket, addr, started| async move {
+                let ticket = ticket.with_start(started);
+                crate::runtime::transport::connect_local::<R, ScriptedConnector>(
+                    connector, addr, None, ticket,
+                )
+                .await
+                .map_err(AioductError::Io)
+            },
+        )
+        .await
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    fn dual_stack_three_addrs() -> [SocketAddr; 3] {
+        [
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+        ]
+    }
+
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# In order
+    //# to avoid unreasonable network load, connection attempts SHOULD NOT be
+    //# made simultaneously.  Instead, one connection attempt to a single
+    //# address is started first, followed by the others in the list, one at
+    //# a time.  Starting a new connection attempt does not affect previous
+    //# attempts, as multiple connection attempts may occur in parallel.
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# Once one of the connection attempts succeeds (generally when the TCP
+    //# handshake completes), all other connections attempts that have not
+    //# yet succeeded SHOULD be canceled.
+    //= references/rfc/rfc8305.txt#section-5
+    //= type=test
+    //# Any address that was not yet
+    //# attempted as a connection SHOULD be ignored.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    async fn assert_staggered_race_and_loser_cancellation<R: RuntimeCompletion>(
+        run_race: impl AsyncFn(
+            &ScriptedConnector,
+            &[SocketAddr],
+            Option<&CandidateRecords>,
+        ) -> Result<(DummyStream, SocketAddr), AioductError>,
+    ) {
+        let addrs = dual_stack_three_addrs();
+
+        // Case 1: second attempt wins after Connection Attempt Delay; first stays alive
+        // in parallel until second succeeds, then is cancelled; third is never attempted.
+        {
+            let (started_tx, mut attempts) = mpsc::unbounded_channel();
+            let connector = ScriptedConnector {
+                started: started_tx,
+            };
+            let records = CandidateRecords::default();
+            let mut race_fut = pin!(run_race(&connector, &addrs, Some(&records)));
+
+            let check =
+                async {
+                    let mut first = None::<ScriptedAttempt>;
+                    let mut second_finished = None::<oneshot::Receiver<()>>;
+                    let handle = |attempt: ScriptedAttempt,
+                              first: &mut Option<ScriptedAttempt>,
+                              second_finished: &mut Option<oneshot::Receiver<()>>| {
+                    if first.is_none() {
+                        *first = Some(attempt);
+                    } else if second_finished.is_none() {
+                        let first_ref = first.as_mut().unwrap();
+                        assert_eq!(first_ref.addr, addrs[0]);
+                        assert_eq!(attempt.addr, addrs[1]);
+                        assert!(
+                            attempt
+                                .started_at
+                                .saturating_duration_since(first_ref.started_at)
+                                >= HAPPY_EYEBALLS_DELAY.saturating_sub(Duration::from_millis(15)),
+                            "second attempt started too early"
+                        );
+                        assert!(
+                            first_ref.cancelled.try_recv().is_err(),
+                            "starting second attempt must keep first attempt alive"
+                        );
+                        attempt.outcome.send(Ok(())).unwrap();
+                        *second_finished = Some(attempt.finished);
+                    } else {
+                        panic!("unattempted third address {} should be ignored", attempt.addr);
+                    }
+                };
+                    let winner = poll_fn(|cx| {
+                        while let Ok(attempt) = attempts.try_recv() {
+                            handle(attempt, &mut first, &mut second_finished);
+                        }
+                        if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
+                            return Poll::Ready(result.unwrap().1);
+                        }
+                        if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                            handle(attempt, &mut first, &mut second_finished);
+                            cx.waker().wake_by_ref();
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+
+                    assert_eq!(winner, addrs[1]);
+                    let first = first.expect("first attempt should have started");
+                    assert!(
+                        second_finished
+                            .expect("second attempt should have started")
+                            .await
+                            .is_ok()
+                    );
+                    assert!(
+                        first.cancelled.await.is_ok(),
+                        "losing first attempt must be cancelled on second success"
+                    );
+                    assert!(
+                        first.finished.await.is_ok(),
+                        "losing first attempt must finish disposal"
+                    );
+                    assert!(
+                        attempts.try_recv().is_err(),
+                        "third address must remain unattempted"
+                    );
+                    let recorded = records.0.lock().unwrap().clone();
+                    assert!(recorded.contains(&(0, "started")));
+                    assert!(recorded.contains(&(1, "started")));
+                    assert!(recorded.contains(&(1, "succeeded")));
+                    assert!(recorded.contains(&(0, "cancelled")));
+                    assert!(!recorded.iter().any(|&(seq, _)| seq == 2));
+                };
+            race_deadline(check, R::sleep(Duration::from_secs(5)))
+                .await
+                .expect("staggered race case 1 timed out");
+        }
+
+        // Case 2: first attempt wins AFTER second attempt has already started;
+        // second attempt is cancelled and third is never attempted.
+        {
+            let (started_tx, mut attempts) = mpsc::unbounded_channel();
+            let connector = ScriptedConnector {
+                started: started_tx,
+            };
+            let mut race_fut = pin!(run_race(&connector, &addrs, None));
+
+            let check =
+                async {
+                    let mut first = None::<ScriptedAttempt>;
+                    let mut second = None::<ScriptedAttempt>;
+                    let winner =
+                        poll_fn(|cx| {
+                            let handle = |attempt: ScriptedAttempt,
+                                  first: &mut Option<ScriptedAttempt>,
+                                  second: &mut Option<ScriptedAttempt>| {
+                        if first.is_none() {
+                            *first = Some(attempt);
+                        } else if second.is_none() {
+                            let first_ref = first.as_mut().unwrap();
+                            assert!(
+                                first_ref.cancelled.try_recv().is_err(),
+                                "first attempt must remain alive while second starts"
+                            );
+                            let first_owned = first.take().unwrap();
+                            first_owned.outcome.send(Ok(())).unwrap();
+                            *second = Some(attempt);
+                        } else {
+                            panic!("unattempted third address {} should be ignored", attempt.addr);
+                        }
+                    };
+                            while let Ok(attempt) = attempts.try_recv() {
+                                handle(attempt, &mut first, &mut second);
+                            }
+                            if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
+                                return Poll::Ready(result.unwrap().1);
+                            }
+                            if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                                handle(attempt, &mut first, &mut second);
+                                cx.waker().wake_by_ref();
+                            }
+                            Poll::Pending
+                        })
+                        .await;
+
+                    assert_eq!(winner, addrs[0]);
+                    let second = second.expect("second attempt should have started");
+                    assert!(
+                        second.cancelled.await.is_ok(),
+                        "losing second attempt must be cancelled when first wins"
+                    );
+                    assert!(
+                        second.finished.await.is_ok(),
+                        "losing second attempt must finish disposal"
+                    );
+                    assert!(
+                        attempts.try_recv().is_err(),
+                        "third address must remain unattempted"
+                    );
+                };
+            race_deadline(check, R::sleep(Duration::from_secs(5)))
+                .await
+                .expect("staggered race case 2 timed out");
+        }
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    async fn assert_latest_failure_advances_while_older_stays_pending<R: RuntimeCompletion>(
+        run_race: impl AsyncFn(
+            &ScriptedConnector,
+            &[SocketAddr],
+            Option<&CandidateRecords>,
+        ) -> Result<(DummyStream, SocketAddr), AioductError>,
+    ) {
+        let addrs = dual_stack_three_addrs();
+        let (started_tx, mut attempts) = mpsc::unbounded_channel();
+        let connector = ScriptedConnector {
+            started: started_tx,
+        };
+        let mut race_fut = pin!(run_race(&connector, &addrs, None));
+
+        let check = async {
+            let mut first = None::<ScriptedAttempt>;
+            let mut second_started_at = None::<Instant>;
+            let mut third_started_at = None::<Instant>;
+
+            let winner = poll_fn(|cx| {
+                let handle = |attempt: ScriptedAttempt,
+                              first: &mut Option<ScriptedAttempt>,
+                              second_started_at: &mut Option<Instant>,
+                              third_started_at: &mut Option<Instant>| {
+                    if first.is_none() {
+                        assert_eq!(attempt.addr, addrs[0]);
+                        *first = Some(attempt);
+                    } else if second_started_at.is_none() {
+                        assert_eq!(attempt.addr, addrs[1]);
+                        *second_started_at = Some(attempt.started_at);
+                        // Fail the latest attempt immediately while the older attempt stays pending.
+                        attempt
+                            .outcome
+                            .send(Err(io::Error::from(io::ErrorKind::ConnectionRefused)))
+                            .unwrap();
+                    } else if third_started_at.is_none() {
+                        assert_eq!(attempt.addr, addrs[2]);
+                        *third_started_at = Some(attempt.started_at);
+                        assert!(
+                            first.as_mut().unwrap().cancelled.try_recv().is_err(),
+                            "older attempt must remain alive while third starts"
+                        );
+                        attempt.outcome.send(Ok(())).unwrap();
+                    } else {
+                        panic!("unexpected extra attempt for {}", attempt.addr);
+                    }
+                };
+                while let Ok(attempt) = attempts.try_recv() {
+                    handle(
+                        attempt,
+                        &mut first,
+                        &mut second_started_at,
+                        &mut third_started_at,
+                    );
+                }
+                if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
+                    return Poll::Ready(result.unwrap().1);
+                }
+                if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                    handle(
+                        attempt,
+                        &mut first,
+                        &mut second_started_at,
+                        &mut third_started_at,
+                    );
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            })
+            .await;
+
+            assert_eq!(winner, addrs[2]);
+            let spacing = third_started_at
+                .unwrap()
+                .saturating_duration_since(second_started_at.unwrap());
+            assert!(
+                spacing >= MIN_ATTEMPT_DELAY,
+                "third attempt violated RFC 8305 minimum 10ms spacing: {spacing:?}"
+            );
+            assert!(
+                spacing < Duration::from_millis(150),
+                "third attempt waited out Connection Attempt Delay after second failed: {spacing:?}"
+            );
+            let first = first.unwrap();
+            assert!(
+                first.cancelled.await.is_ok(),
+                "older pending attempt must be cancelled once third wins"
+            );
+            assert!(first.finished.await.is_ok());
+        };
+        race_deadline(check, R::sleep(Duration::from_secs(5)))
+            .await
+            .expect("latest failure advance test timed out");
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    async fn assert_older_failure_does_not_shorten_latest_delay<R: RuntimeCompletion>(
+        run_race: impl AsyncFn(
+            &ScriptedConnector,
+            &[SocketAddr],
+            Option<&CandidateRecords>,
+        ) -> Result<(DummyStream, SocketAddr), AioductError>,
+    ) {
+        let addrs = dual_stack_three_addrs();
+        let (started_tx, mut attempts) = mpsc::unbounded_channel();
+        let connector = ScriptedConnector {
+            started: started_tx,
+        };
+        let mut race_fut = pin!(run_race(&connector, &addrs, None));
+
+        let check = async {
+            let mut first = None::<ScriptedAttempt>;
+            let mut second = None::<ScriptedAttempt>;
+            let mut wait_after_first_fail = pin!(None::<R::Sleep>);
+
+            let winner = poll_fn(|cx| {
+                let handle =
+                    |attempt: ScriptedAttempt,
+                     first: &mut Option<ScriptedAttempt>,
+                     second: &mut Option<ScriptedAttempt>,
+                     wait: &mut std::pin::Pin<&mut Option<R::Sleep>>| {
+                        if first.is_none() {
+                            assert_eq!(attempt.addr, addrs[0]);
+                            *first = Some(attempt);
+                        } else if second.is_none() {
+                            assert_eq!(attempt.addr, addrs[1]);
+                            // Fail the OLDER attempt immediately after the second starts.
+                            let first_owned = first.take().unwrap();
+                            first_owned
+                                .outcome
+                                .send(Err(io::Error::from(io::ErrorKind::ConnectionRefused)))
+                                .unwrap();
+                            *second = Some(attempt);
+                            wait.set(Some(R::sleep(Duration::from_millis(80))));
+                        } else {
+                            panic!(
+                                "third attempt {} started early after older attempt failed",
+                                attempt.addr
+                            );
+                        }
+                    };
+                while let Ok(attempt) = attempts.try_recv() {
+                    handle(attempt, &mut first, &mut second, &mut wait_after_first_fail);
+                }
+                if let Some(timer) = wait_after_first_fail.as_mut().as_pin_mut()
+                    && timer.poll(cx).is_ready()
+                {
+                    wait_after_first_fail.set(None);
+                    // 80 ms after the older attempt failed (> 10 ms min spacing,
+                    // < 250 ms Connection Attempt Delay): third must NOT have
+                    // started, and second can now win cleanly.
+                    second.take().unwrap().outcome.send(Ok(())).unwrap();
+                }
+                if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
+                    return Poll::Ready(result.unwrap().1);
+                }
+                if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                    handle(attempt, &mut first, &mut second, &mut wait_after_first_fail);
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            })
+            .await;
+
+            assert_eq!(winner, addrs[1]);
+            assert!(
+                attempts.try_recv().is_err(),
+                "third address must never have been attempted"
+            );
+        };
+        race_deadline(check, R::sleep(Duration::from_secs(5)))
+            .await
+            .expect("older failure preserves latest delay test timed out");
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn staggered_race_cancels_losers_and_ignores_unattempted_across_runtimes() {
+        #[cfg(feature = "tokio")]
+        crate::runtime::TokioRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
+            crate::runtime::TokioRuntime,
+        >(
+            race_scripted_send::<crate::runtime::TokioRuntime>,
+        ))
+        .unwrap();
+        #[cfg(feature = "smol")]
+        crate::runtime::SmolRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
+            crate::runtime::SmolRuntime,
+        >(
+            race_scripted_send::<crate::runtime::SmolRuntime>
+        ))
+        .unwrap();
+        #[cfg(feature = "compio")]
+        crate::runtime::CompioRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
+            crate::runtime::CompioRuntime,
+        >(
+            race_scripted_local::<crate::runtime::CompioRuntime>,
+        ))
+        .unwrap();
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn latest_failure_advances_next_attempt_while_older_stays_pending_across_runtimes() {
+        #[cfg(feature = "tokio")]
+        crate::runtime::TokioRuntime::block_on(
+            assert_latest_failure_advances_while_older_stays_pending::<crate::runtime::TokioRuntime>(
+                race_scripted_send::<crate::runtime::TokioRuntime>,
+            ),
+        )
+        .unwrap();
+        #[cfg(feature = "smol")]
+        crate::runtime::SmolRuntime::block_on(
+            assert_latest_failure_advances_while_older_stays_pending::<crate::runtime::SmolRuntime>(
+                race_scripted_send::<crate::runtime::SmolRuntime>,
+            ),
+        )
+        .unwrap();
+        #[cfg(feature = "compio")]
+        crate::runtime::CompioRuntime::block_on(
+            assert_latest_failure_advances_while_older_stays_pending::<
+                crate::runtime::CompioRuntime,
+            >(race_scripted_local::<crate::runtime::CompioRuntime>),
+        )
+        .unwrap();
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn older_attempt_failure_does_not_shorten_latest_delay_across_runtimes() {
+        #[cfg(feature = "tokio")]
+        crate::runtime::TokioRuntime::block_on(
+            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::TokioRuntime>(
+                race_scripted_send::<crate::runtime::TokioRuntime>,
+            ),
+        )
+        .unwrap();
+        #[cfg(feature = "smol")]
+        crate::runtime::SmolRuntime::block_on(
+            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::SmolRuntime>(
+                race_scripted_send::<crate::runtime::SmolRuntime>,
+            ),
+        )
+        .unwrap();
+        #[cfg(feature = "compio")]
+        crate::runtime::CompioRuntime::block_on(
+            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::CompioRuntime>(
+                race_scripted_local::<crate::runtime::CompioRuntime>,
+            ),
+        )
+        .unwrap();
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn simultaneous_readiness_returns_winner_and_drops_loser() {
+        #[cfg(feature = "tokio")]
+        check_simultaneous_readiness::<crate::runtime::TokioRuntime>();
+        #[cfg(feature = "smol")]
+        check_simultaneous_readiness::<crate::runtime::SmolRuntime>();
+        #[cfg(feature = "compio")]
+        check_simultaneous_readiness::<crate::runtime::CompioRuntime>();
+    }
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    fn check_simultaneous_readiness<R: RuntimeCompletion>() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let addrs = dual_stack_three_addrs();
+
+        // Both in-flight attempts ready on the same poll -> first wins, second dropped, third never reserved.
+        let both_ready = Arc::new(AtomicBool::new(false));
+        let loser_dropped = Arc::new(AtomicBool::new(false));
+        let reserved = Arc::new(Mutex::new(Vec::new()));
+        let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
+            &addrs,
+            /* solo_first */ false,
+            |addr| {
+                reserved.lock().unwrap().push(addr);
+                std::future::ready(Ok(Some(())))
+            },
+            |(), addr, _, started| {
+                let both_ready = Arc::clone(&both_ready);
+                let loser_dropped = Arc::clone(&loser_dropped);
+                ControlFlow::Continue(started.observe(async move {
+                    let _guard = (addr == addrs[1]).then(|| DropFlag(loser_dropped));
+                    let mut armed = false;
+                    poll_fn(|cx| {
+                        if addr == addrs[1] && !armed {
+                            armed = true;
+                            both_ready.store(true, Ordering::SeqCst);
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        if both_ready.load(Ordering::SeqCst) {
+                            Poll::Ready(Attempt::Connected(()))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }))
+            },
+        ))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner.1, addrs[0]);
+        assert!(loser_dropped.load(Ordering::SeqCst));
+        assert_eq!(*reserved.lock().unwrap(), vec![addrs[0], addrs[1]]);
+
+        // First fails and second succeeds on the same poll -> second wins, third never reserved.
+        let trigger = Arc::new(AtomicBool::new(false));
+        let reserved = Arc::new(Mutex::new(Vec::new()));
+        let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
+            &addrs,
+            /* solo_first */ false,
+            |addr| {
+                reserved.lock().unwrap().push(addr);
+                std::future::ready(Ok(Some(())))
+            },
+            |(), addr, _, started| {
+                let trigger = Arc::clone(&trigger);
+                ControlFlow::Continue(started.observe(async move {
+                    let mut armed = false;
+                    poll_fn(|cx| {
+                        if addr == addrs[1] && !armed {
+                            armed = true;
+                            trigger.store(true, Ordering::SeqCst);
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        if trigger.load(Ordering::SeqCst) {
+                            if addr == addrs[0] {
+                                Poll::Ready(Attempt::RetryableFailure(
+                                    io::Error::from(io::ErrorKind::ConnectionRefused).into(),
+                                ))
+                            } else {
+                                Poll::Ready(Attempt::Connected(()))
+                            }
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }))
+            },
+        ))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner.1, addrs[1]);
+        assert_eq!(*reserved.lock().unwrap(), vec![addrs[0], addrs[1]]);
     }
 }
