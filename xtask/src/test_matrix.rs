@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Deserialize;
 
@@ -437,7 +437,7 @@ fn load_or_collect_nextest_json(
             .map_err(|err| format!("failed to read `{}`: {err}", path.display()));
     }
 
-    let output = Command::new("cargo")
+    let output = crate::clean_cargo_command()
         .args([
             "nextest",
             "list",

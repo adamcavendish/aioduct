@@ -71,6 +71,7 @@ fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .connect_timeout(Duration::from_millis(150))
         .timeout(Duration::from_secs(5))
 }
@@ -83,6 +84,7 @@ async fn equivalent_default_ports_share_an_alt_svc_origin() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .resolver(move |request: ResolveRequest| async move {
             let addr = if request.port == quic.port() {
                 quic
@@ -1016,13 +1018,13 @@ async fn check_abandoned_version_fallback(position: RetryPosition, abandonment: 
         .header(http::header::HOST, "downstream.example")
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
-    let first_byte = Duration::from_millis(400);
+    let first_byte = Duration::from_millis(200);
     let mut first = client
         .forward(incoming)
         .upstream(&upstream)
         .first_byte_timeout(first_byte);
     if abandonment == Abandonment::Expire {
-        first = first.timeout(Duration::from_millis(1500));
+        first = first.timeout(Duration::from_millis(600));
     }
     let mut first = Box::pin(first.send());
     poll_until_queued(&client, first.as_mut(), 1).await;

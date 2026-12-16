@@ -20,38 +20,6 @@ use crate::common::valid_forward_request;
 // =============================================================================
 
 #[tokio::test]
-async fn forward_h2c_to_h2_upstream() {
-    let (addr, _counter) = h2_server_with(|req| async move {
-        let version = format!("{:?}", req.version());
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(version))))
-    })
-    .await;
-
-    // Client without http2_prior_knowledge — uses h1 by default
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let incoming_req = http::Request::builder()
-        .method("POST")
-        .uri("/grpc.Service/Method")
-        .body(Full::new(Bytes::from("request body")))
-        .unwrap();
-
-    let resp = client
-        .forward(valid_forward_request(incoming_req))
-        .upstream(
-            format!("http://127.0.0.1:{}", addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .h2c()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), "HTTP/2.0");
-}
-
-#[tokio::test]
 async fn forward_adaptive_h2c_to_h2_server() {
     let (addr, _counter) = h2_server_with(|req| async move {
         let version = format!("{:?}", req.version());
@@ -169,39 +137,6 @@ async fn forward_adaptive_h2c_falls_back_to_h1() {
         (2, 2),
         "one rejected H2 probe and one reused H1 fallback"
     );
-}
-
-#[tokio::test]
-async fn forward_h2c_preserves_request_body() {
-    let (addr, _counter) = h2_server_with(|req| async move {
-        use http_body_util::BodyExt;
-        let body = req.into_body().collect().await.unwrap().to_bytes();
-        Ok::<_, Infallible>(Response::new(Full::new(body)))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let payload = "hello gRPC body content";
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/grpc.Service/Echo")
-        .body(Full::new(Bytes::from(payload)))
-        .unwrap();
-
-    let resp = client
-        .forward(valid_forward_request(req))
-        .upstream(
-            format!("http://127.0.0.1:{}", addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .h2c()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), payload);
 }
 
 #[tokio::test]
@@ -586,40 +521,6 @@ async fn forward_adaptive_h2c_probe_cache_isolates_authorities() {
 }
 
 #[tokio::test]
-async fn forward_h2c_query_string_preserved() {
-    let (addr, _counter) = h2_server_with(|req| async move {
-        let pq = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str().to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(pq))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let req = http::Request::builder()
-        .method("GET")
-        .uri("/search?q=grpc&limit=10")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-
-    let resp = client
-        .forward(valid_forward_request(req))
-        .upstream(
-            format!("http://127.0.0.1:{}", addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .h2c()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.text().await.unwrap(), "/search?q=grpc&limit=10");
-}
-
-#[tokio::test]
 async fn forward_mixed_h1_h2c_pool_isolation() {
     // Start both an h1 server and an h2 server
     let (h1_addr, _counter) = h1_server_with(|req| async move {
@@ -696,4 +597,64 @@ async fn forward_mixed_h1_h2c_pool_isolation() {
         .unwrap();
 
     assert_eq!(resp.text().await.unwrap(), "HTTP/1.1");
+}
+
+#[tokio::test]
+async fn adaptive_h2c_probe_error_connects_h1_fallback() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let connection_count = Arc::new(AtomicU32::new(0));
+    let connection_count_clone = connection_count.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let n = connection_count_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                drop(stream);
+            } else {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nh1 fallback";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let incoming = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("/probe-err-test")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+
+    let resp = client
+        .forward(valid_forward_request(incoming))
+        .upstream(format!("http://{addr}"))
+        .adaptive_h2c()
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "h1 fallback");
+    assert!(
+        connection_count.load(Ordering::SeqCst) >= 2,
+        "should open at least 2 connections (probe + fallback)"
+    );
 }

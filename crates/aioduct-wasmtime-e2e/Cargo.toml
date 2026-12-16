@@ -1,0 +1,24 @@
+[package]
+name = "aioduct-wasmtime-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["tokio"]
+tokio = ["aioduct/tokio"]
+smol = ["aioduct/smol"]
+compio = ["aioduct/compio"]
+
+[dependencies]
+aioduct = { workspace = true, features = ["wasmtime"] }
+
+[dev-dependencies]
+aioduct-test-support.workspace = true
+http.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "time", "macros", "io-util"] }
+wasmtime = { workspace = true, features = ["async", "component-model", "cranelift"] }
+wasmtime-wasi = { workspace = true, features = ["p2"] }
+wasmtime-wasi-http = { workspace = true, features = ["p2"] }

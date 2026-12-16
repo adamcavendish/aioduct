@@ -22,6 +22,7 @@ async fn hold_only_quic_stream(max_waiters: usize) -> HeldQuicRequest {
     let release = finish.clone();
     let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(25));
     transport.max_concurrent_bidi_streams(1u32.into());
     let (server, _, count) = h3_server_streaming_with_transport(
         Arc::new(transport),
@@ -51,6 +52,7 @@ async fn hold_only_quic_stream(max_waiters: usize) -> HeldQuicRequest {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
         .pool_max_waiters(max_waiters)
@@ -333,6 +335,7 @@ async fn abandoned_stream_stays_charged_beside_a_live_response() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -368,6 +371,7 @@ async fn exhausted_h3_connection_serves_its_waiter_on_a_fresh_connection_after_s
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(wait_timeout)
@@ -422,6 +426,7 @@ async fn queued_h3_requests_keep_their_order_across_connection_retirement() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -506,6 +511,7 @@ async fn finite_h3_budget_reuses_remaining_slots_then_retires_without_a_waiter()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
         .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -660,6 +666,7 @@ async fn response_eof_keeps_a_detached_upload_live_while_a_fresh_dial_waits() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_connection_wait_timeout(Duration::from_secs(3))

@@ -16,53 +16,6 @@ use aioduct_test_server::h1::h1_server_with;
 use aioduct::SameSite;
 
 #[tokio::test]
-async fn test_cookie_jar_stores_and_sends() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let cookie = req
-            .headers()
-            .get("cookie")
-            .map(|v| v.to_str().unwrap_or("").to_owned())
-            .unwrap_or_default();
-
-        if req.uri().path() == "/set" {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("set-cookie", "session=abc123; Path=/")
-                    .body(Full::new(Bytes::from("cookie set")))
-                    .unwrap(),
-            )
-        } else {
-            Ok(Response::new(Full::new(Bytes::from(format!(
-                "cookies={cookie}"
-            )))))
-        }
-    })
-    .await;
-
-    let jar = aioduct::CookieJar::new();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cookie_jar(jar)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/set"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "cookie set");
-
-    let resp = client
-        .get(&format!("http://{addr}/check"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "cookies=session=abc123");
-}
-#[tokio::test]
 async fn test_cookie_jar_multiple_cookies() {
     let (addr, _counter) = h1_server_with(|req| async move {
         let cookie = req

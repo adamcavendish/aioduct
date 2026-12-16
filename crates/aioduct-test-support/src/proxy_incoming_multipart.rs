@@ -20,9 +20,9 @@ const MULTIPART_FILE_PREFIX: &[u8] = b"%PDF-1.4\nproxied real Incoming upload\n"
 const MULTIPART_FILE_SUFFIX: &[u8] = b"%%EOF\n";
 // Large enough to exceed the proxy's constrained receive buffer repeatedly,
 // without making instrumented full-suite runs spend most of their time in TLS.
-const BACKPRESSURE_PADDING_BYTES: usize = 512 * 1024;
+const BACKPRESSURE_PADDING_BYTES: usize = 256 * 1024;
 const HTTPS_PROXY_TUNNEL_CHUNK_BYTES: usize = 8 * 1024;
-const HTTPS_PROXY_TUNNEL_DELAY: Duration = Duration::from_millis(2);
+const HTTPS_PROXY_TUNNEL_DELAY: Duration = Duration::from_millis(1);
 
 #[derive(Clone)]
 pub struct ThreadPhase(Arc<std::sync::Mutex<&'static str>>);
@@ -237,6 +237,7 @@ impl HttpsConnectProxy {
                             },
                             accepted = listener.accept() => {
                                 let (tcp, _) = accepted.unwrap();
+                                let _ = tcp.set_nodelay(true);
                                 socket2::SockRef::from(&tcp)
                                     .set_recv_buffer_size(HTTPS_PROXY_TUNNEL_CHUNK_BYTES)
                                     .expect("HTTPS proxy receive buffer should be configurable");
@@ -291,6 +292,7 @@ impl HttpsConnectProxy {
                                     else {
                                         return;
                                     };
+                                    let _ = upstream.set_nodelay(true);
                                     if client
                                         .write_all(
                                             b"HTTP/1.1 200 Connection Established\r\n\r\n",
@@ -510,6 +512,7 @@ impl HttpsMultipartOrigin {
                             },
                             accepted = listener.accept() => {
                                 let (stream, _) = accepted.unwrap();
+                                let _ = stream.set_nodelay(true);
                                 let connection_id = server_observations
                                     .connections
                                     .fetch_add(1, Ordering::SeqCst)

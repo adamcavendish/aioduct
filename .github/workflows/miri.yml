@@ -30,8 +30,16 @@ jobs:
       
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
-      
+          components: miri, rust-src
+
+      - name: Cache Miri sysroot
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            miri-sysroot-${{ runner.os }}-
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: miri

@@ -253,6 +253,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioduct-wasmtime-e2e"
+version = "0.2.6"
+dependencies = [
+ "aioduct",
+ "aioduct-test-support",
+ "http",
+ "tokio",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wasmtime-wasi-http",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

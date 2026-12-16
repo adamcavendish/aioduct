@@ -4,63 +4,6 @@ use super::common::{
 // ── Pool Reuse ─────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn h1_reuse_after_body_consumed() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = client();
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(
-        counter.connections(),
-        1,
-        "should reuse connection after body consumed"
-    );
-}
-
-#[tokio::test]
-async fn h1_no_reuse_when_body_dropped() {
-    let (addr, _counter) = aioduct_test_server::h1::h1_large_body_server(1024 * 1024).await;
-    let client = client_with_timeout(Duration::from_secs(5));
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    drop(resp);
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.bytes().await.unwrap();
-}
-
-#[tokio::test]
-async fn h1_concurrent_sequential_no_leak() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = client();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..20 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert!(
-        counter.connections() <= 2,
-        "20 sequential GETs with body read should reuse connections, got {} connections",
-        counter.connections()
-    );
-}
-
-#[tokio::test]
 async fn h1_large_body_then_reuse() {
     let body_size = 1024 * 1024;
     let (addr, counter) = aioduct_test_server::h1::h1_large_body_server(body_size).await;
@@ -80,88 +23,6 @@ async fn h1_large_body_then_reuse() {
         counter.connections(),
         1,
         "should reuse after large body fully consumed"
-    );
-}
-
-#[tokio::test]
-async fn h2_reuse_across_sequential() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..5 {
-        let resp = client
-            .get(&url)
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(
-        counter.connections(),
-        1,
-        "5 sequential H2 requests should use 1 connection"
-    );
-}
-
-#[tokio::test]
-async fn h2_multiplex_concurrent() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    // Establish the H2 connection first so it's in the pool.
-    let resp = client
-        .get(&url)
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // Fire 10 concurrent requests — all should succeed.
-    let mut handles = Vec::new();
-    for _ in 0..10 {
-        let client = client.clone();
-        let url = url.clone();
-        handles.push(tokio::spawn(async move {
-            let resp = client
-                .get(&url)
-                .unwrap()
-                .h2c_prior_knowledge()
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), 200);
-            let _ = resp.text().await.unwrap();
-        }));
-    }
-    for h in handles {
-        h.await.unwrap();
-    }
-
-    assert_eq!(counter.requests(), 11);
-    // H2 must multiplex concurrent requests over a single connection.
-    // The pool must clone the send-request handle on checkout rather
-    // than removing the connection from the pool.
-    assert_eq!(
-        counter.connections(),
-        1,
-        "H2 concurrent requests must use 1 connection for all parallel streams, \
-         got {} connections",
-        counter.connections()
     );
 }
 
@@ -216,52 +77,6 @@ async fn h2_large_body_then_reuse() {
 
 // ── Pool Bypass ────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn no_connection_reuse_opens_fresh_each_time() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .no_connection_reuse()
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..3 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(
-        counter.connections(),
-        3,
-        "no_connection_reuse should open 3 fresh connections"
-    );
-}
-
-#[tokio::test]
-async fn no_connection_reuse_skips_checkin() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .no_connection_reuse()
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(
-        counter.connections(),
-        2,
-        "no_connection_reuse should not pool connections"
-    );
-}
-
 // ── Pool Eviction / Idle ───────────────────────────────────────────────
 
 #[tokio::test]
@@ -290,55 +105,7 @@ async fn idle_timeout_evicts_connection() {
     );
 }
 
-#[tokio::test]
-async fn max_idle_per_host_limits_pool() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_idle_connections_per_key(1)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..5 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert!(
-        counter.connections() <= 2,
-        "max_idle_per_host(1) with sequential requests should still reuse, got {} connections",
-        counter.connections()
-    );
-}
-
 // ── Slow / Partial Body Timing ─────────────────────────────────────────
-
-// #210: pool_max_idle_connections_per_key(0) should disable connection pooling entirely.
-#[tokio::test]
-async fn pool_max_idle_zero_disables_reuse() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_idle_connections_per_key(0)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..3 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(
-        counter.connections(),
-        3,
-        "pool_max_idle_connections_per_key(0) should open a fresh connection every time, got {}",
-        counter.connections()
-    );
-}
 
 #[tokio::test]
 async fn h1_slow_chunked_body_no_pool_corruption() {
@@ -358,129 +125,58 @@ async fn h1_slow_chunked_body_no_pool_corruption() {
     assert_eq!(body2.len(), 1000);
 }
 
-#[tokio::test]
-async fn h1_body_stream_partial_read_then_drop() {
-    let (addr, _counter) = aioduct_test_server::h1::h1_large_body_server(10_000).await;
-    let client = client_with_timeout(Duration::from_secs(5));
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    drop(resp);
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let body = resp.bytes().await.unwrap();
-    assert_eq!(body.len(), 10_000);
-}
-
 // ── Connection Not Pooled After Upgrade ────────────────────────────────
 
 #[tokio::test]
 async fn h1_upgrade_101_not_pooled() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let addr = aioduct_test_server::raw::raw_streaming_server(|_req, mut stream| async move {
-        let response = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-        let _ = stream.write_all(response).await;
-        let mut buf = [0u8; 256];
-        let _ = stream.read(&mut buf).await;
-        let _ = stream.write_all(b"echo").await;
-        let _ = stream.shutdown().await;
-    })
-    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let (addr2, counter) = aioduct_test_server::h1::h1_server().await;
-    let _ = addr;
-    let _ = addr2;
-    let _ = counter;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let _ = done_rx.await;
+    });
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get(&format!("http://{addr}/ws"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+    drop(resp);
+    assert_eq!(
+        client.pool_stats().reusable_connections,
+        0,
+        "101 Switching Protocols connection must not be returned to the idle pool"
+    );
+    let _ = done_tx.send(());
 }
 
 // ── H1 Connection: close header ────────────────────────────────────────
 
-#[tokio::test]
-async fn h1_connection_close_prevents_reuse() {
-    use bytes::Bytes;
-    use http_body_util::Full;
-    use hyper::Response;
-    use std::convert::Infallible;
-
-    let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_req| async {
-        let resp = Response::builder()
-            .header("Connection", "close")
-            .body(Full::new(Bytes::from("ok")))
-            .unwrap();
-        Ok::<_, Infallible>(resp)
-    })
-    .await;
-
-    let client = client();
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(
-        counter.connections(),
-        2,
-        "Connection: close should prevent reuse"
-    );
-}
-
 // ── H1 Keep-Alive Reuse Across Multiple Requests ──────────────────────
 
-#[tokio::test]
-async fn h1_keepalive_reuse_multiple() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = client();
-    let url = format!("http://{addr}/");
-
-    for i in 0..10 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200, "request {i} failed");
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(
-        counter.connections(),
-        1,
-        "10 sequential keep-alive requests should reuse 1 connection"
-    );
-}
-
 // ── H2 Connection Reuse Verified ──────────────────────────────────────
-
-#[tokio::test]
-async fn h2_connection_reuse_verified() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..5 {
-        let resp = client
-            .get(&url)
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(counter.connections(), 1);
-    assert_eq!(counter.requests(), 5);
-}
 
 // ── POST Body Reuse ───────────────────────────────────────────────────
 

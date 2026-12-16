@@ -31,33 +31,6 @@ async fn h1_repeated_body_drop_does_not_leak_connections() {
         "20 body-drop cycles + 1 clean request should not open more than ~25 connections, got {conns}"
     );
 }
-// H1 connection should be reused after body is fully consumed.
-#[tokio::test]
-async fn h1_connection_ready_after_body_consumed() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_connections_per_key(1)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(
-        counter.connections(),
-        1,
-        "H1 connection should be reused after body is fully consumed"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h1_multi_thread_sequential_get_and_head_reuse_single_connection() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
@@ -194,37 +167,6 @@ async fn h1_head_response_connection_reuse() {
         1,
         "HEAD response (no body) should allow connection reuse, got {} connections",
         counter.connections()
-    );
-}
-// Connection: close on every response should force a new connection each time.
-#[tokio::test]
-async fn connection_close_every_response_forces_new_connections() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_req| async {
-        let resp = Response::builder()
-            .header("Connection", "close")
-            .body(Full::new(Bytes::from("ok")))
-            .unwrap();
-        Ok::<_, Infallible>(resp)
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..20 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(
-        counter.connections(),
-        20,
-        "Every response with Connection: close should force a new connection"
     );
 }
 // H1 parallel downloads should need multiple connections (no multiplexing).

@@ -8,6 +8,13 @@ mod dns_tests;
 mod endpoint_dispatch;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod http2_keep_alive;
+#[cfg(all(
+    feature = "tokio",
+    feature = "doh",
+    feature = "dot",
+    feature = "rustls"
+))]
+mod manual_doh_dot;
 #[cfg(feature = "tokio")]
 mod tokio_cases;
 #[cfg(all(

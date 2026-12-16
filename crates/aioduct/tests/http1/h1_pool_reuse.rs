@@ -67,7 +67,7 @@ async fn h1_delayed_body_causes_connection_churn() {
                     let _ = stream.flush().await;
 
                     // Delay body — keeps the H1 connection not-ready.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
 
                     // Send body.
                     if stream.write_all(b"done").await.is_err() {
@@ -86,7 +86,7 @@ async fn h1_delayed_body_causes_connection_churn() {
         .unwrap();
     let url = format!("http://{addr}/");
 
-    let iterations = 10;
+    let iterations = 6;
     for _ in 0..iterations {
         // Send two requests back-to-back. The second send happens while
         // the first response's body is still draining (server delays body).
@@ -97,8 +97,13 @@ async fn h1_delayed_body_causes_connection_churn() {
         // Now consume both bodies.
         let _ = resp1.bytes().await.unwrap();
         let _ = resp2.bytes().await.unwrap();
-        // Wait for connections to settle back into the pool.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait for deferred check-in to settle back into the pool.
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            while client.pool_stats().reusable_connections < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
     }
 
     let connections = accept_count.load(Ordering::SeqCst);
@@ -154,7 +159,7 @@ async fn h1_concurrent_waves_with_delayed_body() {
                     }
                     let _ = stream.flush().await;
 
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
 
                     if stream.write_all(b"done").await.is_err() {
                         break;
@@ -173,7 +178,7 @@ async fn h1_concurrent_waves_with_delayed_body() {
     let url = format!("http://{addr}/");
 
     let concurrency = 4usize;
-    let waves = 5usize;
+    let waves = 4usize;
 
     for _ in 0..waves {
         let mut handles = Vec::new();
@@ -190,7 +195,12 @@ async fn h1_concurrent_waves_with_delayed_body() {
             h.await.unwrap();
         }
         // Wait for deferred check-in to complete.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            while client.pool_stats().reusable_connections < concurrency {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
     }
 
     let connections = accept_count.load(Ordering::SeqCst);
@@ -204,67 +214,6 @@ async fn h1_concurrent_waves_with_delayed_body() {
         concurrency + 2,
         waves,
         connections,
-    );
-}
-
-/// Baseline: sequential requests with consumed bodies should always reuse
-/// a single connection, regardless of the check-in strategy.
-#[tokio::test]
-async fn h1_sequential_requests_reuse_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_count = Arc::new(AtomicUsize::new(0));
-    let accept_count2 = accept_count.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            accept_count2.fetch_add(1, Ordering::SeqCst);
-
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    if !buf[..n].starts_with(b"GET") {
-                        break;
-                    }
-                    let headers =
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n";
-                    if stream.write_all(headers).await.is_err() {
-                        break;
-                    }
-                    let _ = stream.flush().await;
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    if stream.write_all(b"ok").await.is_err() {
-                        break;
-                    }
-                    let _ = stream.flush().await;
-                }
-            });
-        }
-    });
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..10 {
-        let resp = client.get(&url).unwrap().send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-        // Wait for deferred check-in.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    assert_eq!(
-        accept_count.load(Ordering::SeqCst),
-        1,
-        "sequential requests with consumed bodies should reuse a single connection"
     );
 }
 

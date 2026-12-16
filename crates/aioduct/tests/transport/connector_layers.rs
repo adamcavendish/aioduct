@@ -15,16 +15,6 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 #[derive(Clone)]
-struct IdentityLayer;
-
-impl<S> Layer<S> for IdentityLayer {
-    type Service = S;
-    fn layer(&self, inner: S) -> S {
-        inner
-    }
-}
-
-#[derive(Clone)]
 struct DelayService<S> {
     inner: S,
     delay: Duration,
@@ -109,45 +99,6 @@ where
             }
         })
     }
-}
-
-#[tokio::test]
-async fn identity_layer() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .connector_layer(IdentityLayer)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
-
-#[tokio::test]
-async fn timeout_layer_fast_connect() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .connector_layer(TimeoutLayer::new(Duration::from_secs(5)))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
 }
 
 #[tokio::test]

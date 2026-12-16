@@ -371,6 +371,12 @@ macro_rules! cache_contract {
                     .unwrap();
                 }
 
+                //= references/rfc/rfc9111.txt#section-4.2.4
+                //= reason=Verifies end-to-end across runtimes that a stale must-revalidate response is revalidated via 304 rather than served stale.
+                //# A cache MUST NOT generate a stale response if it is prohibited by an
+                //# explicit in-protocol directive (e.g., by a no-cache response
+                //# directive, a must-revalidate response directive, or an applicable
+                //# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
                 #[test]
                 fn etag_revalidation_304_reuses_cached_body() {
                     $runtime::block_on(async {

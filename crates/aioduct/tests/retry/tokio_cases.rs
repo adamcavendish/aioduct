@@ -58,80 +58,6 @@ async fn test_retry_on_server_error() {
 }
 
 #[tokio::test]
-async fn retry_uses_configured_method() {
-    let attempts = Arc::new(AtomicU32::new(0));
-    let attempts_for_server = attempts.clone();
-    let (addr, _counter) = h1_server_with(move |req| {
-        let attempts = attempts_for_server.clone();
-        async move {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(req.method(), http::Method::POST);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(500)
-                    .body(Full::new(Bytes::from_static(b"not retried")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .build()
-        .unwrap();
-    let response = client
-        .post(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(1)
-                .initial_backoff(Duration::ZERO),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn test_retry_exhausted() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(503)
-                    .body(Full::new(Bytes::from("unavailable")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(2)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(attempt.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
 async fn test_retry_disabled_on_status() {
     let attempt = Arc::new(AtomicU32::new(0));
     let attempt_clone = attempt.clone();
@@ -168,89 +94,6 @@ async fn test_retry_disabled_on_status() {
     assert_eq!(attempt.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn test_client_default_retry() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n < 1 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("error")))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("ok"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(2)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(attempt.load(Ordering::SeqCst), 2);
-}
-#[tokio::test]
-async fn test_retry_429_too_many_requests() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n < 2 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(429)
-                        .header("retry-after", "0")
-                        .body(Full::new(Bytes::from("rate limited")))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("ok"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(3)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "ok");
-    assert_eq!(attempt.load(Ordering::SeqCst), 3);
-}
 #[tokio::test]
 async fn test_retry_with_budget_exhaustion() {
     let attempt = Arc::new(AtomicU32::new(0));
@@ -368,83 +211,6 @@ async fn test_retry_budget_deposit_on_success() {
     assert_eq!(budget.available(), 5);
 }
 #[tokio::test]
-async fn test_retry_exhaustion_returns_last_error() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(503)
-                    .body(Full::new(Bytes::from("unavailable")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(2)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .send()
-        .await;
-
-    if let Ok(r) = resp {
-        assert!(r.status().is_server_error());
-    }
-    assert_eq!(attempt.load(Ordering::SeqCst), 3);
-}
-#[tokio::test]
-async fn test_retry_with_retry_after_header() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(429)
-                        .header("retry-after", "0")
-                        .body(Full::new(Bytes::from("rate limited")))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("ok"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(2)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(attempt.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
 async fn retryable_final_response_replays_finalized_request() {
     let target_attempts = Arc::new(AtomicU32::new(0));
     let target_attempts_clone = target_attempts.clone();
@@ -514,84 +280,6 @@ async fn retryable_final_response_replays_finalized_request() {
     assert_eq!(origin_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(target_attempts.load(Ordering::SeqCst), 2);
 }
-#[tokio::test]
-async fn test_retry_on_status_disabled_no_retry() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(500)
-                    .body(Full::new(Bytes::from("error")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(3)
-                .retry_on_status(false),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(attempt.load(Ordering::SeqCst), 1);
-}
-#[tokio::test]
-async fn test_client_default_retry_with_recovery() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n < 2 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("error")))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("ok"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(3)
-                .initial_backoff(Duration::from_millis(10)),
-        )
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert!(attempt.load(Ordering::SeqCst) >= 3);
-}
-
 // ── Custom retry classifier ────────────────────────────────────────────────
 
 use aioduct::{RetryDecision, RetryOutcome};
@@ -641,104 +329,6 @@ async fn classifier_forces_retry_on_non_default_status() {
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(resp.text().await.unwrap(), "success");
     assert_eq!(attempt.load(Ordering::SeqCst), 3);
-}
-
-/// A classifier can suppress a retry the built-in rules would perform (503),
-/// returning the error response to the caller after a single attempt.
-#[tokio::test]
-async fn classifier_suppresses_default_retry() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(503)
-                    .body(Full::new(Bytes::from("unavailable")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(5)
-                .initial_backoff(Duration::from_millis(10))
-                .classify(|ctx| match ctx.outcome() {
-                    RetryOutcome::Status(s) if s.as_u16() == 503 => RetryDecision::DoNotRetry,
-                    _ => RetryDecision::UseDefault,
-                }),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        attempt.load(Ordering::SeqCst),
-        1,
-        "classifier DoNotRetry should stop after the first attempt"
-    );
-}
-
-/// A classifier opt-in retries a non-idempotent POST, which the built-in
-/// idempotency rule would never retry on its own.
-#[tokio::test]
-async fn classifier_retries_non_idempotent_post() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n < 1 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("error")))
-                        .unwrap(),
-                )
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("ok"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .post(&format!("http://{addr}/"))
-        .unwrap()
-        .body("payload")
-        .retry(
-            aioduct::RetryConfig::default()
-                .max_retries(3)
-                .initial_backoff(Duration::from_millis(10))
-                .classify(|ctx| match ctx.outcome() {
-                    RetryOutcome::Status(s) if s.is_server_error() => RetryDecision::Retry,
-                    _ => RetryDecision::UseDefault,
-                }),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "ok");
-    assert_eq!(
-        attempt.load(Ordering::SeqCst),
-        2,
-        "explicit classifier opt-in should retry the POST once"
-    );
 }
 
 /// UseDefault on every outcome leaves the built-in behavior unchanged: a 500
@@ -937,4 +527,81 @@ async fn consumed_streaming_body_error_is_not_retried_as_empty() {
     assert!(result.is_err());
     server.await.unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+async fn failing_retry_client() -> (aioduct::TokioClient, Arc<AtomicU32>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let calls = Arc::new(AtomicU32::new(0));
+    let resolutions = calls.clone();
+    let client = aioduct::TokioClient::builder()
+        .resolver(move |_: aioduct::ResolveRequest| {
+            resolutions.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(vec![addr]) }
+        })
+        .build()
+        .unwrap();
+    (client, calls)
+}
+
+#[tokio::test]
+async fn retry_budget_exhaustion_on_connection_error() {
+    let (client, resolutions) = failing_retry_client().await;
+    let result = client
+        .get("http://retry.test/")
+        .unwrap()
+        .retry(
+            aioduct::RetryConfig::default()
+                .max_retries(5)
+                .initial_backoff(Duration::ZERO)
+                .budget(aioduct::RetryBudget::new(0, 0)),
+        )
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    assert!(result.is_err());
+    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn retry_exhaustion_on_connection_error() {
+    let (client, resolutions) = failing_retry_client().await;
+    let result = client
+        .get("http://retry.test/")
+        .unwrap()
+        .retry(
+            aioduct::RetryConfig::default()
+                .max_retries(2)
+                .initial_backoff(Duration::ZERO)
+                .budget(aioduct::RetryBudget::new(100, 0)),
+        )
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    assert!(result.is_err());
+    assert_eq!(resolutions.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn non_retryable_error_is_returned() {
+    let client = aioduct::TokioClient::builder()
+        .https_only(true)
+        .build()
+        .unwrap();
+    let result = client
+        .get("http://example.com/")
+        .unwrap()
+        .retry(
+            aioduct::RetryConfig::default()
+                .max_retries(3)
+                .initial_backoff(Duration::ZERO),
+        )
+        .send()
+        .await;
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error.inner().unwrap_or(&error),
+        aioduct::AioductError::HttpsOnly(_)
+    ));
 }

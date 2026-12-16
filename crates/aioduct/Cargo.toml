@@ -153,9 +153,6 @@ time.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "test-util", "macros", "io-util", "sync"] }
 tokio-rustls.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-wasmtime = { workspace = true, features = ["cranelift"] }
-wasmtime-wasi = { workspace = true, features = ["p2"] }
-wasmtime-wasi-http = { workspace = true, features = ["p2"] }
 
 [package.metadata.docs.rs]
 features = [

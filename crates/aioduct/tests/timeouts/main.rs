@@ -8,8 +8,6 @@ mod multi_runtime;
 #[cfg(feature = "tokio")]
 mod read_timeout;
 #[cfg(feature = "tokio")]
-mod request_timeout;
-#[cfg(feature = "tokio")]
 mod tokio_cases;
 #[cfg(feature = "tokio")]
 mod write_timeout;

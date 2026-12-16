@@ -1383,6 +1383,7 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
         search: input.search.iter().take(4).cloned().collect(),
         domain_routes: domain_routes.clone(),
         options,
+        ..Default::default()
     };
     let hosts = HostsTable::parse(&input.hosts_text);
 

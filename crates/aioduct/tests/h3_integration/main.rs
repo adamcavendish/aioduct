@@ -38,6 +38,7 @@ async fn h3_basic_get() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(loopback_quic_config())
         .build()
         .unwrap();
 
@@ -65,6 +66,7 @@ async fn h3_post_with_body() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(loopback_quic_config())
         .build()
         .unwrap();
 
@@ -91,6 +93,7 @@ async fn h3_response_body() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(loopback_quic_config())
         .build()
         .unwrap();
 
@@ -119,6 +122,7 @@ async fn h3_concurrent_requests() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(loopback_quic_config())
         .build()
         .unwrap();
 
@@ -152,7 +156,8 @@ async fn h3_connection_refused() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
-        .timeout(Duration::from_millis(500))
+        .http3_config(loopback_quic_config())
+        .timeout(Duration::from_millis(200))
         .build()
         .unwrap();
 
@@ -172,6 +177,7 @@ async fn h3_stop_sending_no_error() {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(loopback_quic_config())
         .build()
         .unwrap();
 

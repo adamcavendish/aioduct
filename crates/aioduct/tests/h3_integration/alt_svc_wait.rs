@@ -153,6 +153,7 @@ impl Peers {
             })
             .alt_svc_h3(true)
             .unwrap()
+            .http3_config(super::loopback_quic_config())
             .pool_max_connections_per_key(1)
             .pool_max_in_flight_requests_per_connection(1)
             .pool_max_waiters(4)
@@ -169,7 +170,7 @@ impl Peers {
 async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Change) {
     let mut builder = p.builder::<R, C>();
     if change == Change::ReplaceWhileHeld {
-        builder = builder.pool_connection_wait_timeout(Duration::from_secs(1));
+        builder = builder.pool_connection_wait_timeout(Duration::from_millis(400));
     }
     let client = builder.build().unwrap();
     let get = |path| {
@@ -394,7 +395,7 @@ async fn rerouted_upload_keeps_its_request_deadline() {
 
 async fn check_rerouted_upload(wait: DestinationWait) {
     let p = Peers::start(Change::Replace).await;
-    let short = Duration::from_secs(1);
+    let short = Duration::from_millis(750);
     let builder = p
         .builder::<TokioRuntime, tokio_rt::TcpConnector>()
         .pool_max_waiters(2);
@@ -433,7 +434,7 @@ async fn check_rerouted_upload(wait: DestinationWait) {
     assert!(futures_util::poll!(&mut ahead).is_pending());
     assert_eq!(client.pool_stats().waiters, 2);
     if wait != DestinationWait::Fifo {
-        tokio::time::sleep(Duration::from_millis(620)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     p.gates.finish_body.notify_one();
     assert_eq!(held.text().await.unwrap(), "A");
@@ -452,7 +453,7 @@ async fn check_rerouted_upload(wait: DestinationWait) {
     .unwrap();
     if wait != DestinationWait::Fifo {
         let error =
-            tokio::time::timeout_at((started + Duration::from_millis(1350)).into(), &mut upload)
+            tokio::time::timeout_at((started + Duration::from_millis(1050)).into(), &mut upload)
                 .await
                 .expect("the original deadline was restarted")
                 .unwrap_err();
@@ -711,6 +712,7 @@ async fn stale_dns_at_the_same_port_cannot_fail_an_explicit_h3_request() {
             .tls(RustlsConnector::danger_accept_invalid_certs())
             .alt_svc_h3(true)
             .unwrap()
+            .http3_config(super::loopback_quic_config())
             .resolver(move |request: aioduct::ResolveRequest| {
                 assert_eq!(request.port, b.port());
                 let is_new = request.host == "new.test";

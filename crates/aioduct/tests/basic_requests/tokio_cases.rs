@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -184,36 +185,6 @@ async fn test_delete_request() {
 }
 
 #[tokio::test]
-async fn test_head_request() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let method = req.method().to_string();
-        Ok::<_, Infallible>(
-            Response::builder()
-                .header("x-method", method)
-                .header("content-length", "1000")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .head(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(
-        resp.headers().get("x-method").unwrap().to_str().unwrap(),
-        "HEAD"
-    );
-    assert_eq!(resp.content_length(), Some(1000));
-}
-
-#[tokio::test]
 async fn test_query_params_with_existing_query() {
     let (addr, _counter) = h1_server_with(|req| async move {
         let query = req.uri().query().unwrap_or("").to_string();
@@ -361,26 +332,6 @@ async fn response_text_and_content_length() {
     assert_eq!(resp.content_length(), Some(5));
     let text = resp.text().await.unwrap();
     assert_eq!(text, "Hello");
-}
-
-#[tokio::test]
-async fn response_bytes_and_content_length() {
-    let (addr, _counter) = h1_server_with(|_req| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("Hello"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.content_length(), Some(5));
-    let bytes = resp.bytes().await.unwrap();
-    assert_eq!(&bytes[..], b"Hello");
 }
 
 #[cfg(feature = "json")]
@@ -972,4 +923,54 @@ async fn base_url_rejects_non_http_absolute_override() {
 
     assert!(client.get("ftp://example.com/path").is_err());
     assert!(client.get("file:///etc/passwd").is_err());
+}
+
+#[tokio::test]
+async fn form_post_sends_urlencoded() {
+    let (addr, _) = aioduct_test_server::h1::h1_echo_server().await;
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let resp = client
+        .post(&format!("http://{addr}/"))
+        .unwrap()
+        .form(&[("key", "value"), ("foo", "bar")])
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("key=value"),
+        "form POST should send urlencoded body, got: {body}"
+    );
+}
+
+#[cfg(feature = "json")]
+#[tokio::test]
+async fn json_post_sends_json() {
+    let (addr, _) = aioduct_test_server::h1::h1_echo_server().await;
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let resp = client
+        .post(&format!("http://{addr}/"))
+        .unwrap()
+        .json(&serde_json::json!({"key": "value"}))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains(r#""key":"value""#) || body.contains(r#""key": "value""#),
+        "json POST should send JSON body, got: {body}"
+    );
 }

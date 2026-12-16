@@ -222,6 +222,17 @@ mod tests {
     }
 
     #[test]
+    fn wait_duration_does_not_overflow_for_large_deficit() {
+        let bw = BandwidthLimiter::new(1);
+        bw.try_consume(1);
+        let wait = bw.wait_duration(20_000_000_000);
+        assert!(
+            wait >= Duration::from_secs(1_000_000),
+            "expected large non-overflowing wait duration, got {wait:?}"
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "bytes_per_sec must be greater than 0")]
     fn zero_bytes_per_sec() {
         BandwidthLimiter::new(0);

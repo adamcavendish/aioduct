@@ -24,6 +24,7 @@ async fn start_forwarding_broker(
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
             let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
             let client = client.clone();
             let upstream = upstream.clone();
@@ -70,6 +71,7 @@ async fn post_raw_multipart(
 ) -> (u16, Bytes) {
     let (content_type, body) = multipart_body();
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = stream.set_nodelay(true);
     let request = format!(
         "POST {path} HTTP/1.1\r\n\
 Host: {addr}\r\n\

@@ -1,12 +1,5 @@
 //! Manual integration tests for DoH/DoT — require network access.
-//! Run: cargo test -p aioduct --features tokio,rustls,rustls-ring,doh,dot --test manual_doh_dot -- --ignored --nocapture
-
-#![cfg(all(
-    feature = "tokio",
-    feature = "doh",
-    feature = "dot",
-    feature = "rustls"
-))]
+//! Run: cargo test -p aioduct --features tokio,rustls,rustls-ring,doh,dot --test transport -- manual_doh_dot --ignored --nocapture
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;

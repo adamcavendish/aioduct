@@ -421,6 +421,12 @@ macro_rules! http1_contract {
                     assert_invalid_header,
                 };
 
+                //= references/rfc/rfc9112.txt#section-6.3
+                //# 3.  If a message is received with both a Transfer-Encoding and a
+                //#     Content-Length header field, the Transfer-Encoding overrides the
+                //#     Content-Length.  Such a message might indicate an attempt to
+                //#     perform request smuggling (Section 11.2) or response splitting
+                //#     (Section 11.1) and ought to be handled as an error.
                 #[test]
                 fn te_and_content_length_prefers_chunked_without_pool_contamination() {
                     let peer = RawScriptedPeer::spawn_first_then_followup(

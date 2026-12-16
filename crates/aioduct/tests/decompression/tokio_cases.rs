@@ -1,3 +1,4 @@
+#[cfg(feature = "gzip")]
 use std::convert::Infallible;
 #[cfg(feature = "gzip")]
 use std::sync::Arc;
@@ -9,256 +10,20 @@ use std::time::Duration;
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
+#[cfg(feature = "gzip")]
 use aioduct_test_server::h1::h1_server_with;
 #[cfg(feature = "gzip")]
 use aioduct_test_server::raw::raw_streaming_server;
+#[cfg(feature = "gzip")]
 use bytes::Bytes;
+#[cfg(feature = "gzip")]
 use http_body_util::Full;
-#[cfg(any(feature = "gzip", feature = "deflate"))]
+#[cfg(feature = "gzip")]
 use hyper::Request;
+#[cfg(feature = "gzip")]
 use hyper::Response;
 
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn test_gzip_decompression() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    let handler = |_req: Request<hyper::body::Incoming>| async {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(b"hello compressed world").unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let resp = Response::builder()
-            .header("content-encoding", "gzip")
-            .body(Full::new(Bytes::from(compressed)))
-            .unwrap();
-        Ok::<_, Infallible>(resp)
-    };
-    let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert!(!resp.headers().contains_key("content-encoding"));
-    let text = resp.text().await.unwrap();
-    assert_eq!(text, "hello compressed world");
-}
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn test_gzip_accept_encoding_header() {
-    let handler = |req: Request<hyper::body::Incoming>| async move {
-        let accept = req
-            .headers()
-            .get("accept-encoding")
-            .map(|v| v.to_str().unwrap().to_string())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(accept))))
-    };
-    let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let text = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-
-    assert!(text.contains("gzip"));
-}
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn test_no_decompression_passthrough() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    let handler = |_req: Request<hyper::body::Incoming>| async {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(b"raw gzip data").unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let resp = Response::builder()
-            .header("content-encoding", "gzip")
-            .body(Full::new(Bytes::from(compressed)))
-            .unwrap();
-        Ok::<_, Infallible>(resp)
-    };
-    let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .no_decompression()
-        .build()
-        .unwrap();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert!(resp.headers().contains_key("content-encoding"));
-    let bytes = resp.bytes().await.unwrap();
-    // Should be raw gzip, not decompressed
-    assert_ne!(bytes.as_ref(), b"raw gzip data");
-}
-#[cfg(feature = "deflate")]
-#[tokio::test]
-async fn test_deflate_decompression() {
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
-    use std::io::Write;
-
-    let handler = |_req: Request<hyper::body::Incoming>| async {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(b"deflate test payload").unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let resp = Response::builder()
-            .header("content-encoding", "deflate")
-            .body(Full::new(Bytes::from(compressed)))
-            .unwrap();
-        Ok::<_, Infallible>(resp)
-    };
-    let (addr, _counter) = h1_server_with(handler).await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let text = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-
-    assert_eq!(text, "deflate test payload");
-}
-#[tokio::test]
-async fn test_get_no_content_headers() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        assert_eq!(req.method(), "GET");
-        assert!(
-            req.headers().get("content-length").is_none(),
-            "GET should not have content-length"
-        );
-        assert!(
-            req.headers().get("content-type").is_none(),
-            "GET should not have content-type"
-        );
-        assert!(
-            req.headers().get("transfer-encoding").is_none(),
-            "GET should not have transfer-encoding"
-        );
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-}
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn test_gzip_empty_body_head_request() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        assert_eq!(req.method(), "HEAD");
-        Ok::<_, Infallible>(
-            Response::builder()
-                .header("content-encoding", "gzip")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .head(&format!("http://{addr}/gzip"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "");
-}
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn test_custom_accept_encoding_preserved() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let accept_encoding = req
-            .headers()
-            .get("accept-encoding")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(accept_encoding))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .header(
-            http::header::ACCEPT_ENCODING,
-            http::header::HeaderValue::from_static("identity"),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "identity");
-}
-
 // ── Body malformed/boundary tests ─────────────────────────────────────
-
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn malformed_gzip_body_returns_error() {
-    use tokio::io::AsyncWriteExt;
-
-    let addr = raw_streaming_server(move |_req, mut stream| async move {
-        let body = b"this is not valid gzip compressed data";
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-        stream.flush().await.unwrap();
-        stream.shutdown().await.unwrap();
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let result = resp.text().await;
-    assert!(
-        result.is_err(),
-        "malformed gzip body should cause decompression error, got: {:?}",
-        result.ok()
-    );
-}
 
 /// Server sends Content-Length: 5 but writes far more bytes on the wire.
 /// After the client reads the 5-byte body, the remaining bytes corrupt the
@@ -346,51 +111,6 @@ async fn content_length_mismatch_too_long_poisons_reuse() {
             // Corrupted connection produced an error — acceptable.
         }
     }
-}
-
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn content_length_removed_after_decompression() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    let content = "content length should disappear";
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(content.as_bytes()).unwrap();
-    let compressed = encoder.finish().unwrap();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let compressed = compressed.clone();
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-encoding", "gzip")
-                    .header("content-length", compressed.len().to_string())
-                    .body(Full::new(Bytes::from(compressed)))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    // Content-Length must be removed because the decompressed body size
-    // no longer matches the original value.
-    assert!(
-        resp.headers().get("content-length").is_none(),
-        "Content-Length should be stripped after decompression"
-    );
-
-    let text = resp.text().await.unwrap();
-    assert_eq!(text, content);
 }
 
 #[cfg(feature = "gzip")]
@@ -542,77 +262,6 @@ async fn trailer_frame_passes_through_decompress() {
     );
 }
 
-/// Round-trip brotli: compress, serve with Content-Encoding: br, decompress.
-#[cfg(feature = "brotli")]
-#[tokio::test]
-async fn decompress_brotli_round_trip() {
-    use std::io::Write;
-
-    let content = "hello brotli round trip test payload with sufficient length to compress well";
-    let mut compressed = Vec::new();
-    {
-        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 6, 22);
-        writer.write_all(content.as_bytes()).unwrap();
-        drop(writer);
-    }
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let compressed = compressed.clone();
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-encoding", "br")
-                    .body(Full::new(Bytes::from(compressed)))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let text = resp.text().await.unwrap();
-    assert_eq!(text, content);
-}
-
-/// Round-trip zstd: compress, serve with Content-Encoding: zstd, decompress.
-#[cfg(feature = "zstd")]
-#[tokio::test]
-async fn decompress_zstd_round_trip() {
-    let content = "hello zstd round trip test payload with sufficient length to compress well";
-    let compressed = zstd::encode_all(content.as_bytes(), 3).unwrap();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let compressed = compressed.clone();
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-encoding", "zstd")
-                    .body(Full::new(Bytes::from(compressed)))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let text = resp.text().await.unwrap();
-    assert_eq!(text, content);
-}
-
 // ── Decompression Edge-Case Tests ──────────────────────────────────────
 
 /// Corrupt gzip body (valid header/footer, zeroed payload) must produce a
@@ -743,60 +392,5 @@ async fn content_encoding_brotli_with_gzip_body_errors() {
         result.is_err(),
         "brotli Content-Encoding with gzip body must error, got: {:?}",
         result.ok()
-    );
-}
-
-/// Decompression bomb: 100 MB of zeros → ~100 KB gzip.
-///
-/// The `max_decoded_size(1_000_000)` limit (1 MB) should cause the body read
-/// to error before allocating the full 100 MB.
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn gzip_bomb_rejected_by_max_decoded_size() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    let big = vec![0u8; 100_000_000]; // 100 MB zeros
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&big).unwrap();
-    let compressed = encoder.finish().unwrap();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let compressed = compressed.clone();
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-encoding", "gzip")
-                    .header("content-length", compressed.len().to_string())
-                    .body(Full::new(Bytes::from(compressed)))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .max_decoded_size(Some(1_000_000)) // 1 MB limit
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let result = resp.text().await;
-    assert!(
-        result.is_err(),
-        "decompression bomb must be rejected by max_decoded_size limit"
-    );
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("exceeds max size"),
-        "error should mention max size, got: {err_msg}"
     );
 }

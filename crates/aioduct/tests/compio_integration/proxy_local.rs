@@ -928,32 +928,6 @@ fn start_https_proxy_tokio_with_options(
 }
 
 #[test]
-fn test_compio_socks5_proxy_local() {
-    let target_addr = start_server_tokio();
-    let socks5_addr = start_socks5_proxy_tokio();
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder()
-            .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-
-        let result = client
-            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
-            .unwrap()
-            .send()
-            .await;
-
-        assert!(
-            result.is_ok(),
-            "SOCKS5 proxy via compio local engine failed: {:?}",
-            result.unwrap_err()
-        );
-    });
-}
-
-#[test]
 fn test_compio_overlong_socks5h_targets_fail_before_one_or_two_hop_proxy_io_local() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1382,33 +1356,6 @@ fn compio_ipv4_force_addr_is_the_effective_socks4_destination_for_an_ipv6_origin
             target_addr
         );
     }
-}
-
-#[test]
-fn test_compio_http_proxy_local() {
-    let target_addr = start_server_tokio();
-    let http_proxy_addr = start_http_proxy_tokio();
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder()
-            .proxy(aioduct::proxy::ProxyConfig::http(&format!("http://{http_proxy_addr}")).unwrap())
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{target_addr}/test-path"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let body = resp.text().await.unwrap();
-        assert!(
-            body.contains("hello aioduct"),
-            "expected target response, got: {body}"
-        );
-    });
 }
 
 #[test]
@@ -1912,40 +1859,6 @@ fn compio_https_proxy_endpoint_falls_back_after_tls_transport_failure() {
 }
 
 #[test]
-fn test_compio_custom_proxy_is_resolved_once_per_dispatch_attempt() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let target_addr = start_server_tokio();
-    let proxy_addr = start_http_proxy_tokio();
-    let resolutions = Arc::new(AtomicUsize::new(0));
-    let observed_resolutions = resolutions.clone();
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let settings = aioduct::ProxySettings::default().custom(move |_uri| {
-            observed_resolutions.fetch_add(1, Ordering::SeqCst);
-            Some(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        });
-        let client = CompioClient::builder()
-            .proxy_settings(settings)
-            .build()
-            .unwrap();
-
-        let response = client
-            .get(&format!("http://{target_addr}/custom-proxy"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    });
-
-    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
-}
-
-#[test]
 fn test_compio_http10_connect_response_local() {
     let target_addr = start_server_tokio();
     let proxy_addr = start_http10_proxy_tokio();
@@ -2436,95 +2349,6 @@ fn test_compio_ech_https_proxy_hops_fail_before_dns_or_connector_io_local() {
 }
 
 #[test]
-fn test_compio_http_proxy_with_auth_local() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let target_addr = start_server_tokio();
-    let auth_seen = Arc::new(AtomicBool::new(false));
-    let auth_seen_clone = auth_seen.clone();
-
-    let proxy_addr = {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                tx.send(addr).unwrap();
-
-                loop {
-                    let (mut client, _) = match listener.accept().await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    let auth_seen = auth_seen_clone.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 8192];
-                        let n = match client.read(&mut buf).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => n,
-                        };
-                        let head = String::from_utf8_lossy(&buf[..n]);
-                        if !head.starts_with("CONNECT ") {
-                            return;
-                        }
-                        if head.contains("proxy-authorization:")
-                            || head.contains("Proxy-Authorization:")
-                        {
-                            auth_seen.store(true, Ordering::SeqCst);
-                        }
-                        let target = head.split_whitespace().nth(1).unwrap_or("");
-                        client
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                            .await
-                            .unwrap();
-                        let mut target_stream = match TcpStream::connect(target).await {
-                            Ok(s) => s,
-                            Err(_) => return,
-                        };
-                        let _ =
-                            tokio::io::copy_bidirectional(&mut client, &mut target_stream).await;
-                    });
-                }
-            });
-        });
-        rx.recv().unwrap()
-    };
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder()
-            .proxy(
-                aioduct::proxy::ProxyConfig::http(&format!("http://{proxy_addr}"))
-                    .unwrap()
-                    .basic_auth("Aladdin", "open sesame"),
-            )
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{target_addr}/auth-test"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-    });
-
-    // Give the proxy thread a moment to process the auth check
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        auth_seen.load(Ordering::SeqCst),
-        "CONNECT request should include Proxy-Authorization header"
-    );
-}
-
-#[test]
 fn test_compio_socks5_proxy_with_keepalive_and_fast_open() {
     let target_addr = start_server_tokio();
     let socks5_addr = start_socks5_proxy_tokio();
@@ -2706,33 +2530,6 @@ fn test_compio_tcp_fast_open_direct() {
 }
 
 // ── TCP keepalive through proxy connections ──────────────────────────
-
-#[test]
-fn test_compio_socks5_proxy_with_tcp_keepalive() {
-    let target_addr = start_server_tokio();
-    let socks5_addr = start_socks5_proxy_tokio();
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::builder()
-            .proxy(aioduct::proxy::ProxyConfig::socks5(&format!("socks5://{socks5_addr}")).unwrap())
-            .tcp_keepalive(Duration::from_secs(60))
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-
-        let result = client
-            .get(&format!("http://127.0.0.1:{}/", target_addr.port()))
-            .unwrap()
-            .send()
-            .await;
-
-        assert!(
-            result.is_ok(),
-            "SOCKS5 proxy with keepalive via compio failed: {:?}",
-            result.unwrap_err()
-        );
-    });
-}
 
 // ── Proxy connection reuse test ─────────────────────────────────────
 

@@ -54,6 +54,7 @@ clippy-all:
     cargo clippy -p aioduct --features {{ wasmtime_features_smol_ring }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_compio_ring }} --all-targets -- -D warnings
     cargo clippy -p xtask --all-targets -- -D warnings
+    cargo clippy -p aioduct-wasmtime-e2e --all-targets -- -D warnings
     cargo check --workspace --all-targets
 
 # Run clippy with a specific feature set
@@ -159,6 +160,18 @@ test-wasi-p2:
     CARGO_TARGET_WASM32_WASIP2_RUNNER="wasmtime run --" \
         cargo test -p aioduct --target wasm32-wasip2 --features wasi-p2,json --lib
 
+# Run Wasmtime WASI-P2 guest/host end-to-end tests across tokio, smol, and compio
+[env('CARGO_INCREMENTAL', '0')]
+test-wasmtime-e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p example-wasi-p2-demo --target wasm32-wasip2
+    target_dir="${CARGO_TARGET_DIR:-$(pwd)/target}"
+    export AIODUCT_WASI_DEMO_WASM="${target_dir}/wasm32-wasip2/debug/example-wasi-p2-demo.wasm"
+    cargo test -p aioduct-wasmtime-e2e --no-default-features --features tokio
+    cargo test -p aioduct-wasmtime-e2e --no-default-features --features smol
+    cargo test -p aioduct-wasmtime-e2e --no-default-features --features compio
+
 # ---------- Coverage ----------
 
 # Show coverage summary table
@@ -244,7 +257,7 @@ publish:
 # ---------- CI (run everything) ----------
 
 # Run the full CI pipeline locally
-ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasi-p2 coverage-lcov check-snippets check-site
+ci: fmt-check clippy-all doc-check check-gates duvet-check book msrv check-test-matrix-all test-all test-wasi-p2 test-wasmtime-e2e coverage-lcov check-snippets check-site
 
 # Cross-check the CLI for all cargo-dist targets (requires cross-compilers)
 cross-check:

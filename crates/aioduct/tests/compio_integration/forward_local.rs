@@ -424,47 +424,6 @@ fn test_compio_forward_h2c_options_signature_uses_asterisk_semantics() {
 }
 
 #[test]
-fn test_compio_forward_on_request_hook() {
-    let upstream_addr = start_server_with_tokio(|req| async move {
-        let custom = req
-            .headers()
-            .get("x-injected")
-            .map(|v| v.to_str().unwrap_or("").to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(custom))))
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::new();
-        let incoming = http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-
-        let resp = client
-            .forward(super::valid_forward_request(incoming))
-            .upstream(
-                format!("http://127.0.0.1:{}", upstream_addr.port())
-                    .parse::<http::Uri>()
-                    .unwrap(),
-            )
-            .on_request(|parts| {
-                parts.headers.insert(
-                    "x-injected",
-                    http::header::HeaderValue::from_static("hook-value"),
-                );
-            })
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "hook-value");
-    });
-}
-
-#[test]
 fn test_compio_forward_finalizes_hook_uri_and_ingress_version() {
     let upstream_addr = start_server_with_tokio(|req| async move {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
@@ -912,45 +871,6 @@ fn test_compio_forward_on_response_cannot_promote_failed_connect_to_success() {
 }
 
 #[test]
-fn test_compio_forward_on_response_hook() {
-    let upstream_addr = start_server_with_tokio(|_req| async move {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("original"))))
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::new();
-        let incoming = http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-
-        let resp = client
-            .forward(super::valid_forward_request(incoming))
-            .upstream(
-                format!("http://127.0.0.1:{}", upstream_addr.port())
-                    .parse::<http::Uri>()
-                    .unwrap(),
-            )
-            .on_response(|resp| {
-                resp.headers_mut().insert(
-                    "x-modified",
-                    http::header::HeaderValue::from_static("by-hook"),
-                );
-            })
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(
-            resp.headers().get("x-modified").unwrap().to_str().unwrap(),
-            "by-hook"
-        );
-    });
-}
-
-#[test]
 fn test_compio_forward_response_message_signature() {
     let upstream_addr = start_server_with_tokio(|_req| async move {
         Ok::<_, Infallible>(
@@ -1180,42 +1100,6 @@ fn test_compio_forward_response_async_signing_is_included_in_timeout() {
 
 // ── Forward: remove_header ────────────────────────────────────────────
 
-#[test]
-fn test_compio_forward_remove_header() {
-    let upstream_addr = start_server_with_tokio(|req| async move {
-        let has_secret = req.headers().contains_key("x-secret");
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
-            "secret={}",
-            has_secret
-        )))))
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::new();
-        let incoming = http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .header("x-secret", "confidential")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-
-        let resp = client
-            .forward(super::valid_forward_request(incoming))
-            .upstream(
-                format!("http://127.0.0.1:{}", upstream_addr.port())
-                    .parse::<http::Uri>()
-                    .unwrap(),
-            )
-            .remove_header(http::header::HeaderName::from_static("x-secret"))
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "secret=false");
-    });
-}
-
 // ── Forward: forward_header ───────────────────────────────────────────
 
 #[test]
@@ -1408,42 +1292,6 @@ fn test_compio_forward_upstream_base_path() {
 }
 
 // ── Forward: query string preserved ──────────────────────────────────
-
-#[test]
-fn test_compio_forward_query_string_preserved() {
-    let upstream_addr = start_server_with_tokio(|req| async move {
-        let full = req.uri().to_string();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(full))))
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::new();
-        let incoming = http::Request::builder()
-            .method("GET")
-            .uri("/search?q=hello&page=1")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-
-        let resp = client
-            .forward(super::valid_forward_request(incoming))
-            .upstream(
-                format!("http://127.0.0.1:{}", upstream_addr.port())
-                    .parse::<http::Uri>()
-                    .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let body = resp.text().await.unwrap();
-        assert!(
-            body.contains("q=hello"),
-            "query should be preserved: {body}"
-        );
-        assert!(body.contains("page=1"), "query should be preserved: {body}");
-    });
-}
 
 // ── Forward: no upstream returns error ────────────────────────────────
 
@@ -1743,39 +1591,6 @@ fn test_compio_forward_local_rejects_h2_head_and_205_payloads_before_handoff() {
 
 // ── Forward local: strip prefix ───────────────────────────────────────
 
-#[test]
-fn test_compio_forward_local_strip_prefix() {
-    let addr = start_server_with_tokio(|req| async move {
-        let path = req.uri().path().to_string();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
-            "path={path}"
-        )))))
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let client = CompioClient::new();
-        let incoming = http::Request::builder()
-            .method("GET")
-            .uri("/api/users/456")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-
-        let resp = client
-            .forward(super::valid_forward_request(incoming))
-            .upstream(format!("http://{addr}"))
-            .strip_prefix("/api")
-            .send()
-            .await
-            .unwrap();
-
-        let body = resp.text().await.unwrap();
-        assert!(
-            body.contains("path=/users/456"),
-            "strip_prefix should remove /api, got: {body}"
-        );
-    });
-}
-
 // ── Forward local: client timeout fires ───────────────────────────────
 
 #[test]
@@ -1816,52 +1631,6 @@ fn test_compio_forward_local_client_timeout() {
 }
 
 // ── Cache store in finalize_response_local ────────────────────────────
-
-#[test]
-fn test_compio_finalize_response_local_caches() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    let hit_count = Arc::new(AtomicU32::new(0));
-    let hit_count_clone = hit_count.clone();
-
-    let addr = start_server_with_tokio(move |_req| {
-        let count = hit_count_clone.clone();
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("cache-control", "max-age=3600")
-                    .body(Full::new(Bytes::from("cached local")))
-                    .unwrap(),
-            )
-        }
-    });
-
-    compio_runtime::Runtime::new().unwrap().block_on(async {
-        let cache = aioduct::HttpCache::new();
-        let client = CompioClient::builder().cache(cache).build().unwrap();
-
-        let resp = client
-            .get(&format!("http://{addr}/resource"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.text().await.unwrap(), "cached local");
-        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
-
-        // Second request should be from cache
-        let resp = client
-            .get(&format!("http://{addr}/resource"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.text().await.unwrap(), "cached local");
-        assert_eq!(hit_count.load(Ordering::SeqCst), 1, "should be from cache");
-    });
-}
 
 #[test]
 fn test_compio_forward_on_response_replacing_with_observed_response_completes_both_observers() {

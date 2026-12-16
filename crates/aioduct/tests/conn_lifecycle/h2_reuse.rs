@@ -78,60 +78,6 @@ async fn h2_concurrent_should_multiplex_single_connection() {
         counter.connections()
     );
 }
-// Concurrent H2 requests with slow bodies must still multiplex
-// over a single connection (variant of above).
-#[tokio::test]
-async fn h2_slow_body_concurrent_should_still_multiplex() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server_with(|_req| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    let resp = client
-        .get(&url)
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let client = client.clone();
-        let url = url.clone();
-        handles.push(tokio::spawn(async move {
-            client.get(&url).unwrap().h2c_prior_knowledge().send().await
-        }));
-    }
-
-    let mut successes = 0;
-    for h in handles {
-        if let Ok(Ok(resp)) = h.await
-            && resp.status() == 200
-        {
-            let _ = resp.text().await;
-            successes += 1;
-        }
-    }
-    assert_eq!(successes, 5);
-
-    assert_eq!(
-        counter.connections(),
-        1,
-        "H2 must multiplex all requests over 1 connection, \
-         got {} connections",
-        counter.connections()
-    );
-}
 // H2 parallel downloads should use single connection (curl test_02_04).
 #[tokio::test]
 async fn h2_parallel_downloads_single_connection() {
@@ -169,37 +115,6 @@ async fn h2_parallel_downloads_single_connection() {
         1,
         "BUG: H2 parallel downloads should use 1 connection (multiplexing), \
          but opened {}",
-        counter.connections()
-    );
-}
-// H2 pool eviction should not discard connections with active streams.
-#[tokio::test]
-async fn h2_pool_eviction_should_not_discard_active_connections() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_connections_per_key(2)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    for _ in 0..5 {
-        let resp = client
-            .get(&url)
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(counter.requests(), 5);
-    assert!(
-        counter.connections() <= 2,
-        "sequential H2 requests with max_idle=2 should reuse connections, got {}",
         counter.connections()
     );
 }
@@ -272,6 +187,83 @@ async fn h2_sequential_200_requests_reuse_one_connection() {
         counter.connections(),
         1,
         "200 sequential H2 requests should reuse 1 connection, got {}",
+        counter.connections()
+    );
+}
+
+#[tokio::test]
+async fn reset_before_first_h2_response_removes_the_published_sender() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(stream).await.unwrap();
+        let (_request, mut response) = connection
+            .accept()
+            .await
+            .expect("H2 connection ended before the first request")
+            .expect("first H2 request was invalid");
+        response.send_reset(h2::Reason::CANCEL);
+        tokio::pin!(shutdown_rx);
+        tokio::select! {
+            _ = &mut shutdown_rx => {}
+            _ = connection.accept() => {}
+        }
+    });
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let error = client
+        .get(&format!("http://{addr}/reset"))
+        .unwrap()
+        .h2c_prior_knowledge()
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stream error"), "{error}");
+    assert_eq!(client.pool_stats().reusable_connections, 0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !client.pool_stats().hosts.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the closed H2 sender stayed indexed without a subsequent checkout");
+    let _ = shutdown_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn no_connection_reuse_prevents_pool_checkin_h2() {
+    let (addr, counter) = aioduct_test_server::h2::h2_server_with(|_req| async {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 no reuse"))))
+    })
+    .await;
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .no_connection_reuse()
+        .build()
+        .unwrap();
+
+    for i in 0..3 {
+        let resp = client
+            .get(&format!("http://{addr}/req{i}"))
+            .unwrap()
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let _ = resp.text().await.unwrap();
+    }
+
+    assert_eq!(
+        counter.connections(),
+        3,
+        "no_connection_reuse should open new connection each time, got {}",
         counter.connections()
     );
 }

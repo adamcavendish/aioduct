@@ -1,8 +1,4 @@
-#![cfg(feature = "tokio")]
-
-//! Integration tests targeting uncovered lines in:
-//! - client/dispatch_send.rs — observer TLS timing, H2 multiplex checkout, stale retry observer
-//! - client/proxy_connect_send.rs — CONNECT tunnel success, proxy keepalive/fast_open, SOCKS4 proxy
+//! Integration tests targeting proxy connect and observer coverage.
 
 mod observer_events;
 
@@ -111,89 +107,6 @@ async fn concurrent_h2_multiplex_exercises_checkout_path() {
 // 5. Successful HTTP CONNECT tunnel
 //    Exercises <proxy_connect_send.rs> (full connect_tunnel success path).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn connect_tunnel_succeeds_through_proxy() {
-    aioduct_test_server::tls::install_crypto_provider();
-
-    // Start a real TLS H1 server as the target
-    let (target_addr, cert_der, _counter) =
-        aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
-
-    // Build a mock CONNECT proxy that:
-    // 1. Reads the CONNECT request
-    // 2. Responds with 200 Connection Established
-    // 3. Then relays TCP bytes bidirectionally to the target
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = proxy_listener.accept().await.unwrap();
-
-            tokio::spawn(async move {
-                // Read the CONNECT request
-                let mut buf = [0u8; 4096];
-                let n = client.read(&mut buf).await.unwrap();
-                let req_str = String::from_utf8_lossy(&buf[..n]);
-
-                // Verify it's a CONNECT request
-                if !req_str.starts_with("CONNECT") {
-                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-                    return;
-                }
-
-                // Extract target host:port from CONNECT line
-                let target = req_str.split_whitespace().nth(1).unwrap_or("").to_string();
-
-                // Respond with 200
-                let _ = client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await;
-
-                // Connect to the actual target and relay traffic
-                let target_connect = if target.contains(':') {
-                    target.clone()
-                } else {
-                    format!("{target}:443")
-                };
-                // The target is on localhost, map any hostname to the actual address
-                let actual_target = format!(
-                    "127.0.0.1:{}",
-                    target_connect.rsplit(':').next().unwrap_or("443")
-                );
-                let mut upstream = match tokio::net::TcpStream::connect(&actual_target).await {
-                    Ok(s) => s,
-                    Err(_) => return,
-                };
-
-                // Bidirectional relay
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
-
-    let cert = aioduct::tls::Certificate::from_der(cert_der.to_vec());
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .add_root_certificates(&[cert])
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    // HTTPS request through the CONNECT proxy to the real TLS server
-    let resp = client
-        .get(&format!("https://localhost:{}/", target_addr.port()))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), "hello tls");
-}
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 6. Proxy connection with tcp_keepalive configured
@@ -663,33 +576,6 @@ async fn connect_tunnel_with_auth_succeeds() {
 //     Exercises dispatch_send.rs:706-713 (keepalive/fast_open on direct TCP).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[tokio::test]
-async fn direct_connection_keepalive_and_fast_open() {
-    let (addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("keepalive-ok"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tcp_keepalive(Duration::from_secs(30))
-        .tcp_keepalive_interval(Duration::from_secs(10))
-        .tcp_keepalive_retries(3)
-        .tcp_fast_open(true)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), "keepalive-ok");
-}
-
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 14. Connection coalescing: HTTPS H2 connection with SANs reused for other host
 //     Exercises dispatch_send.rs:230-256 (coalesced checkout path).
@@ -758,30 +644,6 @@ async fn connection_coalescing_reuses_h2_with_sans() {
         )]);
     let obs = RecordingObserver::default();
 
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector.clone())
-        .connection_coalescing(true)
-        .observer(obs.clone())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    // First request to "localhost" establishes the H2 connection
-    let resp = client
-        .get(&format!("https://localhost:{}/", addr.port()))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), "coalesced-ok");
-
-    // Second request to "alt.localhost" (covered by SANs) should coalesce
-    // onto the existing H2 connection. We use the same port since both
-    // hostnames resolve to 127.0.0.1.
-    // Note: This requires alt.localhost to also resolve to 127.0.0.1.
-    // We use a custom resolver to ensure this.
     let port = addr.port();
     let client_with_resolver = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)

@@ -13,55 +13,6 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 
 use aioduct_test_server::h1::h1_server_with;
 
-#[tokio::test]
-async fn test_cache_stores_and_returns_fresh() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("cache-control", "max-age=3600")
-                    .body(Full::new(Bytes::from("cached data")))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let cache = aioduct::HttpCache::new();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache)
-        .build()
-        .unwrap();
-
-    // First request: hits the server, stores in cache
-    let resp = client
-        .get(&format!("http://{addr}/resource"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "cached data");
-    assert_eq!(attempt.load(Ordering::SeqCst), 1);
-
-    // Second request: should be served from cache without hitting the server
-    let resp = client
-        .get(&format!("http://{addr}/resource"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "cached data");
-    assert_eq!(
-        attempt.load(Ordering::SeqCst),
-        1,
-        "cache should prevent second server hit"
-    );
-}
 #[cfg(feature = "gzip")]
 #[tokio::test]
 async fn test_cacheable_gzip_response_is_decompressed_before_return_and_cache_hit() {
@@ -121,77 +72,6 @@ async fn test_cacheable_gzip_response_is_decompressed_before_return_and_cache_hi
         "fresh cache hit must not contact the server again"
     );
 }
-//= references/rfc/rfc9111.txt#section-4.2.4
-//= reason=Verifies end-to-end that a stale must-revalidate response is revalidated via 304 rather than served stale.
-//# A cache MUST NOT generate a stale response if it is prohibited by an
-//# explicit in-protocol directive (e.g., by a no-cache response
-//# directive, a must-revalidate response directive, or an applicable
-//# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
-#[tokio::test]
-async fn test_cache_304_revalidation() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // First request: return with ETag, short max-age
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("cache-control", "max-age=0, must-revalidate")
-                        .header("etag", "\"v1\"")
-                        .body(Full::new(Bytes::from("original")))
-                        .unwrap(),
-                )
-            } else {
-                // Subsequent: check If-None-Match and return 304
-                let inm = req
-                    .headers()
-                    .get("if-none-match")
-                    .map(|v| v.to_str().unwrap().to_owned())
-                    .unwrap_or_default();
-                if inm.contains("\"v1\"") {
-                    Ok(Response::builder()
-                        .status(304)
-                        .header("etag", "\"v1\"")
-                        .body(Full::new(Bytes::new()))
-                        .unwrap())
-                } else {
-                    Ok(Response::new(Full::new(Bytes::from("new data"))))
-                }
-            }
-        }
-    })
-    .await;
-
-    let cache = aioduct::HttpCache::new();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache)
-        .build()
-        .unwrap();
-
-    // First: populate cache
-    let resp = client
-        .get(&format!("http://{addr}/revalidate"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "original");
-
-    // Second: should revalidate and get 304, return cached body
-    let resp = client
-        .get(&format!("http://{addr}/revalidate"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "original");
-    assert_eq!(attempt.load(Ordering::SeqCst), 2);
-}
-
 #[tokio::test]
 async fn configured_retry_preserves_cache_entry_for_304_revalidation() {
     let attempts = Arc::new(AtomicU32::new(0));
@@ -427,6 +307,7 @@ async fn cache_stale_if_error_expired() {
                 Ok::<_, Infallible>(
                     Response::builder()
                         .header("cache-control", "max-age=0, stale-if-error=1")
+                        .header("age", "5")
                         .header("etag", "\"v1\"")
                         .body(Full::new(Bytes::from("cached")))
                         .unwrap(),
@@ -457,9 +338,7 @@ async fn cache_stale_if_error_expired() {
         .unwrap();
     assert_eq!(resp.text().await.unwrap(), "cached");
 
-    // Wait past the stale-if-error window (1 second)
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
+    // Stored response already has Age: 5 (> max-age=0 + stale-if-error=1).
     let resp = client
         .get(&format!("http://{addr}/sie-expired"))
         .unwrap()
@@ -773,127 +652,6 @@ async fn test_custom_cache_store_with_client() {
         1,
         "second request should not store again"
     );
-}
-#[tokio::test]
-async fn test_custom_cache_store_304_revalidation() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("cache-control", "max-age=0, must-revalidate")
-                        .header("etag", "\"cs-v1\"")
-                        .body(Full::new(Bytes::from("original")))
-                        .unwrap(),
-                )
-            } else {
-                let inm = req
-                    .headers()
-                    .get("if-none-match")
-                    .map(|v| v.to_str().unwrap().to_owned())
-                    .unwrap_or_default();
-                if inm.contains("\"cs-v1\"") {
-                    Ok(Response::builder()
-                        .status(304)
-                        .header("etag", "\"cs-v1\"")
-                        .body(Full::new(Bytes::new()))
-                        .unwrap())
-                } else {
-                    Ok(Response::new(Full::new(Bytes::from("new data"))))
-                }
-            }
-        }
-    })
-    .await;
-
-    let cache = aioduct::HttpCache::with_store(aioduct::InMemoryCacheStore::new(64));
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/cs-reval"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "original");
-
-    let resp = client
-        .get(&format!("http://{addr}/cs-reval"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "original");
-    assert_eq!(attempt.load(Ordering::SeqCst), 2);
-}
-#[tokio::test]
-async fn test_custom_cache_store_invalidation_on_post() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("cache-control", "max-age=3600")
-                    .body(Full::new(Bytes::from(format!("v{n}"))))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let cache = aioduct::HttpCache::with_store(aioduct::InMemoryCacheStore::new(64));
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/inv"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "v0");
-
-    // Second GET: from cache
-    let resp = client
-        .get(&format!("http://{addr}/inv"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "v0");
-    assert_eq!(attempt.load(Ordering::SeqCst), 1);
-
-    // POST invalidates cache
-    let _ = client
-        .post(&format!("http://{addr}/inv"))
-        .unwrap()
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-
-    // GET after POST: should hit server again
-    let resp = client
-        .get(&format!("http://{addr}/inv"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "v2");
 }
 #[tokio::test]
 async fn test_custom_cache_store_shared_across_cloned_clients() {

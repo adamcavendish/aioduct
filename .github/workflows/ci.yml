@@ -15,6 +15,7 @@ concurrency:
 env:
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
   rust_min: "1.97.0"
 
 defaults:
@@ -33,9 +34,47 @@ jobs:
       - uses: taiki-e/install-action@just
       - run: just fmt-check
 
-  clippy:
-    name: Clippy (all features)
+  gates:
+    name: Workspace gates
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
+      - uses: taiki-e/install-action@just
+      - run: just check-gates
+      - name: Upload xtask binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: xtask-bin
+          path: target/debug/xtask
+
+  basics:
+    name: Basics
+    runs-on: ubuntu-latest
+    needs: [fmt, gates]
+    steps:
+      - run: exit 0
+
+  clippy:
+    name: Clippy (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: all-ring
+            run: |
+              cargo clippy -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
+              cargo clippy -p xtask --all-targets -- -D warnings
+              cargo clippy -p aioduct-wasmtime-e2e --all-targets -- -D warnings
+          - shard: all-aws-lc-rs-and-wasmtime
+            run: |
+              cargo clippy -p aioduct --features "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
+              cargo clippy -p aioduct --features "wasmtime,smol,rustls,rustls-ring" --all-targets -- -D warnings
+              cargo clippy -p aioduct --features "wasmtime,compio,rustls,rustls-ring" --all-targets -- -D warnings
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -43,21 +82,51 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: all-features
-      - uses: taiki-e/install-action@just
-      - run: just clippy-all
+          key: clippy-${{ matrix.shard }}
+      - run: ${{ matrix.run }}
 
   clippy-isolated:
-    name: Clippy (isolated runtimes)
+    name: Clippy (isolated ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: tokio
+            run: |
+              cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime -- -D warnings
+              cargo clippy -p aioduct --features tokio --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,dns --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,rustls,rustls-ring --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,json --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,rustls,rustls-ring,json --all-targets -- -D warnings
+          - shard: smol-compio
+            run: |
+              cargo clippy -p aioduct --features smol --all-targets -- -D warnings
+              cargo clippy -p aioduct --features compio --all-targets -- -D warnings
+              cargo clippy -p aioduct --features smol,dns --all-targets -- -D warnings
+              cargo clippy -p aioduct --features compio,dns --all-targets -- -D warnings
+              cargo clippy -p aioduct --features smol,rustls,rustls-ring --all-targets -- -D warnings
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@just
-      - run: just clippy
+        with:
+          key: clippy-isolated-${{ matrix.shard }}
+      - run: ${{ matrix.run }}
+
+  workspace-check:
+    name: Check (workspace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-check
+      - run: cargo check --workspace --all-targets
 
   doc:
     name: Documentation
@@ -110,28 +179,13 @@ jobs:
           path: .duvet/reports/report.html
           if-no-files-found: warn
 
-  gates:
-    name: Workspace gates
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@just
-      - run: just check-gates
-
-  basics:
-    name: Basics
-    runs-on: ubuntu-latest
-    needs: [fmt, clippy, clippy-isolated, doc, gates]
-    steps:
-      - run: exit 0
-
   test:
     name: Test (${{ matrix.crypto }})
     runs-on: ubuntu-latest
     needs: [basics]
     env:
-      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
     strategy:
       fail-fast: false
       matrix:
@@ -147,15 +201,20 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
+      - uses: taiki-e/install-action@mold
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: all-features
-      - uses: taiki-e/install-action@nextest
+          key: test-${{ matrix.crypto }}
+      - name: Download xtask binary
+        uses: actions/download-artifact@v8
+        with:
+          name: xtask-bin
+          path: .ci-bin
       - name: Check multi-runtime test matrix
         run: |
-          cargo xtask check-test-matrix \
+          chmod +x .ci-bin/xtask
+          .ci-bin/xtask check-test-matrix \
             --features "${{ matrix.features }}" \
             --write-json "nextest-matrix-${{ matrix.crypto }}.json"
       - name: Upload test matrix discovery
@@ -168,11 +227,13 @@ jobs:
   test-matrix-parity:
     name: Test matrix baseline parity
     runs-on: ubuntu-latest
-    needs: [test]
+    needs: [gates, test]
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@just
+      - name: Download xtask binary
+        uses: actions/download-artifact@v8
+        with:
+          name: xtask-bin
+          path: .ci-bin
       - name: Download test matrix discovery artifacts
         uses: actions/download-artifact@v8
         with:
@@ -180,23 +241,44 @@ jobs:
           path: nextest-matrix
           merge-multiple: true
       - name: Verify cross-profile contract parity
-        run: just check-test-matrix-baseline nextest-matrix
+        run: |
+          chmod +x .ci-bin/xtask
+          ring="json,charset,rustls,rustls-ring,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+          aws_lc_rs="json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+          .ci-bin/xtask check-test-matrix \
+            --features "${aws_lc_rs}" \
+            --json "nextest-matrix/nextest-matrix-aws-lc-rs.json" \
+            --baseline-features "${ring}" \
+            --baseline-json "nextest-matrix/nextest-matrix-ring.json"
+          .ci-bin/xtask check-test-matrix \
+            --features "wasmtime,smol,rustls,rustls-ring" \
+            --json "nextest-matrix/nextest-matrix-wasmtime-smol-ring.json" \
+            --baseline-features "${ring}" \
+            --baseline-json "nextest-matrix/nextest-matrix-ring.json"
+          .ci-bin/xtask check-test-matrix \
+            --features "wasmtime,compio,rustls,rustls-ring" \
+            --json "nextest-matrix/nextest-matrix-wasmtime-compio-ring.json" \
+            --baseline-features "${ring}" \
+            --baseline-json "nextest-matrix/nextest-matrix-ring.json"
 
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
     needs: [basics]
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
-          targets: wasm32-wasip2
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: coverage
+      - uses: taiki-e/install-action@mold
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage-mold
       - run: cargo llvm-cov nextest -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v6
         with:
@@ -215,6 +297,8 @@ jobs:
         with:
           toolchain: ${{ env.rust_min }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
       - uses: taiki-e/install-action@just
       - run: just msrv
 
@@ -222,20 +306,39 @@ jobs:
     name: WASI-P2 tests
     runs-on: ubuntu-latest
     needs: [basics]
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
+      - uses: taiki-e/install-action@mold
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasi-mold
       - name: Verify WASI-P2 with JSON and compression
         run: cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
       - name: Build WASI-P2 test runner
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+          RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
         run: cargo build -p example-wasi-p2-test-runner --release
       - name: Run WASI-P2 unit tests
         run: |
           CARGO_TARGET_WASM32_WASIP2_RUNNER="${{ github.workspace }}/target/release/example-wasi-p2-test-runner" \
             cargo test -p aioduct --target wasm32-wasip2 --features wasi-p2,json --lib
+      - name: Build WASI-P2 demo guest component
+        run: cargo build -p example-wasi-p2-demo --target wasm32-wasip2
+      - name: Run Wasmtime guest E2E tests (tokio, smol, compio)
+        env:
+          AIODUCT_WASI_DEMO_WASM: ${{ github.workspace }}/target/wasm32-wasip2/debug/example-wasi-p2-demo.wasm
+          RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
+        run: |
+          cargo test -p aioduct-wasmtime-e2e --no-default-features --features tokio
+          cargo test -p aioduct-wasmtime-e2e --no-default-features --features smol
+          cargo test -p aioduct-wasmtime-e2e --no-default-features --features compio
 
   snippet-check:
     name: Site snippet build check
@@ -245,6 +348,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: snippet-check
       - run: bash scripts/check-snippets.sh --verbose
 
   cross-check:
@@ -257,8 +362,6 @@ jobs:
         include:
           - targets:
               - aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - targets:
               - x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - targets:
@@ -274,6 +377,8 @@ jobs:
         with:
           targets: ${{ join(matrix.targets, ',') }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-check-${{ runner.os }}
       - name: Install cross-compilers (Linux only)
         if: runner.os == 'Linux'
         run: |

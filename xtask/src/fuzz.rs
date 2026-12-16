@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_FUZZ_DIR: &str = "fuzz";
@@ -266,7 +266,7 @@ fn copy_seed_files(seeds_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
 
 fn verify_listed_by_cargo_fuzz(fuzz_dir: &Path, target: &str) -> Result<(), String> {
     let fuzz_dir_arg = path_to_str(fuzz_dir)?;
-    let output = Command::new("cargo")
+    let output = crate::clean_cargo_command()
         .args(["+nightly", "fuzz", "list", "--fuzz-dir", fuzz_dir_arg])
         .stderr(Stdio::inherit())
         .output()
@@ -298,7 +298,7 @@ fn verify_listed_by_cargo_fuzz(fuzz_dir: &Path, target: &str) -> Result<(), Stri
 
 fn run_cargo_fuzz(fuzz_dir: &Path, prefix: &[&str], suffix: &[&str]) -> Result<(), String> {
     let fuzz_dir_arg = path_to_str(fuzz_dir)?;
-    let status = Command::new("cargo")
+    let status = crate::clean_cargo_command()
         .arg("+nightly")
         .arg("fuzz")
         .args(prefix)

@@ -450,8 +450,8 @@ mod tokio_tests {
     #[tokio::test]
     async fn pending_data_eventually_released_after_sleep() {
         let body = boxed_body(Bytes::from("hello"));
-        let bw = BandwidthLimiter::new(100);
-        bw.try_consume(100);
+        let bw = BandwidthLimiter::new(1000);
+        bw.try_consume(1000);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
 
         let waker = std::task::Waker::noop();
@@ -460,7 +460,7 @@ mod tokio_tests {
         let result = wrapped.as_mut().poll_frame(&mut cx);
         assert!(matches!(result, Poll::Pending));
 
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let result = wrapped.as_mut().poll_frame(&mut cx);
         match result {
@@ -490,8 +490,8 @@ mod tokio_tests {
     #[tokio::test]
     async fn local_body_pending_data_released_after_sleep() {
         let body = local_body(Bytes::from("delayed"));
-        let bw = BandwidthLimiter::new(100);
-        bw.try_consume(100);
+        let bw = BandwidthLimiter::new(1000);
+        bw.try_consume(1000);
         let mut wrapped = Box::pin(BandwidthBody::<_, TokioRuntime>::new(body, bw));
 
         let waker = std::task::Waker::noop();
@@ -500,7 +500,7 @@ mod tokio_tests {
         let result = wrapped.as_mut().poll_frame(&mut cx);
         assert!(matches!(result, Poll::Pending));
 
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let result = wrapped.as_mut().poll_frame(&mut cx);
         match result {

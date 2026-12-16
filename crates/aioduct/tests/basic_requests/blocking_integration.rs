@@ -1,5 +1,3 @@
-#![cfg(all(feature = "blocking", feature = "tokio"))]
-
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -754,10 +752,21 @@ fn blocking_no_decompression_returns_raw_body() {
 
 #[test]
 fn blocking_send_error_contains_url() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
     let client = BlockingTokioClient::new(TokioClient::new()).unwrap();
-    let url = "http://nonexistent.invalid/";
-    let result = client.get(url).unwrap().send();
-    assert!(result.is_err(), "expected error for unreachable host");
+    let url = format!("http://{addr}/closed-endpoint");
+    let err = client
+        .get(&url)
+        .unwrap()
+        .send()
+        .expect_err("expected error for closed loopback port");
+    assert_eq!(
+        err.url().map(ToString::to_string).as_deref(),
+        Some(url.as_str())
+    );
 }
 
 #[test]

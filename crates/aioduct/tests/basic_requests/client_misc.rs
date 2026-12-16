@@ -1,6 +1,4 @@
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -67,37 +65,6 @@ async fn test_concurrent_requests() {
     }
 }
 #[tokio::test]
-async fn test_no_connection_reuse() {
-    let request_count = Arc::new(AtomicU32::new(0));
-    let request_count_clone = request_count.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let count = request_count_clone.clone();
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .no_connection_reuse()
-        .build()
-        .unwrap();
-
-    for _ in 0..3 {
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await;
-    }
-    assert_eq!(request_count.load(Ordering::SeqCst), 3);
-}
-#[tokio::test]
 async fn test_response_version() {
     let (addr, _counter) = h1_server().await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
@@ -110,38 +77,6 @@ async fn test_response_version() {
         .unwrap();
 
     assert_eq!(resp.version(), http::Version::HTTP_11);
-}
-#[tokio::test]
-async fn test_response_url_after_redirect() {
-    let (final_addr, _counter) = h1_server().await;
-    let (redirect_addr, _counter) = h1_server_with(move |_req| {
-        let target = format!("http://{final_addr}/final");
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(302)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{redirect_addr}/start"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let url = resp.url().to_string();
-    assert!(
-        url.contains("/final"),
-        "url should reflect final destination after redirect, got: {url}"
-    );
 }
 #[tokio::test]
 async fn test_client_debug() {
@@ -296,57 +231,6 @@ async fn resolve_to_addrs_builder_convenience() {
 }
 
 #[tokio::test]
-async fn close_connection_after_idle_timeout() {
-    let request_count = Arc::new(AtomicU32::new(0));
-    let count_clone = request_count.clone();
-
-    let (addr, _counter) = h1_server_with(move |_req| {
-        let count = count_clone.clone();
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_millis(100))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(request_count.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn error_connection_refused_with_url() {
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let result = client.get("http://127.0.0.1:1/path").unwrap().send().await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(err.is_connect(), "expected connect error, got: {err:?}");
-}
-
-#[tokio::test]
 async fn error_for_status_with_reason_phrase() {
     let (addr, _counter) = h1_server_with(|_req| async {
         Ok::<_, Infallible>(
@@ -426,23 +310,6 @@ async fn error_for_status_display_includes_status_code() {
 }
 
 #[tokio::test]
-async fn send_error_display_includes_url_for_connection_error() {
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let err = client
-        .get("http://127.0.0.1:1/test-path")
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-
-    let display = format!("{err}");
-    assert!(
-        display.contains("/test-path"),
-        "the error display should include the URL, got: {display}"
-    );
-}
-
-#[tokio::test]
 async fn http1_reason_phrase_in_status() {
     let addr = raw_server(|_req| async {
         b"HTTP/1.1 418 I'm a Teapot\r\nContent-Length: 0\r\n\r\n".to_vec()
@@ -458,4 +325,31 @@ async fn http1_reason_phrase_in_status() {
         .unwrap();
 
     assert_eq!(resp.status().as_u16(), 418);
+}
+
+#[tokio::test]
+async fn finalize_response_applies_read_timeout_and_bandwidth_without_cache() {
+    let (addr, _counter) = h1_server_with(|_req| async move {
+        Ok::<_, Infallible>(
+            Response::builder()
+                .body(Full::new(Bytes::from("no-cache body")))
+                .unwrap(),
+        )
+    })
+    .await;
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .read_timeout(Duration::from_secs(30))
+        .max_download_speed(1024 * 1024)
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get(&format!("http://{addr}/"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "no-cache body");
 }

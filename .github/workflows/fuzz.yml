@@ -51,8 +51,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fuzz-pr:
+    name: Fuzz seeds (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_FUZZ_VERSION: "0.13.2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@just
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+          shared-key: fuzz-nightly
+      - name: Cache cargo-fuzz binary
+        id: cargo-fuzz-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: Install pinned cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
+      - name: Build and replay committed fuzz seeds for all targets
+        run: |
+          for target in \
+            parse_link_headers \
+            parse_forwarded \
+            parse_accept_signature \
+            parse_message_signature \
+            parse_sse \
+            parse_cookies \
+            parse_hsts \
+            parse_netrc \
+            parse_no_proxy \
+            parse_dns_wire \
+            parse_digest_auth \
+            parse_digest_fields \
+            parse_alt_svc \
+            parse_content_range \
+            parse_http_date \
+            parse_retry_after \
+            parse_cache_control \
+            parse_message_framing \
+            parse_dns_system_conf \
+            fuzz_dns_exchange_lookup
+          do
+            echo "::group::fuzz-check $target"
+            just fuzz-check "$target"
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-pr
+          path: fuzz/artifacts
+          if-no-files-found: warn
+
   fuzz:
     name: Fuzz (${{ matrix.target }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

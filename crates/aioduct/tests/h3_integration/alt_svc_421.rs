@@ -88,6 +88,7 @@ fn builder<R: RuntimePoll, C: ConnectorSend + Default>() -> HttpEngineBuilder<R,
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .retry(RetryConfig::default().max_retries(0))
         .timeout(Duration::from_secs(5))
 }
