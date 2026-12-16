@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io::Write;
 use std::rc::Rc;
 
 use super::{
@@ -1836,4 +1837,125 @@ fn test_compio_forward_read_timeout_and_existing_content_digest() {
         assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
         assert!(resp.bytes().await.unwrap().is_empty());
     });
+}
+
+#[test]
+fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
+    struct LocalRecorder {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    struct LocalObs(Rc<RefCell<Vec<&'static str>>>);
+
+    impl aioduct::Observer for LocalRecorder {
+        type Context = ();
+        type Observation = LocalObs;
+        type ConnectionObservation = aioduct::NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (aioduct::Interest, Self::ConnectionObservation) {
+            (aioduct::Interest::EMPTY, aioduct::NoopConnectionObservation)
+        }
+
+        fn begin(
+            &self,
+            _: aioduct::RequestInfo<'_>,
+            _: Option<()>,
+        ) -> (aioduct::Interest, Self::Observation) {
+            (
+                aioduct::Interest::RESPONSE_HEADERS
+                    | aioduct::Interest::RESPONSE_BODY
+                    | aioduct::Interest::REQUEST_FINISH,
+                LocalObs(self.events.clone()),
+            )
+        }
+    }
+
+    impl aioduct::RequestObservation for LocalObs {
+        fn on_response_headers(&self, _: &aioduct::ResponseHeaders) {
+            self.0.borrow_mut().push("headers");
+        }
+
+        fn on_response_body(&self, event: &aioduct::ResponseBodyEvent<'_>) {
+            let label = match event {
+                aioduct::ResponseBodyEvent::Ended { .. } => "body-ended",
+                aioduct::ResponseBodyEvent::Abandoned { .. } => "body-abandoned",
+                aioduct::ResponseBodyEvent::Failed {
+                    error: aioduct::AioductError::ReadTimeout,
+                    ..
+                } => "body-failed-read-timeout",
+                aioduct::ResponseBodyEvent::Failed { .. } => "body-failed",
+                aioduct::ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
+                _ => panic!("unexpected forward response body event: {event:?}"),
+            };
+            self.0.borrow_mut().push(label);
+        }
+
+        fn on_request_finish(&self, event: &aioduct::RequestFinish<'_>) {
+            let label = match event.reason {
+                aioduct::RequestFinishReason::Ended => "ended",
+                aioduct::RequestFinishReason::ConsumerAbandoned => "abandoned",
+                aioduct::RequestFinishReason::ExecutionAbandoned => "execution-abandoned",
+                aioduct::RequestFinishReason::HandedOff => "handed-off",
+                aioduct::RequestFinishReason::Failed {
+                    error: aioduct::AioductError::ReadTimeout,
+                } => "failed-read-timeout",
+                aioduct::RequestFinishReason::Failed { .. } => "failed",
+                _ => panic!("unexpected forward finish reason: {:?}", event.reason),
+            };
+            self.0.borrow_mut().push(label);
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_nodelay(true).unwrap();
+        read_raw_request_headers(&mut socket);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+            .unwrap();
+        socket.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let client = CompioClient::builder()
+            .observer(LocalRecorder {
+                events: events.clone(),
+            })
+            .build()
+            .unwrap();
+
+        let incoming = Request::builder()
+            .uri("/stalled")
+            .header(http::header::HOST, "example.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client
+            .forward(incoming)
+            .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
+            .read_timeout(Duration::from_millis(40))
+            .send()
+            .await
+            .unwrap();
+
+        let error = compio_runtime::time::timeout(Duration::from_secs(5), response.bytes())
+            .await
+            .expect("read_timeout did not fire within test guard")
+            .unwrap_err();
+        assert!(
+            matches!(error, aioduct::AioductError::ReadTimeout),
+            "expected ReadTimeout, got {error:?}"
+        );
+
+        assert_eq!(
+            *events.borrow(),
+            vec!["headers", "body-failed-read-timeout", "failed-read-timeout"]
+        );
+    });
+    let _ = done_tx.send(());
+    peer.join().unwrap();
 }

@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Default)]
@@ -22,6 +23,8 @@ struct Records {
     events: Mutex<Vec<&'static str>>,
     request_bodies: Mutex<Vec<(u64, Option<u64>)>>,
     request_body_failures: Mutex<Vec<u64>>,
+    response_body_read_timeouts: AtomicUsize,
+    request_finish_read_timeouts: AtomicUsize,
 }
 
 struct Recorder {
@@ -69,7 +72,14 @@ impl RequestObservation for Observation {
         let label = match event {
             ResponseBodyEvent::Ended { .. } => "body-ended",
             ResponseBodyEvent::Abandoned { .. } => "body-abandoned",
-            ResponseBodyEvent::Failed { .. } => "body-failed",
+            ResponseBodyEvent::Failed { error, .. } => {
+                if matches!(error, aioduct::AioductError::ReadTimeout) {
+                    self.0
+                        .response_body_read_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                "body-failed"
+            }
             ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
             _ => panic!("unexpected forward response body event: {event:?}"),
         };
@@ -77,9 +87,16 @@ impl RequestObservation for Observation {
     }
 
     fn on_request_finish(&self, event: &RequestFinish<'_>) {
-        let event_name = match event.reason {
+        let event_name = match &event.reason {
             RequestFinishReason::Ended => "ended",
-            RequestFinishReason::Failed { .. } => "failed",
+            RequestFinishReason::Failed { error } => {
+                if matches!(error, aioduct::AioductError::ReadTimeout) {
+                    self.0
+                        .request_finish_read_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                "failed"
+            }
             _ => panic!("unexpected forward finish reason: {:?}", event.reason),
         };
         self.0.events.lock().unwrap().push(event_name);
@@ -407,5 +424,139 @@ async fn forward_on_response_replacing_with_observed_response_completes_both_obs
     assert_eq!(
         *forward_records.events.lock().unwrap(),
         vec!["headers", "body-ended", "ended"]
+    );
+}
+
+async fn spawn_stalled_response_peer() -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading forwarded request");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let _ = done_rx.await;
+    });
+    (address, done_tx, server)
+}
+
+#[tokio::test]
+async fn forward_read_timeout_reports_body_and_request_failure() {
+    let (address, done_tx, server) = spawn_stalled_response_peer().await;
+
+    let records = Arc::new(Records::default());
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .observer(Recorder {
+            records: records.clone(),
+            interest: Interest::RESPONSE_HEADERS
+                | Interest::RESPONSE_BODY
+                | Interest::REQUEST_FINISH,
+        })
+        .build()
+        .unwrap();
+
+    let incoming = Request::builder()
+        .uri("/stalled")
+        .header(http::header::HOST, "example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client
+        .forward(incoming)
+        .upstream(format!("http://{address}/"))
+        .read_timeout(Duration::from_millis(40))
+        .send()
+        .await
+        .unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(5), response.bytes())
+        .await
+        .expect("read_timeout did not fire within test guard")
+        .unwrap_err();
+    assert!(
+        matches!(error, aioduct::AioductError::ReadTimeout),
+        "expected ReadTimeout, got {error:?}"
+    );
+    let _ = done_tx.send(());
+    server.await.unwrap();
+
+    assert_eq!(
+        *records.events.lock().unwrap(),
+        vec!["headers", "body-failed", "failed"]
+    );
+    assert_eq!(
+        records.response_body_read_timeouts.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        records.request_finish_read_timeouts.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
+async fn forward_response_content_digest_read_timeout_reports_body_and_request_failure() {
+    let (address, done_tx, server) = spawn_stalled_response_peer().await;
+
+    let records = Arc::new(Records::default());
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .observer(Recorder {
+            records: records.clone(),
+            interest: Interest::RESPONSE_HEADERS
+                | Interest::RESPONSE_BODY
+                | Interest::REQUEST_FINISH,
+        })
+        .build()
+        .unwrap();
+
+    let incoming = Request::builder()
+        .uri("/stalled-digest")
+        .header(http::header::HOST, "example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .forward(incoming)
+            .upstream(format!("http://{address}/"))
+            .read_timeout(Duration::from_millis(40))
+            .response_content_digest(1024)
+            .send(),
+    )
+    .await
+    .expect("read_timeout during Content-Digest buffering did not fire within test guard")
+    .unwrap_err();
+    assert!(
+        matches!(error, aioduct::AioductError::ReadTimeout),
+        "expected ReadTimeout, got {error:?}"
+    );
+    let _ = done_tx.send(());
+    server.await.unwrap();
+
+    assert_eq!(
+        *records.events.lock().unwrap(),
+        vec!["headers", "body-failed", "failed"]
+    );
+    assert_eq!(
+        records.response_body_read_timeouts.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        records.request_finish_read_timeouts.load(Ordering::Relaxed),
+        1
     );
 }

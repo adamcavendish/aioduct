@@ -16,14 +16,15 @@ use http::Uri;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Body;
 
-use crate::body::BoxBodySend;
-use crate::client::{AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngine};
+use crate::client::{
+    AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngine, HttpEngineCore,
+};
 use crate::error::{AioductError, BuilderError};
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
     MessageSignatureSigner,
 };
-use crate::mode::{ExecutionMode, SendMode};
+use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll};
@@ -33,16 +34,17 @@ pub(crate) use hop_by_hop::SanitizedForwardResponseBody;
 use dispatch_plan::{
     ForwardDispatchPlan, ForwardRewrite, capture_downstream_connect_protocol, rewrite_for_upstream,
 };
+use hop_by_hop::ResponseHeaderPolicy;
 
 #[derive(Clone)]
-pub(crate) struct ForwardResponseRelatedRequest {
-    pub(crate) method: http::Method,
-    pub(crate) target_uri: Uri,
-    pub(crate) request_target: Uri,
-    pub(crate) headers: HeaderMap,
+struct ForwardResponseRelatedRequest {
+    method: http::Method,
+    target_uri: Uri,
+    request_target: Uri,
+    headers: HeaderMap,
 }
 
-pub(crate) fn is_h1_upgrade_request(headers: &HeaderMap) -> bool {
+fn is_h1_upgrade_request(headers: &HeaderMap) -> bool {
     hop_by_hop::is_h1_upgrade(headers)
 }
 
@@ -84,7 +86,7 @@ fn project_deferred_headers_for_signature<B>(request: &mut http::Request<B>) {
     }
 }
 
-pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion, M: ExecutionMode>(
+async fn sanitize_forward_response_body<R: RuntimeCompletion, M: ExecutionMode>(
     response: Response<ResponseBody<M>>,
     policy: hop_by_hop::ResponseBodyPolicy,
     read_timeout: Option<Duration>,
@@ -110,7 +112,7 @@ pub(crate) async fn sanitize_forward_response_body<R: RuntimeCompletion, M: Exec
 }
 
 pin_project_lite::pin_project! {
-    pub(crate) struct TrailerSanitizedBody<B> {
+    struct TrailerSanitizedBody<B> {
         #[pin]
         inner: B,
         policy: trailer_policy::TrailerPolicy,
@@ -118,7 +120,7 @@ pin_project_lite::pin_project! {
 }
 
 impl<B> TrailerSanitizedBody<B> {
-    pub(crate) fn new(inner: B, policy: trailer_policy::TrailerPolicy) -> Self {
+    fn new(inner: B, policy: trailer_policy::TrailerPolicy) -> Self {
         Self { inner, policy }
     }
 }
@@ -161,7 +163,7 @@ where
     }
 }
 
-pub(crate) fn reject_response_finalization_for_tunnel_or_upgrade(
+fn reject_response_finalization_for_tunnel_or_upgrade(
     parts: &http::request::Parts,
     force_h1_upgrade: bool,
 ) -> Result<(), AioductError> {
@@ -180,7 +182,7 @@ pub(crate) fn reject_response_finalization_for_tunnel_or_upgrade(
     Ok(())
 }
 
-pub(crate) fn prepare_forward_response_related_request(
+fn prepare_forward_response_related_request(
     signature: Option<&AutomaticMessageSignature>,
     downstream_target_uri: Option<&Uri>,
     parts: &http::request::Parts,
@@ -320,10 +322,7 @@ fn forward_content_digest_limit(
     Some(max_bytes)
 }
 
-pub(crate) async fn apply_forward_response_content_digest<
-    R: RuntimeCompletion,
-    M: ExecutionMode,
->(
+async fn apply_forward_response_content_digest<R: RuntimeCompletion, M: ExecutionMode>(
     resp: Response<ResponseBody<M>>,
     max_bytes: Option<usize>,
     request_method: &http::Method,
@@ -719,17 +718,175 @@ where
     }
 }
 
-impl<'a, R: RuntimePoll, C: ConnectorSend, B, O> ForwardBuilder<'a, R, C, B, O, SendMode>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardH3Policy {
+    Disabled,
+    Enabled,
+}
+
+struct PreparedForwardRequest<'a, R, C, O, M: ExecutionMode>
 where
-    O: crate::observer::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-    B: Body<Data = Bytes> + Send + 'static,
+    O: crate::observer::Observer,
+{
+    client: &'a HttpEngine<R, C, O, M>,
+    request: http::Request<M::BoxBody>,
+    full_uri: Uri,
+    protocol_hint: ProtocolHint,
+    body_replayability: BodyReplayability,
+    finalizer: ForwardResponseFinalizer<M>,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    first_byte_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    sign_final_request: bool,
+    observation_disabled: bool,
+    observation_context: Option<O::Context>,
+}
+
+struct ForwardResponseFinalizer<M: ExecutionMode> {
+    request_method: http::Method,
+    response_header_policy: ResponseHeaderPolicy,
+    response_related_request: Option<ForwardResponseRelatedRequest>,
+    response_message_signature: Option<AutomaticMessageSignature>,
+    response_content_digest_max_bytes: Option<usize>,
+    on_response: Option<M::ForwardResponseHook>,
+    read_timeout: Option<Duration>,
+}
+
+impl<M: ExecutionMode> ForwardResponseFinalizer<M> {
+    async fn finalize<R: RuntimeCompletion>(
+        self,
+        mut resp: Response<ResponseBody<M>>,
+    ) -> Result<Response<ResponseBody<M>>, AioductError> {
+        let Self {
+            request_method,
+            response_header_policy,
+            response_related_request,
+            response_message_signature,
+            response_content_digest_max_bytes,
+            on_response,
+            read_timeout,
+        } = self;
+
+        let response_processing_enabled =
+            response_message_signature.is_some() || response_content_digest_max_bytes.is_some();
+        let upstream_response_version = resp.version();
+        let upstream_response_status = resp.status();
+        hop_by_hop::validate_inbound_response_headers(
+            upstream_response_version,
+            &request_method,
+            upstream_response_status,
+            resp.headers_mut(),
+        )?;
+
+        if response_processing_enabled && resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            return Err(AioductError::Unsupported(
+                "automatic forward response finalization does not support HTTP/1.1 switching protocols responses"
+                    .to_owned(),
+            ));
+        }
+
+        resp.set_version(response_header_policy.downstream_version());
+
+        let trailer_policy = response_header_policy.sanitize(
+            resp.status(),
+            resp.headers_mut(),
+            Some(upstream_response_version),
+        )?;
+        let mut resp =
+            sanitize_forward_response_body::<R, M>(resp, trailer_policy, read_timeout).await?;
+
+        if let Some(hook) = on_response {
+            let response_status = resp.status();
+            let upgrade_selection =
+                response_header_policy.upgrade_selection(response_status, resp.headers())?;
+            M::run_forward_response_hook(hook, &mut resp);
+            resp.set_version(response_header_policy.downstream_version());
+            response_header_policy.validate_response_hook_status(response_status, resp.status())?;
+            response_header_policy.validate_preserved_upgrade_selection(
+                resp.status(),
+                resp.headers(),
+                upgrade_selection.as_ref(),
+            )?;
+            let trailer_policy =
+                response_header_policy.sanitize(resp.status(), resp.headers_mut(), None)?;
+            resp =
+                sanitize_forward_response_body::<R, M>(resp, trailer_policy, read_timeout).await?;
+        }
+        drop(response_header_policy);
+
+        let mut resp = apply_forward_response_content_digest::<R, M>(
+            resp,
+            response_content_digest_max_bytes,
+            &request_method,
+            read_timeout,
+        )
+        .await?;
+        drop(request_method);
+
+        if let Some(signature) = response_message_signature {
+            let prepared = {
+                let status = resp.status();
+                if let Some(related_request) = response_related_request {
+                    signature.prepare_request_response_headers(
+                        &related_request.method,
+                        &related_request.target_uri,
+                        &related_request.request_target,
+                        &related_request.headers,
+                        status,
+                        resp.headers_mut(),
+                    )?
+                } else {
+                    signature.prepare_response_headers(status, resp.headers_mut())?
+                }
+            };
+            drop(signature);
+            let signature_headers = prepared.sign_for_mode::<M>().await?;
+            signature_headers.insert_into(resp.headers_mut())?;
+        }
+
+        Ok(resp)
+    }
+}
+
+async fn sign_final_forward_request<M: ExecutionMode>(
+    core: &HttpEngineCore<M::BoxBody>,
+    full_uri: &Uri,
+    request: &mut http::Request<M::BoxBody>,
+    sign_final_request: bool,
+) -> Result<(), AioductError> {
+    if !sign_final_request || core.message_signature.is_none() {
+        return Ok(());
+    }
+    project_deferred_headers_for_signature(request);
+    if let Some(signature) = core.prepare_final_request_signature(full_uri, request)? {
+        let signature_headers = signature.sign_for_mode::<M>().await?;
+        signature_headers.insert_into(request.headers_mut())?;
+    }
+    Ok(())
+}
+
+fn is_forward_awaiting_handoff(request_method: &http::Method, status: http::StatusCode) -> bool {
+    status == http::StatusCode::SWITCHING_PROTOCOLS
+        || (*request_method == http::Method::CONNECT && status.is_success())
+}
+
+impl<'a, R, C, B, O, M> ForwardBuilder<'a, R, C, B, O, M>
+where
+    R: RuntimeCompletion,
+    O: crate::observer::Observer,
+    M: ExecutionMode,
+    B: Body<Data = Bytes> + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    /// Execute the forwarded request.
-    pub async fn send(mut self) -> Result<Response, AioductError> {
+    fn prepare_request(
+        mut self,
+        h3_policy: ForwardH3Policy,
+        box_body: impl FnOnce(TrailerSanitizedBody<B>) -> M::BoxBody,
+    ) -> Result<PreparedForwardRequest<'a, R, C, O, M>, AioductError>
+    where
+        M: BoxRuntimeBody<R>,
+    {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }
@@ -773,17 +930,12 @@ where
         )?;
         let version_before_hook = parts.version;
         if let Some(hook) = self.on_request {
-            hook(&mut parts);
+            M::run_forward_request_hook(hook, &mut parts);
         }
         let version_changed_by_hook = parts.version != version_before_hook;
         if response_finalization_enabled {
             reject_response_finalization_for_tunnel_or_upgrade(&parts, self.force_h1_upgrade)?;
         }
-
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let allow_h3 = self.client.core.h3_endpoint.is_some();
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let allow_h3 = false;
 
         let plan = ForwardDispatchPlan::finalize(
             &mut parts,
@@ -794,7 +946,7 @@ where
             self.force_h1_upgrade,
             downstream_h1_upgrade_offer,
             version_changed_by_hook,
-            allow_h3,
+            h3_policy == ForwardH3Policy::Enabled,
             true,
             downstream_connect_protocol.as_deref(),
             downstream_version,
@@ -806,20 +958,12 @@ where
         validate_forward_content_length(&mut parts.headers, body.size_hint())?;
         let full_uri = plan.full_uri().clone();
         let response_header_policy = plan.response_header_policy();
-
-        // Convert body to BoxBodySend.
-        let first_byte_timeout = self.first_byte_timeout;
-        let write_timeout = self.write_timeout;
-        let read_timeout = self.read_timeout;
-        let sign_final_request = self.sign_final_request;
-
         let body_replayability = BodyReplayability::for_forwarded_body(&body);
         let request_trailer_policy = plan.request_trailer_policy();
 
-        let mut boxed_body: BoxBodySend =
-            Box::pin(TrailerSanitizedBody::new(body, request_trailer_policy));
-        if let Some(duration) = write_timeout {
-            boxed_body = Box::pin(crate::timeout::WriteTimeoutBody::<_, R>::new(
+        let mut boxed_body = box_body(TrailerSanitizedBody::new(body, request_trailer_policy));
+        if let Some(duration) = self.write_timeout {
+            boxed_body = M::box_write_timeout(crate::timeout::WriteTimeoutBody::<_, R>::new(
                 boxed_body, duration,
             ));
         }
@@ -833,29 +977,83 @@ where
             request.headers_mut(),
             &crate::digest_fields::ContentDigestBody::Unavailable,
         )?;
-        // Sign and send via execute_single_with_hint (bypasses redirects,
-        // cookies, cache, decompression). Keep async signing inside the same
-        // timeout budget as the forwarded dispatch.
-        let client = self.client;
-        let protocol_hint = plan.protocol_hint();
-        let response_message_signature = self.response_message_signature;
-        let response_signing_enabled = response_message_signature.is_some();
-        let response_content_digest_max_bytes = self.response_content_digest_max_bytes;
-        let response_processing_enabled =
-            response_signing_enabled || response_content_digest_max_bytes.is_some();
-        let response_request_method = request.method().clone();
-        let on_response = self.on_response;
-        let timeout = self.timeout.or(client.core.timeout);
-        let mut observation = if self.observation_disabled {
+
+        let request_method = request.method().clone();
+        let timeout = self.timeout.or(self.client.core.timeout);
+        Ok(PreparedForwardRequest {
+            client: self.client,
+            request,
+            full_uri,
+            protocol_hint: plan.protocol_hint(),
+            body_replayability,
+            finalizer: ForwardResponseFinalizer {
+                request_method,
+                response_header_policy,
+                response_related_request,
+                response_message_signature: self.response_message_signature,
+                response_content_digest_max_bytes: self.response_content_digest_max_bytes,
+                on_response: self.on_response,
+                read_timeout: self.read_timeout,
+            },
+            timeout,
+            connect_timeout: self.connect_timeout,
+            first_byte_timeout: self.first_byte_timeout,
+            write_timeout: self.write_timeout,
+            sign_final_request: self.sign_final_request,
+            observation_disabled: self.observation_disabled,
+            observation_context: self.observation_context,
+        })
+    }
+}
+
+impl<'a, R: RuntimePoll, C: ConnectorSend, B, O> ForwardBuilder<'a, R, C, B, O, SendMode>
+where
+    O: crate::observer::Observer + Send + Sync,
+    O::Context: Send,
+    O::Observation: Send + Sync,
+    O::ConnectionObservation: Send + Sync,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    /// Execute the forwarded request.
+    pub async fn send(self) -> Result<Response, AioductError> {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let h3_policy = if self.client.core.h3_endpoint.is_some() {
+            ForwardH3Policy::Enabled
+        } else {
+            ForwardH3Policy::Disabled
+        };
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let h3_policy = ForwardH3Policy::Disabled;
+
+        let PreparedForwardRequest {
+            client,
+            mut request,
+            full_uri,
+            protocol_hint,
+            body_replayability,
+            finalizer,
+            timeout,
+            connect_timeout,
+            first_byte_timeout,
+            write_timeout,
+            sign_final_request,
+            observation_disabled,
+            observation_context,
+        } = self.prepare_request(h3_policy, |body| Box::pin(body))?;
+
+        let read_timeout = finalizer.read_timeout;
+        let request_method = finalizer.request_method.clone();
+        let mut observation = if observation_disabled {
             None
         } else {
             crate::observer::SendRequestObservationHandle::new(
                 &*client.observer,
                 crate::observer::RequestInfo {
-                    method: &response_request_method,
+                    method: &request_method,
                     initial_uri: &full_uri,
                 },
-                self.observation_context,
+                observation_context,
             )
         };
         let attempt_observer = observation
@@ -873,21 +1071,18 @@ where
         let response_observer = observation
             .as_ref()
             .map(|observation| observation.response_observer());
-        let response_request_method_for_observation = response_request_method.clone();
         // Bound the stack footprint of concurrent broker handlers. The
         // forwarding lifecycle includes dispatch and response finalization,
         // but callers should retain only one pointer per in-flight request.
-        let timeouts = AttemptTimeouts::new(self.connect_timeout, timeout);
+        let timeouts = AttemptTimeouts::new(connect_timeout, timeout);
         let send_fut = Box::pin(async move {
-            project_deferred_headers_for_signature(&mut request);
-            if sign_final_request
-                && let Some(signature) = client
-                    .core
-                    .prepare_final_request_signature(&full_uri, &mut request)?
-            {
-                let signature_headers = signature.sign_send().await?;
-                signature_headers.insert_into(request.headers_mut())?;
-            }
+            sign_final_forward_request::<SendMode>(
+                &client.core,
+                &full_uri,
+                &mut request,
+                sign_final_request,
+            )
+            .await?;
             let execution = client
                 .execute_single_with_hint_send(
                     request,
@@ -906,7 +1101,7 @@ where
             if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
                 observer.failed(observer.current_attempt(), error);
             }
-            let mut resp = execution?;
+            let resp = execution?;
 
             if let Some(observer) = response_observer.as_ref() {
                 observer.observe_headers(crate::observer::ResponseInfo {
@@ -916,79 +1111,7 @@ where
                 });
             }
 
-            let upstream_response_version = resp.version();
-            let upstream_response_status = resp.status();
-            hop_by_hop::validate_inbound_response_headers(
-                upstream_response_version,
-                &response_request_method,
-                upstream_response_status,
-                resp.headers_mut(),
-            )?;
-
-            if response_processing_enabled && resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
-            {
-                return Err(AioductError::Unsupported(
-                    "automatic forward response finalization does not support HTTP/1.1 switching protocols responses"
-                        .to_owned(),
-                ));
-            }
-
-            resp.set_version(response_header_policy.downstream_version());
-
-            let trailer_policy = response_header_policy.sanitize(
-                resp.status(),
-                resp.headers_mut(),
-                Some(upstream_response_version),
-            )?;
-            let mut resp =
-                sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout).await?;
-
-            if let Some(hook) = on_response {
-                let response_status = resp.status();
-                let upgrade_selection =
-                    response_header_policy.upgrade_selection(response_status, resp.headers())?;
-                resp.run_hook_preserving_upgrade(hook);
-                resp.set_version(response_header_policy.downstream_version());
-                response_header_policy
-                    .validate_response_hook_status(response_status, resp.status())?;
-                response_header_policy.validate_preserved_upgrade_selection(
-                    resp.status(),
-                    resp.headers(),
-                    upgrade_selection.as_ref(),
-                )?;
-                let trailer_policy =
-                    response_header_policy.sanitize(resp.status(), resp.headers_mut(), None)?;
-                resp = sanitize_forward_response_body::<R, _>(resp, trailer_policy, read_timeout)
-                    .await?;
-            }
-
-            let mut resp = apply_forward_response_content_digest::<R, _>(
-                resp,
-                response_content_digest_max_bytes,
-                &response_request_method,
-                read_timeout,
-            )
-            .await?;
-
-            if let Some(signature) = response_message_signature {
-                let status = resp.status();
-                let prepared = if let Some(related_request) = response_related_request.as_ref() {
-                    signature.prepare_request_response_headers(
-                        &related_request.method,
-                        &related_request.target_uri,
-                        &related_request.request_target,
-                        &related_request.headers,
-                        status,
-                        resp.headers_mut(),
-                    )?
-                } else {
-                    signature.prepare_response_headers(status, resp.headers_mut())?
-                };
-                let signature_headers = prepared.sign_send().await?;
-                signature_headers.insert_into(resp.headers_mut())?;
-            }
-
-            Ok(resp)
+            finalizer.finalize::<R>(resp).await
         });
 
         let result = if let Some(duration) = timeout {
@@ -1000,7 +1123,7 @@ where
         } else {
             send_fut.await
         };
-        let mut resp = match result {
+        let resp = match result {
             Ok(response) => response,
             Err(error) => {
                 if let Some(observation) = &mut observation {
@@ -1009,15 +1132,14 @@ where
                 return Err(error);
             }
         };
+        let mut resp = if let Some(duration) = read_timeout {
+            resp.apply_read_timeout::<R>(duration)
+        } else {
+            resp
+        };
         if let Some(observation) = &mut observation {
-            let awaiting_handoff = resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
-                || (response_request_method_for_observation == http::Method::CONNECT
-                    && resp.status().is_success());
+            let awaiting_handoff = is_forward_awaiting_handoff(&request_method, resp.status());
             observation.attach_to_send_response(&mut resp, awaiting_handoff);
-        }
-
-        if let Some(duration) = read_timeout {
-            resp = resp.apply_read_timeout::<R>(duration);
         }
 
         Ok(resp)
