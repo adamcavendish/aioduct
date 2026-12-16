@@ -104,13 +104,18 @@ Cancelling one opening does not cancel healthy sibling requests.
 
 With a finite connection cap, each candidate owns its endpoint. Normal
 cancellation follows Quinn's closing and draining timers. If a driver stops
-unexpectedly, the affected request retains its driver error. In both cases
-aioduct waits for the connection driver (if started), the endpoint driver,
-the last local QUIC connection and stream handles, and the socket and
-write-poller owners. It drops the exclusively owned UDP socket before
-acknowledging I/O disposal. The pool returns the slot
-after setup, local tasks and I/O have all been released. A missing or failed
-disposal receipt keeps the slot charged.
+unexpectedly, the affected request retains its driver error. During a QUIC
+handshake, a fatal protocol error already reported by Quinn takes precedence
+over a concurrent driver failure. This preserves TLS alerts and version
+mismatches. If the driver failure causes a local close, the original driver
+error explains the failure.
+
+For both cancellation and driver failure, aioduct waits for the connection
+driver (if started), the endpoint driver, the last local QUIC connection and
+stream handles, and the socket and write-poller owners. It drops the
+exclusively owned UDP socket before acknowledging I/O disposal. The pool
+returns the slot after setup, local tasks and I/O have all been released.
+A missing or failed disposal receipt keeps the slot charged.
 
 After an abnormal exit the OS can immediately reuse the port. An endpoint
 newly bound there may respond to a late packet from the old connection with

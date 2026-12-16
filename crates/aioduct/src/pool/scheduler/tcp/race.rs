@@ -1,7 +1,11 @@
 //! Race the generations captured at balanced admission. Extra attempts share
 //! the route cap, but each owns its own negotiation and disposal receipts.
 
-use std::future::Future;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+mod quic;
+
+use std::collections::HashSet;
+use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -14,7 +18,9 @@ use futures_util::future::{Either, select};
 use super::{DialCandidates, DialProtocol};
 use crate::AioductError;
 use crate::client::ConnectionDeadline;
-use crate::happy_eyeballs::{self, Attempt, AttemptStart, HAPPY_EYEBALLS_DELAY, PendingTcp};
+use crate::happy_eyeballs::{
+    self, Admission, Attempt, AttemptStart, HAPPY_EYEBALLS_DELAY, PendingTcp,
+};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
     AcquireError, Acquired, Assignment, Candidate, Candidates, CapacityKey, DialObservation,
@@ -33,27 +39,8 @@ pub(crate) enum BalancedDial<B, S> {
 
 fn retryable(error: &io::Error) -> bool {
     #[cfg(feature = "rustls")]
-    {
-        // io::Error::source skips its immediate payload. Inspect that payload
-        // explicitly at each level, including errors wrapped by middleware.
-        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
-        while let Some(err) = cause {
-            // Box and Arc forward source() past the wrapped error.
-            if err.is::<rustls::Error>()
-                || err.is::<Box<rustls::Error>>()
-                || err.is::<Arc<rustls::Error>>()
-            {
-                return false;
-            }
-            let io = err
-                .downcast_ref::<io::Error>()
-                .or_else(|| err.downcast_ref::<Box<io::Error>>().map(Box::as_ref))
-                .or_else(|| err.downcast_ref::<Arc<io::Error>>().map(Arc::as_ref));
-            cause = match io {
-                Some(io) => io.get_ref().map(|inner| inner as &dyn std::error::Error),
-                None => err.source(),
-            };
-        }
+    if crate::error::io_error_contains::<rustls::Error>(error) {
+        return false;
     }
     crate::error::is_retryable_endpoint_io_kind(error.kind())
 }
@@ -93,18 +80,23 @@ impl<T> DialCandidates<T> {
     async fn admit<R: RuntimeCompletion>(
         &self,
         member: PoolMember,
-    ) -> io::Result<Option<Acquired<T>>> {
+        within: Option<&HashSet<PoolMember>>,
+    ) -> io::Result<Admission<Acquired<T>>> {
         if self.member == Some(member) {
             if self.dial_protocol == DialProtocol::Http1Only {
                 // An h2c redial has no initial reservation. Reserve a fresh
                 // H1 slot for the same generation under the original deadline.
                 return match self.reserve::<R>().await {
-                    Ok(slot) => Ok(Some(Acquired::Dial(slot))),
-                    Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => Ok(None),
+                    Ok(slot) => Ok(Admission::Ready(Acquired::Dial(slot))),
+                    Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => {
+                        Ok(Admission::Reroute)
+                    }
                     Err(err) => Err(err),
                 };
             }
-            return Ok(self.first.lock().take().map(Acquired::Dial));
+            return Ok(self.first.lock().take().map_or(Admission::Reroute, |slot| {
+                Admission::Ready(Acquired::Dial(slot))
+            }));
         }
         let reuse = self.reuse_family.is_some();
         let capacity = CapacityKey::from(&self.key);
@@ -117,35 +109,50 @@ impl<T> DialCandidates<T> {
                 }
                 let now = Instant::now();
                 let Ok(until) = state.members.claim_window(&self.key, member, now) else {
-                    return Ok(None);
+                    return Ok(self.skipped(&state, within, now));
                 };
                 if state.waiting.contains_key(&capacity) {
                     effects.insert_changed(capacity.clone());
                     state.schedule(now, &mut effects);
                 }
-                // A single pending admission must not hide another member's
-                // newly returned sender behind the route's physical cap.
+                // At the QUIC cap, another ticket may have used the only
+                // slot to publish a healthy sender on the first member.
+                // Reuse it under the same generation and FIFO checks.
+                let exclude = self.member.filter(|_| {
+                    self.key.h3_endpoint.is_none() || state.has_physical_capacity(&capacity)
+                });
                 if let Some(sender) =
-                    self.claim_warm(&mut state, &capacity, self.member, &mut effects)
+                    self.claim_warm(&mut state, &capacity, exclude, within, &mut effects)
                 {
-                    Ok(Some(sender))
+                    Ok(Admission::Ready(sender))
                 } else {
                     let assignment = if reuse
                         && self.key.allows_multiplex()
                         && state.awaits_reuse(&self.key, Some(member))
                     {
-                        Err(AcquireError::Http2Busy)
+                        // A balanced H3 ticket can use any member. Wait for
+                        // capacity or cancellation without losing this backup.
+                        if self.key.h3_endpoint.is_some() {
+                            Err(AcquireError::Capacity)
+                        } else {
+                            Err(AcquireError::Http2Busy)
+                        }
                     } else {
                         state.assign(&self.key, Some(member), now, &mut effects, reuse, None)
                     };
                     match assignment {
                         Ok(assignment) => {
-                            Ok(self.claim_current(&mut state, member, assignment, &mut effects))
+                            let claimed =
+                                self.claim_current(&mut state, member, assignment, &mut effects);
+                            Ok(claimed.map_or_else(
+                                || self.skipped(&state, within, Instant::now()),
+                                Admission::Ready,
+                            ))
                         }
                         Err(AcquireError::Capacity) => {
                             Err(Change::listen(&mut state, &self.key, until))
                         }
-                        Err(AcquireError::Http2Busy) => Ok(None),
+                        Err(AcquireError::Http2Busy) => Ok(Admission::SkipMember),
                         Err(_) => {
                             unreachable!("assignment only checks physical and stream capacity")
                         }
@@ -157,6 +164,35 @@ impl<T> DialCandidates<T> {
                 Ok(resource) => return Ok(resource),
                 Err(change) => change.wait::<R>().await,
             }
+        }
+    }
+
+    // Replacing every generation invalidates the original QUIC route even
+    // when the refreshed view contains the very same socket addresses.
+    fn route_available(
+        &self,
+        state: &State<T>,
+        within: Option<&HashSet<PoolMember>>,
+        now: Instant,
+    ) -> bool {
+        match within {
+            Some(members) => members
+                .iter()
+                .any(|&member| state.members.claim_window(&self.key, member, now).is_ok()),
+            None => state.members.first_eligible(&self.key, now).is_some(),
+        }
+    }
+
+    fn skipped(
+        &self,
+        state: &State<T>,
+        within: Option<&HashSet<PoolMember>>,
+        now: Instant,
+    ) -> Admission<Acquired<T>> {
+        if self.route_available(state, within, now) {
+            Admission::SkipMember
+        } else {
+            Admission::Reroute
         }
     }
 
@@ -194,11 +230,7 @@ impl<T> DialCandidates<T> {
                 };
                 if state.closed
                     || record.io == IoDisposal::Unconfirmed
-                    || state.limits.connections == 0
-                    || state
-                        .counts
-                        .get(&record.capacity)
-                        .is_none_or(|usage| usage.total < state.limits.connections)
+                    || state.has_physical_capacity(&record.capacity)
                 {
                     return;
                 }
@@ -222,6 +254,14 @@ impl<T> DialCandidates<T> {
         let Some(member) = self.member else {
             return Some(setup.await);
         };
+        self.while_member_current::<R, _>(member, setup).await
+    }
+
+    async fn while_member_current<R: RuntimeCompletion, F: Future>(
+        &self,
+        member: PoolMember,
+        setup: F,
+    ) -> Option<F::Output> {
         // If both wake together, stop before polling a withdrawn transport.
         // Once setup reports an error, preserve it (including TLS failures).
         // A success is still subject to the atomic first claim in attach().
@@ -244,18 +284,25 @@ impl<T> DialCandidates<T> {
                 .is_ok()
     }
 
-    fn withdrawn_outcome<S>(&self) -> Attempt<S> {
+    fn withdrawn_outcome<S>(&self, within: Option<&HashSet<PoolMember>>) -> Attempt<S> {
         let state = self.pool.lock_state();
         if state.closed {
             Attempt::Fatal(io::Error::other("connection pool is closed").into())
-        } else if state
-            .members
-            .first_eligible(&self.key, Instant::now())
-            .is_none()
-        {
-            Attempt::Reroute
-        } else {
+        } else if self.route_available(&state, within, Instant::now()) {
             Attempt::SkipMember
+        } else {
+            Attempt::Reroute
+        }
+    }
+
+    fn begin_failure<S>(
+        &self,
+        error: AcquireError,
+        within: Option<&HashSet<PoolMember>>,
+    ) -> Attempt<S> {
+        match error {
+            AcquireError::Withdrawn | AcquireError::Stale => self.withdrawn_outcome(within),
+            _ => Attempt::Fatal(io::Error::other("connection pool is closed").into()),
         }
     }
 
@@ -283,6 +330,7 @@ impl<T> DialCandidates<T> {
         state: &mut State<T>,
         capacity: &CapacityKey,
         exclude: Option<PoolMember>,
+        within: Option<&HashSet<PoolMember>>,
         effects: &mut Effects<T>,
     ) -> Option<Acquired<T>> {
         let family = self.reuse_family?;
@@ -295,7 +343,7 @@ impl<T> DialCandidates<T> {
                 &self.key,
                 capacity,
                 family,
-                Candidates::Warm { exclude },
+                Candidates::Warm { exclude, within },
                 None,
                 now,
             )
@@ -309,7 +357,11 @@ impl<T> DialCandidates<T> {
         self.claim_current(state, member, assignment, effects)
     }
 
-    fn warm(&self, exclude: PoolMember) -> Option<Acquired<T>> {
+    fn warm(
+        &self,
+        exclude: PoolMember,
+        within: Option<&HashSet<PoolMember>>,
+    ) -> Option<Acquired<T>> {
         self.reuse_family?;
         let capacity = CapacityKey::from(&self.key);
         let mut effects = Effects::default();
@@ -319,7 +371,7 @@ impl<T> DialCandidates<T> {
                 effects.insert_changed(capacity.clone());
                 state.schedule(Instant::now(), &mut effects);
             }
-            self.claim_warm(&mut state, &capacity, Some(exclude), &mut effects)
+            self.claim_warm(&mut state, &capacity, Some(exclude), within, &mut effects)
         };
         effects.run();
         result
@@ -383,7 +435,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 Some(result) => return ControlFlow::Continue(result),
                 None => {
                     if tcp.stalled_at(Instant::now())
-                        && let Some(sender) = self.warm(member)
+                        && let Some(sender) = self.warm(member, None)
                     {
                         return ControlFlow::Break(sender);
                     }
@@ -412,7 +464,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         } else {
             self.pool
                 .lock_state()
-                .dial_order(&self.key, first, self.reuse_family.is_some())
+                .dial_order(&self.key, first, self.reuse_family.is_some(), |_| true)
         };
         // A singleton without a warm alternative needs no shared clock.
         let track = fallback || order.len() > 1;
@@ -434,14 +486,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 let id = reservation.id;
                 let (candidate, ticket, observe) = match reservation.begin() {
                     Ok(parts) => parts,
-                    Err(AcquireError::Withdrawn | AcquireError::Stale) => {
-                        return dials.withdrawn_outcome();
-                    }
-                    Err(_) => {
-                        return Attempt::Fatal(
-                            io::Error::other("connection pool is closed").into(),
-                        );
-                    }
+                    Err(error) => return dials.begin_failure(error, None),
                 };
                 let mut running = Running {
                     dials,
@@ -456,7 +501,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     drop(ticket);
                     drop(candidate);
                     dials.release_withdrawn(id).await;
-                    return dials.withdrawn_outcome();
+                    return dials.withdrawn_outcome(None);
                 }
                 let addr = member.address;
                 let tcp =
@@ -485,7 +530,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     None => {
                         drop(candidate);
                         dials.release_withdrawn(id).await;
-                        return dials.withdrawn_outcome();
+                        return dials.withdrawn_outcome(None);
                     }
                     Some(ControlFlow::Continue(Ok(stream))) => {
                         Winner::Fresh(stream, candidate, running.negotiation.take())
@@ -501,7 +546,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                         // This candidate already has a definitive outcome.
                         running.tcp = None;
                         report(addr, member.generation, source.kind());
-                        if let Some(sender) = dials.warm(member) {
+                        if let Some(sender) = dials.warm(member, None) {
                             Winner::Warm(sender)
                         } else {
                             return Attempt::RetryableFailure(error.with_remote_addr(addr));
@@ -516,8 +561,13 @@ impl<B> DialCandidates<PooledConnection<B>> {
         };
         let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
             &order,
-            fallback,
-            |member| dials.admit::<R>(member),
+            async {
+                if fallback {
+                    // TCP owns its SYN timer and warm handoff in connect_or_reuse.
+                    pending().await
+                }
+            },
+            |member| dials.admit::<R>(member, None),
             dial,
         );
         // A single timer covers the earliest request, first-byte or connect
@@ -534,18 +584,26 @@ impl<B> DialCandidates<PooledConnection<B>> {
         };
         // An already expired deadline can prevent the first poll altogether.
         self.first.get_mut().take();
-        match result?? {
+        Ok(self.finish_race(active, result??))
+    }
+
+    fn finish_race<S>(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        result: Option<(Winner<PooledConnection<B>, S>, PoolMember)>,
+    ) -> BalancedDial<B, S> {
+        match result {
             Some((Winner::Fresh(stream, candidate, negotiation), member)) => {
                 self.member = Some(member);
                 if let Some(id) = negotiation {
                     active.negotiation = Some((self.key.clone(), id, Some(member)));
                 }
-                Ok(BalancedDial::Connected(stream, candidate, member.address))
+                BalancedDial::Connected(stream, candidate, member.address)
             }
             Some((Winner::Warm(acquired), _)) => {
-                Ok(BalancedDial::Reuse(Box::new(active.adopt_sender(acquired))))
+                BalancedDial::Reuse(Box::new(active.adopt_sender(acquired)))
             }
-            None => Ok(BalancedDial::Reroute),
+            None => BalancedDial::Reroute,
         }
     }
 }

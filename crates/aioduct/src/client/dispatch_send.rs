@@ -25,6 +25,8 @@ use super::{
 };
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_transport::H3Acquisition;
 use crate::mode::SendMode;
 use crate::observer::{self, EstablishmentReceiver};
 use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
@@ -783,6 +785,7 @@ where
                 let h3_connect_fut = crate::h3_transport::connect_h3_addrs::<R>(
                     endpoint,
                     dials,
+                    &mut active_reservation,
                     crate::h3_transport::DialTarget {
                         addrs: &addrs,
                         server_name: crate::tls::server_name_host(authority.host()),
@@ -816,7 +819,23 @@ where
                     establishment.result(&connected);
                 }
                 let mut pooled = match connected {
-                    Ok(connected) => connected,
+                    Ok(H3Acquisition::Reuse(sender)) => sender,
+                    Ok(H3Acquisition::Fresh(mut pooled)) => {
+                        pooled.alternative_service = used_alt_svc;
+                        self.core
+                            .pool
+                            .attach_active_reservation(&mut pooled, &mut active_reservation);
+                        let (first, notify) = self.core.share_multiplex(
+                            &pool_key,
+                            pooled,
+                            !self.core.no_connection_reuse,
+                        );
+                        R::spawn_send(notify);
+                        if !self.core.no_connection_reuse {
+                            self.core.pool.ensure_reaper::<R>();
+                        }
+                        first
+                    }
                     Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
                         return Err(error);
                     }
@@ -830,18 +849,6 @@ where
                     }
                 };
 
-                pooled.alternative_service = used_alt_svc;
-                self.core
-                    .pool
-                    .attach_active_reservation(&mut pooled, &mut active_reservation);
-                let (first, notify) =
-                    self.core
-                        .share_multiplex(&pool_key, pooled, !self.core.no_connection_reuse);
-                pooled = first;
-                R::spawn_send(notify);
-                if !self.core.no_connection_reuse {
-                    self.core.pool.ensure_reaper::<R>();
-                }
                 let req_method = request.method().clone();
                 let req_body_empty = request.body().is_end_stream();
                 observe_connection_acquired(&pooled, &attempt_observer);

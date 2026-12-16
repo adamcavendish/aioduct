@@ -1,0 +1,187 @@
+//! Managed QUIC uses the native scheduler's generation and disposal rules.
+//! The transport owns handshake error classification and socket lifetimes.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::future::{Future, poll_fn};
+use std::net::SocketAddr;
+use std::ops::ControlFlow;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Instant;
+
+use super::{
+    Acquired, ActiveReservation, BalancedDial, Candidates, CapacityKey, Change, DialCandidates,
+    PoolMember, PooledConnection, Winner,
+};
+use crate::AioductError;
+use crate::endpoint_discovery::membership::canonical_address;
+use crate::happy_eyeballs::{self, Attempt};
+use crate::observer::{ConnectAttemptObserver, TransportKind};
+use crate::runtime::RuntimePoll;
+use crate::runtime::transport::DialTicket;
+
+impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
+    /// Keep the first handshake alive while a warm fallback is available.
+    /// Withdrawal, expiry or losing the last stream credit lets cold backups
+    /// join the race without imposing a TCP SYN timeout on QUIC.
+    async fn wait_for_warm_loss<R: RuntimePoll>(&self, within: &HashSet<PoolMember>) {
+        let Some(family) = self.reuse_family else {
+            return;
+        };
+        let capacity = CapacityKey::from(&self.key);
+        let warm = Candidates::Warm {
+            exclude: self.member,
+            within: Some(within),
+        };
+        loop {
+            let change = {
+                let mut state = self.pool.lock_state();
+                let now = Instant::now();
+                if state.closed {
+                    return;
+                }
+                let Ok(member) = state.select_member(&self.key, &capacity, family, warm, None, now)
+                else {
+                    return;
+                };
+                let Ok(until) = state.members.claim_window(&self.key, member, now) else {
+                    return;
+                };
+                Change::listen(&mut state, &self.key, until)
+            };
+            change.wait::<R>().await;
+        }
+    }
+
+    /// Preserve the chosen generation through QUIC and the subsequent H3
+    /// setup. A later re-addition of the same IP cannot win this race.
+    pub(crate) async fn race_quic<
+        R: RuntimePoll,
+        S,
+        Dial: Future<Output = Result<S, AioductError>>,
+    >(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        addrs: &[SocketAddr],
+        is_current: impl Fn() -> bool,
+        observer: Option<&impl ConnectAttemptObserver>,
+        connect: impl Fn(DialTicket, SocketAddr) -> Dial,
+        retryable: fn(&AioductError) -> bool,
+    ) -> Result<BalancedDial<B, S>, AioductError> {
+        let Some(first) = self.member else {
+            return Ok(BalancedDial::Reroute);
+        };
+        // Admission, withdrawal and warm handoffs use one generation snapshot,
+        // including the local UDP family restriction. A lone preferred address
+        // has no alternative and its withdrawal always reroutes.
+        let mut eligible = HashSet::new();
+        let (order, warm) = if let [addr] = addrs
+            && canonical_address(*addr) == first.address
+        {
+            (Cow::Borrowed(std::slice::from_ref(&first)), false)
+        } else {
+            let allowed: HashSet<_> = addrs.iter().copied().map(canonical_address).collect();
+            let reuse = self.reuse_family.is_some();
+            eligible.reserve(allowed.len());
+            let (mut order, warm) =
+                self.pool
+                    .lock_state()
+                    .dial_order(&self.key, first, reuse, |member| {
+                        if !allowed.contains(&member.address) {
+                            return false;
+                        }
+                        eligible.insert(member);
+                        true
+                    });
+            if !allowed.contains(&first.address) {
+                // An unavailable local socket family must not hold the only slot.
+                self.first.get_mut().take();
+                order.remove(0);
+                if order.is_empty() {
+                    return Ok(BalancedDial::Reroute);
+                }
+            } else {
+                eligible.insert(first);
+            }
+            (Cow::Owned(order), warm)
+        };
+
+        let dials = &*self;
+        let eligible = &eligible;
+        let within = Some(eligible);
+        let connect = &connect;
+        let is_current = &is_current;
+        let outcome = {
+            let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
+                &order,
+                async {
+                    if warm {
+                        dials.wait_for_warm_loss::<R>(eligible).await;
+                    }
+                },
+                |member| dials.admit::<R>(member, within),
+                |resource, member: PoolMember, index, started| {
+                    let Acquired::Dial(reservation) = resource else {
+                        return ControlFlow::Break(Winner::Warm(resource));
+                    };
+                    ControlFlow::Continue(async move {
+                        let (candidate, ticket, observe) = match reservation.begin() {
+                            Ok(parts) => parts,
+                            Err(error) => return dials.begin_failure(error, within),
+                        };
+                        R::spawn_send(observe.run());
+                        let addr = member.address;
+                        let attempt = happy_eyeballs::observed(
+                            observer,
+                            TransportKind::Quic,
+                            addr,
+                            index,
+                            async move { started.observe(connect(ticket, addr)).await },
+                        );
+                        // The observer may have invalidated the route or just
+                        // this generation. Neither should start a new socket.
+                        if !is_current() {
+                            return Attempt::Reroute;
+                        }
+                        let Some(result) = dials
+                            .while_member_current::<R, _>(member, pin!(attempt))
+                            .await
+                        else {
+                            return dials.withdrawn_outcome(within);
+                        };
+                        match result {
+                            Err(error) if !retryable(&error) => {
+                                Attempt::Fatal(error.with_remote_addr(addr))
+                            }
+                            _ if !is_current() => Attempt::Reroute,
+                            _ if !dials.current(member) => dials.withdrawn_outcome(within),
+                            Ok(connection) => {
+                                Attempt::Connected(Winner::Fresh(connection, candidate, None))
+                            }
+                            Err(error) => {
+                                if !eligible.is_empty()
+                                    && let Some(sender) = dials.warm(member, within)
+                                {
+                                    return Attempt::Connected(Winner::Warm(sender));
+                                }
+                                Attempt::RetryableFailure(error.with_remote_addr(addr))
+                            }
+                        }
+                    })
+                },
+            );
+            let mut race = pin!(race);
+            // Route invalidation also covers waits for a physical slot.
+            poll_fn(|cx| {
+                if is_current() {
+                    race.as_mut().poll(cx)
+                } else {
+                    Poll::Ready(Ok(None))
+                }
+            })
+            .await?
+        };
+        Ok(self.finish_race(active, outcome))
+    }
+}
