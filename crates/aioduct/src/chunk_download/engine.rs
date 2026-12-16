@@ -96,6 +96,11 @@ impl Drop for OutputGuard<'_> {
 }
 
 /// Policy for a `206` part that omits `Content-Encoding` (RFC 9110 §15.3.7).
+//= references/rfc/rfc9110.txt#section-15.3.7
+//# A sender that generates a 206 response to a request with an If-Range
+//# header field SHOULD NOT generate other representation header fields
+//# beyond those required because the client already has a prior response
+//# containing those header fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OmittedEncodingPolicy {
     /// Prior probe already established `Content-Encoding` and `If-Range` was
@@ -507,11 +512,25 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                         }
                     }
                     PartOutcome::FullReplacement { resp, attempt } => {
-                        // RFC 9110 §§13.1.5, 14.2: the server sent a complete
-                        // 200/203 representation (If-Range mismatch or Range
-                        // ignored). Cancel all remaining in-flight parts
-                        // synchronously by dropping `in_flight` and `pending`,
-                        // then consume this response.
+                        //= references/rfc/rfc9110.txt#section-13.1.5
+                        //# The "If-Range" header field allows a client to "short-circuit" the
+                        //# second request.  Informally, its meaning is as follows: if the
+                        //# representation is unchanged, send me the part(s) that I am requesting
+                        //# in Range; otherwise, send me the entire representation.
+                        //
+                        //= references/rfc/rfc9110.txt#section-14.2
+                        //# A server MAY ignore the Range header field.
+                        //
+                        //= references/rfc/rfc9110.txt#section-14.3
+                        //# Conversely, a client MUST NOT assume that receiving an Accept-Ranges
+                        //# field means that future range requests will return partial responses.
+                        //# The content might change, the server might only support range
+                        //# requests at certain times or under certain conditions, or a different
+                        //# intermediary might process the next request.
+                        //
+                        // Cancel all remaining in-flight parts synchronously by
+                        // dropping `in_flight` and `pending`, then consume this
+                        // complete 200/203 representation.
                         replacement = Some((resp, attempt));
                         break;
                     }
@@ -533,6 +552,19 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                     .await
             }
             RangedOutcome::Assembled { encodings } => {
+                //= references/rfc/rfc9110.txt#section-14.1.2
+                //# If the representation data has a content coding applied, each byte
+                //# range is calculated with respect to the encoded sequence of bytes,
+                //# not the sequence of underlying bytes that would be obtained after
+                //# decoding.
+                //
+                //= references/rfc/rfc9110.txt#section-15.3.7.3
+                //# The combined response content consists of the union of partial
+                //# content ranges within the new response and all of the matching stored
+                //# responses.  If the union consists of the entire range of the
+                //# representation, then the client MUST process the combined response as
+                //# if it were a complete 200 (OK) response, including a Content-Length
+                //# header field that reflects the complete length.
                 if !self.config.no_decompression && !encodings.is_empty() {
                     self.decompress_in_place(guard, &encodings, &probe_url)?;
                 }
@@ -608,8 +640,14 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
             }
 
             if status == StatusCode::PARTIAL_CONTENT {
-                // Validators are scoped to one target resource (RFC 9110
-                // §§8.8.1, 15.3.7.3), even for same-origin redirects.
+                //= references/rfc/rfc9110.txt#section-8.8.1
+                //# A
+                //# strong validator is unique across all versions of all representations
+                //# associated with a particular resource over time.  However, there is
+                //# no implication of uniqueness across representations of different
+                //# resources (i.e., the same strong validator might be in use for
+                //# representations of multiple resources at the same time and does not
+                //# imply that those representations are equivalent).
                 if &resp_url != policy.probe_url {
                     return Err(AioductError::Redirect(
                         "partial response targets a different resource than the download probe"
@@ -642,6 +680,12 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                 {
                     Ok(()) => {
                         written += sub_len_usize;
+                        //= references/rfc/rfc9110.txt#section-14.2
+                        //# The above does not imply that a server will send all requested
+                        //# ranges.  In some cases, it may only be possible (or efficient) to
+                        //# send a portion of the requested ranges first, while expecting the
+                        //# client to re-request the remaining portions later if they are still
+                        //# desired (see Section 15.3.7).
                         match validated.last.checked_add(1) {
                             Some(next) => cursor = next,
                             None => break,
@@ -804,6 +848,11 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
                 HeadProbe::FallbackGet => ctx.fallback_full_get(&mut guard).await,
             }
         }
+        //= references/rfc/rfc9110.txt#section-14.3
+        //# A client MAY generate range requests regardless of having received an
+        //# Accept-Ranges field.  The information only provides advice for the
+        //# sake of improving performance and reducing unnecessary network
+        //# transfers.
         Probe::Get => {
             let probe_end = config.probe_get_end();
             //= references/rfc/rfc9110.txt#section-15.3.7.2
@@ -814,6 +863,9 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
                 .map_err(|e| AioductError::Other(Box::new(e)))?;
 
             let mut attempt: u32 = 0;
+            //= references/rfc/rfc9110.txt#section-13.1.5
+            //# A client MUST NOT generate an If-Range header field in a request that
+            //# does not contain a Range header field.
             let resp = ctx.send_get(Some(probe_range), None, &mut attempt).await?;
 
             let status = resp.status();
@@ -917,4 +969,569 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::future::{self, Ready};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use http::header::{
+        ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED,
+    };
+    use http_body::Frame;
+
+    use super::*;
+    use crate::chunk_download::{PartSizing, Validator};
+
+    /// Poll a ready-only future to completion without requiring an async runtime.
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("MockTransport future unexpectedly returned Pending"),
+        }
+    }
+
+    struct MockBody(Option<Bytes>);
+
+    impl Body for MockBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.take().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedRequest {
+        method: &'static str,
+        range: Option<String>,
+        if_range: Option<String>,
+    }
+
+    type Handler = Box<dyn Fn(&RecordedRequest) -> Response<MockBody>>;
+
+    struct MockTransport {
+        accept_encoding: AcceptEncoding,
+        recorded: RefCell<Vec<RecordedRequest>>,
+        handler: Handler,
+    }
+
+    impl MockTransport {
+        fn new(handler: impl Fn(&RecordedRequest) -> Response<MockBody> + 'static) -> Self {
+            Self {
+                accept_encoding: AcceptEncoding::default(),
+                recorded: RefCell::new(Vec::new()),
+                handler: Box::new(handler),
+            }
+        }
+
+        fn recorded(&self) -> Vec<RecordedRequest> {
+            self.recorded.borrow().clone()
+        }
+    }
+
+    impl DownloadTransport for MockTransport {
+        type Body = MockBody;
+        type Sleep = Ready<()>;
+        type RequestFut<'a>
+            = Ready<Result<Response<MockBody>, AioductError>>
+        where
+            Self: 'a;
+
+        fn send_head<'a>(
+            &'a self,
+            _url: &'a str,
+            _retry: Option<&'a RetryConfig>,
+        ) -> Self::RequestFut<'a> {
+            let rec = RecordedRequest {
+                method: "HEAD",
+                range: None,
+                if_range: None,
+            };
+            let resp = (self.handler)(&rec);
+            self.recorded.borrow_mut().push(rec);
+            future::ready(Ok(resp))
+        }
+
+        fn send_get<'a>(
+            &'a self,
+            _url: &'a str,
+            opts: GetOptions,
+            _retry: Option<&'a RetryConfig>,
+            _attempt: &'a mut u32,
+        ) -> Self::RequestFut<'a> {
+            let rec = RecordedRequest {
+                method: "GET",
+                range: opts.range.and_then(|v| v.to_str().ok().map(str::to_owned)),
+                if_range: opts
+                    .if_range
+                    .and_then(|v| v.to_str().ok().map(str::to_owned)),
+            };
+            // RFC 9110 §13.1.5 invariant: engine must never request If-Range without Range.
+            assert!(
+                rec.if_range.is_none() || rec.range.is_some(),
+                "engine produced If-Range without Range: {rec:?}"
+            );
+            let resp = (self.handler)(&rec);
+            self.recorded.borrow_mut().push(rec);
+            future::ready(Ok(resp))
+        }
+
+        fn sleep(&self, _duration: Duration) -> Self::Sleep {
+            future::ready(())
+        }
+
+        fn accept_encoding(&self) -> &AcceptEncoding {
+            &self.accept_encoding
+        }
+
+        fn default_retry(&self) -> Option<RetryConfig> {
+            None
+        }
+    }
+
+    fn mock_resp(
+        url: &str,
+        status: StatusCode,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Response<MockBody> {
+        let mut builder = http::Response::builder().status(status);
+        for &(k, v) in headers {
+            builder = builder.header(k, v);
+        }
+        let body = if body.is_empty() {
+            MockBody(None)
+        } else {
+            MockBody(Some(Bytes::copy_from_slice(body)))
+        };
+        Response::new(builder.body(body).unwrap(), url.parse().unwrap())
+    }
+
+    fn parse_mock_range(raw: &str) -> (usize, usize) {
+        let spec = raw.strip_prefix("bytes=").unwrap();
+        let (a, b) = spec.split_once('-').unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    //= references/rfc/rfc9110.txt#section-13.1.5
+    //= type=test
+    //# A client MUST NOT generate an If-Range header field in a request that
+    //# does not contain a Range header field.
+    //
+    //= references/rfc/rfc9110.txt#section-13.1.5
+    //= type=test
+    //# The "If-Range" header field allows a client to "short-circuit" the
+    //# second request.  Informally, its meaning is as follows: if the
+    //# representation is unchanged, send me the part(s) that I am requesting
+    //# in Range; otherwise, send me the entire representation.
+    //
+    //= references/rfc/rfc9110.txt#section-14.2
+    //= type=test
+    //# A server MAY ignore the Range header field.
+    //
+    //= references/rfc/rfc9110.txt#section-14.3
+    //= type=test
+    //# Conversely, a client MUST NOT assume that receiving an Accept-Ranges
+    //# field means that future range requests will return partial responses.
+    //# The content might change, the server might only support range
+    //# requests at certain times or under certain conditions, or a different
+    //# intermediary might process the next request.
+    #[test]
+    fn if_range_short_circuits_to_200_replacement_and_never_sends_if_range_without_range() {
+        const URL: &str = "http://example.com/object";
+        const V1: &[u8] = b"0123456789ab";
+        const V2: &[u8] = b"REPLACED-FULL-BODY";
+
+        // Server advertises Accept-Ranges: bytes on HEAD, returns 206 for part 0,
+        // then returns 200 OK full replacement on part 1 (If-Range mismatch / Range ignored).
+        let transport = MockTransport::new(|req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), "12"),
+                        (ETAG.as_str(), "\"v1\""),
+                    ],
+                    b"",
+                );
+            }
+            assert_eq!(req.if_range.as_deref(), Some("\"v1\""));
+            let (start, end) = parse_mock_range(req.range.as_deref().unwrap());
+            if start == 0 {
+                mock_resp(
+                    URL,
+                    StatusCode::PARTIAL_CONTENT,
+                    &[
+                        (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/12")),
+                        (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                        (ETAG.as_str(), "\"v1\""),
+                    ],
+                    &V1[start..=end],
+                )
+            } else {
+                mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (CONTENT_LENGTH.as_str(), &V2.len().to_string()),
+                        (ETAG.as_str(), "\"v2\""),
+                    ],
+                    V2,
+                )
+            }
+        });
+
+        let config = DownloadConfig {
+            probe: Probe::Head,
+            sizing: PartSizing::Chunks(2),
+            concurrency: Some(1),
+            ..DownloadConfig::default()
+        };
+        let mut out = b"keep:".to_vec();
+        let written =
+            block_on_ready(run_download_into(&transport, URL, &config, &mut out)).unwrap();
+        assert_eq!(written, V2.len() as u64);
+        assert_eq!(&out[..5], b"keep:");
+        assert_eq!(&out[5..], V2);
+
+        // Verify HEAD carried neither Range nor If-Range, and both ranged GETs carried both.
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].method, "HEAD");
+        assert!(recorded[0].range.is_none() && recorded[0].if_range.is_none());
+        assert_eq!(recorded[1].range.as_deref(), Some("bytes=0-5"));
+        assert_eq!(recorded[1].if_range.as_deref(), Some("\"v1\""));
+        assert_eq!(recorded[2].range.as_deref(), Some("bytes=6-11"));
+        assert_eq!(recorded[2].if_range.as_deref(), Some("\"v1\""));
+    }
+
+    //= references/rfc/rfc9110.txt#section-14.2
+    //= type=test
+    //# The above does not imply that a server will send all requested
+    //# ranges.  In some cases, it may only be possible (or efficient) to
+    //# send a portion of the requested ranges first, while expecting the
+    //# client to re-request the remaining portions later if they are still
+    //# desired (see Section 15.3.7).
+    //
+    //= references/rfc/rfc9110.txt#section-14.3
+    //= type=test
+    //# A client MAY generate range requests regardless of having received an
+    //# Accept-Ranges field.  The information only provides advice for the
+    //# sake of improving performance and reducing unnecessary network
+    //# transfers.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7.3
+    //= type=test
+    //# The combined response content consists of the union of partial
+    //# content ranges within the new response and all of the matching stored
+    //# responses.  If the union consists of the entire range of the
+    //# representation, then the client MUST process the combined response as
+    //# if it were a complete 200 (OK) response, including a Content-Length
+    //# header field that reflects the complete length.
+    #[test]
+    fn probe_get_prefix_subrange_continuation_assembles_complete_union() {
+        const URL: &str = "http://example.com/chunked";
+        const BODY: &[u8] = b"ABCDEFGHIJKLMNOP";
+
+        // No HEAD or Accept-Ranges; Probe::Get sends Range: bytes=0-7 without If-Range.
+        // Server caps every 206 response to at most 4 bytes so both parts require continuation.
+        let transport = MockTransport::new(|req| {
+            assert_eq!(req.method, "GET");
+            let (start, req_end) = parse_mock_range(req.range.as_deref().unwrap());
+            let end = req_end.min(start + 3).min(BODY.len() - 1);
+            mock_resp(
+                URL,
+                StatusCode::PARTIAL_CONTENT,
+                &[
+                    (
+                        CONTENT_RANGE.as_str(),
+                        &format!("bytes {start}-{end}/{}", BODY.len()),
+                    ),
+                    (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                    (ETAG.as_str(), "\"u1\""),
+                ],
+                &BODY[start..=end],
+            )
+        });
+
+        let config = DownloadConfig {
+            probe: Probe::Get,
+            sizing: PartSizing::ChunkBytes(8),
+            concurrency: Some(1),
+            ..DownloadConfig::default()
+        };
+        let mut out = Vec::new();
+        let written =
+            block_on_ready(run_download_into(&transport, URL, &config, &mut out)).unwrap();
+        assert_eq!(written, BODY.len() as u64);
+        assert_eq!(out, BODY);
+
+        let recorded = transport.recorded();
+        let ranges: Vec<_> = recorded
+            .iter()
+            .map(|r| (r.range.as_deref(), r.if_range.as_deref()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (Some("bytes=0-7"), None),
+                (Some("bytes=4-7"), Some("\"u1\"")),
+                (Some("bytes=8-15"), Some("\"u1\"")),
+                (Some("bytes=12-15"), Some("\"u1\"")),
+            ]
+        );
+    }
+
+    //= references/rfc/rfc9110.txt#section-8.8.1
+    //= type=test
+    //# A
+    //# strong validator is unique across all versions of all representations
+    //# associated with a particular resource over time.  However, there is
+    //# no implication of uniqueness across representations of different
+    //# resources (i.e., the same strong validator might be in use for
+    //# representations of multiple resources at the same time and does not
+    //# imply that those representations are equivalent).
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7.3
+    //= type=test
+    //# These
+    //# ranges can only be safely combined if they all have in common the
+    //# same strong validator (Section 8.8.1).
+    //#
+    //# A client that has received multiple partial responses to GET requests
+    //# on a target resource MAY combine those responses into a larger
+    //# continuous range if they share the same strong validator.
+    #[test]
+    fn combining_rejects_different_resource_uri_mismatched_total_and_validator_changes() {
+        const URL_A: &str = "http://example.com/a";
+        const URL_B: &str = "http://example.com/b";
+        const BODY: &[u8] = b"AAAABBBB";
+
+        // 1. Different final resource URI on part 1 rejected even with identical strong ETag.
+        let redirect_transport = MockTransport::new(|req| {
+            let (start, end) = parse_mock_range(req.range.as_deref().unwrap());
+            let target = if start == 0 { URL_A } else { URL_B };
+            mock_resp(
+                target,
+                StatusCode::PARTIAL_CONTENT,
+                &[
+                    (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/8")),
+                    (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                    (ETAG.as_str(), "\"same\""),
+                ],
+                &BODY[start..=end],
+            )
+        });
+        let cfg = DownloadConfig {
+            probe: Probe::Get,
+            sizing: PartSizing::ChunkBytes(4),
+            concurrency: Some(1),
+            ..DownloadConfig::default()
+        };
+        let mut out = b"pre".to_vec();
+        let err = block_on_ready(run_download_into(
+            &redirect_transport,
+            URL_A,
+            &cfg,
+            &mut out,
+        ))
+        .unwrap_err();
+        assert!(err.is_redirect(), "expected redirect error, got: {err:?}");
+        assert_eq!(out, b"pre");
+
+        // 2. Changed Content-Range complete-length mid-download rejected without combining.
+        let total_change_transport = MockTransport::new(|req| {
+            let (start, end) = parse_mock_range(req.range.as_deref().unwrap());
+            let total = if start == 0 { 8 } else { 16 };
+            mock_resp(
+                URL_A,
+                StatusCode::PARTIAL_CONTENT,
+                &[
+                    (
+                        CONTENT_RANGE.as_str(),
+                        &format!("bytes {start}-{end}/{total}"),
+                    ),
+                    (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                    (ETAG.as_str(), "\"same\""),
+                ],
+                &BODY[start..=end],
+            )
+        });
+        let err = block_on_ready(run_download_into(
+            &total_change_transport,
+            URL_A,
+            &cfg,
+            &mut out,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("Content-Range total mismatch"));
+        assert_eq!(out, b"pre");
+
+        // 3. StrongLastModified download rejects a 206 part that unexpectedly introduces an ETag.
+        let lm_with_unexpected_etag = MockTransport::new(|req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL_A,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), "8"),
+                        (LAST_MODIFIED.as_str(), "Wed, 21 Oct 2015 07:28:00 GMT"),
+                        (DATE.as_str(), "Wed, 21 Oct 2015 07:29:05 GMT"),
+                    ],
+                    b"",
+                );
+            }
+            let (start, end) = parse_mock_range(req.range.as_deref().unwrap());
+            let headers: Vec<(&str, &str)> = if start == 0 {
+                vec![
+                    (CONTENT_RANGE.as_str(), "bytes 0-3/8"),
+                    (CONTENT_LENGTH.as_str(), "4"),
+                ]
+            } else {
+                vec![
+                    (CONTENT_RANGE.as_str(), "bytes 4-7/8"),
+                    (CONTENT_LENGTH.as_str(), "4"),
+                    (ETAG.as_str(), "\"v2\""),
+                ]
+            };
+            mock_resp(
+                URL_A,
+                StatusCode::PARTIAL_CONTENT,
+                &headers,
+                &BODY[start..=end],
+            )
+        });
+        let head_cfg = DownloadConfig {
+            probe: Probe::Head,
+            sizing: PartSizing::ChunkBytes(4),
+            concurrency: Some(1),
+            ..DownloadConfig::default()
+        };
+        let err = block_on_ready(run_download_into(
+            &lm_with_unexpected_etag,
+            URL_A,
+            &head_cfg,
+            &mut out,
+        ))
+        .unwrap_err();
+        assert!(
+            err.is_validator_mismatch(),
+            "expected ValidatorMismatch, got: {err:?}"
+        );
+        assert_eq!(out, b"pre");
+
+        // 4. Probe::Get without strong validator falls back to single GET instead of combining.
+        let weak_probe_transport = MockTransport::new(|req| match req.range.as_deref() {
+            Some(_) => mock_resp(
+                URL_A,
+                StatusCode::PARTIAL_CONTENT,
+                &[
+                    (CONTENT_RANGE.as_str(), "bytes 0-3/8"),
+                    (CONTENT_LENGTH.as_str(), "4"),
+                    (ETAG.as_str(), "W/\"weak\""),
+                ],
+                &BODY[0..4],
+            ),
+            None => mock_resp(
+                URL_A,
+                StatusCode::OK,
+                &[(CONTENT_LENGTH.as_str(), "8")],
+                BODY,
+            ),
+        });
+        let mut weak_out = Vec::new();
+        let written = block_on_ready(run_download_into(
+            &weak_probe_transport,
+            URL_A,
+            &cfg,
+            &mut weak_out,
+        ))
+        .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(weak_out, BODY);
+        let rec = weak_probe_transport.recorded();
+        assert_eq!(rec.len(), 2);
+        assert_eq!(rec[0].range.as_deref(), Some("bytes=0-3"));
+        assert!(rec[1].range.is_none() && rec[1].if_range.is_none());
+    }
+
+    //= references/rfc/rfc9110.txt#section-14.1.2
+    //= type=test
+    //# If the representation data has a content coding applied, each byte
+    //# range is calculated with respect to the encoded sequence of bytes,
+    //# not the sequence of underlying bytes that would be obtained after
+    //# decoding.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7
+    //= type=test
+    //# A sender that generates a 206 response to a request with an If-Range
+    //# header field SHOULD NOT generate other representation header fields
+    //# beyond those required because the client already has a prior response
+    //# containing those header fields.
+    #[test]
+    fn encoded_byte_ranges_inherit_probe_content_encoding_under_if_range() {
+        const URL: &str = "http://example.com/encoded";
+        // Raw encoded octets; with `no_decompression: true`, we verify ranges operate over
+        // the encoded byte sequence and omitted Content-Encoding on 206 under If-Range is accepted.
+        const ENCODED: &[u8] = b"ENC-PART0-ENC-PART1-";
+
+        let transport = MockTransport::new(|req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), &ENCODED.len().to_string()),
+                        (CONTENT_ENCODING.as_str(), "gzip"),
+                        (ETAG.as_str(), "\"enc-v1\""),
+                    ],
+                    b"",
+                );
+            }
+            assert_eq!(req.if_range.as_deref(), Some("\"enc-v1\""));
+            let (start, end) = parse_mock_range(req.range.as_deref().unwrap());
+            // Omit Content-Encoding on 206 per RFC 9110 §15.3.7.
+            mock_resp(
+                URL,
+                StatusCode::PARTIAL_CONTENT,
+                &[
+                    (
+                        CONTENT_RANGE.as_str(),
+                        &format!("bytes {start}-{end}/{}", ENCODED.len()),
+                    ),
+                    (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                    (ETAG.as_str(), "\"enc-v1\""),
+                ],
+                &ENCODED[start..=end],
+            )
+        });
+
+        let cfg = DownloadConfig {
+            probe: Probe::Head,
+            sizing: PartSizing::Chunks(2),
+            concurrency: Some(1),
+            validator: Validator::Strong,
+            no_decompression: true,
+            ..DownloadConfig::default()
+        };
+        let mut out = Vec::new();
+        let written = block_on_ready(run_download_into(&transport, URL, &cfg, &mut out)).unwrap();
+        assert_eq!(written, ENCODED.len() as u64);
+        assert_eq!(out, ENCODED);
+    }
 }

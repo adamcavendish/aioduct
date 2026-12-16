@@ -40,6 +40,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         retry: Option<&'a RetryConfig>,
     ) -> Self::RequestFut<'a> {
         Box::pin(async move {
+            //= references/rfc/rfc9110.txt#section-14.1.2
+            //# If the representation data has a content coding applied, each byte
+            //# range is calculated with respect to the encoded sequence of bytes,
+            //# not the sequence of underlying bytes that would be obtained after
+            //# decoding.
             // Omit automatic Accept-Encoding on HEAD so it negotiates the same
             // representation as ranged GETs (RFC 9110 §14.1.2).
             let mut req = self.client.head(url)?.no_decompression().bypass_cache();
@@ -65,9 +70,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
             if let Some(limit) = opts.max_bytes {
                 req = req.max_download_bytes(limit);
             }
+            //= references/rfc/rfc9110.txt#section-13.1.5
+            //# A client MUST NOT generate an If-Range header field in a request that
+            //# does not contain a Range header field.
             if let Some(range_val) = opts.range {
                 req = req.header(RANGE, range_val);
-                // RFC 9110 §13.1.5: only attach If-Range when Range is present.
                 if let Some(if_range_val) = opts.if_range {
                     req = req.header(IF_RANGE, if_range_val);
                 }
