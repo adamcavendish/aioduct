@@ -129,9 +129,6 @@ pub mod connector;
 pub mod forward;
 #[cfg(not(target_arch = "wasm32"))]
 mod happy_eyeballs;
-/// Hickory DNS resolver integration.
-#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
-pub mod hickory;
 /// Internal connection pool for HTTP keep-alive.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pool;
@@ -253,8 +250,6 @@ pub use dns::{DnsConfig, DnsResolver};
 pub use forward::ForwardBuilder;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use h3_transport::H3UdpSocketFactory;
-#[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
-pub use hickory::HickoryResolver;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use http3::Http3Config;
 #[cfg(not(target_arch = "wasm32"))]

@@ -67,12 +67,12 @@ jobs:
         include:
           - shard: all-ring
             run: |
-              cargo clippy -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
+              cargo clippy -p aioduct --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
               cargo clippy -p xtask --all-targets -- -D warnings
               cargo clippy -p aioduct-wasmtime-e2e --all-targets -- -D warnings
           - shard: all-aws-lc-rs-and-wasmtime
             run: |
-              cargo clippy -p aioduct --features "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
+              cargo clippy -p aioduct --features "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" --all-targets -- -D warnings
               cargo clippy -p aioduct --features "wasmtime,smol,rustls,rustls-ring" --all-targets -- -D warnings
               cargo clippy -p aioduct --features "wasmtime,compio,rustls,rustls-ring" --all-targets -- -D warnings
     steps:
@@ -193,9 +193,9 @@ jobs:
       matrix:
         include:
           - crypto: ring
-            features: "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+            features: "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
           - crypto: aws-lc-rs
-            features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+            features: "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
           - crypto: wasmtime-smol-ring
             features: "wasmtime,smol,rustls,rustls-ring"
           - crypto: wasmtime-compio-ring
@@ -245,8 +245,8 @@ jobs:
       - name: Verify cross-profile contract parity
         run: |
           chmod +x .ci-bin/xtask
-          ring="json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
-          aws_lc_rs="json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+          ring="json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+          aws_lc_rs="json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
           .ci-bin/xtask check-test-matrix \
             --features "${aws_lc_rs}" \
             --json "nextest-matrix/nextest-matrix-aws-lc-rs.json" \
@@ -285,7 +285,7 @@ jobs:
       - name: Run coverage tests and export LCOV
         run: |
           cargo llvm-cov nextest -p aioduct \
-            --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,hickory-dns,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" \
+            --features "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime" \
             --ignore-filename-regex '(^|/)crates/aioduct-test-' \
             --lcov --output-path lcov.info
           rm -f target/llvm-cov-target/*.profraw target/llvm-cov-target/*.profdata

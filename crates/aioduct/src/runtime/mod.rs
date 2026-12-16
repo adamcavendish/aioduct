@@ -52,11 +52,11 @@ use crate::AioductError;
 /// resolution. Return [`ResolvePlan::ready`] or [`ResolvePlan::from_future`]
 /// for custom resolvers.
 ///
-/// Built-in combinators ([`StaticResolver`], [`FallbackResolver`]) and future
-/// Sans-IO DNS backends preserve plan structure inside [`ResolvePlan`] and
-/// [`EndpointPlan`], allowing both `Send` (`tokio`, `smol`) and completion-based
-/// (`compio`) engines to drive resolution natively without a separate local
-/// resolver trait.
+/// Built-in combinators ([`StaticResolver`], [`FallbackResolver`]) and the
+/// built-in Sans-IO DNS resolver (`DnsResolver`) preserve plan structure inside
+/// [`ResolvePlan`] and [`EndpointPlan`], allowing both `Send` (`tokio`, `smol`)
+/// and completion-based (`compio`) engines to drive resolution natively without
+/// a separate local resolver trait.
 pub trait Resolve: Send + Sync + 'static {
     /// Plan an ordinary hostname lookup for `request`.
     ///

@@ -288,9 +288,10 @@ A permanently stuck OS call still occupies one slot. When all slots are busy,
 new system discovery calls wait for capacity or their deadline. An OS failure
 or timeout provides no evidence that the endpoint set is empty.
 
-Hickory and custom asynchronous resolvers keep their own execution model.
-Custom resolvers that start independent tasks must manage their own cancellation
-and concurrency limits.
+`DnsResolver` and custom asynchronous resolvers keep their own execution model.
+`DnsResolver` runs inline on the caller's runtime with no detached background
+tasks, while custom resolvers that start independent tasks must manage their
+own cancellation and concurrency limits.
 
 ### Migrating a resolver to 0.3
 
@@ -365,30 +366,24 @@ returned both address families during the initial lookup.
 A selected or pinned source reports each scoped
 `EndpointOutcome::Failed` as it arrives, even if the other family is pending.
 
-### Hickory endpoint discovery
+### Built-in DNS endpoint discovery
 
-With `hickory-dns`, `HickoryResolver::new()` starts AAAA first and A
-immediately afterwards (RFC 8305 §3).
-`resolve_endpoints` can return a usable family while the other is pending.
+With `dns`, `DnsResolver::from_system()?` and `DnsResolver::from_config(config)`
+query `AAAA` and `A` concurrently (RFC 8305 §3) across UDP, TCP, DoT (`dot`),
+and DoH (`doh`). `resolve_endpoints` streams a usable family as soon as its
+scope is unambiguous while the other family is still pending, and respects
+`AddressFamily`, `EndpointSelection::{Initial, Refresh, Pinned}`, and
+`resolv.conf` `options no-aaaa`.
 
-For a custom DNS configuration, use
-`HickoryResolver::from_config(config, ResolverOpts::default())` for the
-same `Ipv6AndIpv4` strategy. To prefer IPv4, set `ip_strategy` to
-`Ipv4AndIpv6`. To query only one family, use `Ipv4Only` or `Ipv6Only`.
-`Ipv4thenIpv6` and `Ipv6thenIpv4` stop after the first success and can
-hide changes in the other family. They work for `resolve`
-but cause `resolve_endpoints` to return `AioductError::Unsupported`
-before sending a query.
-
-A CNAME keeps the selected service name in `EndpointScope`. Hickory can
-report a negative answer for the final target without the alias records.
-The resolver checks missing links through the same DNS view within the
-round's deadline, following at most eight links. It accepts a negative
-only when all configured servers are trusted for negative answers and the
-SOA covers the final target (RFC 1034 §3.6.2 and RFC 2308 §§1–3).
-For example, an AAAA lookup through an alias to an IPv4-only target yields
-`NoData` for IPv6. A missing target yields `NxDomain` for the observed
-family. A failed verification yields `Failed` and cannot remove addresses.
+CNAME chains keep the selected service name in `EndpointScope` and follow at
+most eight alias links (RFC 1034 §3.6.2). Negative answers (`NoData` and
+`NxDomain`) are accepted only when the responding server is trusted for
+negative responses (`NameServer::with_trust_negative_responses`) and the
+authority section includes an enclosing `IN` SOA record (RFC 2308 §§1–3).
+Untrusted or unverified negatives yield `EndpointOutcome::Failed` and never
+withdraw confirmed addresses. For `DnsResolver::from_system()`, any upstream
+topology change on reload rotates `EndpointView` so discovery rounds never
+mix views across network changes.
 
 ### Primary and fallback timing
 
@@ -421,10 +416,12 @@ allows switching. For example, if the fallback has just confirmed an empty
 set, keep that scope pinned until it recovers. A delayed answer from the old
 view cannot withdraw members after a switch.
 
-The deadline timer and explicit `SystemResolver` work on any native executor.
-Poll the stream in the runtime required by its sources. For example, a
-`FallbackResolver` that pairs Hickory with `SystemResolver` still needs
-Tokio for Hickory.
+The deadline timer, `DnsResolver`, and explicit `SystemResolver` work on any
+native executor (`TokioRuntime`, `SmolRuntime`, or `CompioRuntime`). Poll the
+stream in the runtime required by any custom source. For example, a
+`FallbackResolver` that pairs `DnsResolver` with `SystemResolver` works on any
+native runtime, while pairing a Tokio-bound custom resolver with
+`SystemResolver` still requires Tokio for that custom resolver.
 
 Built-in resolvers report `AioductError::Timeout` if the deadline expires
 before the first result. After a result, expiry ends the stream and leaves

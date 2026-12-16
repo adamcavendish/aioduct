@@ -2,7 +2,7 @@ const nativeRuntimes = ['tokio', 'smol', 'compio'];
 const providers = ['rustls-ring', 'rustls-aws-lc-rs'];
 
 const nativeOnly = [
-    ...nativeRuntimes, 'wasmtime', 'blocking', 'dns', 'hickory-dns', 'doh', 'dot',
+    ...nativeRuntimes, 'wasmtime', 'blocking', 'dns', 'doh', 'dot',
     'http3', 'rustls', ...providers,
 ];
 
@@ -54,7 +54,6 @@ export function resolveFeatures(selected) {
             features.add('dns');
             features.add('rustls');
         }
-        if (features.has('hickory-dns')) features.add('tokio');
         if (features.has('http3')) features.add('rustls');
 
         if (!features.has('rustls')) {

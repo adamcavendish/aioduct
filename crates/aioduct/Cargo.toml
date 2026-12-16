@@ -26,8 +26,6 @@ dns = ["dep:getrandom"]
 # Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858)
 doh = ["dns", "rustls"]
 dot = ["dns", "rustls"]
-# Note: hickory-dns implies tokio (hickory-resolver requires tokio)
-hickory-dns = ["dep:hickory-resolver", "tokio"]
 blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:smol", "dep:futures-io"]
@@ -69,7 +67,6 @@ futures-core.workspace = true
 futures-io = { workspace = true, optional = true }
 h2.workspace = true
 h3 = { workspace = true, optional = true }
-hickory-resolver = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 http.workspace = true
 http-body.workspace = true
@@ -175,7 +172,6 @@ features = [
     "rustls-ring",
     "rustls-native-roots",
     "dns",
-    "hickory-dns",
     "doh",
     "dot",
     "blocking",

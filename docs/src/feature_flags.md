@@ -23,7 +23,6 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
 | `dns`                 | getrandom                                   | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
-| `hickory-dns`         | hickory-resolver, tokio                     | Stable       | DNS resolution via hickory                                                                                         |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
@@ -40,8 +39,8 @@ Native builds use `async-io` for [endpoint discovery deadlines](runtime.md#prima
 workers and `scoped-tls` to track the client's limit across resolver calls.
 The timer and system discovery work on any native executor. The built-in
 [`dns` resolver](runtime.md#built-in-sans-io-dns-resolver) runs natively on
-Tokio, smol, compio, and blocking clients without pulling in Tokio. Hickory and
-ordinary lookups through Tokio's default resolver require a Tokio context.
+Tokio, smol, compio, and blocking clients without pulling in Tokio. Ordinary
+lookups through Tokio's default resolver require a Tokio context.
 WASI guests use host-managed resolution.
 
 [Configuring client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
@@ -99,8 +98,8 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "to
 # Built-in Sans-IO DNS resolver (works with tokio, smol, or compio; smol shown)
 aioduct = { version = "0.2.6", features = ["smol", "dns"] }
 
-# Hickory DNS resolver
-aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "hickory-dns"] }
+# Built-in DNS with both DoT and DoH (tokio + ring)
+aioduct = { version = "0.2.6", features = ["tokio", "rustls-ring", "dns", "dot", "doh"] }
 
 # DNS-over-HTTPS (works with tokio, smol, or compio and either rustls provider)
 aioduct = { version = "0.2.6", features = ["smol", "rustls-ring", "doh"] }

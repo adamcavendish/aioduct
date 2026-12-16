@@ -4,6 +4,9 @@ use std::{error::Error, io, sync::Arc};
 
 use http::Uri;
 
+use crate::dns::machine::exchange::ExchangeError;
+use crate::dns::wire::WireError;
+
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
@@ -532,10 +535,9 @@ impl AioductError {
                 source
                     .downcast_ref::<AioductError>()
                     .is_some_and(AioductError::is_dns)
-                    || source
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(is_dns_io_error)
+                    || is_dns_source(source.as_ref())
             }
+            AioductError::Other(source) => is_dns_source(source.as_ref()),
             AioductError::Io(e) => is_dns_io_error(e),
             AioductError::Hyper(e) => {
                 // Walk the Hyper source chain for I/O DNS errors
@@ -824,6 +826,14 @@ fn is_closed_io_error(error: &std::io::Error) -> bool {
             | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::ConnectionAborted
     )
+}
+
+fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    source.is::<ExchangeError>()
+        || source.is::<WireError>()
+        || source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_dns_io_error)
 }
 
 fn is_dns_io_error(error: &std::io::Error) -> bool {
@@ -1541,9 +1551,8 @@ mod tests {
 
     #[test]
     fn is_dns_matches_uppercase_dns_and_io_timed_out_is_timeout() {
-        let hickory_err =
-            AioductError::Io(std::io::Error::other("DNS resolution failed: servfail"));
-        assert!(hickory_err.is_dns());
+        let dns_err = AioductError::Io(std::io::Error::other("DNS resolution failed: servfail"));
+        assert!(dns_err.is_dns());
 
         let timeout_io = AioductError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -1551,6 +1560,69 @@ mod tests {
         ));
         assert!(timeout_io.is_timeout());
         assert!(timeout_io.is_dns());
+    }
+
+    #[test]
+    fn is_dns_matches_direct_dns_resolver_errors_and_rejects_unrelated_other() {
+        use crate::dns::machine::exchange::ServerFailureKind;
+        use crate::dns::wire::Rcode;
+
+        let url: Uri = "https://service.example/".parse().unwrap();
+
+        let all_servers_failed = AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            last_server: "127.0.0.1:53".parse().unwrap(),
+            last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
+        }));
+        assert!(all_servers_failed.is_dns());
+        assert!(with_url(all_servers_failed, url.clone()).is_dns());
+
+        let no_servers = AioductError::Other(Box::new(ExchangeError::NoNameServers));
+        assert!(no_servers.is_dns());
+
+        let encode_err = AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName)));
+        assert!(encode_err.is_dns());
+
+        let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
+        assert!(wire_err.is_dns());
+        assert!(with_url(wire_err, url.clone()).is_dns());
+
+        let direct_context_exchange = AioductError::Context {
+            url: Some(Box::new(url.clone())),
+            remote_addr: None,
+            source: Box::new(ExchangeError::NoNameServers),
+        };
+        assert!(direct_context_exchange.is_dns());
+
+        let direct_context_wire = AioductError::Context {
+            url: Some(Box::new(url)),
+            remote_addr: None,
+            source: Box::new(WireError::EmptyName),
+        };
+        assert!(direct_context_wire.is_dns());
+
+        let other_dns_io =
+            AioductError::Other(Box::new(std::io::Error::other("DNS resolution failed")));
+        assert!(other_dns_io.is_dns());
+
+        for msg in [
+            "DNS lookup: hostname not found in static hosts table",
+            "DNS lookup found no addresses for hostname",
+        ] {
+            let err = AioductError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                msg,
+            ));
+            assert!(err.is_dns(), "expected is_dns() for `{msg}`");
+        }
+
+        let unrelated_other = AioductError::Other(Box::new(InnerLayer));
+        assert!(!unrelated_other.is_dns());
+
+        let unrelated_other_io = AioductError::Other(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )));
+        assert!(!unrelated_other_io.is_dns());
     }
 
     #[test]
