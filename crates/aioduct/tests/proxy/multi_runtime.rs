@@ -12,13 +12,13 @@ use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-struct LoopbackThread {
+pub(crate) struct LoopbackThread {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LoopbackThread {
-    fn spawn<T: Send + 'static>(
+    pub(crate) fn spawn<T: Send + 'static>(
         server: impl std::future::Future<Output = T> + Send + 'static,
     ) -> (Self, T) {
         let (ready, started) = std::sync::mpsc::channel();
@@ -54,28 +54,35 @@ impl Drop for LoopbackThread {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecordedConnect {
-    target: String,
-    proxy_authorization: Option<String>,
+pub(crate) struct RecordedConnect {
+    pub(crate) target: String,
+    pub(crate) proxy_authorization: Option<String>,
 }
 
-struct ConnectProxyFixture {
-    addr: SocketAddr,
-    connections: Arc<AtomicUsize>,
-    connects: Arc<Mutex<Vec<RecordedConnect>>>,
+pub(crate) struct ConnectProxyFixture {
+    pub(crate) addr: SocketAddr,
+    pub(crate) connections: Arc<AtomicUsize>,
+    pub(crate) connects: Arc<Mutex<Vec<RecordedConnect>>>,
     _thread: LoopbackThread,
 }
 
 impl ConnectProxyFixture {
-    fn spawn() -> Self {
-        Self::spawn_with_auth(None)
+    pub(crate) fn spawn() -> Self {
+        Self::spawn_with_options(None, "HTTP/1.1")
+    }
+
+    pub(crate) fn spawn_http10() -> Self {
+        Self::spawn_with_options(None, "HTTP/1.0")
     }
 
     fn spawn_requiring_auth(expected_authorization: String) -> Self {
-        Self::spawn_with_auth(Some(expected_authorization))
+        Self::spawn_with_options(Some(expected_authorization), "HTTP/1.1")
     }
 
-    fn spawn_with_auth(expected_authorization: Option<String>) -> Self {
+    fn spawn_with_options(
+        expected_authorization: Option<String>,
+        response_version: &'static str,
+    ) -> Self {
         let connections = Arc::new(AtomicUsize::new(0));
         let connects = Arc::new(Mutex::new(Vec::new()));
         let server_connections = Arc::clone(&connections);
@@ -140,7 +147,10 @@ impl ConnectProxyFixture {
                         };
                         let _ = upstream.set_nodelay(true);
                         if client
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .write_all(
+                                format!("{response_version} 200 Connection Established\r\n\r\n")
+                                    .as_bytes(),
+                            )
                             .await
                             .is_err()
                         {
@@ -161,11 +171,15 @@ impl ConnectProxyFixture {
         }
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
-    fn assert_single_connect(&self, expected_target: &str, expected_auth: Option<&str>) {
+    pub(crate) fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn assert_single_connect(&self, expected_target: &str, expected_auth: Option<&str>) {
         let recorded = self.connects.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1, "expected 1 CONNECT, got: {recorded:?}");
         assert_eq!(recorded[0].target, expected_target);
@@ -222,14 +236,14 @@ struct RecordedSocks5Connect {
     port: u16,
 }
 
-struct Socks5ProxyFixture {
-    addr: SocketAddr,
+pub(crate) struct Socks5ProxyFixture {
+    pub(crate) addr: SocketAddr,
     connects: Arc<Mutex<Vec<RecordedSocks5Connect>>>,
     _thread: LoopbackThread,
 }
 
 impl Socks5ProxyFixture {
-    fn spawn() -> Self {
+    pub(crate) fn spawn() -> Self {
         let connects = Arc::new(Mutex::new(Vec::new()));
         let server_connects = Arc::clone(&connects);
 

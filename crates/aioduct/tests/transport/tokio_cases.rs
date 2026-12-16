@@ -66,25 +66,6 @@ async fn test_http2_config_accepted() {
     assert_eq!(resp.text().await.unwrap(), "hello aioduct");
 }
 #[tokio::test]
-async fn test_tcp_fast_open_works() {
-    let (addr, _counter) = h1_server().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tcp_fast_open(true)
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
-#[tokio::test]
 async fn test_tcp_keepalive_with_interval_and_retries() {
     let (addr, _counter) = h1_server().await;
 

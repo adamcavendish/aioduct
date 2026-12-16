@@ -12,6 +12,8 @@ mod framing;
 mod header_sanitizer;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod multi_runtime;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod multi_runtime_upgrades;
 #[cfg(feature = "tokio")]
 mod multipart;
 #[cfg(feature = "tokio")]

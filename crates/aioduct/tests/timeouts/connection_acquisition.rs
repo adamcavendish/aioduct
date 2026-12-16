@@ -1,15 +1,17 @@
-use std::future::{Future, pending};
+use std::future::Future;
+#[cfg(feature = "rustls")]
+use std::future::pending;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "rustls")]
+use aioduct::ProxyConfig;
 use aioduct::runtime::tokio_rt::{TcpConnector, TokioIo};
 use aioduct::runtime::{ConnectorSend, TokioRuntime};
-use aioduct::{
-    AioductError, HttpEngine, ProxyChain, ProxyConfig, Resolve, ResolvePlan, ResolveRequest,
-};
+use aioduct::{AioductError, HttpEngine, Resolve, ResolvePlan, ResolveRequest};
 use bytes::Bytes;
 use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,15 +22,6 @@ fn assert_connect_timeout(error: &aioduct::AioductError) {
         matches!(error.inner().unwrap_or(error), AioductError::ConnectTimeout),
         "expected ConnectTimeout, got: {error:?}"
     );
-}
-
-#[derive(Clone, Copy)]
-struct PendingResolver;
-
-impl Resolve for PendingResolver {
-    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
-        ResolvePlan::from_future(pending())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +134,7 @@ impl ConnectorSend for DelayedConnector {
     }
 }
 
+#[cfg(feature = "rustls")]
 async fn start_stalled_tcp_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -230,65 +224,6 @@ where
     ))
 }
 
-async fn start_delayed_two_hop_chain(
-    delay: Duration,
-) -> (
-    SocketAddr,
-    SocketAddr,
-    tokio::task::JoinHandle<()>,
-    tokio::task::JoinHandle<()>,
-) {
-    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second_addr = second_listener.local_addr().unwrap();
-    let second_task = tokio::spawn(async move {
-        let Ok((mut client, _)) = second_listener.accept().await else {
-            return;
-        };
-        if read_headers(&mut client).await.is_err() {
-            return;
-        }
-        tokio::time::sleep(delay).await;
-        if client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await
-            .is_err()
-        {
-            return;
-        }
-        if read_headers(&mut client).await.is_err() {
-            return;
-        }
-        let _ = client
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-            .await;
-    });
-
-    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let first_addr = first_listener.local_addr().unwrap();
-    let first_task = tokio::spawn(async move {
-        let Ok((mut client, _)) = first_listener.accept().await else {
-            return;
-        };
-        if read_headers(&mut client).await.is_err() {
-            return;
-        }
-        tokio::time::sleep(delay).await;
-        let Ok(mut second) = TcpStream::connect(second_addr).await else {
-            return;
-        };
-        if client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut second).await;
-    });
-
-    (first_addr, second_addr, first_task, second_task)
-}
-
 async fn start_delayed_stale_h1_server(
     stale_delay: Duration,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -317,4 +252,5 @@ async fn start_delayed_stale_h1_server(
 
 mod coordination;
 mod direct;
+#[cfg(feature = "rustls")]
 mod proxy;

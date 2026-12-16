@@ -2,6 +2,7 @@
 
 #[cfg(feature = "tokio")]
 mod connection_acquisition;
+mod connection_deadline;
 #[cfg(feature = "tokio")]
 mod forward_first_byte;
 mod multi_runtime;

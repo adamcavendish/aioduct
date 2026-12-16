@@ -29,52 +29,6 @@ async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
 }
 
 #[tokio::test]
-async fn h2_coordination_wait_uses_the_connection_deadline() {
-    let connector = PendingConnector::default();
-    let client =
-        HttpEngine::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-    let url = "http://127.0.0.1:9/";
-
-    let first_client = client.clone();
-    let first = tokio::spawn(async move {
-        first_client
-            .get(url)
-            .unwrap()
-            .h2c_prior_knowledge()
-            .connect_timeout(Duration::from_secs(3))
-            .send()
-            .await
-    });
-    tokio::time::timeout(Duration::from_millis(200), async {
-        while connector.attempts() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("first connection attempt did not start");
-
-    let error = client
-        .get(url)
-        .unwrap()
-        .h2c_prior_knowledge()
-        .connect_timeout(Duration::from_millis(80))
-        .send()
-        .await
-        .unwrap_err();
-
-    first.abort();
-    assert_connect_timeout(&error);
-    assert_eq!(
-        connector.attempts(),
-        1,
-        "waiter must not start a fresh dial"
-    );
-}
-
-#[tokio::test]
 async fn cancelling_the_leader_promotes_only_the_oldest_with_its_remaining_budget() {
     tokio::time::timeout(Duration::from_secs(4), check_leader_promotion())
         .await

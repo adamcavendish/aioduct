@@ -1,30 +1,11 @@
+#[cfg(feature = "rustls")]
+use super::pending;
 use super::{
-    Bytes, DelayedConnector, DelayedResolver, Duration, Full, HttpEngine, PendingConnector,
-    PendingResolver, TcpConnector, TokioRuntime, assert_connect_timeout,
+    Bytes, DelayedConnector, DelayedResolver, Duration, Full, HttpEngine, TcpConnector,
+    TokioRuntime, assert_connect_timeout,
 };
 #[cfg(feature = "rustls")]
-use super::{pending, start_stalled_tcp_server};
-#[cfg(feature = "rustls")]
 use aioduct_test_support::observation::TestObserver as RecordingObserver;
-
-#[tokio::test]
-async fn dns_resolution_uses_the_connection_deadline() {
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .resolver(PendingResolver)
-        .connect_timeout(Duration::from_millis(60))
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-
-    let error = client
-        .get("http://pending.test/")
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-
-    assert_connect_timeout(&error);
-}
 
 #[cfg(feature = "rustls")]
 #[tokio::test]
@@ -81,27 +62,6 @@ async fn coalescing_dns_uses_the_connection_deadline() {
 }
 
 #[tokio::test]
-async fn tcp_connect_uses_the_connection_deadline() {
-    let connector = PendingConnector::default();
-    let client =
-        HttpEngine::<TokioRuntime, PendingConnector>::builder_with_connector(connector.clone())
-            .connect_timeout(Duration::from_millis(60))
-            .timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-
-    let error = client
-        .get("http://127.0.0.1:9/")
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-
-    assert_connect_timeout(&error);
-    assert_eq!(connector.attempts(), 1);
-}
-
-#[tokio::test]
 async fn dns_and_tcp_share_one_connection_budget() {
     let (server_addr, _counter) = aioduct_test_server::h1::h1_server().await;
     let phase_delay = Duration::from_millis(200);
@@ -155,28 +115,6 @@ async fn connection_deadline_ends_before_response_waiting() {
 
     assert_eq!(response.text().await.unwrap(), "ok");
     assert_eq!(counter.requests(), 1);
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn tls_handshake_uses_the_connection_deadline() {
-    let (addr, task) = start_stalled_tcp_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .connect_timeout(Duration::from_millis(80))
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-
-    let error = client
-        .get(&format!("https://127.0.0.1:{}/", addr.port()))
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-
-    task.abort();
-    assert_connect_timeout(&error);
 }
 
 #[cfg(all(feature = "rustls", feature = "http3"))]

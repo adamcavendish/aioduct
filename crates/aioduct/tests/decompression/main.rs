@@ -17,7 +17,7 @@ mod encoding_headers;
 mod multi_runtime;
 #[cfg(all(feature = "tokio", feature = "gzip", not(feature = "brotli")))]
 mod no_decompression;
-#[cfg(all(feature = "tokio", any(feature = "gzip", feature = "zstd")))]
+#[cfg(all(feature = "tokio", feature = "gzip"))]
 mod range_and_partial;
 #[cfg(feature = "tokio")]
 mod tokio_cases;

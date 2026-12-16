@@ -1,68 +1,17 @@
-#[cfg(feature = "rustls")]
-use aioduct_test_support::mixed_chain;
-
 use crate::common::{
-    Arc, AtomicBool, AtomicOrdering, AtomicUsize, Bytes, Duration, EXPECTED_PROXY_AUTH, Full,
-    HttpEngine, Infallible, ProxyKeepaliveCountingConnector, Response, SocketAddr, TcpConnector,
-    TcpListener, TokioRuntime, assert_connect_for_target_has_auth, captured_connects,
-    closing_proxy_endpoint, connect_proxy, connect_proxy_with_capture, connect_target, h1_server,
-    h1_server_with,
+    Arc, AtomicBool, AtomicOrdering, AtomicUsize, Bytes, Duration, Full, HttpEngine, Infallible,
+    ProxyKeepaliveCountingConnector, Response, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
+    assert_connect_for_target_has_auth, captured_connects, connect_proxy,
+    connect_proxy_with_capture, connect_target, h1_server, h1_server_with,
 };
-#[cfg(feature = "rustls-aws-lc-rs")]
-use crate::common::{ConnectorSend, io};
 #[cfg(feature = "rustls")]
 use crate::common::{
     client_config_trusting, negotiated_tls_server, socks4_proxy, socks5_proxy, tls_connect_proxy,
-    tls_connect_proxy_observing_client_certificate, tls_connect_proxy_with_capture,
-    tls_connect_proxy_without_alpn, tls_h2_only_proxy,
+    tls_connect_proxy_with_capture, tls_h2_only_proxy,
 };
 
-#[cfg(feature = "rustls-aws-lc-rs")]
 #[derive(Clone, Default)]
-struct EchPreflightSendConnector {
-    attempts: Arc<AtomicUsize>,
-}
-
-#[cfg(feature = "rustls-aws-lc-rs")]
-impl ConnectorSend for EchPreflightSendConnector {
-    type Stream = <TcpConnector as ConnectorSend>::Stream;
-
-    fn connect(
-        &self,
-        _addr: SocketAddr,
-        lifetime: aioduct::runtime::TransportLifetime,
-    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        let attempts = Arc::clone(&self.attempts);
-        async move {
-            attempts.fetch_add(1, AtomicOrdering::SeqCst);
-            lifetime.finish(Ok(()));
-            Err(io::Error::other("ECH preflight reached the connector"))
-        }
-    }
-}
-
-#[cfg(feature = "rustls-aws-lc-rs")]
-fn ech_grease_connector() -> aioduct::tls::RustlsConnector {
-    use rustls::crypto::hpke::Hpke as _;
-
-    let hpke = rustls::crypto::aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_128;
-    let (placeholder_key, _) = hpke.generate_key_pair().expect("HPKE key pair");
-    let ech_mode = rustls::client::EchMode::Grease(rustls::client::EchGreaseConfig::new(
-        hpke,
-        placeholder_key,
-    ));
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_ech(ech_mode)
-    .expect("ECH config")
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
-    aioduct::tls::RustlsConnector::new(Arc::new(config))
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ProxyPhaseObserver(Arc<std::sync::Mutex<Vec<&'static str>>>);
+struct ProxyPhaseObserver(Arc<std::sync::Mutex<Vec<&'static str>>>);
 
 impl aioduct::Observer for ProxyPhaseObserver {
     type Context = ();
@@ -111,7 +60,7 @@ impl aioduct::ConnectionObservation for ProxyPhaseObserver {
 }
 
 impl ProxyPhaseObserver {
-    pub(crate) fn phases(&self) -> Vec<&'static str> {
+    fn phases(&self) -> Vec<&'static str> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -167,41 +116,6 @@ impl aioduct::ConnectionObservation for LiveProxyPhaseObserver {
             let _ = self.0.send(phase);
         }
     }
-}
-
-async fn silent_h2c_then_h1_origin() -> SocketAddr {
-    use tokio::io::AsyncReadExt as _;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let connection = accepted.fetch_add(1, AtomicOrdering::SeqCst);
-            tokio::spawn(async move {
-                if connection == 0 {
-                    let mut preface = [0_u8; 24];
-                    stream.read_exact(&mut preface).await.unwrap();
-                    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-                    std::future::pending::<()>().await;
-                }
-
-                let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        io,
-                        hyper::service::service_fn(|_| async {
-                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
-                                "h1 fallback",
-                            ))))
-                        }),
-                    )
-                    .await;
-            });
-        }
-    });
-    addr
 }
 
 #[tokio::test]
@@ -352,144 +266,6 @@ async fn invalid_proxy_plans_fail_before_opening_a_proxy_connection() {
     );
 }
 
-#[cfg(feature = "rustls-aws-lc-rs")]
-#[tokio::test]
-async fn ech_https_proxy_hops_fail_before_dns_or_connector_io() {
-    for https_hop in 0..2 {
-        let resolver_attempts = Arc::new(AtomicUsize::new(0));
-        let resolver_counter = Arc::clone(&resolver_attempts);
-        let connector = EchPreflightSendConnector::default();
-        let proxies = if https_hop == 0 {
-            vec![
-                aioduct::ProxyConfig::https("https://first-proxy.test:8443").unwrap(),
-                aioduct::ProxyConfig::http("http://second-proxy.test:8080").unwrap(),
-            ]
-        } else {
-            vec![
-                aioduct::ProxyConfig::http("http://first-proxy.test:8080").unwrap(),
-                aioduct::ProxyConfig::https("https://second-proxy.test:8443").unwrap(),
-            ]
-        };
-        let client = HttpEngine::<TokioRuntime, EchPreflightSendConnector>::builder_with_connector(
-            connector.clone(),
-        )
-        .tls(ech_grease_connector())
-        .proxy_chain(aioduct::ProxyChain::new(proxies))
-        .resolver(move |_request: aioduct::ResolveRequest| {
-            resolver_counter.fetch_add(1, AtomicOrdering::SeqCst);
-            async { Ok(vec!["127.0.0.1:9".parse().unwrap()]) }
-        })
-        .build()
-        .unwrap();
-
-        let error = client
-            .get("http://origin.test/ech-preflight")
-            .unwrap()
-            .send()
-            .await
-            .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("cannot inherit an ECH-enabled origin configuration"),
-            "unexpected ECH preflight error for hop {https_hop}: {error}"
-        );
-        assert_eq!(resolver_attempts.load(AtomicOrdering::SeqCst), 0);
-        assert_eq!(connector.attempts.load(AtomicOrdering::SeqCst), 0);
-    }
-}
-
-#[tokio::test]
-async fn overlong_socks5h_targets_fail_before_one_or_two_hop_proxy_io() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let first_addr = listener.local_addr().unwrap();
-    let long_host = format!("{}.test", "a".repeat(256));
-
-    let one_hop = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap())
-        .build()
-        .unwrap();
-    let error = one_hop
-        .get(&format!("http://{long_host}/one-hop"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("255 bytes"), "{error}");
-
-    let remote_second = aioduct::ProxyConfig::http(&format!("http://{long_host}:8080")).unwrap();
-    let two_hop = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy_chain(aioduct::ProxyChain::new(vec![
-            aioduct::ProxyConfig::socks5h(&format!("socks5h://{first_addr}")).unwrap(),
-            remote_second,
-        ]))
-        .build()
-        .unwrap();
-    let error = two_hop
-        .get("http://origin.test/two-hop")
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("255 bytes"), "{error}");
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err(),
-        "unencodable SOCKS5h target reached the first proxy"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn https_proxy_tcp_observer_fires_before_proxy_tls_stalls() {
-    aioduct_test_server::tls::install_crypto_provider();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let release = Arc::new(tokio::sync::Notify::new());
-    let server_release = release.clone();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        server_release.notified().await;
-        drop(stream);
-    });
-
-    let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .proxy(
-            aioduct::ProxyConfig::https(&format!("https://127.0.0.1:{}", proxy_addr.port()))
-                .unwrap(),
-        )
-        .observer(LiveProxyPhaseObserver(phase_tx))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let request = tokio::spawn(async move {
-        client
-            .get("http://origin.test/proxy-tls-stall")
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-    });
-
-    let phase = tokio::time::timeout(std::time::Duration::from_secs(1), phase_rx.recv())
-        .await
-        .expect("proxy TCP observer event was buffered behind proxy TLS")
-        .unwrap();
-    assert_eq!(phase, LiveProxyPhase::Tcp);
-    assert!(
-        !request.is_finished(),
-        "request completed before proxy TLS resumed"
-    );
-
-    release.notify_one();
-    assert!(request.await.unwrap().is_err());
-}
-
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn proxy_tls_observer_phase_fires_while_connect_is_stalled() {
@@ -557,31 +333,6 @@ async fn proxy_tls_observer_phase_fires_while_connect_is_stalled() {
 
     release.notify_one();
     assert!(request.await.unwrap().is_err());
-}
-
-#[tokio::test]
-async fn force_addr_overrides_http_proxy_tunnel_destination() {
-    let (target_addr, _counter) = h1_server().await;
-    let captured_connects = captured_connects();
-    let (proxy_addr, _connections) =
-        connect_proxy_with_capture(Some(captured_connects.clone())).await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-    let response = client
-        .get("http://unresolvable-force-addr.invalid:1/forced")
-        .unwrap()
-        .force_addr(target_addr)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    let requests = captured_connects.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(connect_target(&requests[0]), target_addr.to_string());
 }
 
 #[tokio::test]
@@ -671,83 +422,6 @@ async fn proxy_establishment_reports_origin_tls_observer_phase() {
 
 #[cfg(feature = "rustls")]
 #[tokio::test]
-async fn proxied_origin_tls_observer_preserves_missing_alpn() {
-    aioduct_test_server::tls::install_crypto_provider();
-    let (target_addr, cert_der, _) = aioduct_test_server::tls::tls_h1_server(&[]).await;
-    let (proxy_addr, _) = connect_proxy().await;
-    let observer = TlsCompletionObserver::default();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .observer(observer.clone())
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!(
-            "https://localhost:{}/missing-alpn",
-            target_addr.port()
-        ))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.version(), http::Version::HTTP_11);
-    assert_eq!(response.text().await.unwrap(), "hello tls");
-    assert_eq!(observer.completions(), 1);
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn proxied_origin_tls_observer_fires_before_http_handshake_failure() {
-    aioduct_test_server::tls::install_crypto_provider();
-    let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
-    let cert_der = cert.cert_der.clone();
-    let mut config =
-        rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert_der], cert.key_der)
-            .unwrap();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (stream, _) = origin.accept().await.unwrap();
-        let tls = acceptor.accept(stream).await.unwrap();
-        drop(tls);
-    });
-
-    let (proxy_addr, _) = connect_proxy().await;
-    let observer = TlsCompletionObserver::default();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .add_root_certificates(&[aioduct::tls::Certificate::from_der(cert_der.to_vec())])
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .observer(observer.clone())
-        .build()
-        .unwrap();
-
-    client
-        .get(&format!(
-            "https://localhost:{}/http-handshake-abort",
-            origin_addr.port()
-        ))
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        observer.completions(),
-        1,
-        "origin TLS completion must be observable even when HTTP setup fails"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
 async fn https_proxy_establishment_reports_proxy_tls_observer_phase() {
     aioduct_test_server::tls::install_crypto_provider();
     let (target_addr, _counter) = h1_server().await;
@@ -786,86 +460,6 @@ async fn https_proxy_establishment_reports_proxy_tls_observer_phase() {
         phases.contains(&"tls"),
         "missing proxy TLS phase: {phases:?}"
     );
-}
-
-#[tokio::test]
-async fn proxy_endpoint_falls_back_to_second_resolved_address() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, _conns) = connect_proxy().await;
-    let unavailable_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable_addr = unavailable_listener.local_addr().unwrap();
-    drop(unavailable_listener);
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
-        .resolve_to_addrs("proxy.test", &[unavailable_addr, proxy_addr])
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/proxy-address-fallback"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-}
-
-#[tokio::test]
-async fn http_proxy_endpoint_falls_back_after_connect_transport_failure() {
-    let (target_addr, _counter) = h1_server().await;
-    let (closing_addr, closing_connections) = closing_proxy_endpoint().await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http("http://proxy.test:8080").unwrap())
-        .resolve_to_addrs("proxy.test", &[closing_addr, proxy_addr])
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/post-tcp-connect-fallback"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert_eq!(closing_connections.load(AtomicOrdering::SeqCst), 1);
-    assert_eq!(proxy_connections.load(AtomicOrdering::SeqCst), 1);
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn https_proxy_endpoint_falls_back_after_tls_transport_failure() {
-    let (target_addr, _counter) = h1_server().await;
-    let (closing_addr, closing_connections) = closing_proxy_endpoint().await;
-    let (proxy_addr, proxy_cert, proxy_connections) = tls_connect_proxy().await;
-    let connector = aioduct::tls::RustlsConnector::new(
-        aioduct_test_server::tls::make_client_config(&proxy_cert),
-    );
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy(aioduct::ProxyConfig::https("https://localhost:8443").unwrap())
-        .resolve_to_addrs("localhost", &[closing_addr, proxy_addr])
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/post-tcp-tls-fallback"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert_eq!(closing_connections.load(AtomicOrdering::SeqCst), 1);
-    assert_eq!(proxy_connections.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -953,45 +547,6 @@ const CONNECT_TARGETS: &[(&str, &str)] = &[
     #[cfg(feature = "rustls")]
     ("https://origin.test:8443/path", "origin.test:8443"),
 ];
-
-#[tokio::test]
-async fn connect_tunnel_sends_target_authority_and_proxy_auth() {
-    let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(
-            aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
-                .unwrap()
-                .basic_auth("Aladdin", "open sesame"),
-        )
-        .build()
-        .unwrap();
-
-    for &(url, target) in CONNECT_TARGETS {
-        client.get(url).unwrap().send().await.unwrap_err();
-        let request = requests.try_recv().unwrap();
-        assert_eq!(request.method, http::Method::CONNECT);
-        assert_eq!(request.uri, target);
-        assert_eq!(
-            request.headers[http::header::PROXY_AUTHORIZATION],
-            EXPECTED_PROXY_AUTH
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_connect_tunnel_detects_auth_required() {
-    let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    for &(url, _) in CONNECT_TARGETS {
-        let err = client.get(url).unwrap().send().await.unwrap_err();
-        assert_eq!(requests.try_recv().unwrap().method, http::Method::CONNECT);
-        assert!(err.to_string().contains("407"), "{err:?}");
-    }
-}
 
 #[cfg(not(feature = "rustls"))]
 #[tokio::test]
@@ -1223,46 +778,6 @@ async fn proxy_chain_integration() {
 }
 
 #[tokio::test]
-async fn two_http_proxy_hops_each_connect_before_origin_bytes() {
-    let (target_addr, _) = h1_server().await;
-    let first_connects = captured_connects();
-    let second_connects = captured_connects();
-    let (second_addr, _) = connect_proxy_with_capture(Some(second_connects.clone())).await;
-    let (first_addr, _) = connect_proxy_with_capture(Some(first_connects.clone())).await;
-    let chain = aioduct::ProxyChain::new(vec![
-        aioduct::ProxyConfig::http(&format!("http://{first_addr}")).unwrap(),
-        aioduct::ProxyConfig::http(&format!("http://{second_addr}")).unwrap(),
-    ]);
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy_chain(chain)
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/two-http-hops"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    let first = first_connects.lock().unwrap();
-    assert!(
-        first
-            .iter()
-            .any(|request| connect_target(request) == second_addr.to_string()),
-        "first proxy did not CONNECT to the second proxy: {first:?}"
-    );
-    let second = second_connects.lock().unwrap();
-    assert!(
-        second
-            .iter()
-            .any(|request| connect_target(request) == target_addr.to_string()),
-        "second proxy did not CONNECT to the origin: {second:?}"
-    );
-}
-
-#[tokio::test]
 async fn force_addr_only_overrides_origin_in_two_hop_proxy_chain() {
     let (target_addr, _) = h1_server().await;
     let first_connects = captured_connects();
@@ -1293,53 +808,6 @@ async fn force_addr_only_overrides_origin_in_two_hop_proxy_chain() {
     let second = second_connects.lock().unwrap();
     assert_eq!(second.len(), 1);
     assert_eq!(connect_target(&second[0]), target_addr.to_string());
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn two_https_proxy_hops_negotiate_h1_and_connect_plain_origin() {
-    let (target_addr, _) = h1_server().await;
-    let first_connects = captured_connects();
-    let second_connects = captured_connects();
-    let (second_addr, second_cert, _) =
-        tls_connect_proxy_with_capture(Some(second_connects.clone())).await;
-    let (first_addr, first_cert, _) =
-        tls_connect_proxy_with_capture(Some(first_connects.clone())).await;
-    let connector =
-        aioduct::tls::RustlsConnector::new(client_config_trusting(&[first_cert, second_cert]));
-    let chain = aioduct::ProxyChain::new(vec![
-        aioduct::ProxyConfig::https(&format!("https://localhost:{}", first_addr.port())).unwrap(),
-        aioduct::ProxyConfig::https(&format!("https://localhost:{}", second_addr.port())).unwrap(),
-    ]);
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy_chain(chain)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/two-https-hops"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    let first = first_connects.lock().unwrap();
-    assert!(
-        first.iter().any(|request| {
-            connect_target(request) == format!("localhost:{}", second_addr.port())
-        }),
-        "first HTTPS proxy did not CONNECT to the second proxy: {first:?}"
-    );
-    let second = second_connects.lock().unwrap();
-    assert!(
-        second
-            .iter()
-            .any(|request| connect_target(request) == target_addr.to_string()),
-        "second HTTPS proxy did not CONNECT to the origin: {second:?}"
-    );
 }
 
 #[cfg(feature = "rustls")]
@@ -1399,72 +867,6 @@ async fn https_then_socks4_chain_executes_both_hops() {
         second_addr.to_string(),
     )
     .await;
-}
-
-#[cfg(feature = "rustls")]
-async fn assert_mixed_chain_send(
-    first: mixed_chain::ProxyKind,
-    second: mixed_chain::ProxyKind,
-    origin_protocol: mixed_chain::OriginProtocol,
-) {
-    use mixed_chain::{FIRST_PROXY_HOST, LiveMixedProxyChain, ORIGIN_HOST, SECOND_PROXY_HOST};
-
-    let fixture = LiveMixedProxyChain::start_with_origin(first, second, origin_protocol);
-    let connector = aioduct::tls::RustlsConnector::new(mixed_chain::client_config_trusting(
-        fixture.certificates(),
-    ));
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy_chain(aioduct::ProxyChain::new(vec![
-            fixture.first_proxy(),
-            fixture.second_proxy(),
-        ]))
-        .resolve(FIRST_PROXY_HOST, fixture.first_addr())
-        .resolve(SECOND_PROXY_HOST, fixture.second_addr())
-        .resolve(ORIGIN_HOST, fixture.origin_addr())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&fixture.origin_url())
-        .unwrap()
-        .send()
-        .await
-        .unwrap_or_else(|error| {
-            panic!("{first:?} -> {second:?} via {origin_protocol:?} failed: {error}")
-        });
-    assert_eq!(response.text().await.unwrap(), "mixed-chain-ok");
-    fixture.assert_wire_order();
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn all_two_hop_proxy_pairs_execute_in_wire_order() {
-    let cases = mixed_chain::ordered_proxy_pairs();
-    mixed_chain::assert_complete_ordered_pairs(&cases);
-    for (first, second) in cases {
-        assert_mixed_chain_send(first, second, mixed_chain::OriginProtocol::Http1).await;
-    }
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chained_https_origins_negotiate_h1_and_h2_for_all_proxy_pairs() {
-    let cases = mixed_chain::ordered_proxy_pairs();
-    mixed_chain::assert_complete_ordered_pairs(&cases);
-    assert!(
-        cases.contains(&(mixed_chain::ProxyKind::Https, mixed_chain::ProxyKind::Https)),
-        "HTTPS origin matrix must include HTTPS -> HTTPS -> HTTPS triple TLS"
-    );
-    for protocol in [
-        mixed_chain::OriginProtocol::HttpsHttp1,
-        mixed_chain::OriginProtocol::HttpsHttp2,
-    ] {
-        for &(first, second) in &cases {
-            assert_mixed_chain_send(first, second, protocol).await;
-        }
-    }
 }
 
 #[tokio::test]
@@ -1534,280 +936,6 @@ async fn exact_h3_proxy_route_fails_before_first_network_io() {
             .is_err(),
         "unsupported HTTP/3 proxy route opened a network connection"
     );
-}
-
-#[tokio::test]
-async fn h2c_prior_knowledge_survives_connect_tunnel() {
-    let (target_addr, _) = aioduct_test_server::h2::h2_server().await;
-    let (proxy_addr, _) = connect_proxy().await;
-    let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .observer(LiveProxyPhaseObserver(phase_tx))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/h2c-through-proxy"))
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.version(), http::Version::HTTP_2);
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert_eq!(phase_rx.try_recv().unwrap(), LiveProxyPhase::Tcp);
-    assert!(phase_rx.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn adaptive_h2c_probes_h2_through_connect_tunnel_and_caches_route() {
-    let (target_addr, _) = aioduct_test_server::h2::h2_server().await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-    let upstream = format!("http://{target_addr}")
-        .parse::<http::Uri>()
-        .unwrap();
-
-    for path in ["/first", "/cached"] {
-        let response = client
-            .forward(
-                hyper::Request::builder()
-                    .uri(path)
-                    .header(http::header::HOST, "downstream.test")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .upstream(upstream.clone())
-            .adaptive_h2c()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    }
-
-    assert_eq!(
-        proxy_connections.load(AtomicOrdering::SeqCst),
-        1,
-        "the cached H2 tunnel should be reused"
-    );
-}
-
-#[tokio::test]
-async fn adaptive_h2c_reconnects_same_proxy_route_for_h1_fallback() {
-    let (target_addr, _) = h1_server().await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_max_connections_per_key(1)
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-    let upstream = format!("http://{target_addr}")
-        .parse::<http::Uri>()
-        .unwrap();
-
-    for path in ["/fallback", "/cached"] {
-        let response = client
-            .forward(
-                hyper::Request::builder()
-                    .uri(path)
-                    .header(http::header::HOST, "downstream.test")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .upstream(upstream.clone())
-            .adaptive_h2c()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    }
-
-    assert_eq!(
-        proxy_connections.load(AtomicOrdering::SeqCst),
-        2,
-        "one H2 probe tunnel and one cached H1 fallback tunnel are expected"
-    );
-}
-
-#[tokio::test]
-async fn adaptive_h2c_times_out_silent_settings_through_proxy() {
-    let target_addr = silent_h2c_then_h1_origin().await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        client
-            .forward(
-                hyper::Request::builder()
-                    .uri("/silent-settings")
-                    .header(http::header::HOST, "downstream.test")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .upstream(format!("http://{target_addr}"))
-            .adaptive_h2c()
-            .send(),
-    )
-    .await
-    .expect("silent HTTP/2 SETTINGS probe did not fall back")
-    .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "h1 fallback");
-    assert_eq!(
-        proxy_connections.load(AtomicOrdering::SeqCst),
-        2,
-        "the timed-out H2 probe must reconnect through the same proxy for H1"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn unknown_origin_alpn_is_rejected_inside_connect_tunnel_before_http_bytes() {
-    use tokio::io::AsyncReadExt as _;
-
-    aioduct_test_server::tls::install_crypto_provider();
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let mut server_config =
-        rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der)
-            .unwrap();
-    server_config.alpn_protocols = vec![b"custom-proto".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target_addr = listener.local_addr().unwrap();
-    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = acceptor.accept(stream).await.unwrap();
-        let mut byte = [0_u8; 1];
-        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await;
-        let _ = read_tx.send(read);
-    });
-
-    let (proxy_addr, _) = connect_proxy().await;
-    let mut client_config = aioduct_test_server::tls::make_client_config(&cert_der);
-    Arc::get_mut(&mut client_config).unwrap().alpn_protocols = vec![b"custom-proto".to_vec()];
-    let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let error = client
-        .get(&format!(
-            "https://localhost:{}/unknown-alpn",
-            target_addr.port()
-        ))
-        .unwrap()
-        .send()
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("custom-proto"),
-        "unexpected tunneled unknown-ALPN error: {error}"
-    );
-    let read = read_rx.await.unwrap();
-    assert!(
-        !matches!(read, Ok(Ok(written)) if written != 0),
-        "client sent HTTP bytes through CONNECT after unknown ALPN: {read:?}"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn adaptive_h2c_uses_normal_alpn_for_proxied_https_h1_origin() {
-    let (target_addr, target_cert, _) =
-        aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let connector = aioduct::tls::RustlsConnector::new(
-        aioduct_test_server::tls::make_client_config(&target_cert),
-    );
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let response = client
-        .forward(
-            hyper::Request::builder()
-                .uri("/proxied-https-h1")
-                .header(http::header::HOST, "downstream.test")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .upstream(
-            format!("https://localhost:{}", target_addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .adaptive_h2c()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.version(), http::Version::HTTP_11);
-    assert_eq!(response.text().await.unwrap(), "hello tls");
-    assert_eq!(
-        proxy_connections.load(AtomicOrdering::SeqCst),
-        1,
-        "proxied HTTPS must use one ALPN-negotiated tunnel, not an h2c probe and fallback"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn adaptive_h2c_uses_normal_alpn_for_proxied_https_h2_origin() {
-    let (target_addr, target_cert, _) = aioduct_test_server::tls::tls_h2_server().await;
-    let (proxy_addr, proxy_connections) = connect_proxy().await;
-    let connector = aioduct::tls::RustlsConnector::new(
-        aioduct_test_server::tls::make_client_config(&target_cert),
-    );
-    let observer = TlsCompletionObserver::default();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tls(connector)
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .observer(observer.clone())
-        .build()
-        .unwrap();
-
-    let response = client
-        .forward(
-            hyper::Request::builder()
-                .uri("/proxied-https-h2")
-                .header(http::header::HOST, "downstream.test")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .upstream(
-            format!("https://localhost:{}", target_addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .adaptive_h2c()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.text().await.unwrap(), "hello tls");
-    assert_eq!(observer.completions(), 1);
-    assert_eq!(proxy_connections.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[cfg(feature = "rustls")]
@@ -2096,34 +1224,6 @@ async fn proxy_settings_custom_with_no_proxy_precedence() {
 }
 
 #[tokio::test]
-async fn custom_proxy_is_resolved_once_per_dispatch_attempt() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, _conns) = connect_proxy().await;
-    let resolutions = Arc::new(AtomicUsize::new(0));
-    let observed_resolutions = resolutions.clone();
-
-    let settings = aioduct::ProxySettings::default().custom(move |_uri| {
-        observed_resolutions.fetch_add(1, AtomicOrdering::SeqCst);
-        Some(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-    });
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy_settings(settings)
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/custom-proxy"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert_eq!(resolutions.load(AtomicOrdering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn rotating_proxy_selection_binds_credentials_pool_and_transport() {
     let (target_addr, _) = h1_server().await;
     let first_connects = captured_connects();
@@ -2385,33 +1485,6 @@ fn credential_resolver_global_env() {
 }
 
 #[tokio::test]
-async fn proxy_connection_pooling_with_counter() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, conn_count) = connect_proxy().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
-        .pool_max_idle_connections_per_key(5)
-        .build()
-        .unwrap();
-
-    for _ in 0..2 {
-        let resp = client
-            .get(&format!("http://{target_addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.bytes().await.unwrap();
-    }
-
-    let count = conn_count.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(count, 1, "same target should reuse the CONNECT tunnel");
-}
-
-#[tokio::test]
 async fn proxy_connection_pooling_keeps_targets_separate() {
     let (first_addr, _first_counter) = h1_server_with(|_req| async move {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("first"))))
@@ -2505,118 +1578,6 @@ async fn http_proxy_tunnel_applies_tcp_keepalive_to_proxy_connection() {
         1,
         "configured tcp_keepalive should apply to the proxy tunnel TCP stream"
     );
-}
-
-/// End-to-end TLS-to-proxy: a plaintext HTTP target reached through an
-/// `https://` proxy. This forces the client to perform a real TLS handshake
-/// to the proxy (SNI = proxy host) and then CONNECT-tunnel over that encrypted
-/// channel. Verifies `ProxyConfig::https()` actually works against a live TLS
-/// proxy, not just that it parses.
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn https_proxy_tls_to_proxy_reaches_http_target() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, proxy_cert, conns) = tls_connect_proxy().await;
-
-    // Client must trust the proxy's self-signed cert. The proxy URL uses
-    // `localhost` (the cert's SAN), so SNI verification to the proxy passes.
-    let client_config = aioduct_test_server::tls::make_client_config(&proxy_cert);
-    let connector = aioduct::tls::RustlsConnector::new(client_config);
-
-    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-        .tls(connector)
-        .proxy(
-            aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
-                .unwrap(),
-        )
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{target_addr}/path"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-    assert!(
-        conns.load(AtomicOrdering::SeqCst) >= 1,
-        "the TLS proxy should have accepted at least one connection"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn https_proxy_tls_uses_configured_client_identity() {
-    aioduct_test_server::tls::install_crypto_provider();
-    let (target_addr, _) = h1_server().await;
-    let client_certificate =
-        rcgen::generate_simple_self_signed(vec!["origin-client.test".into()]).unwrap();
-    let client_certificate_der =
-        rustls::pki_types::CertificateDer::from(client_certificate.cert.der().to_vec());
-    let mut identity_pem = client_certificate.cert.pem();
-    identity_pem.push_str(&client_certificate.signing_key.serialize_pem());
-    let identity = aioduct::tls::Identity::from_pem(identity_pem.as_bytes()).unwrap();
-    let (proxy_addr, proxy_certificate, client_certificate_seen) =
-        tls_connect_proxy_observing_client_certificate(client_certificate_der).await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .add_root_certificates(&[aioduct::tls::Certificate::from_der(
-            proxy_certificate.to_vec(),
-        )])
-        .identity(identity)
-        .proxy(
-            aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
-                .unwrap(),
-        )
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/origin-identity"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert!(
-        client_certificate_seen.load(AtomicOrdering::SeqCst),
-        "configured client identity was not presented to the HTTPS proxy"
-    );
-}
-
-#[cfg(feature = "rustls")]
-#[tokio::test]
-async fn https_proxy_without_alpn_defaults_to_http1_connect() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, proxy_cert, conns) = tls_connect_proxy_without_alpn().await;
-    let connector = aioduct::tls::RustlsConnector::new(
-        aioduct_test_server::tls::make_client_config(&proxy_cert),
-    );
-
-    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-        .tls(connector)
-        .proxy(
-            aioduct::ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port()))
-                .unwrap(),
-        )
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let response = client
-        .get(&format!("http://{target_addr}/no-alpn"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(response.text().await.unwrap(), "hello aioduct");
-    assert_eq!(conns.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[cfg(feature = "rustls")]

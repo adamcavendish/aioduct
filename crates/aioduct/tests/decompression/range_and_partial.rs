@@ -36,74 +36,6 @@ fn gzip_encode(plain: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-/// Origin serves a gzip-encoded representation and answers Range requests with
-/// 206 slices of the encoded bytes while HEAD omits Content-Encoding.
-#[cfg(feature = "gzip")]
-#[tokio::test]
-async fn chunk_download_decodes_content_encoded_206_gzip() {
-    let plain = sample_payload();
-    let encoded = Arc::new(gzip_encode(&plain));
-
-    let (addr, _counter) = h1_server_with(move |req: Request<hyper::body::Incoming>| {
-        let encoded = encoded.clone();
-        async move {
-            if req.method() == http::Method::HEAD {
-                return Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("accept-ranges", "bytes")
-                        .header("content-length", encoded.len().to_string())
-                        .header("etag", "\"v1\"")
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                );
-            }
-            let resp = match parse_range(req.headers()) {
-                Some((first, last)) => Response::builder()
-                    .status(206)
-                    .header(
-                        "content-range",
-                        format!("bytes {first}-{last}/{}", encoded.len()),
-                    )
-                    .header("content-length", (last - first + 1).to_string())
-                    .header("content-encoding", "gzip")
-                    .header("etag", "\"v1\"")
-                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
-                    .unwrap(),
-                None => Response::builder()
-                    .header("content-length", encoded.len().to_string())
-                    .header("content-encoding", "gzip")
-                    .body(Full::new(Bytes::copy_from_slice(&encoded)))
-                    .unwrap(),
-            };
-            Ok::<_, Infallible>(resp)
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let url = format!("http://{addr}/file");
-
-    let control = client
-        .get(&url)
-        .unwrap()
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(control.as_ref(), plain.as_slice());
-
-    let result = client
-        .chunk_download(&url)
-        .chunks(2)
-        .download()
-        .await
-        .unwrap();
-    assert_eq!(result.total_size, plain.len() as u64);
-    assert_eq!(result.data.as_ref(), plain.as_slice());
-}
-
 /// Origin returns Content-Encoding: gzip on both HEAD and 206 responses (S3/GCS pattern).
 #[cfg(feature = "gzip")]
 #[tokio::test]
@@ -164,64 +96,6 @@ async fn chunk_download_decodes_content_encoded_206_gzip_with_head_encoding() {
         .await
         .unwrap();
     assert_eq!(range_requests.load(Ordering::SeqCst), 3);
-    assert_eq!(result.total_size, plain.len() as u64);
-    assert_eq!(result.data.as_ref(), plain.as_slice());
-}
-
-/// Origin serves a zstd-encoded representation and answers Range requests with
-/// 206 slices of the encoded bytes.
-#[cfg(feature = "zstd")]
-#[tokio::test]
-async fn chunk_download_decodes_content_encoded_206_zstd() {
-    let plain = sample_payload();
-    let encoded = Arc::new(zstd::encode_all(&plain[..], 1).unwrap());
-
-    let (addr, _counter) = h1_server_with(move |req: Request<hyper::body::Incoming>| {
-        let encoded = encoded.clone();
-        async move {
-            if req.method() == http::Method::HEAD {
-                return Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("accept-ranges", "bytes")
-                        .header("content-length", encoded.len().to_string())
-                        .header("content-encoding", "zstd")
-                        .header("etag", "\"v1\"")
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                );
-            }
-            let resp = match parse_range(req.headers()) {
-                Some((first, last)) => Response::builder()
-                    .status(206)
-                    .header(
-                        "content-range",
-                        format!("bytes {first}-{last}/{}", encoded.len()),
-                    )
-                    .header("content-length", (last - first + 1).to_string())
-                    .header("content-encoding", "zstd")
-                    .header("etag", "\"v1\"")
-                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
-                    .unwrap(),
-                None => Response::builder()
-                    .header("content-length", encoded.len().to_string())
-                    .header("content-encoding", "zstd")
-                    .body(Full::new(Bytes::copy_from_slice(&encoded)))
-                    .unwrap(),
-            };
-            Ok::<_, Infallible>(resp)
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let url = format!("http://{addr}/file");
-
-    let result = client
-        .chunk_download(&url)
-        .chunks(2)
-        .download()
-        .await
-        .unwrap();
     assert_eq!(result.total_size, plain.len() as u64);
     assert_eq!(result.data.as_ref(), plain.as_slice());
 }

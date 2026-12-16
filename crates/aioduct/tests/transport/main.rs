@@ -15,6 +15,8 @@ mod http2_keep_alive;
     feature = "rustls"
 ))]
 mod manual_doh_dot;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod tcp_options;
 #[cfg(feature = "tokio")]
 mod tokio_cases;
 #[cfg(all(
