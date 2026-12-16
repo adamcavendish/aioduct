@@ -561,6 +561,14 @@ macro_rules! observability_contract {
                         assert_eq!(
                             after_first
                                 .iter()
+                                .filter(|fact| fact.as_str() == "AcquisitionComplete(Dns)")
+                                .count(),
+                            1,
+                            "first request should observe DNS acquisition: {after_first:?}"
+                        );
+                        assert_eq!(
+                            after_first
+                                .iter()
                                 .filter(|fact| fact.as_str() == "AcquisitionComplete(TcpConnect)")
                                 .count(),
                             1,
@@ -608,6 +616,14 @@ macro_rules! observability_contract {
                         assert_eq!(
                             after_second
                                 .iter()
+                                .filter(|fact| fact.as_str() == "AcquisitionComplete(Dns)")
+                                .count(),
+                            1,
+                            "second reused request must not perform a new DNS acquisition: {after_second:?}"
+                        );
+                        assert_eq!(
+                            after_second
+                                .iter()
                                 .filter(|fact| fact.as_str() == "AcquisitionComplete(TcpConnect)")
                                 .count(),
                             1,
@@ -641,6 +657,44 @@ macro_rules! observability_contract {
                         let stats = client.pool_stats();
                         assert_eq!(stats.checkout_misses, 1);
                         assert_eq!(stats.checkout_hits, 1);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn disabled_connection_reuse_reports_skipped_pool_lookup_and_tcp_establishment() {
+                    let server = spawn_h1_ok_server(b"plain-no-reuse");
+                    let url = format!("http://{}/", server.addr);
+
+                    $runtime::block_on(async {
+                        let observer = TestObserver::default();
+                        let client = Client::builder()
+                            .observer(observer.clone())
+                            .no_connection_reuse()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        let resp = client.get(&url).unwrap().send().await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(resp.text().await.unwrap(), "plain-no-reuse");
+
+                        let recorded = observer.phases();
+                        let joined = recorded.join("\n");
+                        for expected in [
+                            "AcquisitionComplete(Dns)",
+                            "EstablishmentComplete(TcpConnect)",
+                            "AcquisitionSkipped(PoolLookup, BypassedByConfiguration)",
+                            "Started",
+                            "AttemptStarted",
+                            "ResponseHeaders",
+                            "RequestFinish(Ended)",
+                        ] {
+                            assert!(
+                                joined.contains(expected),
+                                "observer should have recorded {expected}, got:\n{joined}"
+                            );
+                        }
                     })
                     .unwrap();
                 }

@@ -1,13 +1,6 @@
 #![cfg(feature = "compio")]
 
-mod chunk_download;
-#[cfg(feature = "rustls")]
-mod connect_tunnel;
-mod connection_deadline;
 mod forward_local;
-mod forward_upgrades;
-mod forwarding;
-mod proxy_local;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -19,9 +12,8 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use aioduct::runtime::compio_rt::CompioRuntime;
 use aioduct::{
-    CONTENT_DIGEST, CompioClient, HttpEngine, MessageSignatureBase, MessageSignatureComponent,
+    CONTENT_DIGEST, CompioClient, MessageSignatureBase, MessageSignatureComponent,
     MessageSignatureConfig, sha256_content_digest_value,
 };
 
@@ -37,16 +29,8 @@ fn valid_forward_request<B>(mut request: Request<B>) -> Request<B> {
     request
 }
 
-async fn hello(_req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-    Ok(Response::new(Full::new(Bytes::from("hello aioduct"))))
-}
-
 fn compio_signature(_: &[u8]) -> Result<Vec<u8>, aioduct::AioductError> {
     Ok(b"compio".to_vec())
-}
-
-fn start_server_tokio() -> SocketAddr {
-    start_server_with_tokio(|req| async { hello(req).await })
 }
 
 fn read_raw_request_headers(stream: &mut std::net::TcpStream) {

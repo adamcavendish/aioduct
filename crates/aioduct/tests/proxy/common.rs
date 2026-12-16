@@ -171,29 +171,6 @@ pub(crate) async fn connect_proxy() -> (std::net::SocketAddr, Arc<AtomicUsize>) 
     connect_proxy_with_capture(None).await
 }
 
-/// Accepts TCP connections, consumes one byte from each, and closes before
-/// completing any proxy transport or negotiation.
-pub(crate) async fn closing_proxy_endpoint() -> (SocketAddr, Arc<AtomicUsize>) {
-    use tokio::io::AsyncReadExt;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let server_connections = Arc::clone(&connections);
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            server_connections.fetch_add(1, AtomicOrdering::SeqCst);
-            tokio::spawn(async move {
-                let mut byte = [0_u8; 1];
-                let _ = stream.read(&mut byte).await;
-            });
-        }
-    });
-
-    (addr, connections)
-}
-
 pub(crate) async fn connect_proxy_with_capture(
     captured_connects: Option<CapturedConnects>,
 ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
@@ -411,43 +388,14 @@ pub(crate) async fn tls_connect_proxy_with_capture(
     tls_connect_proxy_with_capture_and_alpn(
         captured_connects,
         vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        None,
     )
     .await
-}
-
-#[cfg(feature = "rustls")]
-pub(crate) async fn tls_connect_proxy_without_alpn() -> (
-    std::net::SocketAddr,
-    rustls::pki_types::CertificateDer<'static>,
-    Arc<AtomicUsize>,
-) {
-    tls_connect_proxy_with_capture_and_alpn(None, Vec::new(), None).await
-}
-
-#[cfg(feature = "rustls")]
-pub(crate) async fn tls_connect_proxy_observing_client_certificate(
-    client_certificate: rustls::pki_types::CertificateDer<'static>,
-) -> (
-    std::net::SocketAddr,
-    rustls::pki_types::CertificateDer<'static>,
-    Arc<AtomicBool>,
-) {
-    let client_certificate_seen = Arc::new(AtomicBool::new(false));
-    let (addr, proxy_certificate, _) = tls_connect_proxy_with_capture_and_alpn(
-        None,
-        vec![b"http/1.1".to_vec()],
-        Some((client_certificate, client_certificate_seen.clone())),
-    )
-    .await;
-    (addr, proxy_certificate, client_certificate_seen)
 }
 
 #[cfg(feature = "rustls")]
 async fn tls_connect_proxy_with_capture_and_alpn(
     captured_connects: Option<CapturedConnects>,
     alpn_protocols: Vec<Vec<u8>>,
-    client_auth_observation: Option<(rustls::pki_types::CertificateDer<'static>, Arc<AtomicBool>)>,
 ) -> (
     std::net::SocketAddr,
     rustls::pki_types::CertificateDer<'static>,
@@ -461,28 +409,13 @@ async fn tls_connect_proxy_with_capture_and_alpn(
     let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
     let cert_der = cert.cert_der.clone();
 
-    let builder =
+    let mut server_config =
         rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
             .with_safe_default_protocol_versions()
-            .expect("configured rustls provider does not support the default TLS versions");
-    let (builder, client_certificate_seen) = match client_auth_observation {
-        Some((client_certificate, seen)) => {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(client_certificate).unwrap();
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                aioduct_test_server::tls::crypto_provider(),
-            )
-            .allow_unauthenticated()
-            .build()
+            .expect("configured rustls provider does not support the default TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
             .unwrap();
-            (builder.with_client_cert_verifier(verifier), Some(seen))
-        }
-        None => (builder.with_no_client_auth(), None),
-    };
-    let mut server_config = builder
-        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
-        .unwrap();
     server_config.alpn_protocols = alpn_protocols;
     let expects_http1_alpn = !server_config.alpn_protocols.is_empty();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
@@ -501,22 +434,11 @@ async fn tls_connect_proxy_with_capture_and_alpn(
             cc.fetch_add(1, AtomicOrdering::SeqCst);
             let acceptor = acceptor.clone();
             let captured_connects = captured_connects.clone();
-            let client_certificate_seen = client_certificate_seen.clone();
             tokio::spawn(async move {
                 let mut client = match acceptor.accept(tcp).await {
                     Ok(s) => s,
                     Err(_) => return,
                 };
-                if let Some(seen) = client_certificate_seen {
-                    seen.store(
-                        client
-                            .get_ref()
-                            .1
-                            .peer_certificates()
-                            .is_some_and(|certificates| !certificates.is_empty()),
-                        AtomicOrdering::SeqCst,
-                    );
-                }
                 if expects_http1_alpn && client.get_ref().1.alpn_protocol() != Some(b"http/1.1") {
                     return;
                 }

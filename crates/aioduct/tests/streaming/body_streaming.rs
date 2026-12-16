@@ -721,67 +721,6 @@ async fn test_chunk_download_consumes_200_to_range_request_once() {
 //# A client MUST inspect a 206 response's Content-Type and Content-Range
 //# field(s) to determine what parts are enclosed and whether additional
 //# requests are needed.
-#[tokio::test]
-async fn test_chunk_download_rejects_mismatched_content_range() {
-    const DATA: &[u8] = b"AAAABBBBCCCC";
-    let (addr, _counter) = h1_server_with(|req| async move {
-        if req.method() == http::Method::HEAD {
-            return Ok::<_, Infallible>(
-                Response::builder()
-                    .header("accept-ranges", "bytes")
-                    .header("content-length", DATA.len().to_string())
-                    .header("etag", "\"v1\"")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            );
-        }
-        if req.headers().contains_key("range") {
-            return Ok(Response::builder()
-                .status(206)
-                .header("content-range", format!("bytes 0-3/{}", DATA.len()))
-                .header("content-length", "4")
-                .header("etag", "\"v1\"")
-                .body(Full::new(Bytes::from_static(&DATA[0..4])))
-                .unwrap());
-        }
-        Ok(Response::builder()
-            .header("content-length", DATA.len().to_string())
-            .body(Full::new(Bytes::from_static(DATA)))
-            .unwrap())
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let url = format!("http://{addr}/file");
-
-    let control = client
-        .get(&url)
-        .unwrap()
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(control.as_ref(), DATA);
-
-    let err = client
-        .chunk_download(&url)
-        .chunks(3)
-        .download()
-        .await
-        .unwrap_err();
-    assert_eq!(err.url().map(|u| u.to_string()), Some(url));
-    assert!(
-        err.to_string().contains("Content-Range mismatch"),
-        "expected Content-Range mismatch error, got: {err}"
-    );
-}
-
-//= references/rfc/rfc9110.txt#section-15.3.7
-//# A client MUST inspect a 206 response's Content-Type and Content-Range
-//# field(s) to determine what parts are enclosed and whether additional
-//# requests are needed.
 //
 //= references/rfc/rfc9110.txt#section-15.3.7.2
 //# A

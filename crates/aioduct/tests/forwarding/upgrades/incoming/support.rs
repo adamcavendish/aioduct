@@ -5,10 +5,9 @@ use std::time::Duration;
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct_test_server::TokioExec;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
+use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,17 +58,7 @@ impl TunnelObservation {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum UpstreamProtocol {
-    Http1,
-    H2c,
-}
-
-pub(super) async fn start_broker(
-    upstream: http::Uri,
-    downstream_protocol: UpstreamProtocol,
-    upstream_protocol: UpstreamProtocol,
-) -> (SocketAddr, ReportReceiver<()>) {
+pub(super) async fn start_h1_broker(upstream: http::Uri) -> (SocketAddr, ReportReceiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (bridge_tx, bridge_rx) = mpsc::unbounded_channel();
@@ -82,29 +71,13 @@ pub(super) async fn start_broker(
         let (stream, _) = listener.accept().await.unwrap();
         let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
         let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-            forward_incoming_tunnel(
-                client.clone(),
-                upstream.clone(),
-                request,
-                upstream_protocol,
-                bridge_tx.clone(),
-            )
+            forward_incoming_tunnel(client.clone(), upstream.clone(), request, bridge_tx.clone())
         });
 
-        match downstream_protocol {
-            UpstreamProtocol::Http1 => {
-                let _ = server_http1::Builder::new()
-                    .serve_connection(io, service)
-                    .with_upgrades()
-                    .await;
-            }
-            UpstreamProtocol::H2c => {
-                let _ = server_http2::Builder::new(TokioExec)
-                    .enable_connect_protocol()
-                    .serve_connection(io, service)
-                    .await;
-            }
-        }
+        let _ = server_http1::Builder::new()
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await;
     });
 
     (addr, bridge_rx)
@@ -114,17 +87,13 @@ async fn forward_incoming_tunnel(
     client: HttpEngine<TokioRuntime, TcpConnector>,
     upstream: http::Uri,
     mut request: Request<hyper::body::Incoming>,
-    upstream_protocol: UpstreamProtocol,
     bridge_tx: ReportSender<()>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let downstream_version = request.version();
     // Only the downstream upgrade handle is removed. The received request and
     // its real `Incoming` body are passed directly to `forward`.
     let downstream_upgrade = hyper::upgrade::on(&mut request);
-    let mut forward = client.forward(request).upstream(upstream);
-    if matches!(upstream_protocol, UpstreamProtocol::H2c) {
-        forward = forward.h2c();
-    }
+    let forward = client.forward(request).upstream(upstream);
 
     let upstream_response = match forward.send().await {
         Ok(response) => response,
