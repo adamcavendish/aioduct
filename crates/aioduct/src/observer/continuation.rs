@@ -41,6 +41,16 @@ pub(crate) trait AttemptExecutionObserver {
     fn stop_cleanup(&self, attempt: u64);
 }
 
+pub(crate) trait AttemptRetryObserver:
+    AttemptExecutionObserver + AttemptDiagnostics + Sized
+{
+    fn backoff(&self, delay: std::time::Duration) -> Option<AttemptBackoff<'_, Self>>;
+
+    fn retry_scheduled(&self, attempt: u64, next_attempt: u64, reason: RetryReason<'_>);
+
+    fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_, Self>>;
+}
+
 pub(crate) trait AttemptDispatchObserver {
     fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>);
 
@@ -590,6 +600,20 @@ macro_rules! attempt_diagnostics {
                 if let Some(cleanup) = self.cleanup(attempt) {
                     cleanup.finish(super::CleanupState::Stopped, None);
                 }
+            }
+        }
+
+        impl AttemptRetryObserver for $ty {
+            fn backoff(&self, delay: std::time::Duration) -> Option<AttemptBackoff<'_, Self>> {
+                <$ty>::backoff(self, delay)
+            }
+
+            fn retry_scheduled(&self, attempt: u64, next_attempt: u64, reason: RetryReason<'_>) {
+                <$ty>::retry_scheduled(self, attempt, next_attempt, reason);
+            }
+
+            fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_, Self>> {
+                <$ty>::cleanup(self, attempt)
             }
         }
 

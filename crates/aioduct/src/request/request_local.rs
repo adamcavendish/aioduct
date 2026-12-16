@@ -1,25 +1,29 @@
 use std::future::Future;
+use std::ops::ControlFlow;
 
-use crate::body::RequestBody;
-use crate::client::{
-    AttemptTimeouts, BodyReplayability, FinalizedRequestState, ReplayReason, RequestReplayPolicy,
-};
+use crate::client::{AttemptTimeouts, PendingResponse};
 use crate::error::AioductError;
 use crate::mode::LocalMode;
-use crate::response::Response;
+use crate::observer::{
+    LocalAttemptObserver, LocalRequestObservationHandle, Observer, RequestAttemptCounter,
+    RequestInfo,
+};
+use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
-use crate::timeout::Timeout;
 
 use super::RequestBuilder;
+use super::retry_machine::{
+    RetryAttempt, RetryMachine, finalize_pending_response, handle_retry_outcome, sleep_backoff,
+    with_optional_timeout,
+};
 
-impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observer>
+impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
     RequestBuilder<'a, R, C, O, LocalMode>
 {
     pub(crate) fn send_local_inner(
         self,
-    ) -> impl Future<Output = Result<Response<crate::response::ResponseBody<LocalMode>>, AioductError>>
-    {
+    ) -> impl Future<Output = Result<Response<ResponseBody<LocalMode>>, AioductError>> {
         // Return the dispatch future directly so an outer async block does
         // not retain another builder-sized slot in every request future.
         self.send_inner(None)
@@ -30,7 +34,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     pub(crate) async fn send_inner(
         mut self,
         part_attempt: Option<&mut u32>,
-    ) -> Result<Response<crate::response::ResponseBody<crate::mode::LocalMode>>, AioductError> {
+    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         let url = self.uri.clone();
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error().with_url(url));
@@ -39,9 +43,9 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
         let mut observation = if self.observation_disabled {
             None
         } else {
-            crate::observer::LocalRequestObservationHandle::new(
+            LocalRequestObservationHandle::new(
                 &*client.observer,
-                crate::observer::RequestInfo {
+                RequestInfo {
                     method: &self.method,
                     initial_uri: &self.uri,
                 },
@@ -49,18 +53,14 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             )
         };
         let max_download_bytes = self.max_download_bytes;
-        let retry = self
-            .retry
-            .as_ref()
-            .or(self.client.core.retry.as_ref())
-            .cloned();
+        let effective_retry = self.effective_retry();
         let counter = observation
             .as_ref()
             .and_then(|observation| observation.attempt_counter());
         let attempt_observer = observation
             .as_ref()
             .and_then(|observation| observation.attempt_observer());
-        let result = match retry {
+        let result = match effective_retry {
             Some(config) => {
                 Box::pin(self.send_with_retry(config, counter, attempt_observer, part_attempt))
                     .await
@@ -73,36 +73,21 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             Ok(mut pending) => {
                 if let Some(observation) = &observation {
                     observation.observe_headers(pending.info());
-                }
-                if let Some(observation) = &observation {
                     pending.response = observation.count_original_data(pending.response);
                 }
-                let completion_timeout = pending.processing_timeout;
                 let awaiting_handoff = pending.awaiting_handoff;
-                let complete = async {
-                    match pending.processing {
-                        Some(processing) => {
-                            client
-                                .core
-                                .finalize_response::<R, LocalMode>(
-                                    pending.response,
-                                    *processing,
-                                    max_download_bytes,
-                                )
-                                .await
-                        }
-                        None => Ok((pending.response, false)),
-                    }
-                };
-                let completed = match completion_timeout {
-                    Some(duration) => {
-                        Timeout::WithTimeout {
-                            future: complete,
-                            sleep: R::sleep(duration),
-                        }
+                let completed = match pending.processing {
+                    Some(processing) => {
+                        Box::pin(finalize_pending_response::<R, LocalMode>(
+                            &client.core,
+                            pending.response,
+                            *processing,
+                            pending.processing_timeout,
+                            max_download_bytes,
+                        ))
                         .await
                     }
-                    None => complete.await,
+                    None => Ok((pending.response, false)),
                 };
                 match completed {
                     Ok((mut response, buffered)) => {
@@ -127,22 +112,11 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
 
     async fn send_once(
         self,
-        counter: Option<crate::observer::RequestAttemptCounter>,
-        attempt_observer: Option<crate::observer::LocalAttemptObserver>,
-    ) -> Result<crate::client::PendingResponse<LocalMode>, AioductError> {
-        let effective_timeout = if self.force_no_timeout {
-            None
-        } else {
-            self.timeout.or(self.client.core.timeout)
-        };
-        let effective_connect_timeout = self.connect_timeout.or(self.client.core.connect_timeout);
-        let effective_write_timeout = self.write_timeout.or(self.client.core.write_timeout);
-        let effective_read_timeout = self.read_timeout.or(self.client.core.read_timeout);
-        let automatic_content_digest = self
-            .automatic_content_digest
-            .unwrap_or(self.client.core.automatic_content_digest);
-
-        let timeouts = AttemptTimeouts::new(effective_connect_timeout, effective_timeout);
+        counter: Option<RequestAttemptCounter>,
+        attempt_observer: Option<LocalAttemptObserver>,
+    ) -> Result<PendingResponse<LocalMode>, AioductError> {
+        let options = self.effective_options();
+        let timeouts = AttemptTimeouts::new(options.connect_timeout, options.timeout);
         let execute_fut = self.client.execute_local(
             self.method,
             self.uri,
@@ -150,34 +124,23 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
             self.body,
             self.version,
             timeouts,
-            effective_write_timeout,
-            effective_read_timeout,
+            options.write_timeout,
+            options.read_timeout,
             self.no_decompression,
             self.bypass_cache,
             self.force_addr,
             self.protocol_hint,
-            automatic_content_digest,
+            options.automatic_content_digest,
             self.fragment,
             None,
             counter.as_ref(),
             attempt_observer.as_ref(),
         );
 
-        let result = match effective_timeout {
-            Some(duration) => {
-                Timeout::WithTimeout {
-                    future: execute_fut,
-                    sleep: R::sleep(duration),
-                }
-                .await
-            }
-            None => execute_fut.await,
-        };
+        let result = with_optional_timeout::<R, _>(execute_fut, options.timeout).await;
         if let (Err(error), Some(observer)) = (&result, &attempt_observer) {
             observer.failed(
-                counter
-                    .as_ref()
-                    .map_or(0, crate::observer::RequestAttemptCounter::current),
+                counter.as_ref().map_or(0, RequestAttemptCounter::current),
                 error,
             );
         }
@@ -185,220 +148,56 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: crate::observer::Observe
     }
 
     async fn send_with_retry(
-        mut self,
+        self,
         config: RetryConfig,
-        counter: Option<crate::observer::RequestAttemptCounter>,
-        attempt_observer: Option<crate::observer::LocalAttemptObserver>,
+        counter: Option<RequestAttemptCounter>,
+        attempt_observer: Option<LocalAttemptObserver>,
         mut part_attempt: Option<&mut u32>,
-    ) -> Result<crate::client::PendingResponse<LocalMode>, AioductError> {
-        let effective_timeout = if self.force_no_timeout {
-            None
-        } else {
-            self.timeout.or(self.client.core.timeout)
-        };
-        let effective_connect_timeout = self.connect_timeout.or(self.client.core.connect_timeout);
-        let effective_write_timeout = self.write_timeout.or(self.client.core.write_timeout);
-        let effective_read_timeout = self.read_timeout.or(self.client.core.read_timeout);
-        let automatic_content_digest = self
-            .automatic_content_digest
-            .unwrap_or(self.client.core.automatic_content_digest);
-        let initial_body_replayability = match self.body.as_ref() {
-            Some(RequestBody::Buffered(_)) => BodyReplayability::Replayable,
-            Some(RequestBody::Streaming(_)) => BodyReplayability::OneShot,
-            None => BodyReplayability::Empty,
-        };
-        let mut body = self.body.take();
-        let mut retry_after_delay = None;
+    ) -> Result<PendingResponse<LocalMode>, AioductError> {
+        let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
-        let finalized_request = std::sync::Mutex::new(
-            FinalizedRequestState::new(
-                self.method.clone(),
-                initial_body_replayability,
-                config.max_retries,
-                config.budget.clone(),
-            )
-            .with_retry_attempt(first_attempt),
+        let mut machine = RetryMachine::<LocalMode>::new(
+            &self.method,
+            self.body,
+            config,
+            options.connect_timeout,
+            options.timeout,
+            first_attempt,
         );
-        let mut attempt = first_attempt;
 
         loop {
-            if attempt > first_attempt {
-                let delay = retry_after_delay
-                    .take()
-                    .unwrap_or_else(|| config.delay_for_attempt(attempt - 1));
-                let backoff = attempt_observer
-                    .as_ref()
-                    .and_then(|observer| observer.backoff(delay));
-                R::sleep(delay).await;
-                if let Some(backoff) = backoff {
-                    backoff.complete();
-                }
-            }
+            sleep_backoff::<R, _>(machine.next_backoff(), attempt_observer.as_ref()).await?;
+            let RetryAttempt {
+                body,
+                attempt_timeout,
+                active,
+            } = machine.begin_attempt()?;
 
-            let body_for_attempt = match &mut body {
-                Some(RequestBody::Buffered(bytes)) => Some(RequestBody::Buffered(bytes.clone())),
-                Some(RequestBody::Streaming(_)) => body.take(),
-                None => None,
-            };
-            let timeouts = AttemptTimeouts::new(effective_connect_timeout, effective_timeout);
             let execute_fut = self.client.execute_local(
                 self.method.clone(),
                 self.uri.clone(),
                 self.headers.clone(),
-                body_for_attempt,
+                body,
                 self.version,
-                timeouts,
-                effective_write_timeout,
-                effective_read_timeout,
+                active.timeouts(),
+                options.write_timeout,
+                options.read_timeout,
                 self.no_decompression,
                 self.bypass_cache,
                 self.force_addr,
                 self.protocol_hint,
-                automatic_content_digest,
+                options.automatic_content_digest,
                 self.fragment.clone(),
-                Some(&finalized_request),
+                Some(machine.finalized_request()),
                 counter.as_ref(),
                 attempt_observer.as_ref(),
             );
-            let result = match effective_timeout {
-                Some(duration) => {
-                    Timeout::WithTimeout {
-                        future: execute_fut,
-                        sleep: R::sleep(duration),
-                    }
-                    .await
-                }
-                None => execute_fut.await,
-            };
-            let (wire_method, replay_policy, has_replay_snapshot, current_attempt) = {
-                let finalized_request = finalized_request
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                (
-                    finalized_request.method().clone(),
-                    RequestReplayPolicy::new(finalized_request.method(), finalized_request.body()),
-                    finalized_request.has_replay_snapshot(),
-                    finalized_request.retry_attempt(),
-                )
-            };
-            attempt = current_attempt;
-            if let Some(spent) = part_attempt.as_deref_mut() {
-                *spent = attempt;
-            }
-
-            let result = result.map(|pending| pending.with_remaining_timeout(timeouts));
-            match result {
-                Ok(resp) => {
-                    let default_should_retry = config.retry_on_status
-                        && crate::retry::is_retryable_status(resp.status())
-                        && crate::retry::is_idempotent(&wire_method);
-                    let should_retry =
-                        match config.classify_status(resp.status(), &wire_method, attempt) {
-                            crate::retry::RetryDecision::Retry => true,
-                            crate::retry::RetryDecision::DoNotRetry => false,
-                            crate::retry::RetryDecision::UseDefault => default_should_retry,
-                        };
-                    let can_retry = has_replay_snapshot
-                        && replay_policy.permits(ReplayReason::Configured {
-                            method_authorized: should_retry,
-                        });
-                    let next_attempt = if can_retry {
-                        finalized_request
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .try_start_configured_retry()
-                    } else {
-                        None
-                    };
-                    if let Some(next_attempt) = next_attempt {
-                        retry_after_delay = crate::retry::parse_retry_after(resp.headers());
-                        if let Some(observer) = &attempt_observer {
-                            let attempt = counter
-                                .as_ref()
-                                .map_or(0, crate::observer::RequestAttemptCounter::current);
-                            observer.response_disposition(
-                                attempt,
-                                resp.info(),
-                                crate::observer::ResponseDisposition::Retry,
-                            );
-                            observer.retry_scheduled(
-                                attempt,
-                                attempt.saturating_add(1),
-                                crate::observer::RetryReason::ResponseStatus(resp.status()),
-                            );
-                        }
-                        if let Some(cleanup) = attempt_observer.as_ref().and_then(|observer| {
-                            observer.cleanup(
-                                counter
-                                    .as_ref()
-                                    .map_or(0, crate::observer::RequestAttemptCounter::current),
-                            )
-                        }) {
-                            cleanup.finish(crate::observer::CleanupState::Stopped, None);
-                        }
-                        drop(resp);
-                        attempt = next_attempt;
-                        continue;
-                    }
-                    if finalized_request
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .retry_budget_denied()
-                    {
-                        return Ok(resp);
-                    }
-                    if part_attempt.is_none()
-                        && let Some(ref budget) = config.budget
-                    {
-                        budget.deposit();
-                    }
-                    return Ok(resp);
-                }
-                Err(error) => {
-                    let default_should_retry = crate::retry::is_retryable_error(&error)
-                        && crate::retry::is_idempotent(&wire_method);
-                    let should_retry = match config.classify_error(&error, &wire_method, attempt) {
-                        crate::retry::RetryDecision::Retry => true,
-                        crate::retry::RetryDecision::DoNotRetry => false,
-                        crate::retry::RetryDecision::UseDefault => default_should_retry,
-                    };
-                    let can_retry = has_replay_snapshot
-                        && replay_policy.permits(ReplayReason::Configured {
-                            method_authorized: should_retry,
-                        });
-                    let next_attempt = if can_retry {
-                        finalized_request
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .try_start_configured_retry()
-                    } else {
-                        None
-                    };
-                    if let Some(next_attempt) = next_attempt {
-                        if let Some(observer) = &attempt_observer {
-                            let attempt = counter
-                                .as_ref()
-                                .map_or(0, crate::observer::RequestAttemptCounter::current);
-                            observer.failed(attempt, &error);
-                            observer.retry_scheduled(
-                                attempt,
-                                attempt.saturating_add(1),
-                                crate::observer::RetryReason::Error { error: &error },
-                            );
-                        }
-                        attempt = next_attempt;
-                        continue;
-                    }
-                    if let Some(observer) = &attempt_observer {
-                        observer.failed(
-                            counter
-                                .as_ref()
-                                .map_or(0, crate::observer::RequestAttemptCounter::current),
-                            &error,
-                        );
-                    }
-                    return Err(error);
-                }
+            let result = with_optional_timeout::<R, _>(execute_fut, attempt_timeout).await;
+            let outcome = machine.on_attempt_result(active, result, part_attempt.as_deref_mut());
+            if let ControlFlow::Break(final_result) =
+                handle_retry_outcome(outcome, counter.as_ref(), attempt_observer.as_ref())
+            {
+                return final_result;
             }
         }
     }

@@ -1,6 +1,7 @@
 mod engine_ref;
 mod request_local;
 mod request_send;
+mod retry_machine;
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -17,6 +18,8 @@ use crate::mode::{EngineMode, ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
+
+use retry_machine::EffectiveRequestOptions;
 
 pub(crate) use engine_ref::EngineRef;
 
@@ -658,5 +661,27 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         // Return the dispatch future directly so an outer async block does
         // not retain another builder-sized slot in every request future.
         M::send_request(self)
+    }
+
+    fn effective_options(&self) -> EffectiveRequestOptions {
+        EffectiveRequestOptions {
+            timeout: if self.force_no_timeout {
+                None
+            } else {
+                self.timeout.or(self.client.default_timeout())
+            },
+            connect_timeout: self
+                .connect_timeout
+                .or(self.client.default_connect_timeout()),
+            write_timeout: self.write_timeout.or(self.client.default_write_timeout()),
+            read_timeout: self.read_timeout.or(self.client.default_read_timeout()),
+            automatic_content_digest: self
+                .automatic_content_digest
+                .unwrap_or(self.client.core.automatic_content_digest),
+        }
+    }
+
+    fn effective_retry(&self) -> Option<RetryConfig> {
+        self.retry.as_ref().or(self.client.default_retry()).cloned()
     }
 }
