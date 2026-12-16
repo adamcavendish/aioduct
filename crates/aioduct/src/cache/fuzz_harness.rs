@@ -20,7 +20,7 @@ pub fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
         no_store: parsed.no_store,
         no_cache: parsed.no_cache,
         private: parsed.private,
-        must_revalidate: parsed.must_revalidate,
+        must_revalidate: parsed.must_revalidate || parsed.proxy_revalidate || parsed.s_maxage,
         stale_while_revalidate: parsed.stale_while_revalidate,
         stale_if_error: parsed.stale_if_error,
     }
@@ -39,7 +39,7 @@ pub fn cache_timing(
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> (Duration, Option<Duration>) {
-    super::headers::cache_timing_with_receipt(headers, headers, max_age, now)
+    super::headers::cache_timing_with_receipt(headers, headers, max_age, now, Duration::ZERO)
 }
 
 pub fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {

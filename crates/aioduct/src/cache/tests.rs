@@ -11,6 +11,7 @@ use crate::error::AioductError;
 
 mod expires_freshness;
 mod helpers;
+mod rfc9111_semantics;
 mod store_behavior;
 mod vary;
 
@@ -127,7 +128,7 @@ fn test_cache_invalidation_on_post() {
     );
     assert_eq!(cache.len(), 1);
 
-    cache.invalidate(&Method::POST, &uri);
+    cache.invalidate(&Method::POST, &uri, StatusCode::OK, &HeaderMap::new());
     assert!(cache.is_empty());
 }
 
@@ -370,7 +371,12 @@ fn test_cache_invalidation_on_delete() {
         &HeaderMap::new(),
     );
     assert_eq!(cache.len(), 1);
-    cache.invalidate(&Method::DELETE, &uri);
+    cache.invalidate(
+        &Method::DELETE,
+        &uri,
+        StatusCode::NO_CONTENT,
+        &HeaderMap::new(),
+    );
     assert!(cache.is_empty());
 }
 
@@ -388,7 +394,7 @@ fn test_cache_get_does_not_invalidate() {
         &Bytes::from("x"),
         &HeaderMap::new(),
     );
-    cache.invalidate(&Method::GET, &uri);
+    cache.invalidate(&Method::GET, &uri, StatusCode::OK, &HeaderMap::new());
     assert_eq!(cache.len(), 1);
 }
 
@@ -916,6 +922,7 @@ fn test_poisoned_lock_put_is_noop() {
         headers: HeaderMap::new(),
         body: Bytes::from("data"),
         stored_at: Instant::now(),
+        response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
         last_modified: None,
@@ -1428,6 +1435,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
             headers: HeaderMap::new(),
             body: Bytes::from("max-age"),
             stored_at,
+            response_date: SystemTime::now(),
             max_age: Some(max_secs),
             etag: Some("\"max\"".to_owned()),
             last_modified: None,

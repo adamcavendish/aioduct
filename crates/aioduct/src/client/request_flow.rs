@@ -9,7 +9,7 @@ use http::header::{
 use http::{Method, StatusCode, Uri};
 
 use super::{HttpEngineCore, ResponseProcessing, boxed_response_from_bytes};
-use crate::cache::{can_store_request, is_response_cacheable};
+use crate::cache::{can_store_request, can_store_response};
 use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
 use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
@@ -392,7 +392,7 @@ impl<B> HttpEngineCore<B> {
         original_fragment: Option<&str>,
     ) -> Result<PostExecuteAction, AioductError> {
         if let Some(ref cache) = self.cache {
-            cache.invalidate(current_method, current_uri);
+            cache.invalidate(current_method, current_uri, resp.status(), resp.headers());
         }
 
         if let Some(jar) = &self.cookie_jar
@@ -611,7 +611,7 @@ impl<B> HttpEngineCore<B> {
         !bypass_cache
             && self.cache.is_some()
             && can_store_request(method, request_headers)
-            && is_response_cacheable(status, response_headers)
+            && can_store_response(status, response_headers, request_headers)
     }
 
     pub(super) fn store_cached_response<M: ExecutionMode>(
@@ -626,16 +626,18 @@ impl<B> HttpEngineCore<B> {
             method,
             uri,
             request_headers,
+            request_time,
             ..
         } = processing;
         if let Some(ref cache) = self.cache {
-            cache.store(
+            cache.store_with_request_time(
                 &method,
                 &uri,
                 status,
                 headers,
                 &body_bytes,
                 &request_headers,
+                request_time,
             );
         }
         let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);

@@ -21,9 +21,24 @@ pub(super) struct CacheDirectives {
     pub no_store: bool,
     pub no_cache: bool,
     pub private: bool,
+    pub public: bool,
     pub must_revalidate: bool,
+    pub proxy_revalidate: bool,
+    pub s_maxage: bool,
     pub stale_while_revalidate: Option<Duration>,
     pub stale_if_error: Option<Duration>,
+}
+
+impl CacheDirectives {
+    pub(super) fn prohibits_stale(&self) -> bool {
+        self.must_revalidate || self.proxy_revalidate || self.s_maxage || self.no_cache
+    }
+
+    /// RFC 9111 §3.5: directives that permit a shared cache to store and reuse
+    /// a response to a request containing an `Authorization` header field.
+    pub(super) fn allows_shared_authenticated_storage(&self) -> bool {
+        self.public || self.must_revalidate || self.s_maxage
+    }
 }
 
 //= references/rfc/rfc9111.txt#section-1.2.2
@@ -76,17 +91,24 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
                 //# any other request without forwarding it for validation and receiving
                 //# a successful response; see Section 4.3.
                 directives.no_cache = true;
-            } else if name.eq_ignore_ascii_case("must-revalidate")
-                || name.eq_ignore_ascii_case("proxy-revalidate")
-            {
+            } else if name.eq_ignore_ascii_case("public") {
+                directives.public = true;
+            } else if name.eq_ignore_ascii_case("must-revalidate") {
                 directives.must_revalidate = true;
+            } else if name.eq_ignore_ascii_case("proxy-revalidate") {
+                directives.proxy_revalidate = true;
             } else if name.eq_ignore_ascii_case("max-age") {
                 directives
                     .max_age
                     .get_or_insert_with(|| seconds().unwrap_or_default());
             } else if name.eq_ignore_ascii_case("s-maxage") {
-                shared_age.get_or_insert_with(|| seconds().unwrap_or_default());
-                directives.must_revalidate = true;
+                let parsed = seconds();
+                shared_age.get_or_insert_with(|| parsed.unwrap_or_default());
+                if parsed.is_some() {
+                    directives.s_maxage = true;
+                } else {
+                    directives.proxy_revalidate = true;
+                }
             } else if name.eq_ignore_ascii_case("stale-while-revalidate") {
                 directives.stale_while_revalidate = seconds();
             } else if name.eq_ignore_ascii_case("stale-if-error") {
@@ -108,11 +130,35 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
     //# explicit in-protocol directive (e.g., by a no-cache response
     //# directive, a must-revalidate response directive, or an applicable
     //# s-maxage or proxy-revalidate response directive; see Section 5.2.2).
-    if directives.must_revalidate || directives.no_cache {
+    if directives.prohibits_stale() {
         directives.stale_while_revalidate = None;
         directives.stale_if_error = None;
     }
     directives
+}
+
+pub(super) fn parse_age_header(headers: &HeaderMap) -> Option<Duration> {
+    //= references/rfc/rfc9111.txt#section-5.1
+    //# Although it is defined as a singleton header field, a cache
+    //# encountering a message with a list-based Age field value SHOULD use
+    //# the first member of the field value, discarding subsequent ones.
+    let first_line = headers.get(AGE)?.to_str().ok()?;
+    let first_member = first_line.split(',').next()?;
+    //= references/rfc/rfc9111.txt#section-5.1
+    //# If the field value (after discarding additional members, as per
+    //# above) is invalid (e.g., it contains something other than a non-
+    //# negative integer), a cache SHOULD ignore the field.
+    delta_seconds(first_member.trim_matches([' ', '\t']))
+}
+
+pub(super) fn response_date_or(headers: &HeaderMap, fallback: SystemTime) -> SystemTime {
+    //= references/rfc/rfc9111.txt#section-4.2
+    //# A cache recipient MUST NOT allow local time zones to influence the
+    //# calculation or comparison of an age or expiration time.
+    headers
+        .get(DATE)
+        .and_then(|v| parse_http_date(v.to_str().ok()?))
+        .unwrap_or(fallback)
 }
 
 /// Compute both values at receipt so later lookups use only the monotonic clock.
@@ -122,27 +168,29 @@ pub(super) fn cache_timing(
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> (Duration, Option<Duration>) {
-    cache_timing_with_receipt(headers, headers, max_age, now)
+    cache_timing_with_receipt(headers, headers, max_age, now, Duration::ZERO)
 }
 
-/// Compute initial age from the newly received response's `Age`/`Date` while
-/// resolving `Expires` against the effective stored/merged headers.
+/// Compute initial age from the newly received response's `Age`/`Date` and
+/// request-to-response delay while resolving `Expires` against the effective
+/// stored/merged headers.
 pub(super) fn cache_timing_with_receipt(
     effective_headers: &HeaderMap,
     receipt_headers: &HeaderMap,
     max_age: Option<Duration>,
     now: SystemTime,
+    response_delay: Duration,
 ) -> (Duration, Option<Duration>) {
-    let age = receipt_headers
-        .get(AGE)
-        .and_then(|v| v.to_str().ok()?.split(',').next())
-        .and_then(|s| delta_seconds(s.trim()))
-        .unwrap_or_default();
-    let date = receipt_headers
-        .get(DATE)
-        .and_then(|v| parse_http_date(v.to_str().ok()?))
-        .unwrap_or(now);
-    let apparent = now.duration_since(date).unwrap_or_default();
+    let age_value = parse_age_header(receipt_headers).unwrap_or_default();
+    let date = response_date_or(receipt_headers, now);
+    //= references/rfc/rfc9111.txt#section-4.2.3
+    //# apparent_age = max(0, response_time - date_value);
+    let apparent_age = now.duration_since(date).unwrap_or_default();
+    //= references/rfc/rfc9111.txt#section-4.2.3
+    //# A cache MUST
+    //# interpret this value relative to the time the request was
+    //# initiated, not the time that the response was received.
+    let corrected_age_value = age_value.saturating_add(response_delay);
     //= references/rfc/rfc9111.txt#section-5.3
     //# If a response includes a Cache-Control header field with the max-age
     //# directive (Section 5.2.2.1), a recipient MUST ignore the Expires
@@ -154,11 +202,21 @@ pub(super) fn cache_timing_with_receipt(
     //# A cache recipient MUST interpret invalid date formats, especially the
     //# value "0", as representing a time in the past (i.e., "already
     //# expired").
+    //
+    //= references/rfc/rfc9111.txt#section-4.2.1
+    //# *  If the Expires response header field (Section 5.3) is present, use
+    //#    its value minus the value of the Date response header field (using
+    //#    the time the message was received if it is not present, as per
+    //#    Section 6.6.1 of [HTTP]), or
+    //
+    //= references/rfc/rfc9111.txt#section-4.2.2
+    //# A cache MUST NOT use heuristics to determine freshness when an
+    //# explicit expiration time is present in the stored response.
     let lifetime = max_age.or_else(|| {
         let expires = parse_http_date(effective_headers.get(EXPIRES)?.to_str().ok()?)?;
         Some(expires.duration_since(date).unwrap_or_default())
     });
-    (age.max(apparent), lifetime)
+    (apparent_age.max(corrected_age_value), lifetime)
 }
 
 fn connection_nominated_headers(headers: &HeaderMap) -> Vec<String> {
@@ -201,6 +259,10 @@ fn is_excluded_from_storage(name: &HeaderName, connection_tokens: &[String]) -> 
 pub(super) fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {
     let connection_tokens = connection_nominated_headers(headers);
     let mut sanitized = HeaderMap::with_capacity(headers.len());
+    //= references/rfc/rfc9111.txt#section-3.1
+    //# Caches MUST include all received response header fields -- including
+    //# unrecognized ones -- when storing a response; this assures that new
+    //# HTTP header fields can be successfully deployed.
     for (name, value) in headers {
         if !is_excluded_from_storage(name, &connection_tokens) {
             sanitized.append(name.clone(), value.clone());
@@ -260,7 +322,7 @@ fn parse_etag(raw: &str) -> Option<(bool, &str)> {
     }
 }
 
-fn trim_ows(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_ows(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
         .position(|b| !matches!(b, b' ' | b'\t'))

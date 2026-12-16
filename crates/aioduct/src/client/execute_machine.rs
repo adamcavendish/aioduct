@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
@@ -199,6 +199,7 @@ struct CacheHopState {
     entry: Option<CachedResponse>,
     stale_if_error: Option<Duration>,
     request_headers: HeaderMap,
+    request_time: Instant,
 }
 
 struct HopState {
@@ -720,6 +721,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     entry: cache_entry,
                     stale_if_error,
                     request_headers,
+                    request_time: Instant::now(),
                 })
             });
         let mut request = snapshot.to_request(req_body);
@@ -872,6 +874,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 entry: cache_entry,
                 stale_if_error,
                 request_headers: request.headers().clone(),
+                request_time: Instant::now(),
             })
         });
         let finalized_cache_state =
@@ -1230,6 +1233,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                         entry: None,
                         stale_if_error: None,
                         request_headers: HeaderMap::new(),
+                        request_time: Instant::now(),
                     })
                 })
                 .request_headers
@@ -1278,12 +1282,13 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     );
                     observer.stop_cleanup(attempt);
                     let cached = if let Some(cache) = &self.core.cache {
-                        cache.revalidate(
+                        cache.revalidate_with_request_time(
                             &self.current_method,
                             &self.current_uri,
                             cached,
                             resp.headers(),
                             &cache_hop.request_headers,
+                            cache_hop.request_time,
                         )
                     } else {
                         cached
@@ -1310,12 +1315,15 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     || self.core.bandwidth_limiter.is_some()
                     || cache_enabled)
                     .then(|| {
+                        let (request_headers, request_time) = hop.cache.map_or_else(
+                            || (HeaderMap::new(), Instant::now()),
+                            |cache| (cache.request_headers, cache.request_time),
+                        );
                         Box::new(ResponseProcessing {
                             method: std::mem::replace(&mut self.current_method, Method::GET),
                             uri: std::mem::take(&mut self.current_uri),
-                            request_headers: hop
-                                .cache
-                                .map_or_else(HeaderMap::new, |cache| cache.request_headers),
+                            request_headers,
+                            request_time,
                             read_timeout: self.read_timeout,
                             no_decompression: self.no_decompression,
                             bypass_cache: self.bypass_cache,

@@ -2314,6 +2314,7 @@ fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
         method: Method::GET,
         uri: uri.clone(),
         request_headers: HeaderMap::new(),
+        request_time: std::time::Instant::now(),
         read_timeout: None,
         no_decompression: false,
         bypass_cache: false,
