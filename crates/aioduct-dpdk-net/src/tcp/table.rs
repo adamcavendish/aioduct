@@ -11,7 +11,7 @@ use atomic_waker::AtomicWaker;
 
 use crate::checksum::ipv4_header_checksum;
 use crate::device::OffloadCaps;
-use crate::error::NetError;
+use crate::error::AioductDpdkNetError;
 use crate::tcp::cc::{CongestionControl, Cubic};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
@@ -293,16 +293,21 @@ impl TcpTable {
     }
 
     /// Bind a passive TCP listener on `requested_port` (or an ephemeral port when `None`/`Some(0)`).
-    pub fn listen(&mut self, requested_port: Option<u16>) -> Result<DpdkTcpListener, NetError> {
+    pub fn listen(
+        &mut self,
+        requested_port: Option<u16>,
+    ) -> Result<DpdkTcpListener, AioductDpdkNetError> {
         if self.shutdown {
-            return Err(NetError::InvalidConfig("TCP table has been shut down"));
+            return Err(AioductDpdkNetError::InvalidConfig(
+                "TCP table has been shut down",
+            ));
         }
         self.reap_dropped_listeners();
         let port = match requested_port {
             Some(0) | None => self.alloc_ephemeral_port(None)?,
             Some(p) => {
                 if self.listeners.contains_key(&p) {
-                    return Err(NetError::PortInUse { port: p });
+                    return Err(AioductDpdkNetError::PortInUse { port: p });
                 }
                 p
             }
@@ -327,9 +332,11 @@ impl TcpTable {
         now_ns: u64,
         defer_syn_timer: bool,
         out: &mut Vec<OutboundTcpSegment>,
-    ) -> Result<DpdkTcpConnect, NetError> {
+    ) -> Result<DpdkTcpConnect, AioductDpdkNetError> {
         if self.shutdown {
-            return Err(NetError::InvalidConfig("TCP table has been shut down"));
+            return Err(AioductDpdkNetError::InvalidConfig(
+                "TCP table has been shut down",
+            ));
         }
         let local_port = match requested_port {
             Some(0) | None => self.alloc_ephemeral_port(Some(remote))?,
@@ -339,7 +346,7 @@ impl TcpTable {
                     remote,
                 };
                 if self.conns.contains_key(&candidate) || self.time_wait.contains_key(&candidate) {
-                    return Err(NetError::PortInUse { port: p });
+                    return Err(AioductDpdkNetError::PortInUse { port: p });
                 }
                 p
             }
@@ -929,7 +936,10 @@ impl TcpTable {
         });
     }
 
-    fn alloc_ephemeral_port(&mut self, remote: Option<SocketAddrV4>) -> Result<u16, NetError> {
+    fn alloc_ephemeral_port(
+        &mut self,
+        remote: Option<SocketAddrV4>,
+    ) -> Result<u16, AioductDpdkNetError> {
         let span = usize::from(self.ephemeral_end.saturating_sub(self.ephemeral_start)) + 1;
         for _ in 0..span {
             let candidate = self.next_ephemeral;
@@ -954,7 +964,7 @@ impl TcpTable {
                 return Ok(candidate);
             }
         }
-        Err(NetError::EphemeralPortsExhausted)
+        Err(AioductDpdkNetError::EphemeralPortsExhausted)
     }
 
     fn generate_isn(&mut self, local_port: u16, remote: SocketAddrV4, now_ns: u64) -> SeqNum {

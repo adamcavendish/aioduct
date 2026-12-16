@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Errors returned by the pure-Rust user-space network stack.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum NetError {
+pub enum AioductDpdkNetError {
     /// Invalid network or socket configuration.
     #[error("invalid network configuration: {0}")]
     InvalidConfig(&'static str),

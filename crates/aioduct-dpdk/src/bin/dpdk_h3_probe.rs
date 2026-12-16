@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use aioduct::{Http3Config, TokioClient};
 use aioduct_dpdk::{
-    DpdkEalConfig, DpdkError, DpdkH3ServerEndpoint, DpdkPort, DpdkPortConfig, DpdkRuntime,
+    AioductDpdkError, DpdkEalConfig, DpdkH3ServerEndpoint, DpdkPort, DpdkPortConfig, DpdkRuntime,
     DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
     PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
 };
@@ -452,7 +452,7 @@ fn make_client_tls(args: &Args) -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
-fn init_dpdk(args: &Args) -> Result<(DpdkRuntime, Arc<DpdkPort>), DpdkError> {
+fn init_dpdk(args: &Args) -> Result<(DpdkRuntime, Arc<DpdkPort>), AioductDpdkError> {
     let memory = if args.hugepages {
         MemoryMode::HugePages {
             file_prefix: args.file_prefix.clone(),

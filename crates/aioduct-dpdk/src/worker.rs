@@ -20,7 +20,7 @@ use aioduct_dpdk_net::{
 use atomic_waker::AtomicWaker;
 use parking_lot::Mutex;
 
-use crate::error::DpdkError;
+use crate::error::AioductDpdkError;
 use crate::pmd::{ThreadRegistrationGuard, pin_current_thread};
 
 /// Maximum retained per-connection flow-release errors awaiting a late [`TransportLifetime`] handoff.
@@ -33,13 +33,13 @@ const MAX_RETAINED_RELEASE_ERRORS: usize = 64;
 /// multi-queue [`crate::PortOwnershipMode::DedicatedVf`] deployments to steer RSS misses.
 pub trait FlowHook: Send + Sync + 'static {
     /// Called immediately after a local UDP `port` is bound on the worker.
-    fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError>;
+    fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError>;
 
     /// Called when a local UDP `port` is reclaimed after its socket drops or on worker shutdown.
     fn on_release_udp(&self, port: u16);
 
     /// Called immediately after a passive TCP listener `port` is bound on the worker.
-    fn on_bind_tcp_listener(&self, _port: u16) -> Result<(), DpdkError> {
+    fn on_bind_tcp_listener(&self, _port: u16) -> Result<(), AioductDpdkError> {
         Ok(())
     }
 
@@ -47,13 +47,13 @@ pub trait FlowHook: Send + Sync + 'static {
     fn on_release_tcp_listener(&self, _port: u16) {}
 
     /// Called when a TCP 4-tuple connection is registered (before initial SYN TX on active dial).
-    fn on_bind_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), DpdkError> {
+    fn on_bind_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), AioductDpdkError> {
         Ok(())
     }
 
     /// Called when a TCP 4-tuple connection leaves active state; errors propagate into
     /// [`TransportLifetime::finish`] so pool disposal receipts remain honest.
-    fn on_release_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), DpdkError> {
+    fn on_release_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), AioductDpdkError> {
         Ok(())
     }
 }
@@ -63,7 +63,7 @@ pub trait FlowHook: Send + Sync + 'static {
 pub struct NoopFlowHook;
 
 impl FlowHook for NoopFlowHook {
-    fn on_bind_udp(&self, _port: u16) -> Result<(), DpdkError> {
+    fn on_bind_udp(&self, _port: u16) -> Result<(), AioductDpdkError> {
         Ok(())
     }
 
@@ -115,7 +115,7 @@ pub(crate) struct TcpConnId {
 }
 
 struct AsyncConnectState {
-    result: Option<Result<(DpdkTcpConnect, TcpConnId), DpdkError>>,
+    result: Option<Result<(DpdkTcpConnect, TcpConnId), AioductDpdkError>>,
     waker: Option<Waker>,
     cancelled_lifetime: Option<TransportLifetime>,
     caller_dropped: bool,
@@ -233,18 +233,18 @@ enum WorkerCommand {
     BindUdp {
         port: Option<u16>,
         claimed: Arc<AtomicBool>,
-        reply: SyncSender<Result<DpdkUdpSocket, DpdkError>>,
+        reply: SyncSender<Result<DpdkUdpSocket, AioductDpdkError>>,
     },
     ListenTcp {
         port: Option<u16>,
         claimed: Arc<AtomicBool>,
-        reply: SyncSender<Result<DpdkTcpListener, DpdkError>>,
+        reply: SyncSender<Result<DpdkTcpListener, AioductDpdkError>>,
     },
     ConnectTcp {
         remote: SocketAddrV4,
         local_port: Option<u16>,
         claimed: Arc<AtomicBool>,
-        reply: SyncSender<Result<(DpdkTcpConnect, TcpConnId), DpdkError>>,
+        reply: SyncSender<Result<(DpdkTcpConnect, TcpConnId), AioductDpdkError>>,
     },
     ConnectTcpAsync {
         remote: SocketAddrV4,
@@ -325,12 +325,12 @@ impl WorkerHandle {
         timeout: Duration,
         timeout_policy: SyncTimeoutPolicy,
         timeout_msg: &'static str,
-        build: impl FnOnce(Arc<AtomicBool>, SyncSender<Result<T, DpdkError>>) -> WorkerCommand,
+        build: impl FnOnce(Arc<AtomicBool>, SyncSender<Result<T, AioductDpdkError>>) -> WorkerCommand,
     ) -> io::Result<T> {
         if self.shared.stopped.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                DpdkError::WorkerStopped,
+                AioductDpdkError::WorkerStopped,
             ));
         }
         let (tx, rx) = mpsc::sync_channel(1);
@@ -340,7 +340,7 @@ impl WorkerHandle {
             if self.shared.stop.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    DpdkError::WorkerStopped,
+                    AioductDpdkError::WorkerStopped,
                 ));
             }
             guard.push(build(Arc::clone(&claimed), tx));
@@ -352,7 +352,7 @@ impl WorkerHandle {
             Ok(Err(err)) => Err(err.into_io_error()),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                DpdkError::WorkerStopped,
+                AioductDpdkError::WorkerStopped,
             )),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Revoke queued work. If the worker already started and the caller needs
@@ -455,7 +455,7 @@ impl WorkerHandle {
         };
         if stopped {
             claimed.store(true, Ordering::Release);
-            state.lock().result = Some(Err(DpdkError::WorkerStopped));
+            state.lock().result = Some(Err(AioductDpdkError::WorkerStopped));
         } else {
             self.shared.waker.wake();
         }
@@ -529,7 +529,7 @@ impl DpdkWorker {
         flow_hook: Arc<dyn FlowHook>,
         poll_mode: PollMode,
         pin_core: Option<usize>,
-    ) -> Result<Self, DpdkError>
+    ) -> Result<Self, AioductDpdkError>
     where
         D: PacketDevice + Send + 'static,
     {
@@ -671,7 +671,7 @@ impl FlowTracker {
                 let release_res = if self.installed_tcp_conns.remove(&tuple) {
                     flow_hook
                         .on_release_tcp_conn(tuple)
-                        .map_err(DpdkError::into_io_error)
+                        .map_err(AioductDpdkError::into_io_error)
                 } else {
                     Ok(())
                 };
@@ -755,7 +755,7 @@ impl FlowTracker {
             let conn_gen = self.active_tcp_gens.remove(&tuple);
             let res = flow_hook
                 .on_release_tcp_conn(tuple)
-                .map_err(DpdkError::into_io_error);
+                .map_err(AioductDpdkError::into_io_error);
             if let Some(conn_gen) = conn_gen {
                 let id = TcpConnId { tuple, conn_gen };
                 if let Some(lifetime) = self.tcp_lifetimes.remove(&id) {
@@ -807,7 +807,7 @@ fn fail_stopped_command(cmd: WorkerCommand) {
                         lt.finish(Ok(()));
                     }
                 } else {
-                    guard.result = Some(Err(DpdkError::WorkerStopped));
+                    guard.result = Some(Err(AioductDpdkError::WorkerStopped));
                     let waker = guard.waker.take();
                     drop(guard);
                     if let Some(waker) = waker {
@@ -817,13 +817,13 @@ fn fail_stopped_command(cmd: WorkerCommand) {
             }
         }
         WorkerCommand::BindUdp { reply, .. } => {
-            let _ = reply.send(Err(DpdkError::WorkerStopped));
+            let _ = reply.send(Err(AioductDpdkError::WorkerStopped));
         }
         WorkerCommand::ListenTcp { reply, .. } => {
-            let _ = reply.send(Err(DpdkError::WorkerStopped));
+            let _ = reply.send(Err(AioductDpdkError::WorkerStopped));
         }
         WorkerCommand::ConnectTcp { reply, .. } => {
-            let _ = reply.send(Err(DpdkError::WorkerStopped));
+            let _ = reply.send(Err(AioductDpdkError::WorkerStopped));
         }
         WorkerCommand::AttachTcpLifetime { .. } | WorkerCommand::InsertNeighbor { .. } => {}
     }
@@ -835,7 +835,7 @@ fn execute_active_tcp_connect<D: PacketDevice>(
     flow_hook: &dyn FlowHook,
     remote: SocketAddrV4,
     local_port: Option<u16>,
-) -> Result<(DpdkTcpConnect, TcpConnId), DpdkError> {
+) -> Result<(DpdkTcpConnect, TcpConnId), AioductDpdkError> {
     // Drain any already-queued release events before installing the new flow.
     tracker.drain_events(stack, flow_hook, None);
     let mut bound_tuple = None;
@@ -843,15 +843,15 @@ fn execute_active_tcp_connect<D: PacketDevice>(
         .connect_tcp_with_hook(remote, local_port, |tuple| {
             flow_hook.on_bind_tcp_conn(tuple)?;
             bound_tuple = Some(tuple);
-            Ok::<(), DpdkError>(())
+            Ok::<(), AioductDpdkError>(())
         })
-        .map_err(DpdkError::from)
+        .map_err(AioductDpdkError::from)
         .and_then(|inner| inner);
     tracker.drain_events(stack, flow_hook, bound_tuple);
     match res {
         Ok(conn) => {
             let tuple = bound_tuple.ok_or_else(|| {
-                DpdkError::InvalidConfig(
+                AioductDpdkError::InvalidConfig(
                     "active TCP connect future missing local address".to_owned(),
                 )
             })?;
@@ -906,7 +906,7 @@ fn run_worker_loop<D: PacketDevice>(
                         // `bind_udp` can itself reap a closed socket and reuse its port.
                         let bound = stack.bind_udp(port);
                         tracker.drain_events(&mut stack, hook, None);
-                        let res = bound.map_err(DpdkError::from).and_then(|sock| {
+                        let res = bound.map_err(AioductDpdkError::from).and_then(|sock| {
                             let bound_port = sock.bound_addr().port();
                             hook.on_bind_udp(bound_port)?;
                             tracker.installed_udp.insert(bound_port);
@@ -924,7 +924,7 @@ fn run_worker_loop<D: PacketDevice>(
                         }
                         let bound = stack.listen_tcp(port);
                         tracker.drain_events(&mut stack, hook, None);
-                        let res = bound.map_err(DpdkError::from).and_then(|listener| {
+                        let res = bound.map_err(AioductDpdkError::from).and_then(|listener| {
                             let bound_port = listener.local_addr().port();
                             hook.on_bind_tcp_listener(bound_port)?;
                             tracker.installed_tcp_listeners.insert(bound_port);
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     impl FlowHook for RecordingFlowHook {
-        fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.udp_bound.lock().push(port);
             Ok(())
         }
@@ -1125,7 +1125,7 @@ mod tests {
             self.udp_released.lock().push(port);
         }
 
-        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.tcp_listeners_bound.lock().push(port);
             Ok(())
         }
@@ -1134,12 +1134,12 @@ mod tests {
             self.tcp_listeners_released.lock().push(port);
         }
 
-        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.tcp_conns_bound.lock().push(tuple);
             Ok(())
         }
 
-        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.tcp_conns_released.lock().push(tuple);
             Ok(())
         }
@@ -1154,7 +1154,7 @@ mod tests {
         }
 
         impl FlowHook for DelayedHook {
-            fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+            fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
                 self.started.send(port).unwrap();
                 if port == 42000 {
                     self.resume
@@ -1312,13 +1312,13 @@ mod tests {
         }
 
         impl FlowHook for RejectTcpConnHook {
-            fn on_bind_udp(&self, _port: u16) -> Result<(), DpdkError> {
+            fn on_bind_udp(&self, _port: u16) -> Result<(), AioductDpdkError> {
                 Ok(())
             }
             fn on_release_udp(&self, _port: u16) {}
-            fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
                 self.passive_attempts.lock().push(tuple);
-                Err(DpdkError::Ffi {
+                Err(AioductDpdkError::Ffi {
                     op: "rte_flow_create_tcp",
                     code: -28,
                 })
@@ -1436,7 +1436,7 @@ mod tests {
         }
 
         impl FlowHook for BlockingUdpHook {
-            fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+            fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
                 self.udp_started.send(port).unwrap();
                 if port == 44000 {
                     self.udp_resume
@@ -1447,7 +1447,7 @@ mod tests {
                 Ok(())
             }
             fn on_release_udp(&self, _port: u16) {}
-            fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+            fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
                 self.tcp_conns_bound.lock().push(tuple);
                 Ok(())
             }

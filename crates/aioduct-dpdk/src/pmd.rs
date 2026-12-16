@@ -171,7 +171,7 @@ mod native {
     use parking_lot::Mutex;
 
     use crate::config::{DpdkEalConfig, DpdkPortConfig, PortOwnershipMode};
-    use crate::error::DpdkError;
+    use crate::error::AioductDpdkError;
     use crate::pmd::{ActivePortCaps, PortInfo, PortStats, ensure_cleared_capacity};
     use crate::steering::Steering;
     use crate::worker::{FlowHook, NoopFlowHook};
@@ -209,7 +209,7 @@ mod native {
 
     impl DpdkRuntime {
         /// Initialize DPDK EAL once for the current process.
-        pub fn init(config: &DpdkEalConfig) -> Result<Self, DpdkError> {
+        pub fn init(config: &DpdkEalConfig) -> Result<Self, AioductDpdkError> {
             // Validate all EAL arguments before flipping `EAL_CLAIMED` so config errors never
             // poison process-wide initialization state.
             let args = config.to_eal_args();
@@ -219,14 +219,15 @@ mod native {
                     CString::new(s.as_str())
                         .map(CString::into_bytes_with_nul)
                         .map_err(|err| {
-                            DpdkError::InvalidConfig(format!(
+                            AioductDpdkError::InvalidConfig(format!(
                                 "EAL argument contains NUL byte: {err}"
                             ))
                         })
                 })
                 .collect::<Result<_, _>>()?;
-            let argc = i32::try_from(c_strings.len())
-                .map_err(|_| DpdkError::InvalidConfig("too many EAL arguments".to_owned()))?;
+            let argc = i32::try_from(c_strings.len()).map_err(|_| {
+                AioductDpdkError::InvalidConfig("too many EAL arguments".to_owned())
+            })?;
             let mut ptrs: Vec<*mut c_char> = Vec::with_capacity(c_strings.len() + 1);
             ptrs.extend(c_strings.iter_mut().map(|s| s.as_mut_ptr().cast()));
             // Maintain the C standard `argv[argc] == NULL` invariant for getopt/EAL parsers.
@@ -236,7 +237,7 @@ mod native {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                return Err(DpdkError::AlreadyInitialized);
+                return Err(AioductDpdkError::AlreadyInitialized);
             }
 
             // SAFETY: `ptrs` holds `argc` writable NUL-terminated C strings followed by a NULL
@@ -244,7 +245,7 @@ mod native {
             // guarantees single initialization.
             let ret = unsafe { aioduct_dpdk_eal_init(argc, ptrs.as_mut_ptr()) };
             if ret < 0 {
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op: "rte_eal_init",
                     code: ret,
                 });
@@ -280,10 +281,10 @@ mod native {
         }
 
         /// Probe hardware metadata and capabilities of `port_id`.
-        pub fn probe_port(&self, port_id: u16) -> Result<PortInfo, DpdkError> {
+        pub fn probe_port(&self, port_id: u16) -> Result<PortInfo, AioductDpdkError> {
             let ports = self.eal.ports.lock();
             if ports.contains(&port_id) {
-                return Err(DpdkError::InvalidConfig(format!(
+                return Err(AioductDpdkError::InvalidConfig(format!(
                     "port {port_id} is already owned"
                 )));
             }
@@ -291,7 +292,7 @@ mod native {
             // SAFETY: `raw` is a valid writable `AioductDpdkPortInfo` struct and EAL is active.
             let ret = unsafe { aioduct_dpdk_port_probe(port_id, &mut raw) };
             if ret != 0 {
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op: "rte_eth_dev_info_get",
                     code: ret,
                 });
@@ -325,9 +326,12 @@ mod native {
         }
 
         /// Configure and start a DPDK Ethernet port with `num_queues` RX/TX queues.
-        pub fn open_port(&self, config: &DpdkPortConfig) -> Result<Arc<DpdkPort>, DpdkError> {
+        pub fn open_port(
+            &self,
+            config: &DpdkPortConfig,
+        ) -> Result<Arc<DpdkPort>, AioductDpdkError> {
             if config.num_queues == 0 {
-                return Err(DpdkError::InvalidConfig(
+                return Err(AioductDpdkError::InvalidConfig(
                     "num_queues must be >= 1".to_owned(),
                 ));
             }
@@ -354,7 +358,7 @@ mod native {
             let mut raw_caps = AioductDpdkActiveCaps::default();
             let mut ports = self.eal.ports.lock();
             if !ports.insert(config.port_id) {
-                return Err(DpdkError::InvalidConfig(format!(
+                return Err(AioductDpdkError::InvalidConfig(format!(
                     "port {} is already owned",
                     config.port_id
                 )));
@@ -366,7 +370,7 @@ mod native {
                 if handle.is_null() {
                     ports.remove(&config.port_id);
                 }
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op: if handle.is_null() {
                         "aioduct_dpdk_port_setup"
                     } else {
@@ -442,7 +446,7 @@ mod native {
         flows: &mut HashMap<FlowKey, Flow>,
         key: FlowKey,
         destroy: impl FnOnce(*mut c_void) -> i32,
-    ) -> Result<(), DpdkError> {
+    ) -> Result<(), AioductDpdkError> {
         let code = match flows.get(&key) {
             None => return Ok(()),
             Some(Flow::Unconfirmed(code)) => *code,
@@ -450,7 +454,7 @@ mod native {
         };
         if code != 0 {
             flows.insert(key, Flow::Unconfirmed(code));
-            return Err(DpdkError::Ffi {
+            return Err(AioductDpdkError::Ffi {
                 op: "rte_flow_destroy",
                 code,
             });
@@ -517,9 +521,12 @@ mod native {
         ///
         /// Returns an error if `queue_id` is out of range or already claimed by another live
         /// [`DpdkQueueDevice`].
-        pub fn queue_device(self: &Arc<Self>, queue_id: u16) -> Result<DpdkQueueDevice, DpdkError> {
+        pub fn queue_device(
+            self: &Arc<Self>,
+            queue_id: u16,
+        ) -> Result<DpdkQueueDevice, AioductDpdkError> {
             if queue_id >= self.num_queues {
-                return Err(DpdkError::InvalidConfig(format!(
+                return Err(AioductDpdkError::InvalidConfig(format!(
                     "queue_id {queue_id} out of range 0..{}",
                     self.num_queues
                 )));
@@ -528,7 +535,7 @@ mod native {
                 let mut claimed = self.claimed_queues.lock();
                 let idx = usize::from(queue_id);
                 if claimed[idx] {
-                    return Err(DpdkError::InvalidConfig(format!(
+                    return Err(AioductDpdkError::InvalidConfig(format!(
                         "queue_id {queue_id} is already claimed by another DpdkQueueDevice"
                     )));
                 }
@@ -582,10 +589,10 @@ mod native {
             op: &'static str,
             label: impl fmt::Display,
             create: impl FnOnce(i32, u16, *mut *mut c_void) -> i32,
-        ) -> Result<(), DpdkError> {
+        ) -> Result<(), AioductDpdkError> {
             let mut guard = self.flows.lock();
             if queue_id >= self.num_queues || guard.contains_key(&key) {
-                return Err(DpdkError::InvalidConfig(format!(
+                return Err(AioductDpdkError::InvalidConfig(format!(
                     "cannot install a second or invalid {label} flow on queue {queue_id}"
                 )));
             }
@@ -596,7 +603,7 @@ mod native {
             };
             let ret = create(has_vlan, vlan_id, &mut flow_raw);
             if ret != 0 || flow_raw.is_null() {
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op,
                     code: if ret != 0 { ret } else { -libc::EIO },
                 });
@@ -605,7 +612,7 @@ mod native {
             Ok(())
         }
 
-        fn remove_rx_flow(&self, key: FlowKey) -> Result<(), DpdkError> {
+        fn remove_rx_flow(&self, key: FlowKey) -> Result<(), AioductDpdkError> {
             destroy_flow(&mut self.flows.lock(), key, |raw| {
                 // SAFETY: The port is live and the registry lock excludes
                 // simultaneous use or destruction of this installed handle.
@@ -619,7 +626,7 @@ mod native {
             queue_id: u16,
             local_ip: Ipv4Addr,
             local_port: u16,
-        ) -> Result<(), DpdkError> {
+        ) -> Result<(), AioductDpdkError> {
             let dst_ip_be = u32::from_ne_bytes(local_ip.octets());
             let dst_port_be = local_port.to_be();
             self.install_rx_flow(
@@ -647,7 +654,7 @@ mod native {
         }
 
         /// Remove a previously installed ingress UDP `rte_flow` rule for `local_port`.
-        pub fn remove_udp_rx_flow(&self, local_port: u16) -> Result<(), DpdkError> {
+        pub fn remove_udp_rx_flow(&self, local_port: u16) -> Result<(), AioductDpdkError> {
             self.remove_rx_flow(FlowKey::UdpPort(local_port))
         }
 
@@ -657,7 +664,7 @@ mod native {
             queue_id: u16,
             local_ip: Ipv4Addr,
             local_port: u16,
-        ) -> Result<(), DpdkError> {
+        ) -> Result<(), AioductDpdkError> {
             self.install_rx_flow(
                 FlowKey::TcpListener(local_port),
                 queue_id,
@@ -685,7 +692,7 @@ mod native {
         }
 
         /// Remove a previously installed ingress TCP listener `rte_flow` rule for `local_port`.
-        pub fn remove_tcp_listener_rx_flow(&self, local_port: u16) -> Result<(), DpdkError> {
+        pub fn remove_tcp_listener_rx_flow(&self, local_port: u16) -> Result<(), AioductDpdkError> {
             self.remove_rx_flow(FlowKey::TcpListener(local_port))
         }
 
@@ -695,7 +702,7 @@ mod native {
             queue_id: u16,
             local_ip: Ipv4Addr,
             tuple: TcpTuple,
-        ) -> Result<(), DpdkError> {
+        ) -> Result<(), AioductDpdkError> {
             self.install_rx_flow(
                 FlowKey::TcpConn(tuple),
                 queue_id,
@@ -723,7 +730,7 @@ mod native {
         }
 
         /// Remove a previously installed ingress 4-tuple TCP connection `rte_flow` rule.
-        pub fn remove_tcp_conn_rx_flow(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        pub fn remove_tcp_conn_rx_flow(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.remove_rx_flow(FlowKey::TcpConn(tuple))
         }
 
@@ -734,12 +741,12 @@ mod native {
         }
 
         /// Snapshot hardware port and mempool counters.
-        pub fn stats(&self) -> Result<PortStats, DpdkError> {
+        pub fn stats(&self) -> Result<PortStats, AioductDpdkError> {
             let mut raw = AioductDpdkStats::default();
             // SAFETY: `self.handle.0` is valid while `&self` is alive and `raw` is writable.
             let ret = unsafe { aioduct_dpdk_port_stats(self.handle.0, &mut raw) };
             if ret != 0 {
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op: "rte_eth_stats_get",
                     code: ret,
                 });
@@ -796,7 +803,7 @@ mod native {
     }
 
     impl FlowHook for SharedBifurcatedFlowHook {
-        fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.port
                 .install_udp_rx_flow(self.queue_id, self.local_ip, port)
         }
@@ -807,7 +814,7 @@ mod native {
             }
         }
 
-        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.port
                 .install_tcp_listener_rx_flow(self.queue_id, self.local_ip, port)
         }
@@ -818,12 +825,12 @@ mod native {
             }
         }
 
-        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.port
                 .install_tcp_conn_rx_flow(self.queue_id, self.local_ip, tuple)
         }
 
-        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.port.remove_tcp_conn_rx_flow(tuple)
         }
     }
@@ -835,7 +842,7 @@ mod native {
     }
 
     impl FlowHook for SteeringFlowHook {
-        fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
             if let Some(steering) = &self.port.steering {
                 steering.bind_udp(self.queue_id, self.local_ip, port)?;
             }
@@ -848,7 +855,7 @@ mod native {
             }
         }
 
-        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
             if let Some(steering) = &self.port.steering {
                 steering.bind_tcp_listener(self.queue_id, self.local_ip, port)?;
             }
@@ -861,14 +868,14 @@ mod native {
             }
         }
 
-        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             if let Some(steering) = &self.port.steering {
                 steering.bind_tcp_conn(self.queue_id, self.local_ip, tuple)?;
             }
             Ok(())
         }
 
-        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             if let Some(steering) = &self.port.steering {
                 steering.release_tcp_conn(self.queue_id, self.local_ip, tuple);
             }

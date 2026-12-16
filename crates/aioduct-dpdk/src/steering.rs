@@ -13,7 +13,7 @@ use aioduct_dpdk_net::wire::{
 use aioduct_dpdk_net::{RxPacket, TcpTuple};
 use parking_lot::{Mutex, RwLock};
 
-use crate::error::DpdkError;
+use crate::error::AioductDpdkError;
 
 const INBOX_CAPACITY: usize = 2048;
 /// Bounded fallback table remembering recently released TCP 4-tuple owners so retransmitted
@@ -95,10 +95,10 @@ impl Steering {
         key: K,
         queue: u16,
         label: impl fmt::Display,
-    ) -> Result<(), DpdkError> {
+    ) -> Result<(), AioductDpdkError> {
         let mut owners = table.write();
         if usize::from(queue) >= self.inboxes.len() || owners.contains_key(&key) {
-            return Err(DpdkError::InvalidConfig(format!(
+            return Err(AioductDpdkError::InvalidConfig(format!(
                 "cannot steer {label} to queue {queue}"
             )));
         }
@@ -123,7 +123,12 @@ impl Steering {
         }
     }
 
-    pub(super) fn bind_udp(&self, queue: u16, ip: Ipv4Addr, port: u16) -> Result<(), DpdkError> {
+    pub(super) fn bind_udp(
+        &self,
+        queue: u16,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> Result<(), AioductDpdkError> {
         let addr = SocketAddrV4::new(ip, port);
         self.bind_owner(&self.udp_owners, addr, queue, format_args!("UDP {addr}"))
     }
@@ -138,7 +143,7 @@ impl Steering {
         queue: u16,
         ip: Ipv4Addr,
         port: u16,
-    ) -> Result<(), DpdkError> {
+    ) -> Result<(), AioductDpdkError> {
         let addr = SocketAddrV4::new(ip, port);
         self.bind_owner(
             &self.tcp_listener_owners,
@@ -158,7 +163,7 @@ impl Steering {
         queue: u16,
         ip: Ipv4Addr,
         tuple: TcpTuple,
-    ) -> Result<(), DpdkError> {
+    ) -> Result<(), AioductDpdkError> {
         let key = (ip, tuple);
         self.bind_owner(
             &self.tcp_conn_owners,

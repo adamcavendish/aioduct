@@ -11,7 +11,7 @@ use hyper::rt::{Read, ReadBuf, Write};
 
 use crate::checksum::ipv4_header_checksum;
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxFrameMeta, TxPacket};
-use crate::error::NetError;
+use crate::error::AioductDpdkNetError;
 use crate::sim::{LinkProfile, SimNetwork, SimPacketDevice};
 use crate::stack::{NetConfig, NetStack};
 use crate::tcp::{
@@ -1161,7 +1161,7 @@ fn tcp_isolated_port_requires_static_neighbor_for_connect() {
         .unwrap_err();
     assert!(matches!(
         err,
-        NetError::NeighborUnreachable { next_hop } if next_hop == ip_peer
+        AioductDpdkNetError::NeighborUnreachable { next_hop } if next_hop == ip_peer
     ));
 
     stack.insert_static_neighbor(ip_peer, MacAddr::new([0x02, 0, 0, 0, 0, 8]));

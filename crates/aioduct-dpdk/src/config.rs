@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use aioduct_dpdk_net::MacAddr;
 
-use crate::error::DpdkError;
+use crate::error::AioductDpdkError;
 
 /// Port ownership strategy for multi-vendor and bifurcated NIC deployments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,9 +74,9 @@ pub struct Ipv4Cidr {
 
 impl Ipv4Cidr {
     /// Construct an IPv4 CIDR block from an address and prefix length (`0..=32`).
-    pub fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, DpdkError> {
+    pub fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, AioductDpdkError> {
         if prefix_len > 32 {
-            return Err(DpdkError::InvalidConfig(format!(
+            return Err(AioductDpdkError::InvalidConfig(format!(
                 "IPv4 CIDR prefix length {prefix_len} exceeds 32"
             )));
         }
@@ -120,20 +120,20 @@ impl fmt::Display for Ipv4Cidr {
 }
 
 impl FromStr for Ipv4Cidr {
-    type Err = DpdkError;
+    type Err = AioductDpdkError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let Some((ip_str, prefix_str)) = s.split_once('/') else {
-            return Err(DpdkError::InvalidConfig(format!(
+            return Err(AioductDpdkError::InvalidConfig(format!(
                 "expected `<ipv4>/<prefix>`, got `{s}`"
             )));
         };
-        let ip: Ipv4Addr = ip_str
-            .parse()
-            .map_err(|e| DpdkError::InvalidConfig(format!("invalid IPv4 in CIDR `{s}`: {e}")))?;
-        let prefix: u8 = prefix_str
-            .parse()
-            .map_err(|e| DpdkError::InvalidConfig(format!("invalid prefix in CIDR `{s}`: {e}")))?;
+        let ip: Ipv4Addr = ip_str.parse().map_err(|e| {
+            AioductDpdkError::InvalidConfig(format!("invalid IPv4 in CIDR `{s}`: {e}"))
+        })?;
+        let prefix: u8 = prefix_str.parse().map_err(|e| {
+            AioductDpdkError::InvalidConfig(format!("invalid prefix in CIDR `{s}`: {e}"))
+        })?;
         Self::new(ip, prefix)
     }
 }
@@ -259,22 +259,22 @@ impl Default for DpdkPortConfig {
 pub fn split_port_range(
     range: RangeInclusive<u16>,
     num_workers: usize,
-) -> Result<Vec<RangeInclusive<u16>>, DpdkError> {
+) -> Result<Vec<RangeInclusive<u16>>, AioductDpdkError> {
     if num_workers == 0 {
-        return Err(DpdkError::InvalidConfig(
+        return Err(AioductDpdkError::InvalidConfig(
             "num_workers must be at least 1".to_owned(),
         ));
     }
     let start = usize::from(*range.start());
     let end = usize::from(*range.end());
     if start == 0 || start > end {
-        return Err(DpdkError::InvalidConfig(
+        return Err(AioductDpdkError::InvalidConfig(
             "port range must be non-empty and exclude port 0".to_owned(),
         ));
     }
     let total = end - start + 1;
     if total < num_workers {
-        return Err(DpdkError::InvalidConfig(format!(
+        return Err(AioductDpdkError::InvalidConfig(format!(
             "port range has {total} ports, fewer than {num_workers} workers"
         )));
     }
@@ -329,7 +329,7 @@ pub fn parse_proc_arp(content: &str, iface_filter: Option<&str>) -> Vec<(Ipv4Add
 #[cfg(target_os = "linux")]
 pub fn read_linux_proc_arp(
     iface_filter: Option<&str>,
-) -> Result<Vec<(Ipv4Addr, MacAddr)>, DpdkError> {
+) -> Result<Vec<(Ipv4Addr, MacAddr)>, AioductDpdkError> {
     let text = std::fs::read_to_string("/proc/net/arp")?;
     Ok(parse_proc_arp(&text, iface_filter))
 }

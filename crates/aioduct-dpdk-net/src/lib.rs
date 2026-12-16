@@ -33,7 +33,7 @@ pub use arp::{ArpLookup, ArpTable};
 pub use device::{
     MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TxFrameMeta, TxPacket,
 };
-pub use error::NetError;
+pub use error::AioductDpdkNetError;
 pub use sim::{LinkProfile, SimNetwork, SimPacketDevice};
 pub use stack::{NetConfig, NetStack, PollStats};
 pub use tcp::{

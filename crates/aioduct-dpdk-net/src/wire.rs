@@ -7,7 +7,7 @@ use crate::checksum::{
     verify_ipv4_tcp_checksum, verify_ipv4_udp_checksum,
 };
 use crate::device::{MacAddr, OffloadCaps, RxFrameMeta, TxFrameMeta, TxPacket};
-use crate::error::NetError;
+use crate::error::AioductDpdkNetError;
 
 /// EtherType for IPv4 (RFC 791).
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -94,9 +94,11 @@ pub struct EtherFrame<'a> {
 
 impl<'a> EtherFrame<'a> {
     /// Parse an Ethernet II frame, stripping a single 802.1Q VLAN tag if present.
-    pub fn parse(frame: &'a [u8]) -> Result<Self, NetError> {
+    pub fn parse(frame: &'a [u8]) -> Result<Self, AioductDpdkNetError> {
         if frame.len() < ETH_HDR_LEN {
-            return Err(NetError::MalformedPacket("ethernet frame shorter than 14B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "ethernet frame shorter than 14B",
+            ));
         }
         let dst_mac = MacAddr::new([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
         let src_mac = MacAddr::new([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
@@ -105,7 +107,9 @@ impl<'a> EtherFrame<'a> {
         let mut vlan_id = None;
         if ethertype == ETHERTYPE_VLAN {
             if frame.len() < ETH_HDR_LEN + VLAN_TAG_LEN {
-                return Err(NetError::MalformedPacket("truncated 802.1Q VLAN header"));
+                return Err(AioductDpdkNetError::MalformedPacket(
+                    "truncated 802.1Q VLAN header",
+                ));
             }
             let tci = u16::from_be_bytes([frame[14], frame[15]]);
             vlan_id = Some(tci & 0x0fff);
@@ -140,16 +144,18 @@ pub struct ArpPacket {
 
 impl ArpPacket {
     /// Parse an Ethernet/IPv4 ARP packet.
-    pub fn parse(bytes: &[u8]) -> Result<Self, NetError> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, AioductDpdkNetError> {
         if bytes.len() < ARP_PKT_LEN {
-            return Err(NetError::MalformedPacket("ARP packet shorter than 28B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "ARP packet shorter than 28B",
+            ));
         }
         let htype = u16::from_be_bytes([bytes[0], bytes[1]]);
         let ptype = u16::from_be_bytes([bytes[2], bytes[3]]);
         let hlen = bytes[4];
         let plen = bytes[5];
         if htype != 1 || ptype != ETHERTYPE_IPV4 || hlen != 6 || plen != 4 {
-            return Err(NetError::MalformedPacket(
+            return Err(AioductDpdkNetError::MalformedPacket(
                 "unsupported ARP hardware/protocol",
             ));
         }
@@ -191,34 +197,42 @@ pub struct Ipv4Packet<'a> {
 
 impl<'a> Ipv4Packet<'a> {
     /// Parse and validate an IPv4 packet, rejecting fragmented packets and bad checksums.
-    pub fn parse(bytes: &'a [u8], meta: RxFrameMeta) -> Result<Self, NetError> {
+    pub fn parse(bytes: &'a [u8], meta: RxFrameMeta) -> Result<Self, AioductDpdkNetError> {
         if bytes.len() < IPV4_MIN_HDR_LEN {
-            return Err(NetError::MalformedPacket("IPv4 packet shorter than 20B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "IPv4 packet shorter than 20B",
+            ));
         }
         let ver_ihl = bytes[0];
         if (ver_ihl >> 4) != 4 {
-            return Err(NetError::MalformedPacket("IPv4 version != 4"));
+            return Err(AioductDpdkNetError::MalformedPacket("IPv4 version != 4"));
         }
         let ihl = usize::from(ver_ihl & 0x0f) * 4;
         if ihl < IPV4_MIN_HDR_LEN || ihl > bytes.len() {
-            return Err(NetError::MalformedPacket("invalid IPv4 IHL"));
+            return Err(AioductDpdkNetError::MalformedPacket("invalid IPv4 IHL"));
         }
         let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
         if total_len < ihl || total_len > bytes.len() {
-            return Err(NetError::MalformedPacket("invalid IPv4 total_len"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "invalid IPv4 total_len",
+            ));
         }
         let flags_frag = u16::from_be_bytes([bytes[6], bytes[7]]);
         // Reject MF (0x2000) or non-zero fragment offset (0x1fff).
         if (flags_frag & 0x3fff) != 0 {
-            return Err(NetError::MalformedPacket(
+            return Err(AioductDpdkNetError::MalformedPacket(
                 "fragmented IPv4 packet unsupported",
             ));
         }
         if meta.rx_ipv4_cksum_bad {
-            return Err(NetError::MalformedPacket("hardware IPv4 checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "hardware IPv4 checksum failed",
+            ));
         }
         if !meta.rx_ipv4_cksum_good && ipv4_header_checksum(&bytes[..ihl]) != 0 {
-            return Err(NetError::MalformedPacket("software IPv4 checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "software IPv4 checksum failed",
+            ));
         }
         let ecn = EcnCodepoint::from_bits(bytes[1] & 0x03);
         let proto = bytes[9];
@@ -268,7 +282,7 @@ impl TcpOptions {
         }
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, NetError> {
+    fn parse(bytes: &[u8]) -> Result<Self, AioductDpdkNetError> {
         let mut opts = Self::default();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -280,11 +294,15 @@ impl TcpOptions {
                 }
                 _ => {
                     if i + 1 >= bytes.len() {
-                        return Err(NetError::MalformedPacket("truncated TCP option length"));
+                        return Err(AioductDpdkNetError::MalformedPacket(
+                            "truncated TCP option length",
+                        ));
                     }
                     let opt_len = usize::from(bytes[i + 1]);
                     if opt_len < 2 || i + opt_len > bytes.len() {
-                        return Err(NetError::MalformedPacket("invalid TCP option length"));
+                        return Err(AioductDpdkNetError::MalformedPacket(
+                            "invalid TCP option length",
+                        ));
                     }
                     let body = &bytes[i + 2..i + opt_len];
                     match kind {
@@ -420,19 +438,27 @@ impl<'a> TcpSegment<'a> {
         dst_ip: Ipv4Addr,
         bytes: &'a [u8],
         meta: RxFrameMeta,
-    ) -> Result<Self, NetError> {
+    ) -> Result<Self, AioductDpdkNetError> {
         if bytes.len() < TCP_MIN_HDR_LEN {
-            return Err(NetError::MalformedPacket("TCP segment shorter than 20B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "TCP segment shorter than 20B",
+            ));
         }
         let header_len = usize::from(bytes[12] >> 4) * 4;
         if !(TCP_MIN_HDR_LEN..=TCP_MAX_HDR_LEN).contains(&header_len) || header_len > bytes.len() {
-            return Err(NetError::MalformedPacket("invalid TCP data offset"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "invalid TCP data offset",
+            ));
         }
         if meta.rx_tcp_cksum_bad {
-            return Err(NetError::MalformedPacket("hardware TCP checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "hardware TCP checksum failed",
+            ));
         }
         if !meta.rx_tcp_cksum_good && !verify_ipv4_tcp_checksum(src_ip, dst_ip, bytes) {
-            return Err(NetError::MalformedPacket("software TCP checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "software TCP checksum failed",
+            ));
         }
         let src_port = u16::from_be_bytes([bytes[0], bytes[1]]);
         let dst_port = u16::from_be_bytes([bytes[2], bytes[3]]);
@@ -477,20 +503,26 @@ impl<'a> UdpDatagram<'a> {
         dst_ip: Ipv4Addr,
         bytes: &'a [u8],
         meta: RxFrameMeta,
-    ) -> Result<Self, NetError> {
+    ) -> Result<Self, AioductDpdkNetError> {
         if bytes.len() < UDP_HDR_LEN {
-            return Err(NetError::MalformedPacket("UDP datagram shorter than 8B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "UDP datagram shorter than 8B",
+            ));
         }
         let udp_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
         if udp_len < UDP_HDR_LEN || udp_len > bytes.len() {
-            return Err(NetError::MalformedPacket("invalid UDP length"));
+            return Err(AioductDpdkNetError::MalformedPacket("invalid UDP length"));
         }
         let udp_slice = &bytes[..udp_len];
         if meta.rx_udp_cksum_bad {
-            return Err(NetError::MalformedPacket("hardware UDP checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "hardware UDP checksum failed",
+            ));
         }
         if !meta.rx_udp_cksum_good && !verify_ipv4_udp_checksum(src_ip, dst_ip, udp_slice) {
-            return Err(NetError::MalformedPacket("software UDP checksum failed"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "software UDP checksum failed",
+            ));
         }
         let src_port = u16::from_be_bytes([udp_slice[0], udp_slice[1]]);
         let dst_port = u16::from_be_bytes([udp_slice[2], udp_slice[3]]);
@@ -531,12 +563,16 @@ pub enum IcmpMessage<'a> {
 
 impl<'a> IcmpMessage<'a> {
     /// Parse and checksum-verify an ICMPv4 message.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, NetError> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, AioductDpdkNetError> {
         if bytes.len() < ICMP_HDR_LEN {
-            return Err(NetError::MalformedPacket("ICMP packet shorter than 8B"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "ICMP packet shorter than 8B",
+            ));
         }
         if ipv4_header_checksum(bytes) != 0 {
-            return Err(NetError::MalformedPacket("invalid ICMP checksum"));
+            return Err(AioductDpdkNetError::MalformedPacket(
+                "invalid ICMP checksum",
+            ));
         }
         let icmp_type = bytes[0];
         let code = bytes[1];
@@ -548,7 +584,7 @@ impl<'a> IcmpMessage<'a> {
             }),
             (ICMP_TYPE_DEST_UNREACH, ICMP_CODE_FRAG_NEEDED) => {
                 if bytes.len() < ICMP_DEST_UNREACH_MIN_LEN {
-                    return Err(NetError::MalformedPacket(
+                    return Err(AioductDpdkNetError::MalformedPacket(
                         "ICMP Fragmentation Needed shorter than 36B",
                     ));
                 }

@@ -20,8 +20,9 @@ use aioduct::{
     RuntimeCompletion, TokioClient, TransportLifetime,
 };
 use aioduct_dpdk::{
-    DpdkError, DpdkH3ServerEndpoint, DpdkTcpConnector, DpdkTcpListener, DpdkTcpStream, DpdkWorker,
-    FlowHook, HybridH3SocketFactory, HybridTcpConnector, Ipv4Cidr, NoopFlowHook, PollMode,
+    AioductDpdkError, DpdkH3ServerEndpoint, DpdkTcpConnector, DpdkTcpListener, DpdkTcpStream,
+    DpdkWorker, FlowHook, HybridH3SocketFactory, HybridTcpConnector, Ipv4Cidr, NoopFlowHook,
+    PollMode,
 };
 use aioduct_dpdk_net::{
     LinkProfile, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, SimNetwork,
@@ -93,7 +94,7 @@ impl TrackingFlowHook {
 }
 
 impl FlowHook for TrackingFlowHook {
-    fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+    fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
         self.udp_bound.lock().push(port);
         Ok(())
     }
@@ -102,7 +103,7 @@ impl FlowHook for TrackingFlowHook {
         self.udp_released.lock().push(port);
     }
 
-    fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+    fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
         self.tcp_listeners_bound.lock().push(port);
         Ok(())
     }
@@ -111,12 +112,12 @@ impl FlowHook for TrackingFlowHook {
         self.tcp_listeners_released.lock().push(port);
     }
 
-    fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+    fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
         self.tcp_conns_bound.lock().push(tuple);
         Ok(())
     }
 
-    fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+    fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
         self.tcp_conns_released.lock().push(tuple);
         Ok(())
     }
@@ -1090,7 +1091,7 @@ async fn dpdk_tcp_flow_hook_bind_failure_surfaces_error_and_recovers() {
     }
 
     impl FlowHook for FailOnceFlowHook {
-        fn on_bind_udp(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_udp(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.inner.on_bind_udp(port)
         }
 
@@ -1098,7 +1099,7 @@ async fn dpdk_tcp_flow_hook_bind_failure_surfaces_error_and_recovers() {
             self.inner.on_release_udp(port);
         }
 
-        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), DpdkError> {
+        fn on_bind_tcp_listener(&self, port: u16) -> Result<(), AioductDpdkError> {
             self.inner.on_bind_tcp_listener(port)
         }
 
@@ -1106,9 +1107,9 @@ async fn dpdk_tcp_flow_hook_bind_failure_surfaces_error_and_recovers() {
             self.inner.on_release_tcp_listener(port);
         }
 
-        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_bind_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             if self.fail_next.swap(false, Ordering::AcqRel) {
-                return Err(DpdkError::Ffi {
+                return Err(AioductDpdkError::Ffi {
                     op: "rte_flow_create_tcp",
                     code: -28,
                 });
@@ -1116,7 +1117,7 @@ async fn dpdk_tcp_flow_hook_bind_failure_surfaces_error_and_recovers() {
             self.inner.on_bind_tcp_conn(tuple)
         }
 
-        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_release_tcp_conn(&self, tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.inner.on_release_tcp_conn(tuple)
         }
     }
@@ -1180,18 +1181,18 @@ async fn dpdk_tcp_transport_disposal_waits_for_flow_release() {
     }
 
     impl FlowHook for OrderedFlowHook {
-        fn on_bind_udp(&self, _port: u16) -> Result<(), DpdkError> {
+        fn on_bind_udp(&self, _port: u16) -> Result<(), AioductDpdkError> {
             Ok(())
         }
 
         fn on_release_udp(&self, _port: u16) {}
 
-        fn on_bind_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_bind_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             self.events.lock().push("bind");
             Ok(())
         }
 
-        fn on_release_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), DpdkError> {
+        fn on_release_tcp_conn(&self, _tuple: TcpTuple) -> Result<(), AioductDpdkError> {
             // Deliberately delay flow teardown to verify `TransportLifetime::finish` does NOT
             // fire prematurely before `on_release_tcp_conn` returns.
             if self.releases.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -1362,7 +1363,7 @@ async fn dpdk_tcp_isolated_neighbor_unreachable_fails_over_to_healthy_endpoint()
     .unwrap();
 
     // Pin ONLY `SERVER_IP` on the isolated client port so `10.78.0.99` fails synchronously with
-    // `NetError::NeighborUnreachable` -> `io::ErrorKind::HostUnreachable`.
+    // `AioductDpdkError::NeighborUnreachable` -> `io::ErrorKind::HostUnreachable`.
     client_worker
         .handle()
         .insert_static_neighbor(SERVER_IP, SERVER_MAC);
