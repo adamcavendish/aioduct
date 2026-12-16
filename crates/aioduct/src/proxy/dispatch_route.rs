@@ -23,6 +23,10 @@ impl ProxyDestination {
             .authority()
             .cloned()
             .ok_or_else(|| AioductError::InvalidUrl("missing authority".into()))?;
+        //= references/rfc/rfc9110.txt#section-4.2.4
+        //# A sender MUST NOT generate the userinfo subcomponent (and its "@"
+        //# delimiter) when an "http" or "https" URI reference is generated
+        //# within a message as a target URI or field value.
         if authority.as_str().contains('@') {
             return Err(AioductError::InvalidUrl(
                 "destination authority must not contain userinfo".into(),
@@ -242,6 +246,11 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-4.2.4
+    //= type=test
+    //# A sender MUST NOT generate the userinfo subcomponent (and its "@"
+    //# delimiter) when an "http" or "https" URI reference is generated
+    //# within a message as a target URI or field value.
     #[test]
     fn destination_userinfo_is_rejected_without_disclosing_credentials() {
         let password = test_secret(b'z');

@@ -137,6 +137,11 @@ impl std::fmt::Debug for ProxyRouteIdentity {
 struct ProxyUriDebug<'a>(&'a Uri);
 
 impl std::fmt::Debug for ProxyUriDebug<'_> {
+    //= references/rfc/rfc3986.txt#section-3.2.1
+    //# Applications should not render as clear text any data
+    //# after the first colon (":") character found within a userinfo
+    //# subcomponent unless the data after the colon is the empty string
+    //# (indicating no password).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let uri = self.0;
         write!(f, "{}://", uri.scheme_str().unwrap_or("unknown"))?;
@@ -174,6 +179,11 @@ impl std::fmt::Debug for ProxyAuth {
 ///
 /// Returns `None` if no userinfo is present. Percent-decodes both the username
 /// and password components (e.g. `%40` → `@`).
+//= references/rfc/rfc3986.txt#section-3.2.1
+//# The userinfo subcomponent may consist of a user name and, optionally,
+//# scheme-specific information about how to gain authorization to access
+//# the resource.  The user information, if present, is followed by a
+//# commercial at-sign ("@") that delimits it from the host.
 pub(super) fn extract_uri_auth(uri: &Uri) -> Option<ProxyAuth> {
     let authority = uri.authority()?.as_str();
     let at_pos = authority.rfind('@')?;
@@ -326,7 +336,10 @@ impl ProxyConfig {
     /// proxies have no header phase and fail explicitly when used with CONNECT
     /// headers. Useful for proxy auth tokens or routing headers beyond basic
     /// auth. May be called repeatedly.
-    pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+    pub fn header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
+        if name == http::header::PROXY_AUTHORIZATION {
+            value.set_sensitive(true);
+        }
         self.connect_headers.push((name, value));
         self
     }
@@ -370,11 +383,23 @@ impl ProxyConfig {
                         "HTTP CONNECT headers must contain textual field values".into(),
                     ));
                 }
+                //= references/rfc/rfc9110.txt#section-11.6.2
+                //# The "Authorization" header field allows a user agent to authenticate
+                //# itself with an origin server -- usually, but not necessarily, after
+                //# receiving a 401 (Unauthorized) response.  Its value consists of
+                //# credentials containing the authentication information of the user
+                //# agent for the realm of the resource being requested.
                 if is_reserved_connect_header(name) {
                     return Err(AioductError::InvalidHeader(format!(
                         "HTTP CONNECT header `{name}` is controlled by aioduct"
                     )));
                 }
+                //= references/rfc/rfc9110.txt#section-11.7.2
+                //# Unlike Authorization, the Proxy-Authorization header field applies
+                //# only to the next inbound proxy that demanded authentication using the
+                //# Proxy-Authenticate header field.  When multiple proxies are used in a
+                //# chain, the Proxy-Authorization header field is consumed by the first
+                //# inbound proxy that was expecting to receive credentials.
                 if name == http::header::PROXY_AUTHORIZATION {
                     if self.auth.is_some() || custom_proxy_authorization {
                         return Err(AioductError::InvalidHeader(
@@ -388,6 +413,12 @@ impl ProxyConfig {
 
         if let Some(auth) = &self.auth {
             match self.scheme {
+                ProxyScheme::Http | ProxyScheme::Https => {
+                    crate::proxy_credential::validate_basic_credentials(
+                        &auth.username,
+                        &auth.password,
+                    )?;
+                }
                 ProxyScheme::Socks4 | ProxyScheme::Socks4a
                     if auth.username.as_bytes().contains(&0) =>
                 {
@@ -409,12 +440,14 @@ impl ProxyConfig {
         Ok(())
     }
 
+    //= references/rfc/rfc7617.txt#section-2.2
+    //# Similarly, when a client sends a
+    //# request to a proxy, it MAY reuse a user-id and password in the Proxy-
+    //# Authorization header field without receiving another challenge from
+    //# the proxy server.
     pub(crate) fn connect_header(&self, _target_authority: &str) -> Option<String> {
-        self.auth.as_ref().map(|auth| {
-            use base64::engine::{Engine, general_purpose::STANDARD};
-            let credentials = format!("{}:{}", auth.username, auth.password);
-            let encoded = STANDARD.encode(credentials);
-            format!("Basic {encoded}")
+        self.auth.as_ref().and_then(|auth| {
+            crate::proxy_credential::encode_basic_credentials(&auth.username, &auth.password).ok()
         })
     }
 }
@@ -479,7 +512,7 @@ pub(super) fn explicit_proxy_port(authority: &Authority) -> Result<Option<u16>, 
     Ok(Some(port))
 }
 
-fn endpoint_without_userinfo(authority: &Authority) -> &str {
+pub(super) fn endpoint_without_userinfo(authority: &Authority) -> &str {
     authority
         .as_str()
         .rsplit_once('@')

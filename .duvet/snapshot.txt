@@ -182,6 +182,61 @@ SPECIFICATION: references/rfc/rfc3597.txt
     TEXT[!MUST,implementation,test]:    embedded in the RDATA of types that are class-specific or not well-
     TEXT[!MUST,implementation,test]:    known.
 
+SPECIFICATION: references/rfc/rfc3986.txt
+  SECTION: [User Information](#section-3.2.1)
+    TEXT[implementation,test]:    The userinfo subcomponent may consist of a user name and, optionally,
+    TEXT[implementation,test]:    scheme-specific information about how to gain authorization to access
+    TEXT[implementation,test]:    the resource.  The user information, if present, is followed by a
+    TEXT[implementation,test]:    commercial at-sign ("@") that delimits it from the host.
+    TEXT[!SHOULD,implementation,test]: Applications should not render as clear text any data
+    TEXT[!SHOULD,implementation,test]:    after the first colon (":") character found within a userinfo
+    TEXT[!SHOULD,implementation,test]:    subcomponent unless the data after the colon is the empty string
+    TEXT[!SHOULD,implementation,test]:    (indicating no password).
+
+  SECTION: [Transform References](#section-5.2.2)
+    TEXT[implementation,test]:          if defined(R.authority) then
+    TEXT[implementation,test]:             T.authority = R.authority;
+    TEXT[implementation,test]:             T.path      = remove_dot_segments(R.path);
+    TEXT[implementation,test]:             T.query     = R.query;
+    TEXT[implementation,test]:          else
+    TEXT[implementation,test]:             if (R.path == "") then
+    TEXT[implementation,test]:                T.path = Base.path;
+    TEXT[implementation,test]:                if defined(R.query) then
+    TEXT[implementation,test]:                   T.query = R.query;
+    TEXT[implementation,test]:                else
+    TEXT[implementation,test]:                   T.query = Base.query;
+    TEXT[implementation,test]:                endif;
+
+  SECTION: [Merge Paths](#section-5.2.3)
+    TEXT[implementation,test]:    o  If the base URI has a defined authority component and an empty
+    TEXT[implementation,test]:       path, then return a string consisting of "/" concatenated with the
+    TEXT[implementation,test]:       reference's path; otherwise,
+    TEXT[implementation,test]:    o  return a string consisting of the reference's path component
+    TEXT[implementation,test]:       appended to all but the last segment of the base URI's path (i.e.,
+    TEXT[implementation,test]:       excluding any characters after the right-most "/" in the base URI
+    TEXT[implementation,test]:       path, or excluding the entire base URI path if it does not contain
+    TEXT[implementation,test]:       any "/" characters).
+
+  SECTION: [Remove Dot Segments](#section-5.2.4)
+    TEXT[implementation,test]:    The pseudocode also refers to a "remove_dot_segments" routine for
+    TEXT[implementation,test]:    interpreting and removing the special "." and ".." complete path
+    TEXT[implementation,test]:    segments from a referenced path.  This is done after the path is
+    TEXT[implementation,test]:    extracted from a reference, whether or not the path was relative, in
+    TEXT[implementation,test]:    order to remove any invalid or extraneous dot-segments prior to
+    TEXT[implementation,test]:    forming the target URI.
+
+  SECTION: [Case Normalization](#section-6.2.2.1)
+    TEXT[!SHOULD,implementation,test]:    When a URI uses components of the generic syntax, the component
+    TEXT[!SHOULD,implementation,test]:    syntax equivalence rules always apply; namely, that the scheme and
+    TEXT[!SHOULD,implementation,test]:    host are case-insensitive and therefore should be normalized to
+    TEXT[!SHOULD,implementation,test]:    lowercase.
+
+  SECTION: [Scheme-Based Normalization](#section-6.2.3)
+    TEXT[!SHOULD,implementation,test]: Likewise, an
+    TEXT[!SHOULD,implementation,test]:    explicit ":port", for which the port is empty or the default for the
+    TEXT[!SHOULD,implementation,test]:    scheme, is equivalent to one where the port and its ":" delimiter are
+    TEXT[!SHOULD,implementation,test]:    elided and thus should be removed by scheme-based normalization.
+
 SPECIFICATION: references/rfc/rfc4343.txt
   SECTION: [Name Lookup, Label Types, and CLASS](#section-3)
     TEXT[!MUST,implementation,test]:    According to the original DNS design decision, comparisons on name
@@ -360,6 +415,35 @@ SPECIFICATION: references/rfc/rfc6265.txt
     TEXT[!MUST,implementation,test]:            cookie's value.
     TEXT[!MUST,implementation,test]:        2.  If there is an unprocessed cookie in the cookie-list, output
     TEXT[!MUST,implementation,test]:            the characters %x3B and %x20 ("; ").
+
+SPECIFICATION: references/rfc/rfc6454.txt
+  SECTION: [Origin of a URI](#section-4)
+    TEXT[implementation,test]:    1.  If the URI does not use a hierarchical element as a naming
+    TEXT[implementation,test]:        authority (see [RFC3986], Section 3.2) or if the URI is not an
+    TEXT[implementation,test]:        absolute URI, then generate a fresh globally unique identifier
+    TEXT[implementation,test]:        and return that value.
+    TEXT[implementation,test]:    2.  Let uri-scheme be the scheme component of the URI, converted to
+    TEXT[implementation,test]:        lowercase.
+    TEXT[implementation,test]:    3.  If the implementation doesn't support the protocol given by uri-
+    TEXT[implementation,test]:        scheme, then generate a fresh globally unique identifier and
+    TEXT[implementation,test]:        return that value.
+    TEXT[implementation,test]:    5.  Let uri-host be the host component of the URI, converted to lower
+    TEXT[implementation,test]:        case (using the i;ascii-casemap collation defined in [RFC4790]).
+    TEXT[implementation,test]:    6.  If there is no port component of the URI:
+    TEXT[implementation,test]:        1.  Let uri-port be the default port for the protocol given by
+    TEXT[implementation,test]:            uri-scheme.
+    TEXT[implementation,test]:        Otherwise:
+    TEXT[implementation,test]:        2.  Let uri-port be the port component of the URI.
+    TEXT[implementation,test]:    7.  Return the triple (uri-scheme, uri-host, uri-port).
+
+  SECTION: [Comparing Origins](#section-5)
+    TEXT[implementation,test]:    Two origins are "the same" if, and only if, they are identical.  In
+    TEXT[implementation,test]:    particular:
+    TEXT[implementation,test]:    o  If the two origins are scheme/host/port triples, the two origins
+    TEXT[implementation,test]:       are the same if, and only if, they have identical schemes, hosts,
+    TEXT[implementation,test]:       and ports.
+    TEXT[implementation,test]:    o  An origin that is a globally unique identifier cannot be the same
+    TEXT[implementation,test]:       as an origin that is a scheme/host/port triple.
 
 SPECIFICATION: references/rfc/rfc6761.txt
   SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
@@ -589,6 +673,35 @@ SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [Internationalization Considerations](#section-4)
     TEXT[implementation,test]:    The only allowed value is "UTF-8", to be matched case-insensitively
     TEXT[implementation,test]:    (see Section 2.3 in [RFC2978]).
+
+SPECIFICATION: references/rfc/rfc7617.txt
+  SECTION: [The 'Basic' Authentication Scheme](#section-2)
+    TEXT[implementation,test]:    To receive authorization, the client
+    TEXT[implementation,test]:    1.  obtains the user-id and password from the user,
+    TEXT[implementation,test]:    2.  constructs the user-pass by concatenating the user-id, a single
+    TEXT[implementation,test]:        colon (":") character, and the password,
+    TEXT[implementation,test]:    3.  encodes the user-pass into an octet sequence (see below for a
+    TEXT[implementation,test]:        discussion of character encoding schemes),
+    TEXT[implementation,test]:    4.  and obtains the basic-credentials by encoding this octet sequence
+    TEXT[implementation,test]:        using Base64 ([RFC4648], Section 4) into a sequence of US-ASCII
+    TEXT[implementation,test]:        characters ([RFC0020]).
+    TEXT[!MUST,implementation,test]:    The user-id and password MUST NOT contain any control characters (see
+    TEXT[!MUST,implementation,test]:    "CTL" in Appendix B.1 of [RFC5234]).
+    TEXT[implementation,test]:    Furthermore, a user-id containing a colon character is invalid, as
+    TEXT[implementation,test]:    the first colon in a user-pass string separates user-id and password
+    TEXT[implementation,test]:    from one another; text after the first colon is part of the password.
+    TEXT[implementation,test]:    User-ids containing colons cannot be encoded in user-pass strings.
+
+  SECTION: [Reusing Credentials](#section-2.2)
+    TEXT[!MAY,implementation,test]: Similarly, when a client sends a
+    TEXT[!MAY,implementation,test]:    request to a proxy, it MAY reuse a user-id and password in the Proxy-
+    TEXT[!MAY,implementation,test]:    Authorization header field without receiving another challenge from
+    TEXT[!MAY,implementation,test]:    the proxy server.
+
+  SECTION: [Security Considerations](#section-4)
+    TEXT[!SHOULD,implementation,test]:    Because Basic authentication involves the cleartext transmission of
+    TEXT[!SHOULD,implementation,test]:    passwords, it SHOULD NOT be used (without enhancements such as HTTPS
+    TEXT[!SHOULD,implementation,test]:    [RFC2818]) to protect sensitive or valuable information.
 
 SPECIFICATION: references/rfc/rfc7686.txt
   SECTION: [The ".onion" Special-Use Domain Name](#section-2)
@@ -844,6 +957,21 @@ SPECIFICATION: references/rfc/rfc8767.txt
     TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
 
 SPECIFICATION: references/rfc/rfc9110.txt
+  SECTION: [Deprecation of userinfo in http(s) URIs](#section-4.2.4)
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT generate the userinfo subcomponent (and its "@"
+    TEXT[!MUST,implementation,test]:    delimiter) when an "http" or "https" URI reference is generated
+    TEXT[!MUST,implementation,test]:    within a message as a target URI or field value.
+    TEXT[!SHOULD,implementation,test]:    Before making use of an "http" or "https" URI reference received from
+    TEXT[!SHOULD,implementation,test]:    an untrusted source, a recipient SHOULD parse for userinfo and treat
+    TEXT[!SHOULD,implementation,test]:    its presence as an error; it is likely being used to obscure the
+    TEXT[!SHOULD,implementation,test]:    authority for the sake of phishing attacks.
+
+  SECTION: [URI Origin](#section-4.3.1)
+    TEXT[implementation,test]:    The "origin" for a given URI is the triple of scheme, host, and port
+    TEXT[implementation,test]:    after normalizing the scheme and host to lowercase and normalizing
+    TEXT[implementation,test]:    the port to remove any leading zeros.  If port is elided from the
+    TEXT[implementation,test]:    URI, the default port for that scheme is used.
+
   SECTION: [https Certificate Verification](#section-4.3.4)
     TEXT[!MUST,implementation,test]:    In general, a client MUST verify the service identity using the
     TEXT[!MUST,implementation,test]:    verification process defined in Section 6 of [RFC6125].  The client
@@ -1074,6 +1202,20 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    A delay-seconds value is a non-negative decimal integer, representing
     TEXT[implementation,test]:    time in seconds.
     TEXT[implementation,test]:      delay-seconds  = 1*DIGIT
+
+  SECTION: [Authorization](#section-11.6.2)
+    TEXT[implementation,test]:    The "Authorization" header field allows a user agent to authenticate
+    TEXT[implementation,test]:    itself with an origin server -- usually, but not necessarily, after
+    TEXT[implementation,test]:    receiving a 401 (Unauthorized) response.  Its value consists of
+    TEXT[implementation,test]:    credentials containing the authentication information of the user
+    TEXT[implementation,test]:    agent for the realm of the resource being requested.
+
+  SECTION: [Proxy-Authorization](#section-11.7.2)
+    TEXT[implementation,test]:    Unlike Authorization, the Proxy-Authorization header field applies
+    TEXT[implementation,test]:    only to the next inbound proxy that demanded authentication using the
+    TEXT[implementation,test]:    Proxy-Authenticate header field.  When multiple proxies are used in a
+    TEXT[implementation,test]:    chain, the Proxy-Authorization header field is consumed by the first
+    TEXT[implementation,test]:    inbound proxy that was expecting to receive credentials.
 
   SECTION: [Accept-Encoding](#section-12.5.3)
     TEXT[implementation,test]:    When sent by a user agent in a request, Accept-Encoding indicates the

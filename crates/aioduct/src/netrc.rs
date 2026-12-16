@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
+use std::net::IpAddr;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::AUTHORIZATION;
 use http::{HeaderMap, Uri};
 
 /// A parsed .netrc file mapping machine names to credentials.
@@ -173,7 +174,10 @@ fn normalize_host(host: &str) -> String {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    trimmed.to_ascii_lowercase()
+    trimmed
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
 }
 
 fn flush_section(
@@ -281,29 +285,46 @@ impl Netrc {
             return;
         }
 
-        let is_secure = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let Some(scheme) = uri.scheme_str() else {
+            return;
+        };
+        let is_https = scheme.eq_ignore_ascii_case("https");
+        let is_http = scheme.eq_ignore_ascii_case("http");
+        if !is_https && !is_http {
+            return;
+        }
+
         let host = uri.host().unwrap_or("");
         if host.is_empty() {
             return;
         }
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host == "[::1]";
+        let trimmed_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
+            || trimmed_host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
 
-        if !is_secure && !is_loopback {
+        //= references/rfc/rfc7617.txt#section-4
+        //# Because Basic authentication involves the cleartext transmission of
+        //# passwords, it SHOULD NOT be used (without enhancements such as HTTPS
+        //# [RFC2818]) to protect sensitive or valuable information.
+        if !is_https && !is_loopback {
             return;
         }
 
-        if let Some((login, password)) = self.lookup(host) {
-            let encoded = base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                format!("{login}:{password}"),
-            );
-            if let Ok(mut val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
-                val.set_sensitive(true);
-                headers.insert(AUTHORIZATION, val);
-            }
+        //= references/rfc/rfc9110.txt#section-11.6.2
+        //# The "Authorization" header field allows a user agent to authenticate
+        //# itself with an origin server -- usually, but not necessarily, after
+        //# receiving a 401 (Unauthorized) response.  Its value consists of
+        //# credentials containing the authentication information of the user
+        //# agent for the realm of the resource being requested.
+        if let Some((login, password)) = self.lookup(host)
+            && let Ok(val) = crate::proxy_credential::basic_auth_header_value(login, password)
+        {
+            headers.insert(AUTHORIZATION, val);
         }
     }
 }
@@ -402,6 +423,13 @@ mod tests {
         assert_eq!(netrc.lookup("example.com"), Some(("user1", "pass1")));
     }
 
+    //= references/rfc/rfc9110.txt#section-11.6.2
+    //= type=test
+    //# The "Authorization" header field allows a user agent to authenticate
+    //# itself with an origin server -- usually, but not necessarily, after
+    //# receiving a 401 (Unauthorized) response.  Its value consists of
+    //# credentials containing the authentication information of the user
+    //# agent for the realm of the resource being requested.
     #[test]
     fn netrc_sets_basic_auth() {
         use http::Uri;
@@ -605,6 +633,11 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc7617.txt#section-4
+    //= type=test
+    //# Because Basic authentication involves the cleartext transmission of
+    //# passwords, it SHOULD NOT be used (without enhancements such as HTTPS
+    //# [RFC2818]) to protect sensitive or valuable information.
     #[test]
     fn credentials_rejects_plaintext_http() {
         use http::Uri;
@@ -746,5 +779,74 @@ mod tests {
         ] {
             let _ = Netrc::parse(input);
         }
+    }
+
+    #[test]
+    fn netrc_apply_enforces_rfc7617_colon_ctl_and_utf8_encoding() {
+        let pound = String::from_utf8(vec![b'1', b'2', b'3', 0xC2, 0xA3]).unwrap();
+        let netrc = Netrc::parse(&format!(
+            "machine utf8.example login test password {pound}\n\
+             machine colon-user.example login bad:user password ok\n\
+             machine colon-secret.example login gooduser password a:b:c\n\
+             machine ctl-secret.example login gooduser password \"line1\\nline2\"\n\
+             machine ctl-user.example login \"bad\\tuser\" password ok\n"
+        ));
+
+        // RFC 7617 Section 2.1 UTF-8 test vector + sensitive marking.
+        let utf8_uri: Uri = "https://utf8.example/path".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &utf8_uri);
+        let auth = headers.get(AUTHORIZATION).unwrap();
+        assert_eq!(auth.to_str().unwrap(), "Basic dGVzdDoxMjPCow==");
+        assert!(auth.is_sensitive());
+
+        // Colon in password is valid.
+        let colon_secret_uri: Uri = "https://colon-secret.example/path".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &colon_secret_uri);
+        assert_eq!(
+            headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
+            "Basic Z29vZHVzZXI6YTpiOmM="
+        );
+
+        // Colon in login or CTL in login/password must never emit an invalid Basic header.
+        for host in [
+            "https://colon-user.example/path",
+            "https://ctl-secret.example/path",
+            "https://ctl-user.example/path",
+        ] {
+            let uri: Uri = host.parse().unwrap();
+            let mut headers = HeaderMap::new();
+            netrc.apply(&mut headers, &uri);
+            assert!(
+                !headers.contains_key(AUTHORIZATION),
+                "invalid RFC 7617 credentials should not emit Authorization for {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn netrc_canonicalizes_ipv6_and_mixed_case_schemes() {
+        let netrc = Netrc::parse(
+            "machine [2001:0DB8:0:0:0:0:0:1] login v6user password v6sec\n\
+             machine ::1 login loopuser password loopsec\n\
+             machine localhost login localuser password localsec\n",
+        );
+
+        let compressed_v6: Uri = "HTTPS://[2001:db8::1]:8443/path".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &compressed_v6);
+        assert!(headers.contains_key(AUTHORIZATION));
+
+        let expanded_loopback: Uri = "http://[0:0:0:0:0:0:0:1]:8080/path".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &expanded_loopback);
+        assert!(headers.contains_key(AUTHORIZATION));
+
+        // Non-HTTP(S) scheme must never receive HTTP Basic credentials even on localhost.
+        let ftp_uri: Uri = "ftp://localhost/file".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        netrc.apply(&mut headers, &ftp_uri);
+        assert!(!headers.contains_key(AUTHORIZATION));
     }
 }
