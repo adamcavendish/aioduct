@@ -411,9 +411,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Force a specific HTTP version.
     ///
-    /// On an HTTP/3-enabled client, `Version::HTTP_3` uses an eligible
-    /// Alt-Svc endpoint or dials the HTTPS origin over QUIC. DNS and QUIC
-    /// setup errors propagate to the caller for that attempt.
+    /// Explicit HTTP/1.x and HTTP/2 requests use TCP even when the client
+    /// prefers HTTP/3. On an HTTP/3-enabled client, `Version::HTTP_3` uses
+    /// QUIC at the original HTTPS service for a load-balanced origin. Other
+    /// direct HTTPS requests for HTTP/3 can use an eligible Alt-Svc endpoint.
+    /// DNS and QUIC setup errors propagate to the caller for that attempt.
     pub fn version(mut self, version: Version) -> Self {
         self.version = Some(version);
         self

@@ -188,17 +188,6 @@ impl DispatchRoutePlan {
             (probe_key, None)
         };
 
-        // An explicit H3 request must never escape to the ordinary QUIC pool.
-        // Automatic Alt-Svc upgrades are optional and stay on TCP for now.
-        let requires_h3 = effective_protocol == ProtocolHint::Http3;
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let requires_h3 =
-            requires_h3 || (is_https && effective_protocol == ProtocolHint::Auto && core.prefer_h3);
-        if balanced && requires_h3 {
-            return Err(AioductError::Unsupported(
-                "HTTP/3 does not support client-side load balancing".into(),
-            ));
-        }
         if effective_protocol == ProtocolHint::Http3 {
             validate_http3_support(core, mode, is_proxied, is_https)?;
         }

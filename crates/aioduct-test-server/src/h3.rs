@@ -1,46 +1,64 @@
-use std::net::SocketAddr;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use http::{Request, Response, StatusCode};
+use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig};
 use rustls::pki_types::CertificateDer;
+use tokio::net::{TcpListener, UdpSocket as TokioUdpSocket};
 
 use crate::ConnectionCounter;
 use crate::tls::{crypto_provider, generate_self_signed, install_crypto_provider};
 
+/// Reserve a common loopback port before starting either the TLS or the QUIC peer.
+pub async fn bind_tcp_and_udp() -> (TcpListener, TokioUdpSocket) {
+    let mut busy = Vec::new();
+    for _ in 0..64 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        match TokioUdpSocket::bind(addr).await {
+            Ok(udp) => return (tcp, udp),
+            Err(err) if err.kind() == ErrorKind::AddrInUse => busy.push(tcp),
+            Err(err) => panic!("failed to bind UDP socket on {addr}: {err}"),
+        }
+    }
+    panic!("failed to bind a matching TCP/UDP loopback port pair after 64 attempts");
+}
+
 pub type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-pub type H3Handler =
-    dyn Fn(http::Request<()>, Bytes) -> (http::StatusCode, Bytes) + Send + Sync + 'static;
+pub type H3Handler = dyn Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + 'static;
 
-fn loopback_transport() -> Arc<h3_quinn::quinn::TransportConfig> {
-    let mut transport = h3_quinn::quinn::TransportConfig::default();
+fn loopback_transport() -> Arc<TransportConfig> {
+    let mut transport = TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(25));
     Arc::new(transport)
 }
 
 pub async fn h3_server() -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
-    h3_server_with(|_req, _body| (http::StatusCode::OK, Bytes::new())).await
+    h3_server_with(|_req, _body| (StatusCode::OK, Bytes::new())).await
 }
 
 pub async fn h3_server_with(
-    handler: impl Fn(http::Request<()>, Bytes) -> (http::StatusCode, Bytes)
-    + Send
-    + Sync
-    + Clone
-    + 'static,
+    handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     h3_server_on("127.0.0.1:0".parse().unwrap(), handler).await
 }
 
 pub async fn h3_server_on(
     bind: SocketAddr,
-    handler: impl Fn(http::Request<()>, Bytes) -> (http::StatusCode, Bytes)
-    + Send
-    + Sync
-    + Clone
-    + 'static,
+    handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    h3_server_on_socket(UdpSocket::bind(bind).unwrap(), handler).await
+}
+
+fn server_endpoint(
+    socket: UdpSocket,
+    transport: Arc<TransportConfig>,
+) -> (Endpoint, CertificateDer<'static>) {
     install_crypto_provider();
 
     let cert = generate_self_signed(&["localhost"]);
@@ -55,12 +73,26 @@ pub async fn h3_server_on(
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     server_tls_config.max_early_data_size = 0;
 
-    let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
-        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
+    let mut server_config = ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
-    server_config.transport_config(loopback_transport());
+    server_config.transport_config(transport);
+    let endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        socket,
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    (endpoint, cert_der)
+}
 
-    let endpoint = h3_quinn::quinn::Endpoint::server(server_config, bind).unwrap();
+/// Start an HTTP/3 peer on a socket reserved alongside another listener.
+pub async fn h3_server_on_socket(
+    socket: UdpSocket,
+    handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    let (endpoint, cert_der) = server_endpoint(socket, loopback_transport());
     let addr = endpoint.local_addr().unwrap();
 
     let counter = ConnectionCounter::new();
@@ -98,7 +130,6 @@ pub async fn h3_server_on(
 
                         let mut body_buf = Vec::new();
                         while let Some(mut chunk) = stream.recv_data().await.unwrap_or(None) {
-                            use bytes::Buf;
                             body_buf.extend_from_slice(chunk.chunk());
                             chunk.advance(chunk.remaining());
                         }
@@ -106,7 +137,7 @@ pub async fn h3_server_on(
 
                         let (status, resp_body) = handler(req, req_body);
 
-                        let resp = http::Response::builder().status(status).body(()).unwrap();
+                        let resp = Response::builder().status(status).body(()).unwrap();
                         if stream.send_response(resp).await.is_err() {
                             return;
                         }
@@ -127,67 +158,56 @@ pub async fn h3_server_streaming<H, F>(
     handler: H,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
 where
-    H: Fn(http::Request<()>, H3RequestStream) -> F + Send + Sync + Clone + 'static,
-    F: std::future::Future<Output = ()> + Send + 'static,
+    H: Fn(Request<()>, H3RequestStream) -> F + Send + Sync + Clone + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
-    h3_server_streaming_with_transport_config(
+    h3_server_streaming_on_socket(UdpSocket::bind("127.0.0.1:0").unwrap(), handler).await
+}
+
+/// Start a streaming HTTP/3 peer on a reserved UDP socket.
+pub async fn h3_server_streaming_on_socket<H, F>(
+    socket: UdpSocket,
+    handler: H,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
+where
+    H: Fn(Request<()>, H3RequestStream) -> F + Send + Sync + Clone + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    h3_server_streaming_on_socket_with_transport(
+        socket,
         move |request, stream, _connection| handler(request, stream),
-        None,
+        loopback_transport(),
     )
     .await
 }
 
 pub async fn h3_server_streaming_with_transport<H, F>(
-    transport: Arc<h3_quinn::quinn::TransportConfig>,
+    transport: Arc<TransportConfig>,
     handler: H,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
 where
-    H: Fn(http::Request<()>, H3RequestStream, h3_quinn::quinn::Connection) -> F
-        + Send
-        + Sync
-        + Clone
-        + 'static,
-    F: std::future::Future<Output = ()> + Send + 'static,
+    H: Fn(Request<()>, H3RequestStream, Connection) -> F + Send + Sync + Clone + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
-    h3_server_streaming_with_transport_config(handler, Some(transport)).await
+    h3_server_streaming_on_socket_with_transport(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        handler,
+        transport,
+    )
+    .await
 }
 
-async fn h3_server_streaming_with_transport_config<H, F>(
+/// Start a streaming HTTP/3 peer on a reserved socket with custom QUIC limits.
+pub async fn h3_server_streaming_on_socket_with_transport<H, F>(
+    socket: UdpSocket,
     handler: H,
-    transport: Option<Arc<h3_quinn::quinn::TransportConfig>>,
+    transport: Arc<TransportConfig>,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter)
 where
-    H: Fn(http::Request<()>, H3RequestStream, h3_quinn::quinn::Connection) -> F
-        + Send
-        + Sync
-        + Clone
-        + 'static,
-    F: std::future::Future<Output = ()> + Send + 'static,
+    H: Fn(Request<()>, H3RequestStream, Connection) -> F + Send + Sync + Clone + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
-    install_crypto_provider();
-
-    let cert = generate_self_signed(&["localhost"]);
-    let cert_der = cert.cert_der.clone();
-
-    let mut server_tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
-        .unwrap();
-    server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    server_tls_config.max_early_data_size = 0;
-
-    let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
-        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
-    ));
-    if let Some(transport) = transport {
-        server_config.transport_config(transport);
-    } else {
-        server_config.transport_config(loopback_transport());
-    }
-    let endpoint =
-        h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let (endpoint, cert_der) = server_endpoint(socket, transport);
     let addr = endpoint.local_addr().unwrap();
 
     let counter = ConnectionCounter::new();
@@ -233,29 +253,10 @@ where
 }
 
 pub async fn h3_server_stop_sending(
-    handler: impl Fn(http::Request<()>) -> (http::StatusCode, Bytes) + Send + Sync + Clone + 'static,
+    handler: impl Fn(Request<()>) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
-    install_crypto_provider();
-
-    let cert = generate_self_signed(&["localhost"]);
-    let cert_der = cert.cert_der.clone();
-
-    let mut server_tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
-        .unwrap();
-    server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    server_tls_config.max_early_data_size = 0;
-
-    let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
-        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
-    ));
-    server_config.transport_config(loopback_transport());
-
-    let endpoint =
-        h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (endpoint, cert_der) = server_endpoint(socket, loopback_transport());
     let addr = endpoint.local_addr().unwrap();
 
     let counter = ConnectionCounter::new();
@@ -295,7 +296,7 @@ pub async fn h3_server_stop_sending(
 
                         let (status, resp_body) = handler(req);
 
-                        let resp = http::Response::builder().status(status).body(()).unwrap();
+                        let resp = Response::builder().status(status).body(()).unwrap();
                         if stream.send_response(resp).await.is_err() {
                             return;
                         }

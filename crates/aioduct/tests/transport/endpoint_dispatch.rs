@@ -17,6 +17,9 @@ use http_body_util::StreamBody;
 use hyper::body::Frame;
 use smol::channel;
 
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+mod h3;
+
 // Acknowledge the publication on the next poll of the answer stream. Tests can
 // change the view at a specific point without sleeping through a refresh period.
 struct Answers {

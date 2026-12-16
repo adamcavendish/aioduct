@@ -1,10 +1,10 @@
 use std::io;
 
 use super::{
-    A, Arc, B, Bytes, Duration, HttpEngine, Peer, StatusCode, TcpConnector, TokioRuntime, Trace,
-    Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer, one_shot,
-    pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls, verify_tls_policy,
-    zero_wait_alias,
+    A, Arc, B, Bytes, Duration, HttpEngine, HttpEngineBuilder, Peer, StatusCode, TcpConnector,
+    TokioRuntime, Trace, Version, assert_alias_occupancy, cancel_after_submission, get, h2_peer,
+    one_shot, pause_b_dns_after, recovery, refund_while_signing, reply, retry, tls,
+    verify_tls_policy, zero_wait_alias,
 };
 use bytes::Buf;
 
@@ -405,13 +405,10 @@ async fn one_shot_h3_returns_421_and_excludes_the_alias() {
     one_shot(&peer(true).await).await;
 }
 
-#[tokio::test]
-async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
-    let tcp = h2_peer(false).await;
-    let quic = peer(false).await;
+fn alt_svc_client(tcp: &Peer, quic: &Peer) -> HttpEngineBuilder<TokioRuntime, TcpConnector> {
     let tcp_addr = tcp.addr;
     let quic_addr = quic.addr;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::with_extra_roots(&[
             tcp.root.clone(),
             quic.root.clone(),
@@ -419,7 +416,7 @@ async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
         .resolver(move |request: aioduct::ResolveRequest| {
             let addr = match request.host.as_str() {
                 "edge.pool.test" => {
-                    assert_eq!(request.port, 443);
+                    assert!(request.port == 443 || request.port == tcp_addr.port());
                     quic_addr
                 }
                 A | B => tcp_addr,
@@ -429,8 +426,15 @@ async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
         })
         .alt_svc_h3(true)
         .unwrap()
-        .retry(retry().max_retries(1))
         .timeout(Duration::from_secs(5))
+}
+
+#[tokio::test]
+async fn tokio_coalesced_421_advertisement_is_ignored_for_retry_and_next_get() {
+    let tcp = h2_peer(false).await;
+    let quic = peer(false).await;
+    let client = alt_svc_client(&tcp, &quic)
+        .retry(retry().max_retries(1))
         .build()
         .unwrap();
 
@@ -439,26 +443,60 @@ async fn coalesced_421_advertisement_routes_the_retry_and_next_get() {
         let response = client.get(&tcp.url(B, path)).unwrap().send().await.unwrap();
         assert_eq!(
             (response.status(), response.version()),
-            (StatusCode::OK, Version::HTTP_3),
+            (StatusCode::OK, Version::HTTP_2),
             "{path}"
         );
         response.bytes().await.unwrap();
     }
     assert_eq!(get(&tcp, &client, A, "/again").await, StatusCode::OK);
     let wire = tcp.requests();
-    assert_eq!(wire.len(), 3, "{wire:?}");
+    assert_eq!(wire.len(), 5, "{wire:?}");
     assert_eq!(
         (wire[1].host.as_str(), wire[1].status),
         (B, StatusCode::MISDIRECTED_REQUEST)
     );
     assert_eq!(wire[0].connection, wire[1].connection);
-    assert_eq!(wire[0].connection, wire[2].connection);
+    assert_ne!(wire[0].connection, wire[2].connection);
+    assert_eq!(wire[2].connection, wire[3].connection);
+    assert_eq!(wire[0].connection, wire[4].connection);
+    assert!(quic.requests().is_empty());
+}
+
+#[tokio::test]
+async fn tokio_coalesced_421_removes_only_the_requesting_origins_service() {
+    let tcp = h2_peer(false).await;
+    let quic = peer(false).await;
+    let client = alt_svc_client(&tcp, &quic).build().unwrap();
+
+    // Warm TCP for B and QUIC for A. Both origins advertise the same service.
+    for host in [B, A] {
+        assert_eq!(
+            get(&tcp, &client, host, "/advertise/edge.pool.test").await,
+            StatusCode::OK
+        );
+    }
+    for (host, expected) in [
+        (A, StatusCode::OK),
+        (B, StatusCode::MISDIRECTED_REQUEST),
+        (A, StatusCode::OK),
+    ] {
+        let response = client
+            .get(&tcp.url(host, "/on-alt"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            (response.version(), response.status()),
+            (Version::HTTP_3, expected)
+        );
+        response.bytes().await.unwrap();
+    }
+    assert_eq!(get(&tcp, &client, B, "/next").await, StatusCode::OK);
     let wire = quic.requests();
-    assert_eq!(wire.len(), 2, "{wire:?}");
-    assert!(
-        wire.iter()
-            .all(|r| r.host == B && r.status == StatusCode::OK)
-    );
+    assert_eq!(wire.len(), 3, "{wire:?}");
+    assert_eq!(wire[0].connection, wire[1].connection);
+    assert_eq!(wire[0].connection, wire[2].connection);
 }
 
 #[tokio::test]

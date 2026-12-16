@@ -63,6 +63,7 @@ impl Pair {
             admission,
             endpoints,
             addrs,
+            DispatchDeadline::default(),
             || true,
             || panic!("unexpected new handshake"),
         )
@@ -78,6 +79,7 @@ impl Pair {
         admission: TcpAdmission<BoxBodySend>,
         endpoints: &Endpoints,
         addrs: &[SocketAddr],
+        deadline: DispatchDeadline,
         is_current: impl Fn() -> bool,
         on_quic_complete: impl FnOnce(),
     ) -> Result<Option<H3Acquisition>, AioductError> {
@@ -89,6 +91,7 @@ impl Pair {
             dials,
             &mut active,
             DialTarget {
+                deadline,
                 addrs,
                 server_name: "localhost",
                 is_current,
@@ -111,6 +114,7 @@ impl Pair {
             admission,
             self.endpoints(),
             &[self.service.a.address, self.b.address],
+            DispatchDeadline::default(),
             || true,
             || {},
         )
@@ -161,6 +165,7 @@ impl Pair {
                 admission,
                 endpoints,
                 &addresses,
+                DispatchDeadline::default(),
                 is_current,
                 on_quic_complete,
             )
@@ -284,6 +289,7 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
         dials,
         &mut active,
         DialTarget {
+            deadline: Default::default(),
             addrs: &addresses,
             server_name: "localhost",
             is_current: || true,
@@ -461,6 +467,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
         dials,
         &mut active,
         DialTarget {
+            deadline: Default::default(),
             addrs: &addrs,
             server_name: "localhost",
             is_current: || true,
@@ -613,6 +620,81 @@ async fn tokio_h3_cold_refusal_claims_an_existing_warm_sender() {
     assert_eq!(pool.snapshot().in_flight_requests, 2);
     drop(reused);
     assert_eq!(pool.snapshot().in_flight_requests, 1);
+    until(|| pool.snapshot().connections == 1).await;
+}
+
+#[tokio::test]
+async fn tokio_managed_h3_expired_dial_cannot_start_a_backup() {
+    let pair = Pair::new(2);
+    let service = &pair.service;
+    let admission = acquire::<TokioRuntime, _>(service.pool(), &service.key, service.a)
+        .await
+        .unwrap();
+    let (deadline, expire) = dial_deadline();
+    let addresses = [service.a.address, pair.b.address];
+    let dial = pair.connect(
+        admission,
+        pair.endpoints(),
+        &addresses,
+        deadline,
+        || true,
+        || panic!("unexpected new handshake"),
+    );
+    let (result, ()) = timeout(
+        Duration::from_secs(5),
+        join(pin!(dial), async {
+            let incoming = service.peer.accept().await.unwrap();
+            expire();
+            incoming.refuse();
+        }),
+    )
+    .await
+    .unwrap();
+    let Err(error) = result else {
+        panic!("expired dial must fail")
+    };
+    assert!(matches!(
+        error.inner().unwrap_or(&error),
+        AioductError::ConnectTimeout
+    ));
+    assert!(poll(&mut pin!(pair.backup.accept())).is_pending());
+}
+
+#[tokio::test]
+async fn tokio_managed_h3_expired_warm_handoff_returns_its_stream_credit() {
+    let (pair, warm, _peer) = Pair::with_warm_first(2).await;
+    let service = &pair.service;
+    let pool = service.pool();
+    let admission = next(pool, &service.key).await;
+    assert_eq!(address(&admission), pair.b.address);
+    // A refusal and the resulting warm handoff can finish in a single poll,
+    // after the outer timer last ran.
+    let (deadline, expire) = dial_deadline();
+    let addresses = [service.a.address, pair.b.address];
+    let dial = pair.connect(
+        admission,
+        pair.endpoints(),
+        &addresses,
+        deadline,
+        || true,
+        || panic!("unexpected new handshake"),
+    );
+    let (result, ()) = timeout(
+        Duration::from_secs(5),
+        join(pin!(dial), async {
+            let incoming = pair.backup.accept().await.unwrap();
+            expire();
+            incoming.refuse();
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+    assert_eq!(pool.snapshot().in_flight_requests, 1);
+    assert_eq!(
+        reuse(pool, &service.key, service.a).await.physical_id,
+        warm.physical_id
+    );
     until(|| pool.snapshot().connections == 1).await;
 }
 
@@ -902,6 +984,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
         dials,
         &mut active,
         DialTarget {
+            deadline: Default::default(),
             addrs: &[v6.address, service.a.address],
             server_name: "localhost",
             is_current: || true,

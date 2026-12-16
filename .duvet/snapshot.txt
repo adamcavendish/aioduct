@@ -815,6 +815,13 @@ SPECIFICATION: references/rfc/rfc7838.txt
     TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
     TEXT[implementation,test]:    that origin.
 
+  SECTION: [The 421 (Misdirected Request) HTTP Status Code](#section-6)
+    TEXT[!MUST,implementation,test]:    Clients receiving 421 (Misdirected Request) from an alternative
+    TEXT[!MUST,implementation,test]:    service MUST remove the corresponding entry from its alternative
+    TEXT[!MUST,implementation,test]:    service cache (see Section 2.2) for that origin.
+    TEXT[!MUST,implementation,test]:    An Alt-Svc header field in a 421 (Misdirected Request) response MUST
+    TEXT[!MUST,implementation,test]:    be ignored.
+
 SPECIFICATION: references/rfc/rfc7858.txt
   SECTION: [Session Initiation](#section-3.1)
     TEXT[!MUST,implementation,test]:    By default, a DNS client desiring privacy from DNS over TLS from a

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use crate::body::BoxBodySend;
+use crate::client::DispatchDeadline;
 use crate::endpoint_discovery::membership::canonical_address;
 use crate::error::AioductError;
 use crate::observer::{ConnectionObservationOwner, TransportKind};
@@ -107,7 +108,12 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     let admission = request_streams.admission().clone();
     let result = lifecycle::until_quinn_ends(&lifecycle.quinn, h3::client::new(h3_conn)).await;
     let (mut driver, send_request) = result
-        .unwrap_or_else(|outcome| Err(lifecycle::quinn_cause(outcome)))
+        .unwrap_or_else(|outcome| {
+            Err(lifecycle::setup_driver_cause(
+                outcome,
+                driver_connection.close_reason(),
+            ))
+        })
         .map_err(|e| {
             let e = lifecycle::prefer_quinn_cause(e, &lifecycle.quinn);
             let error = lifecycle::connection_error(e);
@@ -206,12 +212,20 @@ pub(crate) struct DialTarget<'a, F> {
     pub(crate) addrs: &'a [SocketAddr],
     pub(crate) server_name: &'a str,
     pub(crate) is_current: F,
+    pub(crate) deadline: DispatchDeadline,
 }
 
 /// Only a fresh sender still needs publication and an exchange tracker.
 pub(crate) enum H3Acquisition {
     Fresh(PooledConnection<BoxBodySend>),
     Reuse(PooledConnection<BoxBodySend>),
+}
+
+/// A managed alternative can fall back to TCP on connectivity failure.
+/// The race attaches the failed peer to its final handshake error.
+pub(crate) fn permits_tcp_fallback(error: &AioductError) -> bool {
+    let error = error.inner().unwrap_or(error);
+    matches!(error, AioductError::ConnectTimeout) || handshake::retryable(error)
 }
 
 /// An ordinary Alt-Svc handshake can finish after the advertisement expires.
@@ -261,6 +275,9 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     let server_name = target.server_name;
     let connected = if member.is_some() {
         let connect = |ticket, addr| async move {
+            // A failed attempt and its successor can share one outer poll.
+            // Check after the observer callback, before touching the socket.
+            target.deadline.check()?;
             match endpoints {
                 Endpoints::Shared(shared) => shared.connect::<R>(ticket, addr, server_name).await,
                 Endpoints::Exclusive(config) => {
@@ -280,7 +297,11 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
             Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
                 Ok(Some(((handshake, candidate), addr)))
             }
-            Ok(BalancedDial::Reuse(sender)) => return Ok(Some(H3Acquisition::Reuse(*sender))),
+            Ok(BalancedDial::Reuse(sender)) => {
+                // Dropping a late handoff returns its unsubmitted stream credit.
+                target.deadline.check()?;
+                return Ok(Some(H3Acquisition::Reuse(*sender)));
+            }
             Ok(BalancedDial::Reroute) => return Ok(None),
             Err(error) => Err(error),
         }
@@ -366,30 +387,49 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     // Ordinary Alt-Svc freshness only governs the start of a dial. A managed
     // route must also survive H3 setup and the final observer callback.
     let route_lost = || member.is_some() && !route_is_current();
-    let setup = connect_h3_with_group::<R>(handshake, observation, candidate.group());
-    let mut setup = pin!(dials.while_current::<R, _>(setup));
-    let Some(result) = poll_fn(|cx| {
-        if route_lost() {
-            Poll::Ready(None)
-        } else {
-            setup.as_mut().poll(cx)
-        }
-    })
-    .await
-    else {
-        return Ok(None);
+    // As for TCP handshakes, let the membership race borrow the pinned
+    // setup future instead of moving its full state through each wrapper.
+    let id = candidate.physical_id();
+    let result = {
+        let setup = pin!(connect_h3_with_group::<R>(
+            handshake,
+            observation,
+            candidate.group()
+        ));
+        let mut setup = pin!(dials.while_current::<R, _>(setup));
+        poll_fn(|cx| {
+            if route_lost() {
+                Poll::Ready(None)
+            } else {
+                setup.as_mut().poll(cx)
+            }
+        })
+        .await
     };
-    let mut pooled = result?;
-    if route_lost() {
-        return Ok(None);
+    if let Some(result) = result {
+        let mut pooled = result.map_err(|error| error.with_remote_addr(addr))?;
+        if route_lost() {
+            return Ok(None);
+        }
+        // Setup and observation callbacks may complete in one long poll.
+        // Check again before claiming the first exchange or publishing a sender.
+        target
+            .deadline
+            .check()
+            .map_err(|error| error.with_remote_addr(addr))?;
+        pooled.peer_chain = peer_chain;
+        pooled.remote_addr = Some(addr);
+        // Attaching claims the first exchange under the publication lock.
+        if candidate.attach(&mut pooled) {
+            return Ok(Some(H3Acquisition::Fresh(pooled)));
+        }
+    } else {
+        drop(candidate);
     }
-    pooled.peer_chain = peer_chain;
-    // Attaching claims the first exchange under the publication lock.
-    // An expired or replaced generation must never publish a sender.
-    pooled.remote_addr = Some(addr);
-    Ok(candidate
-        .attach(&mut pooled)
-        .then_some(H3Acquisition::Fresh(pooled)))
+    if member.is_some() && route_is_current() {
+        dials.release_withdrawn(id).await;
+    }
+    Ok(None)
 }
 
 fn h3_candidate_addrs<'a>(

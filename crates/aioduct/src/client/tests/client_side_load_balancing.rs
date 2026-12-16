@@ -321,46 +321,19 @@ fn tokio_load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
 
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[tokio::test]
-async fn tokio_managed_https_skips_alt_svc_and_rejects_required_h3() {
-    use aioduct_test_server::tls::tls_h2_server_with;
-    use http_body_util::Full;
-
-    let (addr, cert, peer) = tls_h2_server_with(|_| async {
-        Ok(http::Response::builder()
-            .header("alt-svc", "h3=\":443\"")
-            .body(Full::new(bytes::Bytes::from_static(b"origin")))
-            .unwrap())
-    })
-    .await;
-    let builder = || {
-        crate::TokioClient::builder()
-            .client_side_load_balancing(Default::default())
-            .resolve("localhost", addr)
-            .tls(crate::tls::RustlsConnector::with_extra_roots(&[
-                crate::Certificate::from_der(cert.to_vec()),
-            ]))
-            .timeout(Duration::from_secs(2))
-    };
-    let client = builder().alt_svc_h3(true).unwrap().build().unwrap();
-    let url = "https://localhost/";
-    for _ in 0..2 {
-        let response = client.get(url).unwrap().send().await.unwrap();
-        assert_eq!(response.version(), http::Version::HTTP_2);
-        assert_eq!(response.text().await.unwrap(), "origin");
-    }
+async fn tokio_managed_https_requires_an_enabled_h3_transport() {
+    let client = crate::TokioClient::builder()
+        .client_side_load_balancing(Default::default())
+        .build()
+        .unwrap();
     let error = client
-        .get(url)
+        .get("https://localhost/")
         .unwrap()
         .version(http::Version::HTTP_3)
         .send()
         .await
         .unwrap_err();
     check_route_error(error, "HTTP/3");
-    let preferred = builder().http3(true).unwrap().build().unwrap();
-    let error = preferred.get(url).unwrap().send().await.unwrap_err();
-    check_route_error(error, "HTTP/3");
-    assert_eq!(peer.connections(), 1);
-    assert_eq!(peer.requests(), 2);
 }
 
 #[cfg(feature = "smol")]

@@ -30,6 +30,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         };
         let capacity = CapacityKey::from(&self.key);
         let warm = Candidates::Warm {
+            auto_h1: None,
             exclude: self.member,
             within: Some(within),
         };
@@ -83,16 +84,18 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
             let allowed: HashSet<_> = addrs.iter().copied().map(canonical_address).collect();
             let reuse = self.reuse_family.is_some();
             eligible.reserve(allowed.len());
-            let (mut order, warm) =
-                self.pool
-                    .lock_state()
-                    .dial_order(&self.key, first, reuse, |member| {
-                        if !allowed.contains(&member.address) {
-                            return false;
-                        }
-                        eligible.insert(member);
-                        true
-                    });
+            let (mut order, warm) = self.pool.lock_state().dial_order(
+                &self.key,
+                first,
+                Candidates::for_request(reuse, None),
+                |member| {
+                    if !allowed.contains(&member.address) {
+                        return false;
+                    }
+                    eligible.insert(member);
+                    true
+                },
+            );
             if !allowed.contains(&first.address) {
                 // An unavailable local socket family must not hold the only slot.
                 self.first.get_mut().take();
@@ -111,6 +114,10 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         let within = Some(eligible);
         let connect = &connect;
         let is_current = &is_current;
+        // Keep the single-address path allocation-free. The race can drop
+        // several attempts at once when the entire DNS generation changes.
+        let mut first_id = None;
+        let mut backups = Vec::new();
         let outcome = {
             let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
                 &order,
@@ -124,6 +131,11 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                     let Acquired::Dial(reservation) = resource else {
                         return ControlFlow::Break(Winner::Warm(resource));
                     };
+                    if first_id.is_none() {
+                        first_id = Some(reservation.id);
+                    } else {
+                        backups.push(reservation.id);
+                    }
                     ControlFlow::Continue(async move {
                         let (candidate, ticket, observe) = match reservation.begin() {
                             Ok(parts) => parts,
@@ -181,6 +193,14 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
             })
             .await?
         };
+        // A withdrawn candidate may still own the only physical slot.
+        // Release the race futures first, then wait only for our own teardown.
+        // Losing an advertisement instead switches to a separate TCP key.
+        if outcome.is_none() && is_current() {
+            for id in first_id.into_iter().chain(backups) {
+                self.release_withdrawn(id).await;
+            }
+        }
         Ok(self.finish_race(active, outcome))
     }
 }

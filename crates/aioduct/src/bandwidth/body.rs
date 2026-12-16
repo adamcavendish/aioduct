@@ -109,6 +109,8 @@ where
 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 mod tests {
     use std::pin::pin;
+    #[cfg(feature = "tokio")]
+    use std::sync::Arc;
 
     use http_body_util::{BodyExt, Full};
 
@@ -188,9 +190,10 @@ mod tests {
             let out = rt.block_on(async { body.as_mut().collect().await.unwrap().to_bytes() });
             assert_eq!(out.len(), 1000);
         });
-        // Standalone methods stay on `clock::monotonic_nanos()` and never panic
-        // after `FakeRuntime::enter` exits; drain any tiny wall-clock trickle
-        // before entering `rt1`.
+        // Freeze only the standalone clock after leaving FakeRuntime. Otherwise
+        // building rt1 can refill the drained bucket before Tokio takes over.
+        let now = crate::clock::monotonic_nanos();
+        let _clock = crate::clock::install_test_clock(Arc::new(move || now));
         let _ = clone.try_consume(1000);
         assert!(clone.wait_duration(1000) > Duration::ZERO);
 

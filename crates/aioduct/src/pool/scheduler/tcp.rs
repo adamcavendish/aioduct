@@ -87,6 +87,7 @@ impl<T> Scheduler<T> {
     ) -> DialCandidates<T> {
         DialCandidates {
             reuse_family: None,
+            auto_h1: None,
             member: first.as_ref().and_then(|r| r.member),
             dial_protocol: DialProtocol::Negotiate,
             pool: self.clone(),
@@ -463,6 +464,9 @@ impl<T> Lease<T> {
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
     member: Option<PoolMember>,
+    // A version retry can reclaim a warm Auto H1 during the initial race.
+    // Its own reservations and any FIFO ticket still use the HTTP/1.1 key.
+    pub(in crate::pool) auto_h1: Option<Box<PoolKey>>,
     pub(in crate::pool) reuse_family: Option<crate::AddressFamily>,
     dial_protocol: DialProtocol,
     pool: Scheduler<T>,

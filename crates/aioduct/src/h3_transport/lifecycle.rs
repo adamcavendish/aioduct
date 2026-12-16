@@ -4,12 +4,15 @@
 //! separate registries revoke request/response owners. Quinn's protocol core,
 //! routing entries and I/O still have independent disposal obligations.
 
-use super::driver::{Driver, DriverExit};
-use super::endpoint::Connection;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
+use quinn::ConnectionError as QuinnConnectionError;
+
+use super::driver::{Driver, DriverExit};
+use super::endpoint::Connection;
+use super::handshake::driver_can_explain;
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::task_group::TaskGroup;
 
@@ -52,10 +55,8 @@ impl Lifecycle {
         // group cancellation. Both orders represent the same pool retirement.
         let cause = match &cause {
             h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(e))
-                if matches!(
-                    e.downcast_ref(),
-                    Some(quinn::ConnectionError::LocallyClosed)
-                ) && self.tasks.retired_by_pool() =>
+                if matches!(e.downcast_ref(), Some(QuinnConnectionError::LocallyClosed))
+                    && self.tasks.retired_by_pool() =>
             {
                 pool_retired()
             }
@@ -128,7 +129,7 @@ impl Drop for DriverOutcome {
             let cause = failed_driver_cause(&self.lifecycle.quinn).unwrap_or_else(|| {
                 if self.lifecycle.tasks.retired_by_pool() {
                     match self.connection.close_reason() {
-                        None | Some(quinn::ConnectionError::LocallyClosed) => pool_retired(),
+                        None | Some(QuinnConnectionError::LocallyClosed) => pool_retired(),
                         Some(error) => transport_cause(error),
                     }
                 } else {
@@ -147,7 +148,7 @@ impl Drop for DriverOutcome {
 // Upstream h3's Error implementation has no source(). Keep its protocol value
 // for Display/classification while exposing the original typed transport cause.
 #[derive(Debug)]
-struct ConnectionFailure(h3::error::ConnectionError);
+pub(super) struct ConnectionFailure(pub(super) h3::error::ConnectionError);
 
 impl std::fmt::Display for ConnectionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -194,6 +195,20 @@ pub(super) async fn until_quinn_ends<F: Future>(
     }
 }
 
+/// The driver can wake before H3 polls a transport close already recorded
+/// by Quinn. A concurrent socket failure must not mask a fatal close.
+pub(super) fn setup_driver_cause(
+    outcome: Arc<DriverExit>,
+    reason: Option<QuinnConnectionError>,
+) -> h3::error::ConnectionError {
+    if let Some(reason) = reason
+        && !driver_can_explain(&reason)
+    {
+        return transport_cause(reason);
+    }
+    quinn_cause(outcome)
+}
+
 pub(super) fn quinn_cause(outcome: Arc<DriverExit>) -> h3::error::ConnectionError {
     match &*outcome {
         DriverExit::Finished(Some(error)) => transport_cause(error.clone()),
@@ -203,7 +218,7 @@ pub(super) fn quinn_cause(outcome: Arc<DriverExit>) -> h3::error::ConnectionErro
     }
 }
 
-pub(super) fn transport_cause(error: quinn::ConnectionError) -> h3::error::ConnectionError {
+pub(super) fn transport_cause(error: QuinnConnectionError) -> h3::error::ConnectionError {
     match super::quinn_adapter::convert_connection_error(error) {
         h3::quic::ConnectionErrorIncoming::Timeout => h3::error::ConnectionError::Timeout,
         cause => h3::error::ConnectionError::Remote(cause),
@@ -236,7 +251,9 @@ pub(super) fn prefer_quinn_cause(
     // timeout or peer application close that preceded a later driver failure.
     if let h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(source)) =
         &cause
-        && source.is::<quinn::ConnectionError>()
+        && source
+            .downcast_ref::<QuinnConnectionError>()
+            .is_some_and(driver_can_explain)
     {
         return failed_driver_cause(driver).unwrap_or(cause);
     }

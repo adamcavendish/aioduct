@@ -116,9 +116,10 @@ distinguishes a confirmed empty answer, expired stale addresses, failed
 readiness checks, isolation and an address-family mismatch.
 
 With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing),
-address selection and TCP fallback happen before submission and consume no
-HTTP retry attempts. A later retry follows the usual method, body and budget
-rules. A resolver without endpoint discovery returns `Unsupported`. The
+TCP and QUIC address races and [automatic fallback to TCP](http3.md#endpoint-selection)
+before submission consume no HTTP retry attempts. A later retry follows the
+usual method, body and budget rules. A resolver without endpoint discovery
+returns `Unsupported`. The
 default classifier stops there and `stale-if-error` cannot hide that error.
 
 ## Custom Classifier

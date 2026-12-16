@@ -42,7 +42,9 @@ looks for a compatible HTTP/2 connection on the requested origin, even if
 the request that opened it used a different protocol hint. A same-origin
 hit needs no DNS lookup for coalescing. The same ordering applies when an
 opportunistic HTTP/3 attempt falls back to TCP. An HTTP/1.1 sender cannot
-serve an explicit H2 request.
+serve an explicit H2 request. An explicit HTTP/1.x request, including
+`upgrade()`, can use an idle HTTP/1.1 sender on the automatic route. Its
+own dial requires HTTP/1.1 and returns the sender to that same route.
 
 After an `adaptive_h2c()` probe falls back to HTTP/1.1, the pool stores
 the connection under `Auto` on the same route. A queued adaptive request
@@ -65,10 +67,16 @@ from the request.
 ### Endpoint selection
 
 With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-enabled, the native TCP pool considers reusable connections and new dials
-together for each direct request to a named origin. It counts assigned dials,
-exclusive HTTP/1.1 requests and active HTTP/2 exchanges. Equal loads rotate
+enabled, the native pool considers reusable connections and new dials together
+for each direct request to a named origin. It counts assigned dials, exclusive
+HTTP/1.1 requests and active HTTP/2 and HTTP/3 exchanges. Equal loads rotate
 among eligible addresses, with a different starting point per client.
+
+TCP and [direct HTTP/3](http3.md#endpoint-selection) share the origin's
+addresses, generations and load counters. Each transport has its own physical
+connection limit. A QUIC connection draining after withdrawal still counts
+toward the QUIC limit until disposal. A request falling back to TCP competes
+for capacity on the TCP route.
 
 - The default allows one reusable HTTP/2 connection per address.
   `pool_http2_expand_to(n)` applies separately to each address.
@@ -454,7 +462,7 @@ last slot and no other slot becomes available, B can reach its original wait
 deadline. A certificate failure, withdrawal or 421 before claim also preserves
 the ticket and deadline. Dispatch and the waiter share one lookup per route.
 
-If a connection opened for A returns **421 Misdirected Request** for B, the pool records the pair as soon as it receives the final headers. A can still use the healthy connection. The pool remembers up to 256 rejected connection/origin pairs. After eviction, a later independent request may encounter another 421. A request already recovering keeps its own exclusion until it finishes. [Retry policy](retry.md#what-gets-retried)
+If a connection opened for A returns **421 Misdirected Request** for B, the pool records the pair as soon as it receives the final headers. A can still use the healthy connection. If B selected an [advertised HTTP/3 service](http3.md#alt-svc-protocol-upgrade), the client also removes that service from B's cache. The pool remembers up to 256 rejected connection/origin pairs. After eviction, a later independent request may encounter another 421. A request already recovering keeps its own exclusion until it finishes. [Retry policy](retry.md#what-gets-retried)
 
 ### Configuration
 

@@ -38,7 +38,7 @@ pub(crate) enum TcpAdmission<B> {
     ),
 }
 
-/// Only the initial lookup of an H3 version retry can borrow an idle H1
+/// Only the initial acquisition of an H3 version retry can borrow an idle H1
 /// from the automatic route. A FIFO ticket or a new dial still uses its exact key.
 #[derive(Clone, Copy)]
 pub(crate) enum TcpReuse<'a> {
@@ -48,6 +48,7 @@ pub(crate) enum TcpReuse<'a> {
     Balanced {
         family: AddressFamily,
         reuse: bool,
+        auto_h1: Option<&'a PoolKey>,
     },
     #[allow(dead_code, reason = "selected by endpoint-aware TCP dispatch")]
     Member {
@@ -172,7 +173,7 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn h1_wait_enabled(&self, key: &PoolKey) -> bool {
         self.has_physical_limit
             && self.wait_timeout.is_some_and(|wait| !wait.is_zero())
-            && (key.protocol == ProtocolHint::Http1
+            && (matches!(key.protocol, ProtocolHint::AutoHttp1 | ProtocolHint::Http1)
                 || (key.protocol == ProtocolHint::Auto && key.origin.scheme == Scheme::HTTP))
     }
 
@@ -238,10 +239,16 @@ impl<B: 'static> ConnectionPool<B> {
         };
         let wait = self.wait_timeout.unwrap_or_default();
         let lookup = reuse.into();
-        let (member, balance, reuse) = match lookup {
-            TcpReuse::Balanced { family, reuse } => (None, Some(family), reuse),
-            TcpReuse::Member { selected, reuse } => (Some(PoolMember::from(selected)), None, reuse),
-            _ => (None, None, !matches!(lookup, TcpReuse::Fresh)),
+        let (member, balance, reuse, auto_h1) = match lookup {
+            TcpReuse::Balanced {
+                family,
+                reuse,
+                auto_h1,
+            } => (None, Some(family), reuse, auto_h1),
+            TcpReuse::Member { selected, reuse } => {
+                (Some(PoolMember::from(selected)), None, reuse, None)
+            }
+            _ => (None, None, !matches!(lookup, TcpReuse::Fresh), None),
         };
         let queue = if reuse && key.allows_tcp_h2() {
             self.wait_timeout != Some(Duration::ZERO)
@@ -298,7 +305,7 @@ impl<B: 'static> ConnectionPool<B> {
                     Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
                 let ControlFlow::Break(result) =
-                    acquisition.poll_deferred(R::now, &mut waker, &mut effects)
+                    acquisition.poll_deferred(R::now, &mut waker, &mut effects, auto_h1)
                 else {
                     continue;
                 };
@@ -334,6 +341,9 @@ impl<B: 'static> ConnectionPool<B> {
                             }
                             let mut dials = physical.dial_candidates(key, Some(reservation));
                             dials.reuse_family = balance.filter(|_| reuse);
+                            if initial && reuse {
+                                dials.auto_h1 = auto_h1.map(|owner| Box::new(owner.clone()));
+                            }
                             return TcpAdmission::Dial(dials, Box::new(active));
                         }
                         Acquired::Stream(conn, owner) => (conn, owner),

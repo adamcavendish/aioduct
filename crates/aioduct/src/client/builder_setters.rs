@@ -56,11 +56,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `build()` validates the final refresh intervals and
     /// bind settings. Building the client starts no discovery work.
     ///
-    /// Direct native HTTP/1.1 and HTTP/2 requests choose an eligible address
+    /// Direct native HTTP/1.1, HTTP/2 and HTTP/3 requests choose an eligible address
     /// with the fewest outstanding requests. Ties rotate among peers. The
     /// first request starts discovery, and client clones share the results.
     /// Custom resolvers must implement [`Resolve::resolve_endpoints`](crate::Resolve::resolve_endpoints).
-    /// Managed requests skip Alt-Svc upgrades and reject required HTTP/3.
+    /// HTTP/3 still requires an enabled QUIC transport. Managed origins
+    /// accept HTTP/3 upgrades only on their own host and effective port.
     /// IP literals use ordinary routing. A direct request with `force_addr`
     /// stays pinned until a cross-origin redirect clears the override.
     /// Proxy routes to named origins and Unix sockets are unsupported.

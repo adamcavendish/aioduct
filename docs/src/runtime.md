@@ -164,8 +164,9 @@ Both use the original URL, so the application can keep using the service name.
 **Client-side load balancing is off by default.** Leave the option unset for
 ordinary connection selection. Enable it on a native client when a service
 name resolves to multiple backends and requests should reach more than one
-of them, even when an HTTP/2 connection already has spare capacity. It works
-with direct HTTP/1.1 and HTTP/2, including TLS and adaptive h2c.
+of them, even when a multiplexed connection has spare capacity. This covers
+direct HTTP/1.1 and HTTP/2, including TLS and adaptive h2c, and direct
+[HTTP/3](http3.md#endpoint-selection) when enabled.
 
 Set the policy once for the client. Use `ClientSideLoadBalancingConfig::default()`
 for the defaults or customize the same value before passing it to the builder.
@@ -209,9 +210,10 @@ override, including on retries of the new target. A proxy route to a named
 origin returns `Unsupported` even with `force_addr`. Unix sockets and
 WASI HTTP reject the option at build time.
 
-Managed requests skip automatic Alt-Svc upgrades. Explicit HTTP/3 and
-automatic HTTPS requests with `http3(true)` return `Unsupported` before
-discovery. Managed connections are excluded from cross-origin coalescing.
+HTTP/3 requires an HTTP/3-enabled client. Managed origins accept an automatic
+Alt-Svc upgrade only on the same host and effective port. Required HTTP/3
+uses QUIC at the origin. Managed connections are excluded from cross-origin
+coalescing. See [HTTP/3 endpoint selection](http3.md#endpoint-selection).
 
 A cache hit needs no endpoint selection. With this option enabled,
 `stale-if-error` never hides an `Unsupported` error when revalidating a

@@ -934,10 +934,8 @@ impl<T> State<T> {
                 record.phase = Phase::Assigned;
                 return Ok(Assignment::Reuse(id));
             }
-            if let Some(member) = member
-                && let Some(id) = self.assign_cached_h1(h1_key, member, now, effects)
-            {
-                return Ok(Assignment::Reuse(id));
+            if let Some(assignment) = self.try_cached_h1(Some(h1_key), member, now, effects) {
+                return Ok(assignment);
             }
         }
         if key.allows_multiplex() && self.native.is_some() {
@@ -1322,6 +1320,7 @@ impl<T> State<T> {
                     capacity,
                     balance?,
                     Candidates::Warm {
+                        auto_h1: None,
                         exclude: None,
                         within: None,
                     },
@@ -1463,7 +1462,7 @@ impl<T> State<T> {
                             &key,
                             &capacity,
                             family,
-                            Candidates::for_request(reuse),
+                            Candidates::for_request(reuse, None),
                             Some(id),
                             now,
                         ) else {
@@ -1595,7 +1594,7 @@ impl<T> Future for Acquire<T> {
         let mut effects = Effects::default();
         loop {
             if let ControlFlow::Break(result) =
-                this.poll_deferred_with(None, &mut waker, &mut effects)
+                this.poll_deferred_with(None, &mut waker, &mut effects, None)
             {
                 effects.run();
                 return result;
@@ -1615,7 +1614,7 @@ impl<T> Acquire<T> {
         let mut effects = Effects::default();
         loop {
             if let ControlFlow::Break(result) =
-                self.poll_deferred_with(Some(&mut clock), &mut waker, &mut effects)
+                self.poll_deferred_with(Some(&mut clock), &mut waker, &mut effects, None)
             {
                 effects.run();
                 return result;
@@ -1632,8 +1631,9 @@ impl<T> Acquire<T> {
         mut clock: impl FnMut() -> Instant,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
+        auto_h1: Option<&PoolKey>,
     ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
-        self.poll_deferred_with(Some(&mut clock), waker, effects)
+        self.poll_deferred_with(Some(&mut clock), waker, effects, auto_h1)
     }
 
     fn poll_deferred_with(
@@ -1641,6 +1641,7 @@ impl<T> Acquire<T> {
         mut clock: Option<&mut dyn FnMut() -> Instant>,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
+        auto_h1: Option<&PoolKey>,
     ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
         assert!(!self.completed, "acquisition polled after completion");
         let Some(pool) = self.pool.upgrade() else {
@@ -1662,7 +1663,7 @@ impl<T> Acquire<T> {
                 state.schedule(now, effects);
             }
             let mut needs_slot = false;
-            let window = self.member_window(&mut state, &capacity, now);
+            let window = self.member_window(&mut state, &capacity, now, auto_h1);
             self.member_until = window.ok().flatten();
             if state.closed {
                 Poll::Ready(Err(AcquireError::Closed))
@@ -1724,8 +1725,8 @@ impl<T> Acquire<T> {
             } else if !(self.reuse
                 && self.key.allows_multiplex()
                 && state.awaits_reuse(&self.key, self.member))
-                && let Ok(assignment) = state
-                    .assign(&self.key, self.member, now, effects, self.reuse, None)
+                && let Ok(assignment) = self
+                    .initial_assignment(&mut state, now, effects, auto_h1)
                     .inspect_err(|reason| needs_slot = *reason == AcquireError::Capacity)
             {
                 // A stream can first become available after its member expires.
@@ -1794,6 +1795,21 @@ impl<T> Acquire<T> {
             self.ticket = None;
         }
         ControlFlow::Break(result)
+    }
+
+    fn initial_assignment(
+        &self,
+        state: &mut State<T>,
+        now: Instant,
+        effects: &mut Effects<T>,
+        auto_h1: Option<&PoolKey>,
+    ) -> Result<Assignment<T>, AcquireError> {
+        // An H3 version fallback may reuse the selected member's idle H1
+        // on the original automatic route. Dials and FIFO tickets stay H1-only.
+        if let Some(assignment) = state.try_cached_h1(auto_h1, self.member, now, effects) {
+            return Ok(assignment);
+        }
+        state.assign(&self.key, self.member, now, effects, self.reuse, None)
     }
 }
 

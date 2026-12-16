@@ -37,7 +37,7 @@ In particular:
   protocol information needed by HTTP/2 extended CONNECT. Arbitrary user
   extensions are not cloned.
 
-## Direct TCP endpoint selection
+## Direct endpoint selection
 
 When [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
 applies, discovery precedes pool admission. With no reusable alternative,
@@ -47,6 +47,15 @@ tries the selected cold address alone. A retryable connection failure or
 still-eligible warm connection. The 250 ms threshold ends when TCP connects.
 DNS, pool admission, dialing, TLS, protocol setup and re-selection after
 withdrawal share the original connection deadline.
+
+For [direct HTTP/3](http3.md#endpoint-selection), each QUIC candidate uses
+its own reservation. A warm sender can take over after a retryable handshake
+failure. The TCP stall threshold does not cancel a QUIC handshake. A
+connect timeout while queued for an automatic upgrade or during HTTP/3
+setup can send the unsent request through TCP endpoint selection with a
+fresh connect budget. The request and first-byte deadlines stay in force.
+A DNS timeout or pool wait timeout ends the attempt. Required HTTP/3 cannot fall back to
+TCP. Explicit HTTP/1.x and HTTP/2 requests skip automatic upgrades.
 
 Forwarding uses the upstream URI for discovery, pool ownership and TLS server
 identity, including with `preserve_host()`. A forwarded one-shot upload still
@@ -61,8 +70,10 @@ connection rejects the request before serialization, Hyper returns the exact
 request and aioduct may dispatch that same request once on a fresh connection.
 
 Once serialization is accepted, a later write or connection failure does not
-make the body replayable. HTTP/3 does not expose equivalent request recovery,
-so one-shot HTTP/3 requests start on a fresh connection.
+make the body replayable. An ordinary one-shot HTTP/3 upload can use an
+available stream on a pooled connection. If the transport returns the
+request intact before accepting any bytes, the client can recover once on
+a fresh connection. Forwarded streaming uploads require a fresh connection.
 
 ## Forwarding Translation
 
