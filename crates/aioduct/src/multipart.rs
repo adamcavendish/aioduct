@@ -178,6 +178,14 @@ impl Multipart {
 
     /// Add a pre-built [`Part`].
     pub fn part(mut self, part: Part) -> Self {
+        //= references/rfc/rfc7578.txt#section-4.3
+        //# To match widely deployed implementations, multiple files MUST be sent
+        //# by supplying each file in a separate part but all with the same
+        //# "name" parameter.
+        //
+        //= references/rfc/rfc7578.txt#section-5.2
+        //# Form parts with identical field names MUST NOT be
+        //# coalesced.
         self.parts.push(part);
         self
     }
@@ -194,10 +202,19 @@ impl Multipart {
 
     /// Return the full `Content-Type` header value including boundary.
     pub fn content_type(&self) -> String {
+        //= references/rfc/rfc7578.txt#section-4.1
+        //# As with other multipart types, the parts are delimited with a
+        //# boundary delimiter, constructed using CRLF, "--", and the value of
+        //# the "boundary" parameter.  The boundary is supplied as a "boundary"
+        //# parameter to the multipart/form-data type.  As noted in Section 5.1
+        //# of [RFC2046], the boundary delimiter MUST NOT appear inside any of
+        //# the encapsulated parts, and it is often necessary to enclose the
+        //# "boundary" parameter values in quotes in the Content-Type header
+        //# field.
         format!("multipart/{}; boundary=\"{}\"", self.subtype, self.boundary)
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), test))]
+    #[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
     pub(crate) fn validate(&self) -> Result<(), AioductError> {
         validate_boundary(&self.boundary)?;
         validate_token(&self.subtype, "multipart subtype")?;
@@ -239,9 +256,28 @@ impl Multipart {
             if let PartBody::Buffered(data) = &part.body {
                 buf.put_slice(data);
             }
+            //= references/rfc/rfc2046.txt#section-5.1.1
+            //# The boundary delimiter MUST occur at the beginning of a line, i.e.,
+            //# following a CRLF, and the initial CRLF is considered to be attached
+            //# to the boundary delimiter line rather than part of the preceding
+            //# part.
             buf.put_slice(b"\r\n");
         }
 
+        //= references/rfc/rfc2046.txt#section-5.1.1
+        //# The boundary delimiter line following the last body part is a
+        //# distinguished delimiter that indicates that no further body parts
+        //# will follow.  Such a delimiter line is identical to the previous
+        //# delimiter lines, with the addition of two more hyphens after the
+        //# boundary parameter value.
+        //
+        //= references/rfc/rfc2046.txt#section-5.1.1
+        //# transport-padding := *LWSP-char
+        //#                      ; Composers MUST NOT generate
+        //#                      ; non-zero length transport
+        //#                      ; padding, but receivers MUST
+        //#                      ; be able to handle padding
+        //#                      ; added by message transports.
         buf.put_slice(b"--");
         buf.put_slice(self.boundary.as_bytes());
         buf.put_slice(b"--\r\n");
@@ -346,15 +382,37 @@ impl futures_core::Stream for AsyncStream {
 }
 
 fn write_part_headers(buf: &mut BytesMut, boundary: &str, part: &Part) {
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //# transport-padding := *LWSP-char
+    //#                      ; Composers MUST NOT generate
+    //#                      ; non-zero length transport
+    //#                      ; padding, but receivers MUST
+    //#                      ; be able to handle padding
+    //#                      ; added by message transports.
     buf.put_slice(b"--");
     buf.put_slice(boundary.as_bytes());
     buf.put_slice(b"\r\n");
 
+    //= references/rfc/rfc7578.txt#section-4.2
+    //# Each part MUST contain a Content-Disposition header field [RFC2183]
+    //# where the disposition type is "form-data".  The Content-Disposition
+    //# header field MUST also contain an additional parameter of "name"; the
+    //# value of the "name" parameter is the original field name from the
+    //# form (possibly encoded; see Section 5.1).
     let escaped_name = escape_quote(&part.name);
     buf.put_slice(b"Content-Disposition: form-data; name=\"");
     buf.put_slice(escaped_name.as_bytes());
     buf.put_slice(b"\"");
     if let Some(filename) = &part.filename {
+        //= references/rfc/rfc7578.txt#section-4.2
+        //# For form data that represents the content of a file, a name for the
+        //# file SHOULD be supplied as well, by using a "filename" parameter of
+        //# the Content-Disposition header field.
+        //
+        //= references/rfc/rfc7578.txt#section-4.2
+        //# NOTE: The encoding method described in [RFC5987], which would add a
+        //# "filename*" parameter to the Content-Disposition header field, MUST
+        //# NOT be used.
         let escaped_filename = escape_quote(filename);
         buf.put_slice(b"; filename=\"");
         buf.put_slice(escaped_filename.as_bytes());
@@ -362,6 +420,15 @@ fn write_part_headers(buf: &mut BytesMut, boundary: &str, part: &Part) {
     }
     buf.put_slice(b"\r\n");
 
+    //= references/rfc/rfc7578.txt#section-4.4
+    //# Each part MAY have an (optional) "Content-Type" header field, which
+    //# defaults to "text/plain".  If the contents of a file are to be sent,
+    //# the file data SHOULD be labeled with an appropriate media type, if
+    //# known, or "application/octet-stream".
+    //
+    //= references/rfc/rfc7578.txt#section-4.7
+    //# Senders SHOULD NOT generate any parts with a Content-Transfer-
+    //# Encoding header field.
     if let Some(ct) = &part.content_type
         && validate_part_content_type(ct).is_ok()
     {
@@ -420,6 +487,11 @@ fn generate_boundary() -> String {
 /// "-" / "." / "/" / ":" / "=" / "?"`. A boundary is 1–70 of these
 /// characters (we reject spaces, including the trailing-space form).
 fn validate_boundary(boundary: &str) -> Result<(), AioductError> {
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //# The only mandatory global parameter for the "multipart" media type is
+    //# the boundary parameter, which consists of 1 to 70 characters from a
+    //# set of characters known to be very robust through mail gateways, and
+    //# NOT ending with white space.
     if boundary.is_empty() || boundary.len() > 70 {
         return Err(AioductError::InvalidHeader(format!(
             "multipart boundary must be 1-70 characters, got {}",
@@ -502,6 +574,108 @@ fn validate_part_content_type(ct: &str) -> Result<(), AioductError> {
     validate_header_value(ct, "multipart part Content-Type")
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::{BufMut, Bytes, BytesMut};
+    use http_body::Body;
+    use http_body_util::BodyExt;
+
+    use super::{
+        Multipart, Part, escape_quote, validate_boundary, validate_header_value,
+        validate_part_content_type, validate_token,
+    };
+    use crate::error::AioductError;
+
+    struct ChunkListBody {
+        chunks: std::vec::IntoIter<Bytes>,
+    }
+
+    impl Body for ChunkListBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, AioductError>>> {
+            match self.chunks.next() {
+                Some(chunk) => Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    pub fn stream_part_from_chunks(name: String, chunks: Vec<Bytes>) -> Part {
+        let body = ChunkListBody {
+            chunks: chunks.into_iter(),
+        }
+        .boxed_unsync();
+        Part::stream(name, body)
+    }
+
+    pub fn validate(multipart: &Multipart) -> Result<(), AioductError> {
+        multipart.validate()
+    }
+
+    pub fn buffered_encoded_len(multipart: &Multipart) -> Option<usize> {
+        multipart.buffered_encoded_len()
+    }
+
+    pub fn into_bytes(multipart: Multipart) -> Bytes {
+        multipart.into_bytes()
+    }
+
+    /// Drain a synchronously-ready streaming multipart body (composed of
+    /// buffered parts and/or immediately-ready streaming parts) to bytes.
+    pub fn into_streaming_bytes(multipart: Multipart) -> Result<Bytes, AioductError> {
+        let mut body = multipart.into_streaming_body();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = BytesMut::new();
+        loop {
+            match Pin::new(&mut body).poll_frame(&mut cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        out.put_slice(&data);
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => return Err(err),
+                Poll::Ready(None) => return Ok(out.freeze()),
+                Poll::Pending => {
+                    return Err(AioductError::Other(
+                        "unexpected Pending in synchronous multipart fuzz harness".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub fn escape_disposition_param(input: &str) -> String {
+        escape_quote(input)
+    }
+
+    pub fn check_boundary(boundary: &str) -> bool {
+        validate_boundary(boundary).is_ok()
+    }
+
+    pub fn check_token(token: &str) -> bool {
+        validate_token(token, "fuzz token").is_ok()
+    }
+
+    pub fn check_header_value(value: &str) -> bool {
+        validate_header_value(value, "fuzz header value").is_ok()
+    }
+
+    pub fn check_part_content_type(ct: &str) -> bool {
+        validate_part_content_type(ct).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +730,40 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc7578.txt#section-4.1
+    //= type=test
+    //# As with other multipart types, the parts are delimited with a
+    //# boundary delimiter, constructed using CRLF, "--", and the value of
+    //# the "boundary" parameter.  The boundary is supplied as a "boundary"
+    //# parameter to the multipart/form-data type.  As noted in Section 5.1
+    //# of [RFC2046], the boundary delimiter MUST NOT appear inside any of
+    //# the encapsulated parts, and it is often necessary to enclose the
+    //# "boundary" parameter values in quotes in the Content-Type header
+    //# field.
+    //
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //= type=test
+    //# The boundary delimiter MUST occur at the beginning of a line, i.e.,
+    //# following a CRLF, and the initial CRLF is considered to be attached
+    //# to the boundary delimiter line rather than part of the preceding
+    //# part.
+    //
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //= type=test
+    //# The boundary delimiter line following the last body part is a
+    //# distinguished delimiter that indicates that no further body parts
+    //# will follow.  Such a delimiter line is identical to the previous
+    //# delimiter lines, with the addition of two more hyphens after the
+    //# boundary parameter value.
+    //
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //= type=test
+    //# transport-padding := *LWSP-char
+    //#                      ; Composers MUST NOT generate
+    //#                      ; non-zero length transport
+    //#                      ; padding, but receivers MUST
+    //#                      ; be able to handle padding
+    //#                      ; added by message transports.
     #[test]
     fn content_type_boundary_matches_body_delimiter() {
         let mp = Multipart::new().text("name", "value");
@@ -677,6 +885,18 @@ mod tests {
         assert!(mp.has_streaming_parts());
     }
 
+    //= references/rfc/rfc7578.txt#section-4.2
+    //= type=test
+    //# Each part MUST contain a Content-Disposition header field [RFC2183]
+    //# where the disposition type is "form-data".  The Content-Disposition
+    //# header field MUST also contain an additional parameter of "name"; the
+    //# value of the "name" parameter is the original field name from the
+    //# form (possibly encoded; see Section 5.1).
+    //
+    //= references/rfc/rfc7578.txt#section-4.7
+    //= type=test
+    //# Senders SHOULD NOT generate any parts with a Content-Transfer-
+    //# Encoding header field.
     #[test]
     fn into_bytes_text_field() {
         let mp = Multipart::new().text("name", "value");
@@ -686,10 +906,27 @@ mod tests {
 
         assert!(body.contains(&format!("--{boundary}\r\n")));
         assert!(body.contains("Content-Disposition: form-data; name=\"name\"\r\n"));
+        assert!(
+            !body
+                .to_ascii_lowercase()
+                .contains("content-transfer-encoding")
+        );
         assert!(body.contains("\r\nvalue\r\n"));
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
     }
 
+    //= references/rfc/rfc7578.txt#section-4.2
+    //= type=test
+    //# For form data that represents the content of a file, a name for the
+    //# file SHOULD be supplied as well, by using a "filename" parameter of
+    //# the Content-Disposition header field.
+    //
+    //= references/rfc/rfc7578.txt#section-4.4
+    //= type=test
+    //# Each part MAY have an (optional) "Content-Type" header field, which
+    //# defaults to "text/plain".  If the contents of a file are to be sent,
+    //# the file data SHOULD be labeled with an appropriate media type, if
+    //# known, or "application/octet-stream".
     #[test]
     fn into_bytes_file_part() {
         let mp = Multipart::new().file("upload", "test.txt", "text/plain", b"contents".to_vec());
@@ -699,6 +936,11 @@ mod tests {
 
         assert!(body.contains("filename=\"test.txt\""));
         assert!(body.contains("Content-Type: text/plain\r\n"));
+        assert!(
+            !body
+                .to_ascii_lowercase()
+                .contains("content-transfer-encoding")
+        );
         assert!(body.contains("contents"));
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
     }
@@ -880,26 +1122,33 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc7578.txt#section-4.3
+    //= type=test
+    //# To match widely deployed implementations, multiple files MUST be sent
+    //# by supplying each file in a separate part but all with the same
+    //# "name" parameter.
+    //
+    //= references/rfc/rfc7578.txt#section-5.2
+    //= type=test
+    //# Form parts with identical field names MUST NOT be
+    //# coalesced.
     #[test]
     fn duplicate_field_names_both_appear() {
-        let mp = Multipart::new().text("dup", "val1").text("dup", "val2");
+        let mp = Multipart::new()
+            .text("dup", "val1")
+            .text("dup", "val2")
+            .file("files", "first.txt", "text/plain", b"one".to_vec())
+            .file("files", "second.txt", "text/plain", b"two".to_vec());
         let bytes = mp.into_bytes();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
 
-        assert!(
-            body.contains("val1"),
-            "first duplicate field value should appear, found:\n{body}"
-        );
-        assert!(
-            body.contains("val2"),
-            "second duplicate field value should appear, found:\n{body}"
-        );
-        // Both parts should have the same field name.
-        let name_occurrences = body.matches("name=\"dup\"").count();
-        assert_eq!(
-            name_occurrences, 2,
-            "field name 'dup' should appear exactly twice, found {name_occurrences} in:\n{body}"
-        );
+        let pos1 = body.find("val1").expect("first duplicate value");
+        let pos2 = body.find("val2").expect("second duplicate value");
+        assert!(pos1 < pos2, "duplicate fields must preserve order:\n{body}");
+        assert_eq!(body.matches("name=\"dup\"").count(), 2);
+        assert_eq!(body.matches("name=\"files\"").count(), 2);
+        assert!(body.contains("filename=\"first.txt\""));
+        assert!(body.contains("filename=\"second.txt\""));
     }
 
     #[test]
@@ -912,6 +1161,12 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc2046.txt#section-5.1.1
+    //= type=test
+    //# The only mandatory global parameter for the "multipart" media type is
+    //# the boundary parameter, which consists of 1 to 70 characters from a
+    //# set of characters known to be very robust through mail gateways, and
+    //# NOT ending with white space.
     #[test]
     fn with_boundary_rejects_crlf_quotes_controls_trailing_space_and_non_ascii() {
         for bad in [
@@ -968,6 +1223,11 @@ mod tests {
         assert!(Multipart::new().subtype("!#$%&'*+-.^_`|~09AZaz").is_ok());
     }
 
+    //= references/rfc/rfc7578.txt#section-4.2
+    //= type=test
+    //# NOTE: The encoding method described in [RFC5987], which would add a
+    //# "filename*" parameter to the Content-Disposition header field, MUST
+    //# NOT be used.
     #[test]
     fn content_disposition_escapes_crlf_quotes_backslashes_and_controls() {
         let evil_name = "field\"\r\nX-Injected: yes\r\n\r\nbody\\";
@@ -984,6 +1244,10 @@ mod tests {
         assert!(
             !body.contains("\r\nX-Injected:"),
             "CRLF in name must not inject a header line:\n{body}"
+        );
+        assert!(
+            !body.contains("filename*="),
+            "RFC 5987 filename* parameter must not be emitted:\n{body}"
         );
         assert!(body.contains(
             "Content-Disposition: form-data; \

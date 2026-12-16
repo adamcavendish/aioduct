@@ -10,6 +10,7 @@ on:
       - "crates/aioduct/src/alt_svc.rs"
       - "crates/aioduct/src/cache/**"
       - "crates/aioduct/src/content_range.rs"
+      - "crates/aioduct/src/decompress.rs"
       - "crates/aioduct/src/digest_auth.rs"
       - "crates/aioduct/src/digest_auth/**"
       - "crates/aioduct/src/digest_fields.rs"
@@ -23,6 +24,7 @@ on:
       - "crates/aioduct/src/http_date.rs"
       - "crates/aioduct/src/http_field.rs"
       - "crates/aioduct/src/message_framing.rs"
+      - "crates/aioduct/src/multipart.rs"
       - "crates/aioduct/src/retry.rs"
       - "crates/aioduct/src/link.rs"
       - "crates/aioduct/src/forwarded.rs"
@@ -100,7 +102,9 @@ jobs:
             parse_cache_control \
             parse_message_framing \
             parse_dns_system_conf \
-            fuzz_dns_exchange_lookup
+            fuzz_dns_exchange_lookup \
+            parse_multipart \
+            parse_http_field
           do
             echo "::group::fuzz-check $target"
             just fuzz-check "$target"
@@ -146,6 +150,8 @@ jobs:
           - parse_message_framing
           - parse_dns_system_conf
           - fuzz_dns_exchange_lookup
+          - parse_multipart
+          - parse_http_field
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

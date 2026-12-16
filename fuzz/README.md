@@ -114,6 +114,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `FORMERR`/`BADVERS`/`NOTIMP` downgrade, CNAME hop cap (<= 8) and loop
   detection, RFC 7686 `.onion.` zero-wire-leak, RFC 2308 negative caching, and
   RFC 8767 serve-stale fallback.
+- `parse_multipart`: fuzzes `aioduct::Multipart` / `Part` construction and
+  validators (RFC 7578 / RFC 2046 §5.1.1) with raw boundary/token/header inputs
+  and structure-aware multi-part generators verifying RFC 2046 `bcharsnospace`
+  boundary rules, CRLF framing without transport padding, zero CRLF/CTL header
+  injection in `Content-Disposition` / part headers, exact `buffered_encoded_len`
+  matching, and buffered vs. chunked streaming byte-for-byte parity.
+- `parse_http_field`: fuzzes internal `aioduct::http_field` (RFC 9110 §§5.6.2,
+  5.6.3, 5.6.4) and `decompress::parse_content_encodings` (RFC 9110 §§5.6.1.2,
+  8.4, 8.4.1) with raw bytes and structure-aware generators verifying token
+  grammar, quoted-string `quoted-pair` round-trips, strict CTL/CRLF rejection,
+  quote-aware splitting, and single- vs. multi-header `Content-Encoding` parity.
 
 ## Common commands
 
@@ -141,6 +152,8 @@ just fuzz-check parse_cache_control
 just fuzz-check parse_message_framing
 just fuzz-check parse_dns_system_conf
 just fuzz-check fuzz_dns_exchange_lookup
+just fuzz-check parse_multipart
+just fuzz-check parse_http_field
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -163,6 +176,8 @@ just fuzz-explore parse_cache_control 30
 just fuzz-explore parse_message_framing 30
 just fuzz-explore parse_dns_system_conf 30
 just fuzz-explore fuzz_dns_exchange_lookup 30
+just fuzz-explore parse_multipart 30
+just fuzz-explore parse_http_field 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz

@@ -15,6 +15,10 @@ pub mod content_range {
     pub use crate::content_range::fuzz_harness::{from_response, is_multipart_byteranges, parse};
 }
 
+pub mod decompress {
+    pub use crate::decompress::fuzz_harness::parse_content_encodings;
+}
+
 pub mod digest_auth {
     pub use crate::digest_auth::fuzz_harness::{
         StructuredChallengeSpec, StructuredDigestInput, check_raw_digest_auth,
@@ -61,11 +65,25 @@ pub mod http_date {
     };
 }
 
+pub mod http_field {
+    pub use crate::http_field::fuzz_harness::{
+        directive, is_token, parse_quoted_string_strict, split_unquoted,
+    };
+}
+
 pub mod message_framing {
     pub use crate::message_framing::fuzz_harness::{
         check_body_length_validator, connection_close, known_h1_content_length,
         normalize_content_length, parse_content_length, response_content_length,
         validate_response_content_length,
+    };
+}
+
+pub mod multipart {
+    pub use crate::multipart::fuzz_harness::{
+        buffered_encoded_len, check_boundary, check_header_value, check_part_content_type,
+        check_token, escape_disposition_param, into_bytes, into_streaming_bytes,
+        stream_part_from_chunks, validate,
     };
 }
 
