@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -224,9 +223,9 @@ macro_rules! with_live_sibling {
             is_peer_reset(&twice, h2::Reason::REFUSED_STREAM),
             "{twice:?}"
         );
-        let upload = http_body_util::Full::new(Bytes::from_static(b"one-shot"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let upload = aioduct::body::StreamingBody::new(http_body_util::Full::new(
+            Bytes::from_static(b"one-shot"),
+        ));
         let once = client
             .$post(&url("/oneshot"))
             .unwrap()

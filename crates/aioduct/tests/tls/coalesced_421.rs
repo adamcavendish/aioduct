@@ -370,9 +370,7 @@ async fn one_shot(peer: &Peer) {
         .build()
         .unwrap();
     get(peer, &client, A, "/warm").await;
-    let body = Full::new(Bytes::from_static(b"one-shot"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot")));
     let response = client
         .post(&peer.url(B, "/stream"))
         .unwrap()

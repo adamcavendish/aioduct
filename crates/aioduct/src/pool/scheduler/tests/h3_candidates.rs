@@ -38,7 +38,7 @@ async fn forward(ingress: UdpSocket, server: SocketAddr) {
 async fn get(pooled: &mut PooledConnection<BoxBodySend>, path: &str) -> crate::Response {
     let uri: http::Uri = format!("https://localhost/{path}").parse().unwrap();
     let request = http::Request::get(&uri)
-        .body(RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::SendMode>())
+        .body(RequestBody::<crate::mode::SendMode>::Buffered(Bytes::new()).into_box_body())
         .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         panic!("expected HTTP/3");

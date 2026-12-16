@@ -50,7 +50,7 @@ async fn cancel_returned<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         client
             .post(&uri.to_string())
             .unwrap()
-            .body_stream(body)
+            .body_stream(crate::body::StreamingBody::from_box_body(body))
             .send(),
     );
     assert!(futures_util::poll!(&mut post).is_pending());

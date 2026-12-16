@@ -717,12 +717,9 @@ mod tests {
 
     #[test]
     fn try_clone_streaming_returns_none() {
-        use http_body_util::BodyExt;
         let client = test_client();
         let rb = client.post("http://example.com").unwrap();
-        let stream_body: crate::body::BoxBodySend = http_body_util::Empty::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let stream_body = crate::body::StreamingBody::empty();
         let rb = rb.body_stream(stream_body);
         let cloned = rb.try_clone();
         assert!(cloned.is_none());

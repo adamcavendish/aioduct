@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http_body_util::BodyExt as _;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -51,7 +50,7 @@ async fn h3_sends_headers_before_waiting_for_streaming_body() {
             b"gated upload",
         )))
     });
-    let body = http_body_util::StreamBody::new(body_stream).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(body_stream));
     let url = format!("https://127.0.0.1:{}/upload", addr.port());
     let request =
         tokio::spawn(async move { client.post(&url).unwrap().body_stream(body).send().await });
@@ -121,7 +120,7 @@ async fn h3_streams_ordered_chunks_without_draining_the_producer_first() {
             ))
         },
     );
-    let body = http_body_util::StreamBody::new(body_stream).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(body_stream));
     let response = client
         .post(&format!("https://127.0.0.1:{}/chunks", addr.port()))
         .unwrap()

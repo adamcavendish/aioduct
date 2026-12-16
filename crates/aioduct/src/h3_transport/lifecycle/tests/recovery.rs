@@ -39,7 +39,9 @@ fn request(
         .version(http::Version::HTTP_3)
         .header("x-wire", "original")
         .extension(Extension(identity))
-        .body(http_body_util::StreamBody::new(body).boxed_unsync())
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            body,
+        )))
         .unwrap()
 }
 
@@ -125,7 +127,7 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     assert_eq!(replay_evidence(&error), Some(H3ReplayEvidence::Ambiguous));
 
     let body =
-        crate::body::RequestBody::from(Bytes::new()).into_box_body::<crate::mode::SendMode>();
+        crate::body::RequestBody::<crate::mode::SendMode>::from(Bytes::new()).into_box_body();
     let next = send_on_h3::<R>(
         sender,
         http::Request::get(uri.clone()).body(body).unwrap(),
@@ -433,8 +435,8 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
         let uri: http::Uri = "https://localhost/live".parse().unwrap();
         let request = http::Request::get(&uri)
             .body(
-                crate::body::RequestBody::Buffered(Bytes::new())
-                    .into_box_body::<crate::mode::SendMode>(),
+                crate::body::RequestBody::<crate::mode::SendMode>::Buffered(Bytes::new())
+                    .into_box_body(),
             )
             .unwrap();
         let response = send_on_h3::<SmolRuntime>(sender, request, uri, None, Some(lease));
@@ -527,7 +529,10 @@ async fn pooled_goaway(action: AfterGoaway) {
                 .await;
         }
         let body = request(&uri, Arc::new(()), body_polls.clone()).into_body();
-        let mut post = client.post(&url("upload")).unwrap().body_stream(body);
+        let mut post = client
+            .post(&url("upload"))
+            .unwrap()
+            .body_stream(crate::body::StreamingBody::from_box_body(body));
         if action == AfterGoaway::Deadline {
             post = post.timeout(Duration::from_millis(300));
         }
@@ -698,7 +703,7 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
             .unwrap()
             .header_str("x-large", &"q".repeat(32768))
             .unwrap()
-            .body_stream(body)
+            .body_stream(crate::body::StreamingBody::from_box_body(body))
             .send();
         let serve = async {
             let reject = async |index: u64| {

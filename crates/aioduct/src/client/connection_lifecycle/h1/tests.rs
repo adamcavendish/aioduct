@@ -59,9 +59,9 @@ impl RuntimeLocal for CountingRuntime {
 }
 
 fn non_empty_response(payload: &'static [u8]) -> Response {
-    let body: BoxBodySend = Full::new(Bytes::from_static(payload))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body: BoxBodySend = crate::body::box_send_body(
+        Full::new(Bytes::from_static(payload)).map_err(|never| match never {}),
+    );
     let inner = http::Response::new(ResponseBody::from_boxed(body));
     Response::new(inner, "http://example.com/".parse().unwrap())
 }
@@ -135,7 +135,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
 
     let (body_tx, body_rx) =
         mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
-    let request_body: BoxBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request_body: BoxBodySend = crate::body::box_send_body(StreamBody::new(body_rx));
     let request = http::Request::post("/upload")
         .header(http::header::HOST, "example.com")
         .header(http::header::TRANSFER_ENCODING, "chunked")
@@ -326,7 +326,7 @@ async fn setup_gated_h1_exchange(
 
     let (body_tx, body_rx) =
         mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
-    let request_body: BoxBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request_body: BoxBodySend = crate::body::box_send_body(StreamBody::new(body_rx));
     let request = http::Request::post("/gated")
         .header(http::header::HOST, "example.com")
         .header(http::header::TRANSFER_ENCODING, "chunked")

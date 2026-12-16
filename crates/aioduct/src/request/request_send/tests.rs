@@ -266,12 +266,9 @@ async fn try_clone_no_body() {
 
 #[tokio::test]
 async fn try_clone_streaming_returns_none() {
-    use http_body_util::BodyExt;
     let client = test_client();
     let rb = client.post("http://example.com").unwrap();
-    let stream_body: crate::body::BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream_body = crate::body::StreamingBody::empty();
     let rb = rb.body_stream(stream_body);
     let cloned = rb.try_clone();
     assert!(cloned.is_none());
@@ -969,9 +966,7 @@ async fn custom_method_report() {
 #[tokio::test]
 async fn body_stream_sets_streaming_variant() {
     let client = test_client();
-    let stream_body: crate::body::BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream_body = crate::body::StreamingBody::empty();
     let rb = client
         .post("http://example.com")
         .unwrap()
@@ -985,9 +980,7 @@ async fn body_stream_sets_streaming_variant() {
 #[tokio::test]
 async fn build_with_streaming_body() {
     let client = test_client();
-    let stream_body: crate::body::BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream_body = crate::body::StreamingBody::empty();
     let rb = client
         .post("http://example.com")
         .unwrap()

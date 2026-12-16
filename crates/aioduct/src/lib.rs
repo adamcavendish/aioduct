@@ -81,6 +81,8 @@ pub mod link;
 mod message_framing;
 /// RFC 9421 HTTP Message Signatures helpers.
 pub mod message_signatures;
+/// Execution mode markers distinguishing `Send` and `!Send` carriers.
+pub mod mode;
 /// Multipart/form-data request body builder.
 pub mod multipart;
 /// Netrc credential file parsing and authentication.
@@ -130,9 +132,6 @@ mod happy_eyeballs;
 /// Hickory DNS resolver integration.
 #[cfg(all(feature = "hickory-dns", not(target_arch = "wasm32")))]
 pub mod hickory;
-/// Execution mode markers distinguishing `Send` and `!Send` carriers.
-#[cfg(not(target_arch = "wasm32"))]
-pub mod mode;
 /// Internal connection pool for HTTP keep-alive.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pool;
@@ -208,6 +207,7 @@ pub use message_signatures::{
     MessageSignatureSigner, MessageSignatureVerificationInput, MessageSignatureVerificationPolicy,
     MessageSignatureVerifier,
 };
+pub use mode::{ExecutionMode, LocalMode, SendMode};
 pub use multipart::{Multipart, Part};
 pub use netrc::Netrc;
 pub use observer::{
@@ -258,7 +258,7 @@ pub use hickory::HickoryResolver;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use http3::Http3Config;
 #[cfg(not(target_arch = "wasm32"))]
-pub use mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
+pub use mode::EngineMode;
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilder;
 

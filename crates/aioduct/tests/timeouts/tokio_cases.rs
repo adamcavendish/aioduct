@@ -143,15 +143,13 @@ async fn timeout_during_body_upload() {
     // Large streaming body: many small chunks to prolong streaming time
     // and reliably trigger TCP send buffer backpressure within the 500ms timeout.
     // CI note: 500×1KB reduces total data vs 200×64KB while extending wall time.
-    use http_body_util::BodyExt;
     let chunk = Bytes::from(vec![b'X'; 1024]);
     let num_chunks = 500;
     let chunks: Vec<_> = (0..num_chunks)
-        .map(|_| Ok(hyper::body::Frame::data(chunk.clone())))
+        .map(|_| Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(chunk.clone())))
         .collect();
     let stream = futures_util::stream::iter(chunks);
-    let stream_body: aioduct::body::StreamingBody =
-        http_body_util::StreamBody::new(stream).boxed_unsync();
+    let stream_body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(stream));
 
     let result = client
         .post(&format!("http://{addr}/upload"))

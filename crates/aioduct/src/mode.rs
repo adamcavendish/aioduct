@@ -7,94 +7,126 @@ pub struct SendMode;
 
 /// Execution mode for completion-based runtimes (`compio`) whose carriers may be `!Send`.
 ///
-/// Note that [`Response`](crate::Response) is parameterized by its body type
-/// rather than the mode directly, so a local response has type
-/// `Response<ResponseBody<LocalMode>>`.
-///
 /// `LocalMode` carriers are intentionally `!Send`:
 ///
 /// ```compile_fail,E0277
 /// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::ResponseBody<aioduct::LocalMode>>();
+/// assert_send::<aioduct::body::StreamingBody<aioduct::LocalMode>>();
 /// ```
 ///
 /// ```compile_fail,E0277
 /// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::BodyStream<aioduct::LocalMode>>();
+/// assert_send::<aioduct::RequestBody<aioduct::LocalMode>>();
 /// ```
 ///
 /// ```compile_fail,E0277
 /// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::BodyNext<'static, aioduct::LocalMode>>();
+/// assert_send::<aioduct::Multipart<aioduct::LocalMode>>();
 /// ```
 ///
 /// ```compile_fail,E0277
 /// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::SseStream<aioduct::LocalMode>>();
+/// assert_send::<aioduct::Part<aioduct::LocalMode>>();
 /// ```
+///
+/// `SendMode` builders reject `LocalMode` streaming parts at compile time:
 ///
 /// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::SseNext<'static, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::Upgraded<aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::RawUpgraded<aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>(_: T) {}
-/// fn check(resp: aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>>) {
-///     assert_send(resp.upgrade());
-/// }
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::HttpEngine<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::RequestBuilder<'static, (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::OwnedRequestBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<aioduct::ForwardBuilder<'static, (), (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
-/// ```
-///
-/// `SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
-/// and [`HttpEngine`](crate::HttpEngine) are rejected at compile time for `LocalMode`:
-///
-/// ```compile_fail,E0599
-/// fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
-///     let _ = b.connection_coalescing(true);
+/// fn check(body: aioduct::body::StreamingBody<aioduct::LocalMode>) {
+///     let _ = aioduct::Multipart::new().part(aioduct::Part::stream("file", body));
 /// }
 /// ```
 #[cfg_attr(
-    unix,
+    not(target_arch = "wasm32"),
+    doc = r#"
+Note that [`Response`](crate::Response) is parameterized by its body type
+rather than the mode directly, so a local response has type
+`Response<ResponseBody<LocalMode>>`.
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::ResponseBody<aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::BodyStream<aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::BodyNext<'static, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::SseStream<aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::SseNext<'static, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::Upgraded<aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::RawUpgraded<aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>(_: T) {}
+fn check(resp: aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>>) {
+    assert_send(resp.upgrade());
+}
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::HttpEngine<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::RequestBuilder<'static, (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::OwnedRequestBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::ForwardBuilder<'static, (), (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
+```
+
+`SendMode`-only capabilities on [`HttpEngineBuilder`](crate::HttpEngineBuilder)
+and [`HttpEngine`](crate::HttpEngine) are rejected at compile time for `LocalMode`:
+
+```compile_fail,E0599
+fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
+    let _ = b.connection_coalescing(true);
+}
+```
+"#
+)]
+#[cfg_attr(
+    all(unix, not(target_arch = "wasm32")),
     doc = r#"
 ```compile_fail,E0599
 fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
@@ -104,7 +136,7 @@ fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::L
 "#
 )]
 #[cfg_attr(
-    all(feature = "http3", feature = "rustls"),
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
     doc = r#"
 ```compile_fail,E0599
 fn check(b: aioduct::HttpEngineBuilder<(), (), aioduct::NoopObserver, aioduct::LocalMode>) {
@@ -141,7 +173,12 @@ fn check(
 "#
 )]
 #[cfg_attr(
-    all(feature = "tokio", feature = "http3", feature = "rustls"),
+    all(
+        feature = "tokio",
+        feature = "http3",
+        feature = "rustls",
+        not(target_arch = "wasm32")
+    ),
     doc = r#"
 ```compile_fail,E0599
 fn check() {
@@ -189,7 +226,7 @@ fn check() {
 "#
 )]
 #[cfg_attr(
-    feature = "tower",
+    all(feature = "tower", not(target_arch = "wasm32")),
     doc = r#"
 ```compile_fail,E0277
 fn assert_send<T: Send>() {}
@@ -203,9 +240,21 @@ assert_sync::<aioduct::connector::ConnectorService<(), (), aioduct::LocalMode>>(
 "#
 )]
 #[cfg_attr(
-    feature = "tokio",
+    all(feature = "tokio", not(target_arch = "wasm32")),
     doc = r#"
-`SendMode` forwarding rejects `!Send` request bodies immediately at `HttpEngine::forward` on [`HttpEngine`](crate::HttpEngine):
+`SendMode` requests and forwarding reject `LocalMode` / `!Send` bodies at compile time:
+
+```compile_fail,E0277
+fn check(client: aioduct::TokioClient, body: aioduct::body::StreamingBody<aioduct::LocalMode>) {
+    let _ = client.post("http://example.com").unwrap().body_stream(body);
+}
+```
+
+```compile_fail,E0277
+fn check(client: aioduct::TokioClient, mp: aioduct::Multipart<aioduct::LocalMode>) {
+    let _ = client.post("http://example.com").unwrap().multipart(mp);
+}
+```
 
 ```compile_fail,E0277
 struct LocalBody(std::rc::Rc<()>);
@@ -226,7 +275,7 @@ fn check(client: aioduct::TokioClient, req: http::Request<LocalBody>) {
 "#
 )]
 #[cfg_attr(
-    feature = "compio",
+    all(feature = "compio", not(target_arch = "wasm32")),
     doc = r#"
 ```compile_fail,E0277
 fn assert_send<T: Send>(_: T) {}
@@ -271,21 +320,28 @@ assert_send::<aioduct::EndpointPlanStream<aioduct::runtime::CompioRuntime>>();
 pub struct LocalMode;
 
 pub(crate) mod sealed {
+    #[cfg(not(target_arch = "wasm32"))]
     use std::pin::Pin;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::task::{Context, Poll};
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::Duration;
 
     use bytes::Bytes;
     use http_body_util::BodyExt as _;
 
     use crate::error::AioductError;
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::observer::{ChannelDetachReason, ChannelIoOperation, SseStatisticsSnapshot};
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait BodyOwner: Unpin + 'static {
         fn fail(&self, error: &AioductError);
         fn finish_complete(&self);
         fn finish_handoff(&self);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait SseSink: Unpin + 'static {
         fn statistics(&mut self) -> Option<&mut SseStatisticsSnapshot> {
             None
@@ -301,6 +357,7 @@ pub(crate) mod sealed {
         fn end(&mut self) {}
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait ChannelSink: Unpin + 'static {
         fn is_active(&self) -> bool;
         fn read(&mut self, available: usize, delivered: usize);
@@ -314,9 +371,11 @@ pub(crate) mod sealed {
         fn detach(&mut self, reason: ChannelDetachReason);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct SendBodyOwner(pub(crate) crate::body::SendObservationHandle);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl BodyOwner for SendBodyOwner {
         #[inline]
         fn fail(&self, error: &AioductError) {
@@ -334,9 +393,11 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct LocalBodyOwner(pub(crate) crate::body::LocalObservationHandle);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl BodyOwner for LocalBodyOwner {
         #[inline]
         fn fail(&self, error: &AioductError) {
@@ -354,10 +415,12 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     #[derive(Default)]
     pub struct SendSseSlot(pub(crate) Option<Box<crate::sse::SendSseContinuation>>);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl SseSink for SendSseSlot {
         #[inline]
         fn statistics(&mut self) -> Option<&mut SseStatisticsSnapshot> {
@@ -390,10 +453,12 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     #[derive(Default)]
     pub struct LocalSseSlot(pub(crate) Option<Box<crate::sse::LocalSseContinuation>>);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl SseSink for LocalSseSlot {
         #[inline]
         fn statistics(&mut self) -> Option<&mut SseStatisticsSnapshot> {
@@ -426,9 +491,11 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct SendUpgradeIo(pub(crate) crate::upgrade::SendIo);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl hyper::rt::Read for SendUpgradeIo {
         #[inline]
         fn poll_read(
@@ -440,6 +507,7 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl hyper::rt::Write for SendUpgradeIo {
         #[inline]
         fn poll_write(
@@ -464,9 +532,11 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct LocalUpgradeIo(pub(crate) crate::upgrade::LocalIo);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl hyper::rt::Read for LocalUpgradeIo {
         #[inline]
         fn poll_read(
@@ -478,6 +548,7 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl hyper::rt::Write for LocalUpgradeIo {
         #[inline]
         fn poll_write(
@@ -502,10 +573,12 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     #[derive(Default)]
     pub struct SendChannelSlot(pub(crate) Option<Box<crate::upgrade::SendChannel>>);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl ChannelSink for SendChannelSlot {
         #[inline]
         fn is_active(&self) -> bool {
@@ -550,10 +623,12 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     #[derive(Default)]
     pub struct LocalChannelSlot(pub(crate) Option<Box<crate::upgrade::LocalChannel>>);
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl ChannelSink for LocalChannelSlot {
         #[inline]
         fn is_active(&self) -> bool {
@@ -598,28 +673,39 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[repr(transparent)]
     pub struct PendingUpgradeToken(pub(crate) crate::upgrade::PendingUpgrade);
 
     #[allow(async_fn_in_trait)]
     pub trait Sealed: Copy + 'static {
         type BoxBody: http_body::Body<Data = Bytes, Error = AioductError> + Unpin + 'static;
+        #[cfg(not(target_arch = "wasm32"))]
         type ResolveFuture: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, AioductError>>
             + Unpin
             + 'static;
+        #[cfg(not(target_arch = "wasm32"))]
         type DiscoveryAnswers: futures_core::Stream<Item = Result<crate::runtime::EndpointAnswer, AioductError>>
             + Unpin
             + 'static;
+        #[cfg(not(target_arch = "wasm32"))]
         type H1Returns: Clone + Default;
+        #[cfg(not(target_arch = "wasm32"))]
         type ObserverHandle<O>: Clone;
-        #[cfg(feature = "tower")]
+        #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot: Clone;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardRequestHook;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardResponseHook;
 
+        #[cfg(not(target_arch = "wasm32"))]
         type BodyOwner: BodyOwner;
+        #[cfg(not(target_arch = "wasm32"))]
         type SseContinuation: SseSink + Default;
+        #[cfg(not(target_arch = "wasm32"))]
         type UpgradedIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
+        #[cfg(not(target_arch = "wasm32"))]
         type Channel: ChannelSink + Default;
 
         fn empty_body() -> Self::BoxBody;
@@ -630,52 +716,67 @@ pub(crate) mod sealed {
         where
             B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static;
 
-        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody;
+        fn box_multipart_body(body: crate::multipart::MultipartBody<Self>) -> Self::BoxBody
+        where
+            Self: super::ExecutionMode;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody;
 
-        #[cfg(any(
-            feature = "gzip",
-            feature = "deflate",
-            feature = "brotli",
-            feature = "zstd"
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "gzip",
+                feature = "deflate",
+                feature = "brotli",
+                feature = "zstd"
+            )
         ))]
         fn box_decompress_body(
             body: crate::decompress::DecompressBody<Self::BoxBody>,
         ) -> Self::BoxBody;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody
         where
             Self: super::ExecutionMode;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody
         where
             Self: super::ExecutionMode;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn box_sanitized_forward(
             body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
         ) -> Self::BoxBody
         where
             Self: super::ExecutionMode;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn resolve_future_by_mode<C>(
             ctx: C,
             send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
             local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
         ) -> Self::ResolveFuture;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn discovery_answers_by_mode<C>(
             ctx: C,
             send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
             local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
         ) -> Self::DiscoveryAnswers;
 
+        #[cfg(not(target_arch = "wasm32"))]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation;
 
+        #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             response: http::Response<crate::response::ResponseBody<Self>>,
             pending: Option<PendingUpgradeToken>,
@@ -686,25 +787,33 @@ pub(crate) mod sealed {
 
     impl Sealed for super::SendMode {
         type BoxBody = crate::body::BoxBodySend;
+        #[cfg(not(target_arch = "wasm32"))]
         type ResolveFuture = crate::runtime::SendResolveFuture;
+        #[cfg(not(target_arch = "wasm32"))]
         type DiscoveryAnswers = crate::runtime::EndpointAnswers;
+        #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::SendH1Returns;
+        #[cfg(not(target_arch = "wasm32"))]
         type ObserverHandle<O> = std::sync::Arc<O>;
-        #[cfg(feature = "tower")]
+        #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot = crate::connector::TowerConnectorSendSlot;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts) + Send>;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardResponseHook = Box<dyn FnOnce(&mut crate::response::Response) + Send>;
 
+        #[cfg(not(target_arch = "wasm32"))]
         type BodyOwner = SendBodyOwner;
+        #[cfg(not(target_arch = "wasm32"))]
         type SseContinuation = SendSseSlot;
+        #[cfg(not(target_arch = "wasm32"))]
         type UpgradedIo = SendUpgradeIo;
+        #[cfg(not(target_arch = "wasm32"))]
         type Channel = SendChannelSlot;
 
         #[inline]
         fn empty_body() -> Self::BoxBody {
-            http_body_util::Empty::<Bytes>::new()
-                .map_err(|never| match never {})
-                .boxed_unsync()
+            Box::pin(http_body_util::Empty::<Bytes>::new().map_err(AioductError::from))
         }
 
         #[inline]
@@ -712,9 +821,7 @@ pub(crate) mod sealed {
             if bytes.is_empty() {
                 Self::empty_body()
             } else {
-                http_body_util::Full::new(bytes)
-                    .map_err(|never| match never {})
-                    .boxed_unsync()
+                Box::pin(http_body_util::Full::new(bytes).map_err(AioductError::from))
             }
         }
 
@@ -723,59 +830,69 @@ pub(crate) mod sealed {
         where
             B: http_body::Body<Data = Bytes, Error = AioductError> + Send + 'static,
         {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
         #[inline]
-        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody {
-            body
+        fn box_multipart_body(body: crate::multipart::MultipartBody<Self>) -> Self::BoxBody {
+            Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
-        #[cfg(any(
-            feature = "gzip",
-            feature = "deflate",
-            feature = "brotli",
-            feature = "zstd"
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "gzip",
+                feature = "deflate",
+                feature = "brotli",
+                feature = "zstd"
+            )
         ))]
         #[inline]
         fn box_decompress_body(
             body: crate::decompress::DecompressBody<Self::BoxBody>,
         ) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_sanitized_forward(
             body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
         ) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
             future
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn resolve_future_by_mode<C>(
             ctx: C,
@@ -785,6 +902,7 @@ pub(crate) mod sealed {
             send(ctx)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn discovery_answers_by_mode<C>(
             ctx: C,
@@ -794,11 +912,13 @@ pub(crate) mod sealed {
             send(ctx)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation {
             SendSseSlot(crate::sse::SendSseContinuation::from_owner(owner.0))
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             mut response: http::Response<crate::response::ResponseBody<Self>>,
             pending: Option<PendingUpgradeToken>,
@@ -810,27 +930,37 @@ pub(crate) mod sealed {
 
     impl Sealed for super::LocalMode {
         type BoxBody = crate::body::BoxBodyLocal;
+        #[cfg(not(target_arch = "wasm32"))]
         type ResolveFuture = crate::runtime::LocalResolveFuture;
+        #[cfg(not(target_arch = "wasm32"))]
         type DiscoveryAnswers = crate::runtime::LocalEndpointAnswers;
+        #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::LocalH1Returns;
+        #[cfg(not(target_arch = "wasm32"))]
         type ObserverHandle<O> = std::rc::Rc<O>;
-        #[cfg(feature = "tower")]
+        #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot = crate::connector::TowerConnectorLocalSlot;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardRequestHook = Box<dyn FnOnce(&mut http::request::Parts)>;
+        #[cfg(not(target_arch = "wasm32"))]
         type ForwardResponseHook = Box<
             dyn FnOnce(
                 &mut crate::response::Response<crate::response::ResponseBody<super::LocalMode>>,
             ),
         >;
 
+        #[cfg(not(target_arch = "wasm32"))]
         type BodyOwner = LocalBodyOwner;
+        #[cfg(not(target_arch = "wasm32"))]
         type SseContinuation = LocalSseSlot;
+        #[cfg(not(target_arch = "wasm32"))]
         type UpgradedIo = LocalUpgradeIo;
+        #[cfg(not(target_arch = "wasm32"))]
         type Channel = LocalChannelSlot;
 
         #[inline]
         fn empty_body() -> Self::BoxBody {
-            Box::pin(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}))
+            Box::pin(http_body_util::Empty::<Bytes>::new().map_err(AioductError::from))
         }
 
         #[inline]
@@ -838,7 +968,7 @@ pub(crate) mod sealed {
             if bytes.is_empty() {
                 Self::empty_body()
             } else {
-                Box::pin(http_body_util::Full::new(bytes).map_err(|never| match never {}))
+                Box::pin(http_body_util::Full::new(bytes).map_err(AioductError::from))
             }
         }
 
@@ -851,20 +981,24 @@ pub(crate) mod sealed {
         }
 
         #[inline]
-        fn box_streaming_body(body: crate::body::StreamingBody) -> Self::BoxBody {
+        fn box_multipart_body(body: crate::multipart::MultipartBody<Self>) -> Self::BoxBody {
             Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_limited_body(body: crate::response::LimitedBody<Self::BoxBody>) -> Self::BoxBody {
             Box::pin(body)
         }
 
-        #[cfg(any(
-            feature = "gzip",
-            feature = "deflate",
-            feature = "brotli",
-            feature = "zstd"
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "gzip",
+                feature = "deflate",
+                feature = "brotli",
+                feature = "zstd"
+            )
         ))]
         #[inline]
         fn box_decompress_body(
@@ -873,16 +1007,19 @@ pub(crate) mod sealed {
             Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_h2_response(body: crate::pool::H2Response<Self>) -> Self::BoxBody {
             Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_h1_body(body: crate::client::H1Body<Self>) -> Self::BoxBody {
             Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn box_sanitized_forward(
             body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
@@ -890,16 +1027,19 @@ pub(crate) mod sealed {
             Box::pin(body)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture {
             future
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn resolve_future_by_mode<C>(
             ctx: C,
@@ -909,6 +1049,7 @@ pub(crate) mod sealed {
             local(ctx)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn discovery_answers_by_mode<C>(
             ctx: C,
@@ -918,11 +1059,13 @@ pub(crate) mod sealed {
             local(ctx)
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[inline]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation {
             LocalSseSlot(crate::sse::LocalSseContinuation::from_owner(owner.0))
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             mut response: http::Response<crate::response::ResponseBody<Self>>,
             pending: Option<PendingUpgradeToken>,
@@ -932,6 +1075,7 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait EngineModeSealed<R, C, O>: super::ExecutionMode {
         fn build_engine(
             builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
@@ -960,6 +1104,7 @@ pub(crate) mod sealed {
         >;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl<R, C, O> EngineModeSealed<R, C, O> for super::SendMode
     where
         R: crate::runtime::RuntimePoll,
@@ -1006,6 +1151,7 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl<R, C, O> EngineModeSealed<R, C, O> for super::LocalMode
     where
         R: crate::runtime::RuntimeLocal,
@@ -1049,6 +1195,7 @@ pub(crate) mod sealed {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) trait BoxRuntimeBody<R: crate::runtime::RuntimeCompletion>:
         super::ExecutionMode
     {
@@ -1058,33 +1205,44 @@ pub(crate) mod sealed {
 
         fn box_bandwidth(body: crate::bandwidth::BandwidthBody<Self::BoxBody, R>) -> Self::BoxBody;
 
-        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
-        where
-            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static;
+        fn box_write_timeout(
+            body: crate::timeout::WriteTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody;
+
+        fn box_buffered_write_timeout(bytes: Bytes, duration: Duration) -> Self::BoxBody;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl<R: crate::runtime::RuntimePoll> BoxRuntimeBody<R> for super::SendMode {
         #[inline]
         fn box_read_timeout(
             body: crate::timeout::ReadTimeoutBody<Self::BoxBody, R>,
         ) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
         #[inline]
         fn box_bandwidth(body: crate::bandwidth::BandwidthBody<Self::BoxBody, R>) -> Self::BoxBody {
-            body.boxed_unsync()
+            Box::pin(body)
         }
 
         #[inline]
-        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
-        where
-            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static,
-        {
-            body.boxed_unsync()
+        fn box_write_timeout(
+            body: crate::timeout::WriteTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody {
+            Box::pin(body)
+        }
+
+        #[inline]
+        fn box_buffered_write_timeout(bytes: Bytes, duration: Duration) -> Self::BoxBody {
+            Box::pin(crate::timeout::WriteTimeoutBody::<_, R>::new(
+                http_body_util::Full::new(bytes).map_err(AioductError::from),
+                duration,
+            ))
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl<R: crate::runtime::RuntimeCompletion> BoxRuntimeBody<R> for super::LocalMode {
         #[inline]
         fn box_read_timeout(
@@ -1099,15 +1257,23 @@ pub(crate) mod sealed {
         }
 
         #[inline]
-        fn box_write_timeout<B>(body: crate::timeout::WriteTimeoutBody<B, R>) -> Self::BoxBody
-        where
-            B: http_body::Body<Data = Bytes, Error = AioductError> + Send + Unpin + 'static,
-        {
+        fn box_write_timeout(
+            body: crate::timeout::WriteTimeoutBody<Self::BoxBody, R>,
+        ) -> Self::BoxBody {
             Box::pin(body)
+        }
+
+        #[inline]
+        fn box_buffered_write_timeout(bytes: Bytes, duration: Duration) -> Self::BoxBody {
+            Box::pin(crate::timeout::WriteTimeoutBody::<_, R>::new(
+                http_body_util::Full::new(bytes).map_err(AioductError::from),
+                duration,
+            ))
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use sealed::BoxRuntimeBody;
 
 /// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
@@ -1126,11 +1292,13 @@ pub(crate) use sealed::BoxRuntimeBody;
 /// struct CustomMode;
 /// impl aioduct::EngineMode<(), (), aioduct::NoopObserver> for CustomMode {}
 /// ```
+#[cfg(not(target_arch = "wasm32"))]
 pub trait EngineMode<R, C, O = crate::observer::NoopObserver>:
     ExecutionMode + sealed::EngineModeSealed<R, C, O>
 {
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<R, C, O> EngineMode<R, C, O> for SendMode
 where
     R: crate::runtime::RuntimePoll,
@@ -1142,6 +1310,7 @@ where
 {
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<R, C, O> EngineMode<R, C, O> for LocalMode
 where
     R: crate::runtime::RuntimeLocal,
@@ -1152,37 +1321,45 @@ where
 
 /// Sealed execution mode implemented only for [`SendMode`] and [`LocalMode`].
 ///
-/// Unified carrier types such as [`ResponseBody`](crate::ResponseBody),
-/// [`BodyStream`](crate::BodyStream), [`SseStream`](crate::SseStream), and
-/// [`Upgraded`](crate::Upgraded) default to [`SendMode`], preserving
-/// compile-time `Send` guarantees for poll-based runtimes (`tokio`, `smol`)
-/// while sharing the same public API with [`LocalMode`] (`compio`).
-///
-/// Downstream crates can write mode-generic helpers while keeping `Send` on
-/// concrete [`SendMode`] instantiations:
-///
-/// ```no_run
-/// # use aioduct::{ExecutionMode, Response, ResponseBody, SendMode};
-/// async fn drain_or_upgrade<M: ExecutionMode>(
-///     resp: Response<ResponseBody<M>>,
-///     upgrade: bool,
-/// ) -> Result<(), aioduct::AioductError> {
-///     if upgrade {
-///         let upgraded = resp.upgrade().await?;
-///         let _raw = upgraded.into_inner();
-///     } else {
-///         let mut stream = resp.into_bytes_stream();
-///         while let Some(_chunk) = stream.next().await.transpose()? {}
-///     }
-///     Ok(())
-/// }
-///
-/// fn assert_send<T: Send>(_: T) {}
-/// fn check(resp: Response) {
-///     assert_send(drain_or_upgrade::<SendMode>(resp, true));
-/// }
-/// ```
-///
+/// Unified carrier types such as [`StreamingBody`](crate::body::StreamingBody),
+/// [`RequestBody`](crate::RequestBody), [`Multipart`](crate::Multipart), and
+/// [`Part`](crate::Part) default to [`SendMode`], preserving compile-time
+/// `Send` guarantees for poll-based runtimes (`tokio`, `smol`) while sharing
+/// the same public API with [`LocalMode`] (`compio`).
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    doc = r#"
+On native targets, response and transport carriers such as
+[`ResponseBody`](crate::ResponseBody), [`BodyStream`](crate::BodyStream),
+[`SseStream`](crate::SseStream), and [`Upgraded`](crate::Upgraded) follow the
+same convention.
+
+Downstream crates can write mode-generic helpers while keeping `Send` on
+concrete [`SendMode`] instantiations:
+
+```no_run
+# use aioduct::{ExecutionMode, Response, ResponseBody, SendMode};
+async fn drain_or_upgrade<M: ExecutionMode>(
+    resp: Response<ResponseBody<M>>,
+    upgrade: bool,
+) -> Result<(), aioduct::AioductError> {
+    if upgrade {
+        let upgraded = resp.upgrade().await?;
+        let _raw = upgraded.into_inner();
+    } else {
+        let mut stream = resp.into_bytes_stream();
+        while let Some(_chunk) = stream.next().await.transpose()? {}
+    }
+    Ok(())
+}
+
+fn assert_send<T: Send>(_: T) {}
+fn check(resp: Response) {
+    assert_send(drain_or_upgrade::<SendMode>(resp, true));
+}
+```
+"#
+)]
 /// Downstream crates cannot implement this trait:
 ///
 /// ```compile_fail,E0277
@@ -1198,10 +1375,11 @@ pub trait ExecutionMode:
 impl ExecutionMode for SendMode {}
 impl ExecutionMode for LocalMode {}
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{LocalMode, SendMode};
-    use crate::body::{BodyNext, BodyStream};
+    use crate::body::{BodyNext, BodyStream, RequestBody, StreamingBody};
+    use crate::multipart::{Multipart, Part};
     use crate::response::{Response, ResponseBody};
     use crate::sse::{SseNext, SseStream};
     use crate::upgrade::{RawUpgraded, Upgraded};
@@ -1215,6 +1393,14 @@ mod tests {
 
     #[test]
     fn send_mode_carriers_are_send_and_unpin() {
+        assert_send::<StreamingBody>();
+        assert_send::<StreamingBody<SendMode>>();
+        assert_send::<RequestBody>();
+        assert_send::<RequestBody<SendMode>>();
+        assert_send::<Multipart>();
+        assert_send::<Multipart<SendMode>>();
+        assert_send::<Part>();
+        assert_send::<Part<SendMode>>();
         assert_send::<ResponseBody>();
         assert_send::<ResponseBody<SendMode>>();
         assert_send::<Response>();
@@ -1225,6 +1411,10 @@ mod tests {
         assert_send::<Upgraded>();
         assert_send::<RawUpgraded>();
 
+        assert_unpin::<StreamingBody>();
+        assert_unpin::<RequestBody>();
+        assert_unpin::<Multipart>();
+        assert_unpin::<Part>();
         assert_unpin::<ResponseBody>();
         assert_unpin::<Response>();
         assert_unpin::<BodyStream>();
@@ -1234,6 +1424,10 @@ mod tests {
         assert_unpin::<Upgraded>();
         assert_unpin::<RawUpgraded>();
 
+        assert_debug::<StreamingBody>();
+        assert_debug::<RequestBody>();
+        assert_debug::<Multipart>();
+        assert_debug::<Part>();
         assert_debug::<ResponseBody>();
         assert_debug::<Response>();
         assert_debug::<BodyStream>();
@@ -1252,6 +1446,14 @@ mod tests {
 
     #[test]
     fn local_mode_carriers_are_unpin() {
+        assert_unpin::<StreamingBody<LocalMode>>();
+        assert_unpin::<RequestBody<LocalMode>>();
+        assert_unpin::<Multipart<LocalMode>>();
+        assert_unpin::<Part<LocalMode>>();
+        assert_debug::<StreamingBody<LocalMode>>();
+        assert_debug::<RequestBody<LocalMode>>();
+        assert_debug::<Multipart<LocalMode>>();
+        assert_debug::<Part<LocalMode>>();
         assert_unpin::<ResponseBody<LocalMode>>();
         assert_unpin::<Response<ResponseBody<LocalMode>>>();
         assert_unpin::<BodyStream<LocalMode>>();

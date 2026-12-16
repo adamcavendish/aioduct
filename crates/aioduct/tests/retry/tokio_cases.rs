@@ -435,9 +435,8 @@ async fn streaming_body_status_is_not_retried_as_empty() {
     })
     .await;
 
-    let body = Full::new(Bytes::from_static(b"streaming payload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body =
+        aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"streaming payload")));
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let resp = client
         .get(&format!("http://{addr}/"))
@@ -508,9 +507,8 @@ async fn consumed_streaming_body_error_is_not_retried_as_empty() {
         }
     });
 
-    let body = Full::new(Bytes::from_static(b"streaming payload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body =
+        aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"streaming payload")));
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let result = client
         .get(&format!("http://{addr}/"))

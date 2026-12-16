@@ -46,7 +46,9 @@ async fn stop_after_handoff<R: RuntimePoll>(
     }));
     let uri: http::Uri = "https://localhost/stop".parse().unwrap();
     let request = http::Request::post(&uri)
-        .body(http_body_util::StreamBody::new(frames).boxed_unsync())
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            frames,
+        )))
         .unwrap();
     let (back, original) = oneshot::channel();
     let mut sending = Box::pin(crate::h3_transport::send_request::<R, _>(

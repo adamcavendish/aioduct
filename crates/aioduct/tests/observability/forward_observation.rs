@@ -271,9 +271,7 @@ async fn direct_streaming_request_reports_source_completion_once() {
         .build()
         .unwrap();
 
-    let body: aioduct::body::StreamingBody = Full::new(Bytes::from_static(b"streamed"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"streamed")));
     let response = client
         .post(&upstream_with_request_body().await)
         .unwrap()
@@ -343,7 +341,7 @@ async fn direct_request_write_timeout_reports_source_failure_with_attempt() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let body: aioduct::body::StreamingBody = PendingBody.boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(PendingBody);
 
     let error = client
         .post(&upstream_with_request_body().await)

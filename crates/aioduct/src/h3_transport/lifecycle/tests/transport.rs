@@ -330,7 +330,7 @@ async fn exchange_failure<R: RuntimePoll>(
     let dropped = Arc::new(AtomicBool::new(false));
     let uri: http::Uri = "https://localhost/events".parse().unwrap();
     let request = http::Request::post(uri.clone())
-        .body(PendingBody(dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -441,7 +441,7 @@ async fn parked_opening<R: RuntimePoll>(
     let dropped = Arc::new(AtomicBool::new(false));
     let uri: http::Uri = "https://localhost/parked".parse().unwrap();
     let mut request = http::Request::post(uri.clone())
-        .body(PendingBody(dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
     if matches!(mode, OpeningMode::HeaderWrite) {
         request.headers_mut().insert(
@@ -488,7 +488,9 @@ async fn parked_opening<R: RuntimePoll>(
 
     let late_dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post(uri.clone())
-        .body(PendingBody(late_dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(
+            late_dropped.clone(),
+        )))
         .unwrap();
     let late = send_on_h3::<R>(&mut retained_sender, request, uri, None, None);
     assert!(
@@ -566,7 +568,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         let dropped = Arc::new(AtomicBool::new(false));
         let uri: http::Uri = "https://localhost/opening".parse().unwrap();
         let request = http::Request::post(uri.clone())
-            .body(PendingBody(dropped.clone()).boxed_unsync())
+            .body(crate::body::box_send_body(PendingBody(dropped.clone())))
             .unwrap();
         let mut sending = Box::pin(send_on_h3::<R>(sender, request, uri, None, None));
         assert!(
@@ -736,7 +738,7 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
     let uri: http::Uri = "https://localhost/events".parse().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post(uri.clone())
-        .body(PendingBody(dropped.clone()).boxed_unsync())
+        .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
     let response = within::<TokioRuntime, _>(send_on_h3::<PausedH3Runtime>(
         sender, request, uri, None, None,
@@ -1018,7 +1020,8 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
         let (body, frames) = futures_channel::mpsc::unbounded();
         // The single-frame body reaches local EOF without dropping the producer.
         // Its channel closes when the upload task releases the request body.
-        let body_stream = http_body_util::StreamBody::new(frames.take(1)).boxed_unsync();
+        let body_stream =
+            crate::body::box_send_body(http_body_util::StreamBody::new(frames.take(1)));
         let uri: http::Uri = "https://localhost/early".parse().unwrap();
         let request = http::Request::post(uri.clone()).body(body_stream).unwrap();
         let (response, (_server, mut receive)) = futures_util::future::join(

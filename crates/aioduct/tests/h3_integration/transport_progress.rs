@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
-use http_body_util::BodyExt as _;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -145,11 +144,12 @@ async fn h3_detached_upload_uses_transport_progress_timeout() {
     .await;
 
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
-        let data = release_rx.await.expect("upload release sender dropped");
-        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
-    }))
-    .boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(
+        futures_util::stream::once(async move {
+            let data = release_rx.await.expect("upload release sender dropped");
+            Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(data))
+        }),
+    ));
     let response = tokio::time::timeout(
         Duration::from_secs(1),
         client(Duration::from_millis(120))

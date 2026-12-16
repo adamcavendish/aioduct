@@ -135,9 +135,9 @@ async fn tokio_streaming_load_follows_the_response_and_excludes_retained_credit(
     };
     drop(lease.submit(()));
     let body = lease.receive(ResponseBody::<crate::mode::SendMode>::from_boxed(
-        Full::new(Bytes::from_static(b"data: event\n\n"))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
+        crate::body::box_send_body(
+            Full::new(Bytes::from_static(b"data: event\n\n")).map_err(|never| match never {}),
+        ),
     ));
     drop(first);
     for _ in 0..4 {

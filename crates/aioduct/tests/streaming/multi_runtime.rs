@@ -330,12 +330,12 @@ fn multi_chunk_upload_body() -> (StreamingBody, Vec<u8>) {
         .into_iter()
         .map(|chunk| Ok(Frame::data(chunk)))
         .collect();
-    let body = StreamBody::new(stream::iter(frames)).boxed_unsync();
+    let body = StreamingBody::new(StreamBody::new(stream::iter(frames)));
     (body, expected)
 }
 
 fn empty_upload_body() -> StreamingBody {
-    StreamBody::new(stream::empty::<Result<Frame<Bytes>, AioductError>>()).boxed_unsync()
+    StreamingBody::empty()
 }
 
 fn failing_upload_body() -> StreamingBody {
@@ -346,7 +346,7 @@ fn failing_upload_body() -> StreamingBody {
             "injected mid-stream upload failure".into(),
         )),
     ];
-    StreamBody::new(stream::iter(frames)).boxed_unsync()
+    StreamingBody::new(StreamBody::new(stream::iter(frames)))
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]

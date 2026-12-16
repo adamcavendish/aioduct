@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
 
-use crate::body::StreamingBody;
+use crate::body::{BoxBodySend, StreamingBody};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::runtime::TokioRuntime;
 
-pub struct BenchPool(ConnectionPool<StreamingBody>);
-pub struct BenchConn(PooledConnection<StreamingBody>);
+pub struct BenchPool(ConnectionPool<BoxBodySend>);
+pub struct BenchConn(PooledConnection<BoxBodySend>);
 pub struct BenchKey(PoolKey);
 
 pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
@@ -90,23 +90,23 @@ pub fn wrap_read_timeout_body(
     body: crate::body::StreamingBody,
     duration: Duration,
 ) -> crate::body::StreamingBody {
-    use http_body_util::BodyExt;
-    crate::timeout::ReadTimeoutBody::<_, TokioRuntime>::new(body, duration)
-        .map_err(|e| e)
-        .boxed_unsync()
+    StreamingBody::new(crate::timeout::ReadTimeoutBody::<_, TokioRuntime>::new(
+        body, duration,
+    ))
 }
 
 pub fn wrap_bandwidth_body(
     body: crate::body::StreamingBody,
     limiter: crate::bandwidth::BandwidthLimiter,
 ) -> crate::body::StreamingBody {
-    use http_body_util::BodyExt;
-    crate::bandwidth::BandwidthBody::<_, TokioRuntime>::new(body, limiter).boxed_unsync()
+    StreamingBody::new(crate::bandwidth::BandwidthBody::<_, TokioRuntime>::new(
+        body, limiter,
+    ))
 }
 
 pub fn make_full_body(total_size: usize) -> crate::body::StreamingBody {
-    use http_body_util::BodyExt;
-    http_body_util::Full::new(bytes::Bytes::from(vec![b'X'; total_size]))
-        .map_err(|never| match never {})
-        .boxed_unsync()
+    StreamingBody::new(http_body_util::Full::new(bytes::Bytes::from(vec![
+        b'X';
+        total_size
+    ])))
 }

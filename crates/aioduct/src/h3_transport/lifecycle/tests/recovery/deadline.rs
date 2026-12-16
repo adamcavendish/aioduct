@@ -27,7 +27,7 @@ impl Budget {
                     .unwrap()
                     .header_str("x-large", &large)
                     .unwrap()
-                    .body_stream(body)
+                    .body_stream(crate::body::StreamingBody::from_box_body(body))
                     .timeout(duration)
                     .send()
                     .await
@@ -361,7 +361,10 @@ async fn parked_replacement_dial(connect_first: bool) {
     let polls = Arc::new(AtomicUsize::new(0));
     let body = request(&uri, Arc::new(()), polls.clone()).into_body();
     let budget = Duration::from_millis(350);
-    let post = client.post(&uri.to_string()).unwrap().body_stream(body);
+    let post = client
+        .post(&uri.to_string())
+        .unwrap()
+        .body_stream(crate::body::StreamingBody::from_box_body(body));
     let post = if connect_first {
         post.connect_timeout(budget).timeout(Duration::from_secs(4))
     } else {

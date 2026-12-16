@@ -67,7 +67,7 @@ mod tests {
                 Frame::data(payload.clone())
             })
         });
-        let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let body = crate::body::box_send_body(StreamBody::new(futures_util::stream::iter(frames)));
         let response: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
@@ -77,9 +77,10 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_success_without_observer() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"no observer"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"no observer"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -91,9 +92,10 @@ mod tests {
 
     #[tokio::test]
     async fn text_returns_utf8_string() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"hello text"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"hello text"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -106,9 +108,10 @@ mod tests {
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn json_deserializes() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"{\"key\":\"value\"}"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"{\"key\":\"value\"}"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -121,9 +124,10 @@ mod tests {
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn problem_details_wrong_content_type_returns_none() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"{}"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"{}"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(400)
             .header("content-type", "application/json")
@@ -137,11 +141,12 @@ mod tests {
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn problem_details_correct_content_type() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(
-            b"{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404}",
-        ))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(
+                b"{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404}",
+            ))
+            .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(404)
             .header("content-type", "application/problem+json")
@@ -157,9 +162,10 @@ mod tests {
     #[cfg(feature = "charset")]
     #[tokio::test]
     async fn text_with_charset_respects_content_type_charset() {
-        let body = http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain; charset=iso-8859-1")
@@ -173,9 +179,10 @@ mod tests {
     #[cfg(feature = "charset")]
     #[tokio::test]
     async fn text_with_charset_uses_default_when_no_charset_param() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"plain text"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"plain text"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain")
@@ -189,9 +196,10 @@ mod tests {
     #[cfg(feature = "charset")]
     #[tokio::test]
     async fn text_with_charset_uses_default_when_no_content_type() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"no ct"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"no ct"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -204,9 +212,10 @@ mod tests {
     #[cfg(feature = "charset")]
     #[tokio::test]
     async fn text_with_charset_unknown_encoding_falls_back_to_utf8() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"fallback"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"fallback"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .header("content-type", "text/plain; charset=made-up-encoding")
@@ -219,9 +228,10 @@ mod tests {
 
     #[tokio::test]
     async fn into_bytes_stream_yields_data() {
-        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"streamed"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"streamed"))
+                .map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -239,9 +249,9 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_empty_body_returns_empty() {
-        let body = http_body_util::Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = crate::body::box_send_body(
+            http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
+        );
         let inner = http::Response::builder()
             .status(200)
             .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
@@ -261,7 +271,7 @@ mod tests {
             Ok(Frame::data(Bytes::new())),
             Ok(Frame::trailers(http::HeaderMap::new())),
         ];
-        let body = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let body = crate::body::box_send_body(StreamBody::new(futures_util::stream::iter(frames)));
         let resp: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
@@ -299,14 +309,13 @@ mod tests {
             }
         }
 
-        let body = HugeHintBody {
+        let body = crate::body::box_send_body(HugeHintBody {
             frames: std::collections::VecDeque::from([
                 Frame::data(Bytes::from_static(b"hello ")),
                 Frame::data(Bytes::from_static(b"world")),
                 Frame::data(Bytes::from_static(b"!")),
             ]),
-        }
-        .boxed_unsync();
+        });
         let resp: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
@@ -340,9 +349,10 @@ mod tests {
                 Some("text/plain; charset=UTF8"),
                 Some("text/plain; charset=made-up-encoding"),
             ] {
-                let body = http_body_util::Full::new(Bytes::from(raw.to_vec()))
-                    .map_err(|never| match never {})
-                    .boxed_unsync();
+                let body = crate::body::box_send_body(
+                    http_body_util::Full::new(Bytes::from(raw.to_vec()))
+                        .map_err(|never| match never {}),
+                );
                 let mut builder = http::Response::builder().status(200);
                 if let Some(ct) = content_type {
                     builder = builder.header("content-type", ct);

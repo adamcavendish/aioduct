@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http_body_util::BodyExt as _;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -203,7 +202,7 @@ async fn h3_request_rejected_does_not_replay_a_one_shot_body() {
     let frames = futures_util::stream::once(async {
         Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(b"one shot")))
     });
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(frames));
 
     let result = client()
         .post(&format!("https://127.0.0.1:{}/upload", addr.port()))

@@ -166,11 +166,9 @@ fn make_response(status: StatusCode, headers: &[(&str, &str)], body: &'static [u
         builder = builder.header(*name, *value);
     }
     let resp = builder
-        .body(
-            Full::new(Bytes::from_static(body))
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            Full::new(Bytes::from_static(body)).map_err(|never| match never {}),
+        ))
         .unwrap();
     Response::from_boxed(resp, "http://origin.example/".parse().unwrap())
 }
@@ -1829,9 +1827,7 @@ fn prepared_body_implements_body_with_exact_end_stream_size_hint_and_poll_frame(
     assert_eq!(poll_all(buffered), vec![Bytes::from_static(b"hello")]);
 
     // 4. Streaming
-    let stream: BoxBodySend = Full::new(Bytes::from_static(b"streamed"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream = crate::body::StreamingBody::new(Full::new(Bytes::from_static(b"streamed")));
     let streaming = PreparedBody::Streaming(stream);
     assert!(!streaming.is_end_stream());
     assert_eq!(streaming.size_hint().exact(), Some(8));
@@ -1850,9 +1846,7 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
     ));
 
     // 1. Streaming body without automatic Content-Digest -> OneShot, no stale replay bytes, no snapshot.
-    let stream: BoxBodySend = Full::new(Bytes::from_static(b"chunk"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream = crate::body::StreamingBody::new(Full::new(Bytes::from_static(b"chunk")));
     let mut input = base_input(Method::POST, "http://example.com/upload");
     input.body = Some(RequestBody::Streaming(stream));
     input.finalized_request = Some(&finalized);
@@ -1871,9 +1865,7 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
     drop(state);
 
     // 2. Streaming body with automatic Content-Digest -> Finish(Err(Unsupported)).
-    let stream: BoxBodySend = Full::new(Bytes::from_static(b"chunk"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream = crate::body::StreamingBody::new(Full::new(Bytes::from_static(b"chunk")));
     let mut input = base_input(Method::POST, "http://example.com/upload");
     input.body = Some(RequestBody::Streaming(stream));
     input.automatic_content_digest = true;
@@ -2094,9 +2086,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     }
 
     // 4. Streaming body (no replay snapshot) -> returns 401 Finish(Ok) directly.
-    let stream: BoxBodySend = Full::new(Bytes::from_static(b"payload"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let stream = crate::body::StreamingBody::new(Full::new(Bytes::from_static(b"payload")));
     let mut input = base_input(Method::POST, "http://example.com/stream-401");
     input.body = Some(RequestBody::Streaming(stream));
     let mut machine =
@@ -2832,11 +2822,11 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
 #[test]
 fn empty_bodies_produce_end_stream_zero_exact_bodies() {
-    let send_empty = RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::SendMode>();
+    let send_empty = RequestBody::<crate::mode::SendMode>::Buffered(Bytes::new()).into_box_body();
     assert!(send_empty.is_end_stream());
     assert_eq!(send_empty.size_hint().exact(), Some(0));
 
-    let local_empty = RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::LocalMode>();
+    let local_empty = RequestBody::<crate::mode::LocalMode>::Buffered(Bytes::new()).into_box_body();
     assert!(local_empty.is_end_stream());
     assert_eq!(local_empty.size_hint().exact(), Some(0));
 }

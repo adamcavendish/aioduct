@@ -5,7 +5,6 @@ use crate::client::HttpEngineSend;
 use crate::pool::HttpConnection;
 use crate::runtime::tokio_rt::TokioIo;
 use crate::runtime::{ConnectorSend, RuntimePoll};
-use http_body_util::BodyExt;
 use std::io;
 
 struct DropIo {
@@ -114,10 +113,9 @@ where
         unreachable!()
     };
     for _ in 0..16 {
-        let body = PendingBody {
+        let body = crate::body::box_send_body(PendingBody {
             _payload: Dropped(bodies_disposed.clone()),
-        }
-        .boxed_unsync();
+        });
         let request = http::Request::post("https://localhost/upload")
             .body(crate::pool::H2Body::untracked(body))
             .unwrap();

@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::HeaderMap;
-use http_body_util::BodyExt as _;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -33,7 +32,7 @@ async fn h3_request_trailers_fail_closed() {
         Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
         Ok(hyper::body::Frame::trailers(trailers)),
     ]);
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(frames));
 
     let error = h3_client()
         .post(&format!("https://127.0.0.1:{}/trailers", addr.port()))
@@ -74,7 +73,7 @@ async fn h3_request_trailers_fail_closed_when_an_early_response_races_them() {
         trailer_released.await.unwrap();
         Ok::<_, aioduct::AioductError>(hyper::body::Frame::trailers(trailers))
     });
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(frames));
 
     let error = h3_client()
         .post(&format!(
@@ -140,7 +139,7 @@ async fn h3_request_trailer_after_response_handoff_resets_upload_and_retires_con
         release_rx.await.unwrap();
         Ok::<_, aioduct::AioductError>(hyper::body::Frame::trailers(trailers))
     });
-    let body = http_body_util::StreamBody::new(frames).boxed_unsync();
+    let body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(frames));
     let client = h3_client();
 
     let response = client

@@ -9,7 +9,6 @@ use http::header::{
 use http::{Method, StatusCode, Uri};
 
 use super::{HttpEngineCore, ResponseProcessing, boxed_response_from_bytes};
-use crate::body::RequestBody;
 use crate::cache::{can_store_request, is_response_cacheable};
 use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
@@ -60,11 +59,11 @@ pub(crate) enum CacheLookupOutcome<M: ExecutionMode = SendMode> {
     Miss,
 }
 
-pub(super) type RedirectResult = (Uri, Method, Option<RequestBody>, Option<String>);
+pub(super) type RedirectResult = (Uri, Method, Option<Bytes>, Option<String>);
 
 pub(super) enum RedirectReplayBody {
     Empty,
-    Buffered(RequestBody),
+    Buffered(Bytes),
     OneShot,
 }
 
@@ -73,7 +72,7 @@ pub(super) enum PostExecuteAction {
     Redirect {
         uri: Uri,
         method: Method,
-        body: Option<RequestBody>,
+        body: Option<Bytes>,
         /// Effective fragment after this redirect hop (RFC 9110 §10.2.2).
         fragment: Option<String>,
     },
@@ -98,7 +97,7 @@ fn preserve_redirect_body(
     status: StatusCode,
     current_method: Method,
     body_for_replay: RedirectReplayBody,
-) -> Result<(Method, Option<RequestBody>), AioductError> {
+) -> Result<(Method, Option<Bytes>), AioductError> {
     match body_for_replay {
         RedirectReplayBody::Buffered(body) => Ok((current_method, Some(body))),
         RedirectReplayBody::Empty => Ok((current_method, None)),

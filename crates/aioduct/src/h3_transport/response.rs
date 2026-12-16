@@ -8,7 +8,6 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame};
-use http_body_util::BodyExt;
 
 use crate::AioductError;
 use crate::response::Response;
@@ -544,7 +543,7 @@ impl Receiving {
         };
         let (parts, ()) = response.into_parts();
         let mut response = Response::from_boxed(
-            http::Response::from_parts(parts, body.boxed_unsync()),
+            http::Response::from_parts(parts, crate::body::box_send_body(body)),
             self.url.clone(),
         );
         crate::alt_svc::RequestTime::record(started, &mut response);

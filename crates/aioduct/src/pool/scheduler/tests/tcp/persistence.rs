@@ -156,18 +156,20 @@ async fn exchange<R, B, T, E>(
     peer: Peer,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> Result<crate::Response<T>, E>,
-    post: impl AsyncFn(crate::body::BoxBodySend) -> Result<crate::Response<T>, E>,
+    post: impl AsyncFn(crate::body::StreamingBody) -> Result<crate::Response<T>, E>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
     T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
     E: std::fmt::Debug,
 {
-    let (upload, frames) = mpsc::unbounded();
+    let (upload, frames) = mpsc::unbounded::<Result<Frame<Bytes>, std::convert::Infallible>>();
     upload
         .unbounded_send(Ok(Frame::data(Bytes::from_static(b"x"))))
         .unwrap();
-    let a = Box::pin(post(StreamBody::new(frames).boxed_unsync()));
+    let a = Box::pin(post(crate::body::StreamingBody::new(StreamBody::new(
+        frames,
+    ))));
     let Either::Right((Ok(()), a)) = select(a, peer.started).await else {
         panic!("request ended before its first upload byte reached the peer");
     };

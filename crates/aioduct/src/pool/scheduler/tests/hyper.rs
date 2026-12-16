@@ -153,7 +153,7 @@ async fn tokio_supervised_h1_handoff_owns_hyper_setup() {
     type R = crate::runtime::TokioRuntime;
     supervised_h1_handoff::<R, _>(
         setup_send::<R, crate::runtime::tokio_rt::TcpConnector>,
-        RequestBody::into_box_body::<crate::mode::SendMode>,
+        RequestBody::into_box_body,
     )
     .await;
 }
@@ -164,7 +164,7 @@ fn smol_supervised_h1_handoff_owns_hyper_setup() {
     type R = crate::runtime::SmolRuntime;
     smol::block_on(supervised_h1_handoff::<R, _>(
         setup_send::<R, crate::runtime::smol_rt::TcpConnector>,
-        RequestBody::into_box_body::<crate::mode::SendMode>,
+        RequestBody::into_box_body,
     ));
 }
 
@@ -223,7 +223,7 @@ fn compio_supervised_h1_handoff_owns_hyper_setup() {
         .unwrap()
         .block_on(supervised_h1_handoff::<R, _>(
             setup_local::<R, crate::runtime::compio_rt::TcpConnector>,
-            RequestBody::into_box_body::<crate::mode::LocalMode>,
+            |body: RequestBody| body.into_local().into_box_body(),
         ));
 }
 
@@ -282,13 +282,7 @@ where
         .await
         .unwrap();
     let lease = candidate.establish(conn).unwrap();
-    exercise_reuse(
-        &pool,
-        &key,
-        lease,
-        RequestBody::into_box_body::<crate::mode::SendMode>,
-    )
-    .await;
+    exercise_reuse(&pool, &key, lease, RequestBody::into_box_body).await;
     assert!(
         crate::timeout::race_deadline(
             completion.tasks_disposed(),
@@ -342,12 +336,9 @@ fn compio_h1_reuses_one_physical_connection_and_explicitly_closes() {
         .await
         .unwrap();
         let lease = candidate.establish(conn).unwrap();
-        exercise_reuse(
-            &pool,
-            &key,
-            lease,
-            RequestBody::into_box_body::<crate::mode::LocalMode>,
-        )
+        exercise_reuse(&pool, &key, lease, |body: RequestBody| {
+            body.into_local().into_box_body()
+        })
         .await;
         assert!(
             crate::timeout::race_deadline(

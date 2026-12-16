@@ -45,9 +45,9 @@ fn make_send_response_with_headers(
     headers: HeaderMap,
     body_bytes: &[u8],
 ) -> Response {
-    let body = Full::new(Bytes::from(body_bytes.to_vec()))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = crate::body::box_send_body(
+        Full::new(Bytes::from(body_bytes.to_vec())).map_err(|never| match never {}),
+    );
     let send_body = ResponseBody::from_boxed(body);
     let mut inner = http::Response::builder()
         .status(status)

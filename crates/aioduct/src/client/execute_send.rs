@@ -10,7 +10,6 @@ use super::execute_machine::{
 use super::{AttemptTimeouts, FinalizedRequestState, HttpEngineSend, PendingResponse};
 use crate::body::RequestBody;
 use crate::error::AioductError;
-use crate::mode::SendMode;
 use crate::observer::{Observer, RequestAttemptCounter, SendAttemptObserver};
 use crate::pool::ProtocolHint;
 use crate::runtime::{ConnectorSend, RuntimePoll};
@@ -84,8 +83,7 @@ where
                     force_addr,
                     body_replayability,
                 }) => {
-                    let request =
-                        request.map(|body| body.into_box_body::<R, SendMode>(write_timeout));
+                    let request = request.map(|body| body.into_box_body::<R>(write_timeout));
                     let result = self
                         .execute_single_with_hint_send(
                             request,

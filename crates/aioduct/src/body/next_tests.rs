@@ -1,7 +1,6 @@
 use super::*;
 use crate::traits::ByteStreamExt;
 use http_body::{Body, Frame};
-use http_body_util::BodyExt;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -100,7 +99,7 @@ fn send_trait_next_keeps_empty_frame_and_trailer_contract() {
         trailer("x-last", "two"),
         data(b""),
     ]);
-    let mut stream = BodyStream::new(body.boxed_unsync());
+    let mut stream = BodyStream::new(crate::body::box_send_body(body));
     let chunk = run(ByteStreamExt::next(&mut stream)).unwrap().unwrap();
     assert_eq!(chunk.as_ref(), b"hello");
     assert!(run(ByteStreamExt::next(&mut stream)).is_none());
@@ -117,7 +116,7 @@ fn cancelling_send_next_keeps_consumed_trailers_and_remaining_data() {
         Step::Pending,
         data(b"after"),
     ]);
-    let mut stream = BodyStream::new(body.boxed_unsync());
+    let mut stream = BodyStream::new(crate::body::box_send_body(body));
     drop(ByteStreamExt::next(&mut stream));
     assert_eq!(polls.load(Ordering::Relaxed), 0);
     {
@@ -222,7 +221,11 @@ fn error_is_moved_unchanged_and_both_native_streams_remain_fused() {
                 &polls,
             );
         } else {
-            check_error(BodyStream::new(body.boxed_unsync()), identity, &polls);
+            check_error(
+                BodyStream::new(crate::body::box_send_body(body)),
+                identity,
+                &polls,
+            );
         }
     }
 }
@@ -274,7 +277,7 @@ fn local_and_send_streams_merge_trailers_preserve_after_error_and_format_debug()
             assert!(run(stream.next()).is_none());
             assert_eq!(stream.trailers().unwrap()["x-before-err"], "kept");
         } else {
-            let mut stream = BodyStream::new(body.boxed_unsync());
+            let mut stream = BodyStream::new(crate::body::box_send_body(body));
             assert!(format!("{:?}", stream.next()).contains("BodyNext"));
             assert!(run(stream.next()).unwrap().is_err());
             assert!(run(stream.next()).is_none());
@@ -289,7 +292,7 @@ fn generic_send_future_moves_to_64_concurrent_threads() {
     let threads: Vec<_> = (0..64)
         .map(|_| {
             let (body, _) = script([data(b"hello"), Step::Pending, data(b"world")]);
-            let future = collect_send(BodyStream::new(body.boxed_unsync()));
+            let future = collect_send(BodyStream::new(crate::body::box_send_body(body)));
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();

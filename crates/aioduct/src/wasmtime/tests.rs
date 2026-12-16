@@ -45,10 +45,9 @@ fn request_trailers_body(headers: HeaderMap) -> HyperOutgoingBody {
 }
 
 fn native_trailers_body(headers: HeaderMap) -> crate::body::BoxBodySend {
-    StreamBody::new(futures_util::stream::once(async move {
+    crate::body::box_send_body(StreamBody::new(futures_util::stream::once(async move {
         Ok::<Frame<Bytes>, crate::AioductError>(Frame::trailers(headers))
-    }))
-    .boxed_unsync()
+    })))
 }
 
 fn failing_body(code: ErrorCode) -> HyperOutgoingBody {
@@ -67,7 +66,7 @@ fn pending_incoming_body() -> HyperIncomingBody {
 }
 
 fn pending_native_body() -> crate::body::BoxBodySend {
-    PendingBody::<crate::AioductError>(PhantomData).boxed_unsync()
+    crate::body::box_send_body(PendingBody::<crate::AioductError>(PhantomData))
 }
 
 struct PendingBody<E>(PhantomData<fn() -> E>);
@@ -126,11 +125,9 @@ impl WasiHostTransport for CollectingTransport {
             Ok(HostResponse::new(
                 http::Response::builder()
                     .status(http::StatusCode::OK)
-                    .body(
-                        Empty::<Bytes>::new()
-                            .map_err(|never| match never {})
-                            .boxed_unsync(),
-                    )
+                    .body(crate::body::box_send_body(
+                        Empty::<Bytes>::new().map_err(|never| match never {}),
+                    ))
                     .expect("response should build"),
             ))
         })

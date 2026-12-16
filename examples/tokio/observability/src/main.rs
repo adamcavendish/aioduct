@@ -1315,13 +1315,16 @@ async fn run_requests(
     application_line("HTTP", format!("body · {}", response.text().await?));
 
     section(6, "failed upload · body error before response selection");
-    let request_body = StreamBody::new(stream::iter(vec![Err::<Frame<Bytes>, _>(
-        aioduct::AioductError::Io(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "intentional upload fixture failure",
-        )),
-    )]))
-    .boxed_unsync();
+    let request_body =
+        aioduct::body::StreamingBody::new(StreamBody::new(stream::iter(vec![Err::<
+            Frame<Bytes>,
+            _,
+        >(
+            aioduct::AioductError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "intentional upload fixture failure",
+            )),
+        )])));
     let result = client
         .post(&url(address, "/upload"))?
         .observation_context(6)

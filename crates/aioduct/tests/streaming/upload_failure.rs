@@ -66,8 +66,7 @@ async fn streaming_upload_server_rst_mid_body_error() {
         .collect();
 
     let stream = futures_util::stream::iter(chunks);
-    let stream_body: aioduct::body::StreamingBody =
-        http_body_util::StreamBody::new(stream).boxed_unsync();
+    let stream_body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(stream));
 
     let result = client
         .post(&format!("http://{addr}/"))

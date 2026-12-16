@@ -341,7 +341,6 @@ async fn is_stale_hyper_with_io_source_connection_reset() {
 async fn bytes_sent_uses_content_length_header_for_streaming_body() {
     use crate::pool::PooledConnection;
     use crate::runtime::tokio_rt::TokioIo;
-    use http_body_util::BodyExt;
 
     let (client_io, server_io) = tokio::io::duplex(65536);
     tokio::spawn(async move {
@@ -371,7 +370,8 @@ async fn bytes_sent_uses_content_length_header_for_streaming_body() {
     let stream_body = futures_util::stream::iter(vec![Ok::<_, crate::error::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from("hello streaming world")),
     )]);
-    let body: BoxBodySend = http_body_util::StreamBody::new(stream_body).boxed_unsync();
+    let body: BoxBodySend =
+        crate::body::box_send_body(http_body_util::StreamBody::new(stream_body));
 
     assert!(
         http_body::Body::size_hint(&body).exact().is_none(),
@@ -406,9 +406,8 @@ fn empty_response(status: u16, headers: &[(&str, &str)]) -> Response {
     for (k, v) in headers {
         builder = builder.header(*k, *v);
     }
-    let body: crate::body::BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body: crate::body::BoxBodySend =
+        crate::body::box_send_body(http_body_util::Empty::new().map_err(|never| match never {}));
     let inner = builder
         .body(crate::response::ResponseBody::from_boxed(body))
         .unwrap();

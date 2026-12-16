@@ -37,9 +37,7 @@ async fn read_timeout_waits_until_slow_upload_finishes() {
         }
     });
 
-    use http_body_util::BodyExt;
-    let stream_body: aioduct::body::StreamingBody =
-        http_body_util::StreamBody::new(stream).boxed_unsync();
+    let stream_body = aioduct::body::StreamingBody::new(http_body_util::StreamBody::new(stream));
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .read_timeout(Duration::from_millis(50))

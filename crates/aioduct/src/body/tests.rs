@@ -14,10 +14,7 @@ fn buffered(data: &[u8]) -> RequestBody {
 }
 
 fn streaming() -> RequestBody {
-    let body: BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    RequestBody::Streaming(body)
+    RequestBody::Streaming(StreamingBody::empty())
 }
 
 #[derive(Clone, Default)]
@@ -138,9 +135,9 @@ fn observed_send_body(body: BoxBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> Resp
 #[test]
 fn send_observation_finishes_once_on_eof() {
     let ends = Arc::new(Mutex::new(Vec::new()));
-    let body = http_body_util::Full::new(Bytes::from_static(b"send"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = box_send_body(
+        http_body_util::Full::new(Bytes::from_static(b"send")).map_err(|never| match never {}),
+    );
     let mut body = observed_send_body(body, ends.clone());
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -165,9 +162,7 @@ fn send_observation_finishes_once_on_eof() {
 #[test]
 fn send_observation_is_abandoned_when_carrier_is_dropped() {
     let ends = Arc::new(Mutex::new(Vec::new()));
-    let body = http_body_util::Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = box_send_body(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}));
     drop(observed_send_body(body, ends.clone()));
 
     assert_eq!(&*ends.lock().unwrap(), &[BodyEnd::Abandoned]);
@@ -176,9 +171,7 @@ fn send_observation_is_abandoned_when_carrier_is_dropped() {
 #[test]
 fn send_observation_handoff_is_terminal() {
     let ends = Arc::new(Mutex::new(Vec::new()));
-    let body = http_body_util::Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body = box_send_body(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}));
     let mut body = observed_send_body(body, ends.clone());
     body.finish_handoff();
     drop(body);
@@ -346,10 +339,8 @@ fn from_static_bytes() {
 
 #[test]
 fn from_hyper_body_is_streaming() {
-    let hyper_body: BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    let body: RequestBody = hyper_body.into();
+    let streaming_body = StreamingBody::empty();
+    let body: RequestBody = streaming_body.into();
     assert!(body.try_clone().is_none());
 }
 
@@ -369,9 +360,8 @@ fn debug_streaming() {
 
 #[test]
 fn body_stream_debug() {
-    let hyper_body: BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let hyper_body: BoxBodySend =
+        box_send_body(http_body_util::Empty::new().map_err(|never| match never {}));
     let stream = BodyStream::new(hyper_body);
     let dbg = format!("{stream:?}");
     assert!(dbg.contains("BodyStream"));
@@ -379,18 +369,17 @@ fn body_stream_debug() {
 
 #[tokio::test]
 async fn body_stream_empty_returns_none() {
-    let hyper_body: BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let hyper_body: BoxBodySend =
+        box_send_body(http_body_util::Empty::new().map_err(|never| match never {}));
     let mut stream = BodyStream::new(hyper_body);
     assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]
 async fn body_stream_with_data() {
-    let hyper_body: BoxBodySend = http_body_util::Full::new(Bytes::from("hello"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(
+        http_body_util::Full::new(Bytes::from("hello")).map_err(|never| match never {}),
+    );
     let mut stream = BodyStream::new(hyper_body);
     let chunk = stream.next().await.unwrap().unwrap();
     assert_eq!(&chunk[..], b"hello");
@@ -399,9 +388,8 @@ async fn body_stream_with_data() {
 
 #[tokio::test]
 async fn body_stream_done_stays_none() {
-    let hyper_body: BoxBodySend = http_body_util::Empty::new()
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let hyper_body: BoxBodySend =
+        box_send_body(http_body_util::Empty::new().map_err(|never| match never {}));
     let mut stream = BodyStream::new(hyper_body);
     assert!(stream.next().await.is_none());
     assert!(stream.next().await.is_none());
@@ -409,8 +397,8 @@ async fn body_stream_done_stays_none() {
 
 #[test]
 fn into_local_body_buffered() {
-    let body = buffered(b"local_test");
-    let local = body.into_box_body::<LocalMode>();
+    let body = buffered(b"local_test").into_local();
+    let local = body.into_box_body();
     // Verify it's a valid body by checking size_hint
     use http_body::Body;
     let hint = local.size_hint();
@@ -419,8 +407,8 @@ fn into_local_body_buffered() {
 
 #[test]
 fn into_local_body_streaming() {
-    let body = streaming();
-    let local = body.into_box_body::<LocalMode>();
+    let body = streaming().into_local();
+    let local = body.into_box_body();
     // Streaming empty body has size 0
     use http_body::Body;
     let hint = local.size_hint();
@@ -452,7 +440,7 @@ async fn body_stream_error_propagates_and_marks_done() {
         }
     }
 
-    let hyper_body: BoxBodySend = ErrorAfterFirst { sent: false }.boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(ErrorAfterFirst { sent: false });
     let mut stream = BodyStream::new(hyper_body);
 
     // First call should return the error
@@ -499,7 +487,7 @@ async fn body_stream_skips_non_data_frames() {
         }
     }
 
-    let hyper_body: BoxBodySend = TrailerThenData { state: 0 }.boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(TrailerThenData { state: 0 });
     let mut stream = BodyStream::new(hyper_body);
 
     // The trailers frame should be skipped, only data returned
@@ -543,7 +531,7 @@ async fn body_stream_exposes_trailers_after_drain() {
         }
     }
 
-    let body: BoxBodySend = DataThenTrailer { state: 0 }.boxed_unsync();
+    let body: BoxBodySend = box_send_body(DataThenTrailer { state: 0 });
     let mut stream = BodyStream::new(body);
 
     // Trailers are not available until the body is fully drained.
@@ -558,9 +546,9 @@ async fn body_stream_exposes_trailers_after_drain() {
 
 #[tokio::test]
 async fn body_stream_no_trailers_stays_none() {
-    let body: BoxBodySend = http_body_util::Full::new(Bytes::from("no trailers"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let body: BoxBodySend = box_send_body(
+        http_body_util::Full::new(Bytes::from("no trailers")).map_err(|never| match never {}),
+    );
     let mut stream = BodyStream::new(body);
     while stream.next().await.is_some() {}
     assert!(stream.trailers().is_none());
@@ -596,7 +584,7 @@ async fn body_stream_skips_empty_data_frames() {
         }
     }
 
-    let hyper_body: BoxBodySend = EmptyThenData { state: 0 }.boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(EmptyThenData { state: 0 });
     let mut stream = BodyStream::new(hyper_body);
 
     // Only the non-empty chunk is yielded.
@@ -612,9 +600,9 @@ async fn body_stream_skips_empty_data_frames() {
 
 #[tokio::test]
 async fn body_stream_without_observer_still_works() {
-    let hyper_body: BoxBodySend = http_body_util::Full::new(Bytes::from("no observer"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(
+        http_body_util::Full::new(Bytes::from("no observer")).map_err(|never| match never {}),
+    );
     let mut stream = BodyStream::new(hyper_body);
 
     let chunk = stream.next().await.unwrap().unwrap();
@@ -649,7 +637,7 @@ async fn body_stream_empty_with_only_trailers() {
         }
     }
 
-    let hyper_body: BoxBodySend = TrailersOnlyBody { sent: false }.boxed_unsync();
+    let hyper_body: BoxBodySend = box_send_body(TrailersOnlyBody { sent: false });
     let mut stream = BodyStream::new(hyper_body);
 
     // No data frames — next() returns None without panicking
@@ -745,4 +733,104 @@ fn body_stream_local_skips_empty_data_frames() {
             "empty data frames must not be yielded as empty chunks"
         );
     });
+}
+
+#[test]
+fn streaming_body_send_and_local_preserve_metadata_errors_and_widening() {
+    use http_body::Body as _;
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let empty = StreamingBody::empty();
+    assert!(empty.is_end_stream());
+    assert_eq!(empty.size_hint().exact(), Some(0));
+
+    let default_body = StreamingBody::default();
+    assert!(default_body.is_end_stream());
+    assert_eq!(default_body.size_hint().exact(), Some(0));
+
+    // SendMode accepts Infallible bodies directly and widens zero-cost into LocalMode.
+    let send_body = StreamingBody::new(http_body_util::Full::new(Bytes::from_static(b"hello")));
+    assert!(!send_body.is_end_stream());
+    assert_eq!(send_body.size_hint().exact(), Some(5));
+
+    let mut widened: StreamingBody<LocalMode> = send_body.into();
+    assert!(!widened.is_end_stream());
+    assert_eq!(widened.size_hint().exact(), Some(5));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let frame = match Pin::new(&mut widened).poll_frame(&mut cx) {
+        Poll::Ready(Some(Ok(frame))) => frame,
+        other => panic!("expected data frame, got {other:?}"),
+    };
+    assert_eq!(frame.into_data().unwrap().as_ref(), b"hello");
+    assert!(matches!(
+        Pin::new(&mut widened).poll_frame(&mut cx),
+        Poll::Ready(None)
+    ));
+    assert!(widened.is_end_stream());
+
+    // LocalMode accepts a genuinely !Send body holding Rc<Cell<_>> and maps io::Error -> AioductError::Io.
+    struct LocalIoBody {
+        polls: Rc<Cell<usize>>,
+        chunk: Option<Bytes>,
+        fail_after: bool,
+    }
+
+    impl http_body::Body for LocalIoBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            self.polls.set(self.polls.get() + 1);
+            if let Some(chunk) = self.chunk.take() {
+                return Poll::Ready(Some(Ok(http_body::Frame::data(chunk))));
+            }
+            if self.fail_after {
+                self.fail_after = false;
+                return Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "local pipe broken",
+                ))));
+            }
+            Poll::Ready(None)
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(self.chunk.as_ref().map_or(0, Bytes::len) as u64)
+        }
+    }
+
+    let polls = Rc::new(Cell::new(0));
+    let mut local_body = StreamingBody::local(LocalIoBody {
+        polls: Rc::clone(&polls),
+        chunk: Some(Bytes::from_static(b"local-chunk")),
+        fail_after: true,
+    });
+    assert_eq!(local_body.size_hint().exact(), Some(11));
+    let frame = match Pin::new(&mut local_body).poll_frame(&mut cx) {
+        Poll::Ready(Some(Ok(frame))) => frame,
+        other => panic!("expected local data frame, got {other:?}"),
+    };
+    assert_eq!(frame.into_data().unwrap().as_ref(), b"local-chunk");
+    let err = match Pin::new(&mut local_body).poll_frame(&mut cx) {
+        Poll::Ready(Some(Err(err))) => err,
+        other => panic!("expected mapped Io error, got {other:?}"),
+    };
+    assert!(matches!(err, AioductError::Io(ref io) if io.kind() == std::io::ErrorKind::BrokenPipe));
+    assert_eq!(polls.get(), 2);
+
+    // RequestBody::into_local preserves buffered & streaming variants and try_clone semantics.
+    let local_buf: RequestBody<LocalMode> = RequestBody::from("buf").into_local();
+    assert!(matches!(
+        local_buf.try_clone(),
+        Some(RequestBody::Buffered(b)) if b == Bytes::from_static(b"buf")
+    ));
+    let local_stream: RequestBody<LocalMode> =
+        RequestBody::Streaming(StreamingBody::empty()).into();
+    assert!(local_stream.try_clone().is_none());
 }

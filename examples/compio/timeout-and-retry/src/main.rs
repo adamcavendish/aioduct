@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use aioduct::{CompioClient, RetryConfig, RetryDecision};
+use aioduct::{CompioClient, RetryConfig, RetryDecision, body::StreamingBody};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::Full;
 
 fn observed_retries(attempts: Arc<AtomicU32>) -> RetryConfig {
     RetryConfig::default()
@@ -79,9 +79,7 @@ fn main() -> Result<(), aioduct::AioductError> {
         let one_shot_client = CompioClient::builder()
             .retry(observed_retries(Arc::clone(&one_shot_attempts)))
             .build()?;
-        let body = Full::new(Bytes::from_static(b"one-shot upload"))
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = StreamingBody::local(Full::new(Bytes::from_static(b"one-shot upload")));
         let one_shot = one_shot_client
             .request(http::Method::PUT, "https://httpbin.org/status/503")?
             .body_stream(body)

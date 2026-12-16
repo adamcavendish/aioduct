@@ -176,11 +176,9 @@ fn make_redirect_response(status: StatusCode, location: &str) -> crate::response
     let http_resp = http::Response::builder()
         .status(status)
         .header(http::header::LOCATION, location)
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -211,9 +209,7 @@ fn process_redirect_301_changes_method_to_get() {
             &resp,
             &uri,
             Method::POST,
-            RedirectReplayBody::Buffered(crate::body::RequestBody::Buffered(
-                bytes::Bytes::from_static(b"payload"),
-            )),
+            RedirectReplayBody::Buffered(bytes::Bytes::from_static(b"payload")),
             &mut headers,
             None,
         )
@@ -240,9 +236,7 @@ fn process_redirect_302_changes_method_to_get() {
             &resp,
             &uri,
             Method::POST,
-            RedirectReplayBody::Buffered(crate::body::RequestBody::Buffered(
-                bytes::Bytes::from_static(b"payload"),
-            )),
+            RedirectReplayBody::Buffered(bytes::Bytes::from_static(b"payload")),
             &mut headers,
             None,
         )
@@ -290,7 +284,7 @@ fn process_redirect_301_302_preserves_non_post_method_body_and_content_headers()
         for method in [Method::PUT, Method::DELETE, Method::PATCH] {
             let resp = make_redirect_response(status, "http://origin.com/next");
             let mut headers = make_content_header_map();
-            let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+            let body = bytes::Bytes::from_static(b"hello");
 
             let (_, next_method, next_body, _) = core
                 .process_redirect(
@@ -421,7 +415,7 @@ fn process_redirect_303_converts_put_and_delete_to_get_and_strips_content_header
             HeaderValue::from_static("inline"),
         );
         headers.insert(custom.clone(), HeaderValue::from_static("keep"));
-        let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+        let body = bytes::Bytes::from_static(b"hello");
 
         let (_, next_method, next_body, _) = core
             .process_redirect(
@@ -559,7 +553,7 @@ fn process_redirect_307_308_preserves_content_headers() {
     ] {
         let resp = make_redirect_response(status, "http://origin.com/next");
         let mut headers = make_content_header_map();
-        let body = crate::body::RequestBody::Buffered(bytes::Bytes::from_static(b"hello"));
+        let body = bytes::Bytes::from_static(b"hello");
 
         let (_, next_method, next_body, _) = core
             .process_redirect(
@@ -596,7 +590,7 @@ fn process_redirect_307_preserves_method_and_body() {
     let resp = make_redirect_response(StatusCode::TEMPORARY_REDIRECT, "http://origin.com/temp");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
-    let body = crate::body::RequestBody::Buffered(bytes::Bytes::from("hello"));
+    let body = bytes::Bytes::from("hello");
 
     let result = core
         .process_redirect(
@@ -626,7 +620,7 @@ fn process_redirect_308_preserves_method_and_body() {
     let resp = make_redirect_response(StatusCode::PERMANENT_REDIRECT, "http://origin.com/perm");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
-    let body = crate::body::RequestBody::Buffered(bytes::Bytes::from("data"));
+    let body = bytes::Bytes::from("data");
 
     let result = core
         .process_redirect(
@@ -723,11 +717,9 @@ fn process_redirect_unexpected_status_returns_error() {
     let http_resp = http::Response::builder()
         .status(StatusCode::from_u16(305).unwrap())
         .header(http::header::LOCATION, "http://origin.com/proxy")
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -891,11 +883,9 @@ fn process_redirect_missing_location_returns_error() {
     // Response without Location header
     let http_resp = http::Response::builder()
         .status(StatusCode::FOUND)
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -1033,11 +1023,9 @@ fn post_execute_done_on_non_redirect() {
     let core = make_test_core();
     let http_resp = http::Response::builder()
         .status(StatusCode::OK)
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -1067,11 +1055,9 @@ fn post_execute_done_on_not_modified() {
     use http_body_util::BodyExt;
     let http_resp = http::Response::builder()
         .status(StatusCode::NOT_MODIFIED)
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -1148,11 +1134,9 @@ fn post_execute_stores_cookies_and_learns_hsts() {
         .status(StatusCode::OK)
         .header(http::header::SET_COOKIE, "token=xyz; Path=/")
         .header("strict-transport-security", "max-age=31536000")
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
@@ -1215,11 +1199,9 @@ fn post_execute_ignores_hsts_over_insecure_http() {
             "strict-transport-security",
             "max-age=31536000; includeSubDomains",
         )
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let uri: Uri = "http://insecure.example.com/api".parse().unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
@@ -1273,11 +1255,9 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
     use http_body_util::BodyExt;
     let http_resp = http::Response::builder()
         .status(StatusCode::OK)
-        .body(
-            http_body_util::Full::new(bytes::Bytes::new())
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
+        ))
         .unwrap();
     let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,

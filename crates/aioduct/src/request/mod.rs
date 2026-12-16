@@ -50,7 +50,7 @@ pub struct RequestBuilder<
     pub(super) method: Method,
     pub(super) uri: Uri,
     pub(super) headers: HeaderMap,
-    pub(super) body: Option<RequestBody>,
+    pub(super) body: Option<RequestBody<M>>,
     pub(super) version: Option<Version>,
     pub(super) timeout: Option<Duration>,
     pub(super) connect_timeout: Option<Duration>,
@@ -285,10 +285,14 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Set a streaming request body.
     ///
+    /// Accepts a [`StreamingBody<M>`](crate::body::StreamingBody) matching this builder's execution mode
+    /// (and, in [`LocalMode`](crate::LocalMode), also accepts a
+    /// [`StreamingBody<SendMode>`](crate::body::StreamingBody) via [`From`]).
+    ///
     /// If another body-setter method (`body()`, `json()`, `form()`, etc.)
     /// is called after this, the body will be silently replaced.
-    pub fn body_stream(mut self, body: StreamingBody) -> Self {
-        self.body = Some(RequestBody::Streaming(body));
+    pub fn body_stream(mut self, body: impl Into<StreamingBody<M>>) -> Self {
+        self.body = Some(RequestBody::Streaming(body.into()));
         self
     }
 
@@ -370,9 +374,14 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Set a multipart/form-data body.
     ///
+    /// Accepts a [`Multipart<M>`](crate::Multipart) matching this builder's
+    /// execution mode (and, in [`LocalMode`](crate::LocalMode), also accepts a
+    /// [`Multipart<SendMode>`](crate::Multipart) via [`From`]).
+    ///
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
-    pub fn multipart(mut self, multipart: crate::multipart::Multipart) -> Self {
+    pub fn multipart(mut self, multipart: impl Into<crate::multipart::Multipart<M>>) -> Self {
+        let multipart = multipart.into();
         if let Err(err) = multipart.validate() {
             BuilderError::set_once(
                 &mut self.builder_error,
@@ -429,7 +438,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Returns the request body configured on this builder, if any.
     ///
     /// Returns `None` if no body-setter method has been called.
-    pub fn body_ref(&self) -> Option<&RequestBody> {
+    pub fn body_ref(&self) -> Option<&RequestBody<M>> {
         self.body.as_ref()
     }
 
@@ -578,7 +587,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Build the request without sending it.
     ///
     /// Returns the configured `http::Request` for inspection or manual sending.
-    pub fn build(mut self) -> Result<http::Request<RequestBody>, AioductError> {
+    pub fn build(mut self) -> Result<http::Request<RequestBody<M>>, AioductError> {
         if let Some(error) = self.builder_error.take() {
             return Err(error.into_error());
         }

@@ -677,11 +677,10 @@ mod tests {
             let uri: Uri = "https://example.test/upload".parse().unwrap();
             let request = http::Request::post(uri.clone())
                 .extension(token.dispatch.clone())
-                .body(
+                .body(crate::body::box_send_body(
                     http_body_util::Full::new(Bytes::from_static(b"intact"))
-                        .map_err(|never| match never {})
-                        .boxed_unsync(),
-                )
+                        .map_err(|never| match never {}),
+                ))
                 .unwrap();
             let mut send = Box::pin(
                 HttpEngineCore::<BoxBodySend>::try_send_on_pooled_connection::<

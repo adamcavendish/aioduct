@@ -10,7 +10,7 @@ pub(super) async fn exercise<R, B, T>(
     finish_upload: bool,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::BoxBodySend) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::StreamingBody) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
@@ -37,14 +37,15 @@ pub(super) async fn exercise<R, B, T>(
     assert!(matches!(events.next().await,
         Some(Ok(crate::SseEvent::Message(m))) if m.data == "ready"));
 
-    let (mut producer, body) = futures_channel::mpsc::channel(1);
+    let (mut producer, body) =
+        futures_channel::mpsc::channel::<Result<Frame<Bytes>, std::convert::Infallible>>(1);
     producer
         .try_send(Ok(Frame::data(Bytes::from_static(b"upload"))))
         .unwrap();
     if finish_upload {
         producer.close_channel();
     }
-    let b = post(StreamBody::new(body).boxed_unsync()).await;
+    let b = post(crate::body::StreamingBody::new(StreamBody::new(body))).await;
     let (mut incoming, mut stream_b) = peer.events.recv().await.unwrap();
     assert_eq!(stream_b.stream_id().as_u32(), 3);
     let mut received = Vec::new();
@@ -127,7 +128,7 @@ pub(super) async fn claimed_at_lifetime<R, B, T>(
     mut peer: Peer,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn() -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::BoxBodySend, oneshot::Sender<()>) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::StreamingBody, oneshot::Sender<()>) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
@@ -208,7 +209,7 @@ pub(super) async fn drain<R, B, T>(
     cause: Drain,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::BoxBodySend) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::StreamingBody) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,

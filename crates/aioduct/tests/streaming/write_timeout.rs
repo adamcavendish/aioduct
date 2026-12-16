@@ -5,7 +5,7 @@ use aioduct::{AioductError, RuntimeCompletion};
 use aioduct_test_server::{h1, h2};
 use bytes::Bytes;
 use http::Version;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::StreamBody;
 use hyper::body::Frame;
 
 #[derive(Clone, Copy)]
@@ -23,14 +23,16 @@ fn body(upload: Upload) -> aioduct::body::StreamingBody {
         match upload {
             Upload::StalledPeer => {
                 assert!(polls < 1024, "peer accepted 64 MiB without backpressure");
-                Poll::Ready(Some(Ok(Frame::data(chunk.clone()))))
+                Poll::Ready(Some(Ok::<_, std::convert::Infallible>(Frame::data(
+                    chunk.clone(),
+                ))))
             }
             _ if polls == 1 => Poll::Ready(Some(Ok(Frame::data(chunk.slice(..1024))))),
             Upload::StalledSource => Poll::Pending,
             Upload::Complete => Poll::Ready(None),
         }
     });
-    StreamBody::new(stream).boxed_unsync()
+    aioduct::body::StreamingBody::new(StreamBody::new(stream))
 }
 
 fn check(version: Version, upload: Upload, send: impl FnOnce(String) -> AioductError) {
