@@ -2,6 +2,9 @@
 set -euo pipefail
 
 # Compile-check each aioduct snippet against the current API.
+# Snippets that share an identical aioduct feature set are checked together as
+# multiple [[bin]] targets in one generated crate to avoid redundant Cargo
+# invocations while keeping every snippet compiled independently.
 # Usage: ./scripts/check-snippets.sh [--verbose]
 
 VERBOSE=false
@@ -12,7 +15,8 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SNIPPETS_DIR="$WORKSPACE_ROOT/site/snippets"
-TARGET_DIR="$WORKSPACE_ROOT/target/snippet-check"
+STAGING_DIR="$WORKSPACE_ROOT/target/snippet-check"
+SHARED_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}"
 AIODUCT_PATH="$WORKSPACE_ROOT/crates/aioduct"
 
 # Given a crate name, echo its Cargo.toml dependency line (if known)
@@ -52,80 +56,70 @@ check_http3_lock() {
     }
 }
 
-check_snippet() {
+normalize_features() {
+    echo "$1" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort -u | tr '\n' ',' | sed 's/,$//'
+}
+
+collect_extra_deps_for_snippet() {
     local snippet="$1"
-    local name
-    name="$(basename "$snippet" .rs)"
+    local crate dep
 
-    # Parse the features header (portable sed)
-    local features
-    features=$(sed -n 's/^\/\/ features:[[:space:]]*//p' "$snippet" | head -1)
-    if [[ -z "$features" ]]; then
-        echo "  SKIP $name: no features header"
-        ((skip++)) || true
-        return
-    fi
-
-    # Determine extra crate dependencies needed
-    local extra_deps=()
-    local seen=()
-
-    # Detect crates from `use crate_name::...` statements
     while IFS= read -r crate; do
         case "$crate" in
             aioduct|std|core|alloc) continue ;;
             *)
-                local dep
                 if dep=$(dep_for_crate "$crate" 2>/dev/null); then
-                    if ! printf '%s\n' "${extra_deps[@]:-}" | grep -qF "$dep"; then
-                        extra_deps+=("$dep")
-                    fi
+                    printf '%s\n' "$dep"
                 fi
                 ;;
         esac
     done < <(sed -n 's/^[[:space:]]*use[[:space:]]\{1,\}\([a-zA-Z0-9_]\{1,\}\)::.*/\1/p' "$snippet" | sort -u)
 
-    # Detect inline paths like serde_json::Value (crates in known list)
     for crate in $KNOWN_EXTRA_CRATES; do
         if grep -qE "[[:space:](:<,]${crate}::" "$snippet"; then
-            local dep
             if dep=$(dep_for_crate "$crate" 2>/dev/null); then
-                if ! printf '%s\n' "${extra_deps[@]:-}" | grep -qF "$dep"; then
-                    extra_deps+=("$dep")
-                fi
+                printf '%s\n' "$dep"
             fi
         fi
     done
 
-    # #[tokio::main] implies tokio crate
     if grep -q '#\[tokio::main\]' "$snippet"; then
-        if ! printf '%s\n' "${extra_deps[@]:-}" | grep -qF 'tokio ='; then
-            extra_deps+=("$(dep_for_crate tokio)")
-        fi
+        dep_for_crate tokio
     fi
-    # smol::block_on implies smol crate
     if grep -q 'smol::block_on' "$snippet"; then
-        if ! printf '%s\n' "${extra_deps[@]:-}" | grep -qF 'smol ='; then
-            extra_deps+=("$(dep_for_crate smol)")
-        fi
+        dep_for_crate smol
     fi
+}
 
-    # Build temp project
-    local proj_dir="$TARGET_DIR/$name"
+check_group() {
+    local features="$1"
+    shift
+    local group_snippets=("$@")
+    local group_slug="${features//,/-}"
+    local proj_dir="$STAGING_DIR/group-$group_slug"
+
     rm -rf "$proj_dir"
-    mkdir -p "$proj_dir/src"
+    mkdir -p "$proj_dir/src/bin"
 
-    # Quote features for TOML array (avoid paste -d issues with multi-char delimiters)
     local quoted_features
-    quoted_features=$(echo "$features" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sed 's/.*/"&"/' | tr '\n' ',' | sed 's/,$//;s/,/, /g')
+    quoted_features=$(echo "$features" | tr ',' '\n' | sed 's/.*/"&"/' | tr '\n' ',' | sed 's/,$//;s/,/, /g')
 
-    # Build Cargo.toml
+    local extra_deps=()
+    local dep
+    while IFS= read -r dep; do
+        [[ -n "$dep" ]] && extra_deps+=("$dep")
+    done < <(
+        for snippet in "${group_snippets[@]}"; do
+            collect_extra_deps_for_snippet "$snippet"
+        done | sort -u
+    )
+
     local cargo_toml="$proj_dir/Cargo.toml"
     {
         echo '[workspace]'
         echo ''
         echo '[package]'
-        echo "name = \"snippet-${name//_/-}\""
+        echo "name = \"snippet-group-${group_slug//_/-}\""
         echo 'version = "0.0.0"'
         echo 'edition = "2021"'
         echo 'publish = false'
@@ -135,28 +129,48 @@ check_snippet() {
         if [[ ${#extra_deps[@]} -gt 0 ]]; then
             printf '%s\n' "${extra_deps[@]}"
         fi
+        for snippet in "${group_snippets[@]}"; do
+            local name
+            name="$(basename "$snippet" .rs)"
+            cp "$snippet" "$proj_dir/src/bin/${name}.rs"
+            echo ''
+            echo '[[bin]]'
+            echo "name = \"${name}\""
+            echo "path = \"src/bin/${name}.rs\""
+        done
     } > "$cargo_toml"
 
-    cp "$snippet" "$proj_dir/src/main.rs"
+    # Keep the HTTP/3 check resolving standalone without inheriting workspace Cargo.lock
+    # so check_http3_lock verifies that path consumers resolve matching Quinn sources.
+    if [[ ",$features," != *,http3,* ]]; then
+        cp "$WORKSPACE_ROOT/Cargo.lock" "$proj_dir/Cargo.lock"
+    fi
 
-    # Run cargo check
     local output
-    if output=$(cargo check --color never --manifest-path "$cargo_toml" \
-                   --target-dir "$TARGET_DIR/target" 2>&1) &&
+    if output=$(cargo check --bins --color never --manifest-path "$cargo_toml" \
+                   --target-dir "$SHARED_TARGET_DIR" 2>&1) &&
        { [[ ",$features," != *,http3,* ]] || output=$(check_http3_lock "$proj_dir/Cargo.lock" 2>&1); }; then
-        if $VERBOSE; then
-            echo "  OK   $name  (features: $features)"
-        fi
-        ((pass++)) || true
+        for snippet in "${group_snippets[@]}"; do
+            local name
+            name="$(basename "$snippet" .rs)"
+            if $VERBOSE; then
+                echo "  OK   $name  (features: $features)"
+            fi
+            ((pass++)) || true
+        done
     else
-        echo "  FAIL $name  (features: $features)"
+        for snippet in "${group_snippets[@]}"; do
+            local name
+            name="$(basename "$snippet" .rs)"
+            echo "  FAIL $name  (features: $features)"
+            failed_names+=("$name")
+            ((fail++)) || true
+        done
         if $VERBOSE; then
             printf '%s\n' "$output"
         else
             printf '%s\n' "$output" | grep -E 'error(\[|:)' | sed 's/^/    /' || true
         fi
-        ((fail++)) || true
-        failed_names+=("$name")
     fi
 }
 
@@ -171,12 +185,50 @@ main() {
         exit 1
     fi
 
-    echo "Checking ${#snippets[@]} snippets..."
+    # Collect (normalized_features, snippet_path) pairs and sort by feature key
+    # without relying on Bash 4+ associative arrays (macOS ships Bash 3.2).
+    local keyed=()
+    local raw_features norm_features name
+    for snippet in "${snippets[@]}"; do
+        name="$(basename "$snippet" .rs)"
+        raw_features=$(sed -n 's/^\/\/ features:[[:space:]]*//p' "$snippet" | head -1)
+        if [[ -z "$raw_features" ]]; then
+            echo "  SKIP $name: no features header"
+            ((skip++)) || true
+            continue
+        fi
+        norm_features="$(normalize_features "$raw_features")"
+        keyed+=("${norm_features}"$'\t'"${snippet}")
+    done
+
+    local sorted_keyed=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && sorted_keyed+=("$line")
+    done < <(printf '%s\n' "${keyed[@]}" | sort)
+
+    echo "Checking ${#sorted_keyed[@]} snippets..."
     echo ""
 
-    for snippet in "${snippets[@]}"; do
-        check_snippet "$snippet"
+    local current_features=""
+    local current_group=()
+    local f s
+    for line in "${sorted_keyed[@]}"; do
+        f="${line%%$'\t'*}"
+        s="${line#*$'\t'}"
+        if [[ "$f" != "$current_features" ]]; then
+            if [[ ${#current_group[@]} -gt 0 ]]; then
+                check_group "$current_features" "${current_group[@]}"
+            fi
+            current_features="$f"
+            current_group=("$s")
+        else
+            current_group+=("$s")
+        fi
     done
+    if [[ ${#current_group[@]} -gt 0 ]]; then
+        check_group "$current_features" "${current_group[@]}"
+    fi
 
     echo ""
     echo "── Results ──"

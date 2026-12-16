@@ -13,6 +13,7 @@ async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkou
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
         .resolver(resolver)
         .pool_max_connections_per_key(1)
         .build()
@@ -70,6 +71,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(15))
@@ -96,7 +98,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     let first = engine
         .forward(empty_forwarded_get())
         .upstream(origin.to_string())
-        .first_byte_timeout(Duration::from_millis(750));
+        .first_byte_timeout(Duration::from_millis(350));
     let mut first = Box::pin(first.send());
     poll_to_h1_queue(pool, first.as_mut(), 1).await;
     assert_eq!(engine.pool_stats().stale_reuse_retries, 1);
@@ -154,8 +156,8 @@ async fn poll_to_h1_queue(
     .await
 }
 
-const STALE_CONNECT: Duration = Duration::from_millis(750);
-const STALE_FIRST_BYTE: Duration = Duration::from_millis(250);
+const STALE_CONNECT: Duration = Duration::from_millis(350);
+const STALE_FIRST_BYTE: Duration = Duration::from_millis(150);
 
 fn empty_forwarded_get() -> http::Request<http_body_util::Empty<bytes::Bytes>> {
     http::Request::get("/fallback")

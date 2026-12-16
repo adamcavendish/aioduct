@@ -8,7 +8,6 @@ use http_body_util::Full;
 use hyper::Response;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use tokio::net::TcpListener;
 
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
@@ -17,24 +16,6 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::{h1_server, h1_server_with, hello};
 use aioduct_test_server::h2::h2_server_with;
 
-#[tokio::test]
-async fn test_tcp_keepalive() {
-    let (addr, _counter) = h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .tcp_keepalive(Duration::from_secs(60))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
 #[tokio::test]
 async fn test_local_address_binding() {
     let (addr, _counter) = h1_server().await;
@@ -102,90 +83,6 @@ async fn test_tcp_fast_open_works() {
 
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
-#[tokio::test]
-async fn test_h2_prior_knowledge() {
-    let (addr, _counter) = h2_server_with(|_req| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 response"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "h2 response");
-}
-#[tokio::test]
-async fn test_h2_prior_knowledge_multiple_requests() {
-    let count = Arc::new(AtomicU32::new(0));
-    let count_clone = count.clone();
-
-    let (addr, _counter) = h2_server_with(move |_req| {
-        let count = count_clone.clone();
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 ok"))))
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .build()
-        .unwrap();
-
-    for _ in 0..3 {
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await;
-    }
-    assert_eq!(count.load(Ordering::SeqCst), 3);
-}
-#[tokio::test]
-async fn test_happy_eyeballs_single_addr() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
-            tokio::spawn(async move {
-                let _ = server_http1::Builder::new()
-                    .serve_connection(io, service_fn(hello))
-                    .await;
-            });
-        }
-    });
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://custom-host:{}/", addr.port()))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
 }
 #[tokio::test]
 async fn test_tcp_keepalive_with_interval_and_retries() {
@@ -331,35 +228,6 @@ async fn h2_concurrent_requests() {
 }
 
 #[tokio::test]
-async fn h2_basic_request() {
-    let (addr, _counter) = h2_server_with(|req| async move {
-        let method = req.method().to_string();
-        let version = format!("{:?}", req.version());
-        let body = format!("method={method} version={version}");
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.version(), http::Version::HTTP_2);
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("method=GET"), "got: {body}");
-    assert!(body.contains("HTTP/2"), "got: {body}");
-}
-
-#[tokio::test]
 async fn h2_post_with_body() {
     use http_body_util::BodyExt;
 
@@ -385,39 +253,6 @@ async fn h2_post_with_body() {
 
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(resp.text().await.unwrap(), "h2 body data");
-}
-
-#[tokio::test]
-async fn h2_connection_reuse() {
-    let request_count = Arc::new(AtomicU32::new(0));
-    let count_clone = request_count.clone();
-
-    let (addr, _counter) = h2_server_with(move |_req| {
-        let count = count_clone.clone();
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .build()
-        .unwrap();
-
-    for _ in 0..5 {
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .h2c_prior_knowledge()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let _ = resp.text().await.unwrap();
-    }
-
-    assert_eq!(request_count.load(Ordering::SeqCst), 5);
 }
 
 // #108: H2ConnectGuard should clean up connecting_h2 state when connection fails,
@@ -494,4 +329,48 @@ async fn happy_eyeballs_works_with_local_address() {
         "he-local-ok",
         "Happy Eyeballs should try bad_addr then succeed on good_addr even with local_address set"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_with_connect_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("unix_timeout.sock");
+
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nunix w/timeout";
+                let _ = stream.write_all(response).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .unix_socket(&sock_path)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get("http://localhost/timeout-test")
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "unix w/timeout");
 }

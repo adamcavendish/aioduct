@@ -14,6 +14,7 @@ use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
 use aioduct_test_server::h1::{h1_server, h1_server_with};
+use aioduct_test_support::random_password;
 
 #[derive(Clone, Default)]
 struct DigestRetryObserver {
@@ -76,85 +77,6 @@ async fn test_bearer_auth() {
     let body = resp.text().await.unwrap();
     assert_eq!(body, "Bearer my-secret-token");
 }
-#[tokio::test]
-async fn test_basic_auth() {
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let auth = req
-            .headers()
-            .get("authorization")
-            .map(|v| v.to_str().unwrap_or("").to_owned())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(auth))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .basic_auth("user", Some("pass"))
-        .send()
-        .await
-        .unwrap();
-
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "Basic dXNlcjpwYXNz");
-}
-#[tokio::test]
-async fn test_digest_auth_flow() {
-    let attempt = Arc::new(AtomicU32::new(0));
-    let attempt_clone = attempt.clone();
-
-    let (addr, _counter) = h1_server_with(move |req| {
-        let attempt = attempt_clone.clone();
-        async move {
-            let n = attempt.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // First request: challenge with Digest auth
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(401)
-                        .header(
-                            "www-authenticate",
-                            r#"Digest realm="test@example.com", nonce="dcd98b7102dd2f0e", qop="auth""#,
-                        )
-                        .body(Full::new(Bytes::from("unauthorized")))
-                        .unwrap(),
-                )
-            } else {
-                // Second request: verify Authorization header is present
-                let auth = req
-                    .headers()
-                    .get("authorization")
-                    .map(|v| v.to_str().unwrap().to_owned())
-                    .unwrap_or_default();
-                assert!(auth.starts_with("Digest "), "expected Digest auth, got: {auth}");
-                assert!(auth.contains("username=\"testuser\""));
-                assert!(auth.contains("realm=\"test@example.com\""));
-                assert!(auth.contains("qop=auth"));
-                Ok(Response::new(Full::new(Bytes::from("authenticated"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .digest_auth("testuser", "testpass")
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "authenticated");
-    assert_eq!(attempt.load(Ordering::SeqCst), 2);
-}
-
 #[tokio::test]
 async fn digest_response_drain_failure_does_not_commit_retry_state() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,8 +250,9 @@ async fn digest_auth_does_not_retry_a_one_shot_body_as_empty() {
 async fn test_digest_auth_no_challenge() {
     let (addr, _counter) = h1_server().await;
 
+    let password = random_password();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .digest_auth("user", "pass")
+        .digest_auth("user", &password)
         .build()
         .unwrap();
 
@@ -496,4 +419,348 @@ async fn digest_auth_qop_auth_int_not_confused_with_auth() {
          Client claims qop=auth when server only offered qop=auth-int. \
          Response: {body}"
     );
+}
+
+#[tokio::test]
+async fn digest_auth_retry_with_http_version() {
+    let attempt = Arc::new(AtomicU32::new(0));
+    let attempt_clone = attempt.clone();
+
+    let (addr, _counter) = h1_server_with(move |req| {
+        let attempt = attempt_clone.clone();
+        async move {
+            let n = attempt.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(401)
+                        .header(
+                            "www-authenticate",
+                            r#"Digest realm="version-test", nonce="version123", qop="auth""#,
+                        )
+                        .body(Full::new(Bytes::from("unauthorized")))
+                        .unwrap(),
+                )
+            } else {
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .unwrap_or_default();
+                let version = format!("{:?}", req.version());
+                Ok(Response::new(Full::new(Bytes::from(format!(
+                    "version={version} auth_present={}",
+                    !auth.is_empty()
+                )))))
+            }
+        }
+    })
+    .await;
+
+    let password = random_password();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .digest_auth("user", &password)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get(&format!("http://{addr}/"))
+        .unwrap()
+        .version(http::Version::HTTP_11)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("auth_present=true"),
+        "digest auth retry should include authorization, got: {body}"
+    );
+    assert!(
+        body.contains("version=HTTP/1.1"),
+        "digest auth retry should preserve HTTP version, got: {body}"
+    );
+    assert_eq!(attempt.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn digest_auth_preserves_configured_request() {
+    let attempt = Arc::new(AtomicU32::new(0));
+    let attempt_clone = attempt.clone();
+
+    let (addr, _counter) = h1_server_with(move |req| {
+        let attempt = attempt_clone.clone();
+        async move {
+            let n = attempt.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(req.method(), http::Method::POST);
+            assert_eq!(req.headers()["x-request"], "applied");
+            if n == 0 {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(401)
+                        .header(
+                            "www-authenticate",
+                            r#"Digest realm="mw-test", nonce="mwnonce1""#,
+                        )
+                        .body(Full::new(Bytes::from("unauthorized")))
+                        .unwrap(),
+                )
+            } else {
+                assert!(req.headers().contains_key(http::header::AUTHORIZATION));
+                Ok(Response::new(Full::new(Bytes::from("authenticated"))))
+            }
+        }
+    })
+    .await;
+
+    let password = random_password();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .digest_auth("user", &password)
+        .default_headers(http::HeaderMap::from_iter([(
+            http::header::HeaderName::from_static("x-request"),
+            http::HeaderValue::from_static("applied"),
+        )]))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = client
+        .post(&format!("http://{addr}/"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "authenticated");
+    assert_eq!(attempt.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Clone)]
+struct DigestRetryRecorder {
+    observer_attempts: Arc<Mutex<Vec<u64>>>,
+}
+
+impl aioduct::Observer for DigestRetryRecorder {
+    type Context = ();
+    type Observation = Self;
+    type ConnectionObservation = aioduct::NoopConnectionObservation;
+
+    fn begin(&self, _: aioduct::RequestInfo<'_>, _: Option<()>) -> (aioduct::Interest, Self) {
+        (aioduct::Interest::ATTEMPT, self.clone())
+    }
+
+    fn begin_connection(&self) -> (aioduct::Interest, Self::ConnectionObservation) {
+        (aioduct::Interest::EMPTY, aioduct::NoopConnectionObservation)
+    }
+}
+
+impl aioduct::RequestObservation for DigestRetryRecorder {
+    fn on_attempt(&self, event: &aioduct::AttemptEvent<'_>) {
+        match event {
+            aioduct::AttemptEvent::ResponseDisposition {
+                attempt,
+                disposition: aioduct::ResponseDisposition::AuthenticationReplay,
+                ..
+            }
+            | aioduct::AttemptEvent::RetryScheduled { attempt, .. } => {
+                self.observer_attempts.lock().unwrap().push(*attempt);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn digest_and_configured_retries_share_attempts_and_callbacks() {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let server_attempts = attempts.clone();
+    let authorizations = Arc::new(Mutex::new(Vec::new()));
+    let server_authorizations = authorizations.clone();
+    let (addr, _counter) = h1_server_with(move |request| {
+        let attempts = server_attempts.clone();
+        let authorizations = server_authorizations.clone();
+        async move {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(value) = request.headers().get(http::header::AUTHORIZATION) {
+                authorizations
+                    .lock()
+                    .unwrap()
+                    .push(value.to_str().unwrap().to_owned());
+            }
+            Ok::<_, Infallible>(match attempt {
+                0 => Response::builder()
+                    .status(401)
+                    .header(
+                        http::header::WWW_AUTHENTICATE,
+                        r#"Digest realm="events", nonce="events-nonce", qop="auth""#,
+                    )
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                1 => {
+                    assert!(request.headers().contains_key(http::header::AUTHORIZATION));
+                    Response::builder()
+                        .status(503)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap()
+                }
+                2 => {
+                    let authorization = request
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .expect("configured retry must preserve Digest state")
+                        .to_str()
+                        .unwrap();
+                    assert!(authorization.contains("nc=00000002"), "{authorization}");
+                    Response::new(Full::new(Bytes::from_static(b"ok")))
+                }
+                attempt => panic!("unexpected Digest retry attempt {attempt}"),
+            })
+        }
+    })
+    .await;
+
+    let recorder = DigestRetryRecorder {
+        observer_attempts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let password = random_password();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .digest_auth("user", &password)
+        .observer(recorder.clone())
+        .build()
+        .unwrap();
+    let response = client
+        .get(&format!("http://{addr}/digest-events"))
+        .unwrap()
+        .retry(
+            aioduct::RetryConfig::default()
+                .max_retries(2)
+                .initial_backoff(Duration::ZERO),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    assert_eq!(*recorder.observer_attempts.lock().unwrap(), vec![1, 2]);
+    let authorizations = authorizations.lock().unwrap();
+    assert_eq!(authorizations.len(), 2);
+    assert!(authorizations[0].contains("nc=00000001"));
+    assert!(authorizations[1].contains("nc=00000002"));
+    assert_ne!(authorizations[0], authorizations[1]);
+}
+
+async fn assert_denied_digest_retry_does_not_advance_nonce(denied_retry: aioduct::RetryConfig) {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let server_attempts = attempts.clone();
+    let (addr, _counter) = h1_server_with(move |request| {
+        let attempts = server_attempts.clone();
+        async move {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(authorization) = request.headers().get(http::header::AUTHORIZATION) {
+                return Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(
+                    authorization.as_bytes(),
+                ))));
+            }
+            assert!(attempt < 2, "the third request must be authenticated");
+            Ok(Response::builder()
+                .status(401)
+                .header(
+                    http::header::WWW_AUTHENTICATE,
+                    r#"Digest realm="denied", nonce="shared-nonce", qop="auth""#,
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap())
+        }
+    })
+    .await;
+
+    let password = random_password();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .digest_auth("user", &password)
+        .build()
+        .unwrap();
+    let denied = client
+        .get(&format!("http://{addr}/digest-denied"))
+        .unwrap()
+        .retry(denied_retry)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), http::StatusCode::UNAUTHORIZED);
+
+    let authenticated = client
+        .get(&format!("http://{addr}/digest-denied"))
+        .unwrap()
+        .retry(aioduct::RetryConfig::default().max_retries(1))
+        .send()
+        .await
+        .unwrap();
+    let authorization = authenticated.text().await.unwrap();
+    assert!(
+        authorization.contains("nc=00000001"),
+        "a denied retry must not reserve a digest nonce count: {authorization}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn digest_retry_denied_by_count_does_not_advance_nonce() {
+    assert_denied_digest_retry_does_not_advance_nonce(
+        aioduct::RetryConfig::default().max_retries(0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn digest_retry_denied_by_budget_does_not_advance_nonce() {
+    assert_denied_digest_retry_does_not_advance_nonce(
+        aioduct::RetryConfig::default()
+            .max_retries(1)
+            .budget(aioduct::RetryBudget::new(0, 0)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn digest_header_failure_refunds_the_undispatched_retry_budget() {
+    let (addr, counter) = h1_server_with(|_request| async {
+        Ok::<_, Infallible>(
+            Response::builder()
+                .status(http::StatusCode::UNAUTHORIZED)
+                .header(
+                    http::header::WWW_AUTHENTICATE,
+                    r#"Digest realm="refund", nonce="nonce", qop="auth""#,
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+    })
+    .await;
+    let budget = aioduct::RetryBudget::new(1, 0);
+    let password = random_password();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .digest_auth("invalid\nusername", &password)
+        .build()
+        .unwrap();
+
+    let response = client
+        .get(&format!("http://{addr}/digest-refund"))
+        .unwrap()
+        .retry(
+            aioduct::RetryConfig::default()
+                .max_retries(1)
+                .budget(budget.clone()),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+    assert_eq!(counter.requests(), 1);
+    assert_eq!(budget.available(), 1);
 }

@@ -4,7 +4,51 @@ mod fuzz;
 mod test_matrix;
 
 use std::env;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+
+/// Builds a `cargo` command with Cargo's parent `cargo run` package metadata
+/// variables stripped.
+///
+/// Running `cargo xtask ...` injects `CARGO_MANIFEST_*`, `CARGO_PKG_*`, and
+/// binary metadata variables for `xtask` into the child process. Nested `cargo`
+/// invocations inherit those variables, which breaks build-script fingerprints
+/// (such as `ring`'s `rerun-if-env-changed=CARGO_PKG_NAME`) and forces later
+/// top-level `cargo` commands to recompile the dependency graph.
+pub(crate) fn clean_cargo_command() -> Command {
+    let mut cmd = Command::new("cargo");
+    scrub_cargo_run_env(&mut cmd, env::vars_os().map(|(key, _)| key));
+    cmd
+}
+
+fn scrub_cargo_run_env<I, S>(cmd: &mut Command, env_keys: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    for key in env_keys {
+        let key_os = key.as_ref();
+        if let Some(name) = key_os.to_str()
+            && is_cargo_run_package_var(name)
+        {
+            cmd.env_remove(key_os);
+        }
+    }
+}
+
+fn is_cargo_run_package_var(name: &str) -> bool {
+    matches!(
+        name,
+        "CARGO_MANIFEST_DIR"
+            | "CARGO_MANIFEST_PATH"
+            | "CARGO_MANIFEST_LINKS"
+            | "CARGO_BIN_NAME"
+            | "CARGO_CRATE_NAME"
+            | "CARGO_PRIMARY_PACKAGE"
+            | "CARGO_TARGET_TMPDIR"
+            | "OUT_DIR"
+    ) || name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_BIN_EXE_")
+}
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -51,4 +95,49 @@ Commands:
 
 Run `cargo xtask <COMMAND> --help` for command-specific options."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cargo_run_package_var;
+
+    #[test]
+    fn cargo_run_env_scrub_targets_package_vars_only() {
+        for var in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION",
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_PKG_VERSION_PRE",
+            "CARGO_BIN_NAME",
+            "CARGO_BIN_EXE_xtask",
+            "CARGO_CRATE_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "OUT_DIR",
+        ] {
+            assert!(
+                is_cargo_run_package_var(var),
+                "expected `{var}` to be scrubbed"
+            );
+        }
+
+        for keep in [
+            "CARGO",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_INCREMENTAL",
+            "CARGO_TERM_COLOR",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "RUSTFLAGS",
+            "PATH",
+        ] {
+            assert!(
+                !is_cargo_run_package_var(keep),
+                "expected `{keep}` to be preserved"
+            );
+        }
+    }
 }

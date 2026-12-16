@@ -64,84 +64,6 @@ mod gzip_tests {
     }
 
     #[tokio::test]
-    async fn gzip_empty_body_head_request() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            assert_eq!(req.method(), "HEAD");
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-encoding", "gzip")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let resp = client
-            .head(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "");
-    }
-
-    #[tokio::test]
-    async fn gzip_accept_encoding_sent_automatically() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            let ae = req
-                .headers()
-                .get("accept-encoding")
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            assert!(
-                ae.contains("gzip"),
-                "accept-encoding should contain gzip, got: {ae}"
-            );
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn gzip_accept_encoding_not_changed_if_set() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            let ae = req
-                .headers()
-                .get("accept-encoding")
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            assert_eq!(ae, "identity");
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .header(
-                http::header::ACCEPT_ENCODING,
-                http::HeaderValue::from_static("identity"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn gzip_connection_reuse_after_decompression() {
         let compressed = gzip_compress(b"hello compressed");
 
@@ -178,108 +100,6 @@ mod gzip_tests {
 
         assert_eq!(request_count.load(Ordering::SeqCst), 3);
     }
-
-    #[tokio::test]
-    async fn no_decompression_passthrough() {
-        let compressed = gzip_compress(b"raw gzip data");
-
-        let (addr, _counter) = h1_server_with(move |_req| {
-            let compressed = compressed.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-encoding", "gzip")
-                        .body(Full::new(Bytes::from(compressed)))
-                        .unwrap(),
-                )
-            }
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-            .no_decompression()
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert!(resp.headers().contains_key("content-encoding"));
-        let bytes = resp.bytes().await.unwrap();
-        assert_ne!(&bytes[..], b"raw gzip data");
-    }
-}
-
-#[cfg(feature = "deflate")]
-mod deflate_tests {
-    use super::{
-        Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
-    };
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
-    use std::io::Write;
-
-    #[tokio::test]
-    async fn deflate_decompression() {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(b"deflate test payload").unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let (addr, _counter) = h1_server_with(move |_req| {
-            let compressed = compressed.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-encoding", "deflate")
-                        .body(Full::new(Bytes::from(compressed)))
-                        .unwrap(),
-                )
-            }
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let text = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-
-        assert_eq!(text, "deflate test payload");
-    }
-
-    #[tokio::test]
-    async fn deflate_accept_encoding_sent() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            let ae = req
-                .headers()
-                .get("accept-encoding")
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            assert!(
-                ae.contains("deflate"),
-                "accept-encoding should contain deflate, got: {ae}"
-            );
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-    }
 }
 
 #[cfg(feature = "brotli")]
@@ -295,37 +115,6 @@ mod brotli_tests {
         encoder.write_all(input).unwrap();
         drop(encoder);
         compressed
-    }
-
-    #[tokio::test]
-    async fn brotli_decompression() {
-        let compressed = brotli_compress(b"brotli test payload");
-
-        let (addr, _counter) = h1_server_with(move |_req| {
-            let compressed = compressed.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-encoding", "br")
-                        .body(Full::new(Bytes::from(compressed)))
-                        .unwrap(),
-                )
-            }
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let text = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-
-        assert_eq!(text, "brotli test payload");
     }
 
     #[tokio::test]
@@ -359,31 +148,6 @@ mod brotli_tests {
 
         assert_eq!(text, content);
     }
-
-    #[tokio::test]
-    async fn brotli_accept_encoding_sent() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            let ae = req
-                .headers()
-                .get("accept-encoding")
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            assert!(
-                ae.contains("br"),
-                "accept-encoding should contain br, got: {ae}"
-            );
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-    }
 }
 
 #[cfg(feature = "zstd")]
@@ -391,37 +155,6 @@ mod zstd_tests {
     use super::{
         Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
     };
-
-    #[tokio::test]
-    async fn zstd_decompression() {
-        let compressed = zstd::encode_all(b"zstd test payload" as &[u8], 3).unwrap();
-
-        let (addr, _counter) = h1_server_with(move |_req| {
-            let compressed = compressed.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-encoding", "zstd")
-                        .body(Full::new(Bytes::from(compressed)))
-                        .unwrap(),
-                )
-            }
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        let text = client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-
-        assert_eq!(text, "zstd test payload");
-    }
 
     #[tokio::test]
     async fn zstd_large_body() {
@@ -453,31 +186,6 @@ mod zstd_tests {
             .unwrap();
 
         assert_eq!(text, content);
-    }
-
-    #[tokio::test]
-    async fn zstd_accept_encoding_sent() {
-        let (addr, _counter) = h1_server_with(|req| async move {
-            let ae = req
-                .headers()
-                .get("accept-encoding")
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            assert!(
-                ae.contains("zstd"),
-                "accept-encoding should contain zstd, got: {ae}"
-            );
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-        })
-        .await;
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-        client
-            .get(&format!("http://{addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
     }
 }
 

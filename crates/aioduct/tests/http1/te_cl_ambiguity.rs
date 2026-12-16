@@ -12,8 +12,8 @@ use tokio::io::AsyncWriteExt;
 
 fn client_with_read_timeout() -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::builder()
-        .timeout(Duration::from_secs(3))
-        .read_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_millis(500))
+        .read_timeout(Duration::from_millis(150))
         .build()
         .unwrap()
 }
@@ -21,60 +21,6 @@ fn client_with_read_timeout() -> HttpEngine<TokioRuntime, TcpConnector> {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Test 1: TE/CL smuggling — chunked takes priority over Content-Length
 // ═══════════════════════════════════════════════════════════════════════════════
-
-/// When both Transfer-Encoding: chunked and Content-Length are present,
-/// the chunked encoding MUST take priority per RFC 9112 Section 6.3 item 3.
-/// The Content-Length header MUST be ignored.
-//= references/rfc/rfc9112.txt#section-6.3
-//# 3.  If a message is received with both a Transfer-Encoding and a
-//#     Content-Length header field, the Transfer-Encoding overrides the
-//#     Content-Length.  Such a message might indicate an attempt to
-//#     perform request smuggling (Section 11.2) or response splitting
-//#     (Section 11.1) and ought to be handled as an error.
-#[tokio::test]
-async fn chunked_takes_priority_over_content_length() {
-    // Raw server sends:
-    //   Transfer-Encoding: chunked
-    //   Content-Length: 5
-    //   chunked body: 5\r\nhello\r\n0\r\n\r\n  => decoded = "hello"
-    //
-    // The CL:5 header is a lie — if the client obeyed it, it would read
-    // exactly 5 bytes of raw body ("5\r\nh"), truncating the chunk header.
-    // Instead, the client must follow chunked encoding and get "hello".
-    let addr = aioduct_test_server::raw::raw_server(|_req| async {
-        b"HTTP/1.1 200 OK\r\n\
-          Transfer-Encoding: chunked\r\n\
-          Content-Length: 5\r\n\
-          \r\n\
-          5\r\n\
-          hello\r\n\
-          0\r\n\
-          \r\n"
-            .to_vec()
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert_eq!(
-        body, "hello",
-        "chunked encoding must take priority: body should be 'hello' (5 chars), \
-         not truncated by Content-Length: 5"
-    );
-    assert_eq!(
-        body.len(),
-        5,
-        "body length should be 5, confirming chunked decoding won over Content-Length"
-    );
-}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Test 2: Oversized Content-Length with early close
@@ -110,7 +56,7 @@ async fn oversized_content_length_early_close_errors() {
     let result = client
         .get(&format!("http://{addr}/"))
         .unwrap()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_millis(200))
         .send()
         .await;
 

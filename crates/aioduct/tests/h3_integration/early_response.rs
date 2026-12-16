@@ -42,6 +42,7 @@ fn client(write_timeout: Option<Duration>) -> HttpEngine<TokioRuntime, TcpConnec
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .timeout(Duration::from_secs(5));
     if let Some(write_timeout) = write_timeout {
         builder = builder.write_timeout(write_timeout);
@@ -54,6 +55,7 @@ fn no_reuse_client() -> HttpEngine<TokioRuntime, TcpConnector> {
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(super::loopback_quic_config())
         .no_connection_reuse()
         .timeout(Duration::from_secs(5))
         .build()

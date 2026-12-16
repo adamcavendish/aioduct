@@ -327,9 +327,6 @@ async fn h2_goaway_during_concurrent_requests() {
     assert_eq!(warm.status(), 200);
     let _ = warm.text().await.unwrap();
 
-    // Let GOAWAY arrive before we fire concurrent requests.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // Fire 5 concurrent requests — at least 4 should succeed.
     let c1 = client.clone();
     let c2 = client.clone();

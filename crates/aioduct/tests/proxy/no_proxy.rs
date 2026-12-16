@@ -1,47 +1,7 @@
 use crate::common::{
-    Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, connect_proxy,
-    h1_server, h1_server_with,
+    Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
 };
 
-#[tokio::test]
-async fn test_proxy_settings_no_proxy_bypass() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, _conns) = connect_proxy().await;
-
-    // Second target also accessible through the proxy.
-    let (other_addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("proxied-ok"))))
-    })
-    .await;
-
-    let settings = aioduct::ProxySettings::all(
-        aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap(),
-    )
-    .no_proxy(aioduct::NoProxy::new(&format!("{}", target_addr.ip())));
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy_settings(settings)
-        .build()
-        .unwrap();
-
-    // Request to bypassed host goes direct.
-    let resp = client
-        .get(&format!("http://{target_addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-
-    // Request to non-bypassed host goes through proxy.
-    let resp = client
-        .get(&format!("http://{other_addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "proxied-ok");
-}
 #[tokio::test]
 async fn test_no_proxy_wildcard_bypasses_all() {
     let (target_addr, _counter) = h1_server_with(|_req| async move {

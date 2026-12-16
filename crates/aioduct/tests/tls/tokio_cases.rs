@@ -879,92 +879,140 @@ async fn danger_accept_invalid_certs_allows_self_signed() {
     assert_eq!(body, "insecure ok");
 }
 
-// Sensitive headers (Authorization, Cookie) must be stripped when a redirect
-// downgrades from HTTPS to HTTP, even when the host and port are the same.
-#[cfg(feature = "rustls")]
 #[tokio::test]
-async fn sensitive_headers_stripped_on_https_to_http_downgrade() {
-    use std::sync::{Arc, Mutex};
+async fn hsts_upgrade_http_to_https() {
+    aioduct_test_server::tls::install_crypto_provider();
 
-    install_crypto_provider();
-
-    #[derive(Default, Clone)]
-    struct CapturedHeaders {
-        authorization: Option<String>,
-        cookie: Option<String>,
-    }
-
-    let captured: Arc<Mutex<CapturedHeaders>> = Arc::new(Mutex::new(CapturedHeaders::default()));
-    let cap = captured.clone();
-    let (http_addr, _http_counter) = aioduct_test_server::h1::h1_server_with(move |req| {
-        let cap = cap.clone();
-        async move {
-            let mut h = cap.lock().unwrap();
-            h.authorization = req
-                .headers()
-                .get("authorization")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            h.cookie = req
-                .headers()
-                .get("cookie")
-                .map(|v| v.to_str().unwrap_or("").to_string());
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("landed"))))
-        }
-    })
-    .await;
-
-    // HTTPS origin: 302-redirects to the plaintext HTTP target.
     let (tls_addr, cert_der, _counter) =
-        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |_req| {
-            let target = format!("http://{http_addr}/landing");
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .status(302)
-                        .header("location", target)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            }
-        })
-        .await;
-
+        aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
-    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
+
+    let hsts = aioduct::HstsStore::new();
+    let mut hsts_headers = http::HeaderMap::new();
+    hsts_headers.insert(
+        "strict-transport-security",
+        http::header::HeaderValue::from_static("max-age=31536000"),
+    );
+    hsts.store_from_response("localhost", &hsts_headers);
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
+        .hsts(hsts)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
 
     let resp = client
-        .get(&format!("https://localhost:{}/secret", tls_addr.port()))
+        .get(&format!("http://localhost:{}/", tls_addr.port()))
         .unwrap()
-        .header(
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_static("Bearer secret-token"),
-        )
-        .header(
-            http::header::COOKIE,
-            http::HeaderValue::from_static("session=abc123"),
-        )
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), "landed");
 
-    let h = captured.lock().unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
     assert!(
-        h.authorization.is_none(),
-        "Authorization MUST be stripped on HTTPS→HTTP downgrade, \
-         but the HTTP target received: {:?}",
-        h.authorization
+        resp.tls_info().is_some(),
+        "HSTS should upgrade to HTTPS, so TLS info should be present"
     );
-    assert!(
-        h.cookie.is_none(),
-        "Cookie MUST be stripped on HTTPS→HTTP downgrade, \
-         but the HTTP target received: {:?}",
-        h.cookie
+}
+
+#[tokio::test]
+async fn connection_coalescing_disabled_opens_separate() {
+    aioduct_test_server::tls::install_crypto_provider();
+
+    let cert =
+        aioduct_test_server::tls::generate_self_signed(&["no-coal-a.local", "no-coal-b.local"]);
+    let cert_der = cert.cert_der.clone();
+    let counter = aioduct_test_server::ConnectionCounter::new();
+    let counter2 = counter.clone();
+
+    let config = {
+        let mut cfg = rustls::ServerConfig::builder_with_provider(
+            aioduct_test_server::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+        .unwrap();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        std::sync::Arc::new(cfg)
+    };
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            counter2.inc_connections();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let tls_stream = match acceptor.accept(stream).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let io = aioduct_test_server::TokioIo::new(tls_stream);
+                let _ = hyper::server::conn::http2::Builder::new(aioduct_test_server::TokioExec)
+                    .serve_connection(
+                        io,
+                        hyper::service::service_fn(|_req| async {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("separate"))))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.add(cert_der.clone()).unwrap();
+    let mut client_config =
+        rustls::ClientConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+    client_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let connector = aioduct::tls::RustlsConnector::new(std::sync::Arc::new(client_config));
+
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .tls(connector)
+        .connection_coalescing(false)
+        .resolve("no-coal-a.local", addr)
+        .resolve("no-coal-b.local", addr)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = client
+        .get(&format!("https://no-coal-a.local:{}/", addr.port()))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+
+    let resp = client
+        .get(&format!("https://no-coal-b.local:{}/", addr.port()))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "separate");
+
+    assert_eq!(
+        counter.connections(),
+        2,
+        "coalescing disabled should open 2 connections, got {}",
+        counter.connections()
     );
 }

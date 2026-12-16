@@ -4,6 +4,6 @@
 mod error_resilience;
 mod multi_runtime;
 #[cfg(feature = "tokio")]
-mod stale_connection;
+mod stale_retry;
 #[cfg(feature = "tokio")]
 mod tokio_cases;

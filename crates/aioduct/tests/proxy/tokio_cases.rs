@@ -560,27 +560,6 @@ async fn proxy_tls_observer_phase_fires_while_connect_is_stalled() {
 }
 
 #[tokio::test]
-async fn test_http_proxy() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, _conns) = connect_proxy().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{target_addr}/path"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
-
-#[tokio::test]
 async fn force_addr_overrides_http_proxy_tunnel_destination() {
     let (target_addr, _counter) = h1_server().await;
     let captured_connects = captured_connects();
@@ -887,33 +866,6 @@ async fn https_proxy_endpoint_falls_back_after_tls_transport_failure() {
     assert_eq!(response.text().await.unwrap(), "hello aioduct");
     assert_eq!(closing_connections.load(AtomicOrdering::SeqCst), 1);
     assert_eq!(proxy_connections.load(AtomicOrdering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn test_http_proxy_basic_auth() {
-    let (target_addr, _counter) = h1_server().await;
-    let captured_connects = captured_connects();
-    let (proxy_addr, _conns) = connect_proxy_with_capture(Some(captured_connects.clone())).await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(
-            aioduct::ProxyConfig::http(&format!("http://{proxy_addr}"))
-                .unwrap()
-                .basic_auth("Aladdin", "open sesame"),
-        )
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{target_addr}/prox"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-    assert_connect_for_target_has_auth(&captured_connects, &target_addr.to_string());
 }
 
 #[tokio::test]
@@ -2522,29 +2474,6 @@ async fn proxy_failure_reset_deterministic() {
 
 // ── CONNECT tunnel proxy tests ────────────────────────────────────────────
 
-/// HTTP proxy for HTTP target now uses CONNECT tunnel.
-/// Proxy and target are separate servers — the proxy relays bytes.
-#[tokio::test]
-async fn http_proxy_uses_connect_tunnel() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, conns) = connect_proxy().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{target_addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-    assert!(conns.load(AtomicOrdering::SeqCst) >= 1);
-}
-
 #[tokio::test]
 async fn http_proxy_tunnel_applies_tcp_keepalive_to_proxy_connection() {
     let (target_addr, _counter) = h1_server().await;
@@ -2576,32 +2505,6 @@ async fn http_proxy_tunnel_applies_tcp_keepalive_to_proxy_connection() {
         1,
         "configured tcp_keepalive should apply to the proxy tunnel TCP stream"
     );
-}
-
-/// Two sequential requests through the same CONNECT tunnel both succeed.
-#[tokio::test]
-async fn connect_tunnel_pooled_reuse() {
-    let (target_addr, _counter) = h1_server().await;
-    let (proxy_addr, conns) = connect_proxy().await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
-        .pool_max_idle_connections_per_key(5)
-        .build()
-        .unwrap();
-
-    for _ in 0..2 {
-        let resp = client
-            .get(&format!("http://{target_addr}/"))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-    }
-    assert!(conns.load(AtomicOrdering::SeqCst) >= 1);
 }
 
 /// End-to-end TLS-to-proxy: a plaintext HTTP target reached through an

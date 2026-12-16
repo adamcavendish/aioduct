@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::pki_types::CertificateDer;
@@ -11,6 +12,12 @@ pub type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>
 
 pub type H3Handler =
     dyn Fn(http::Request<()>, Bytes) -> (http::StatusCode, Bytes) + Send + Sync + 'static;
+
+fn loopback_transport() -> Arc<h3_quinn::quinn::TransportConfig> {
+    let mut transport = h3_quinn::quinn::TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(25));
+    Arc::new(transport)
+}
 
 pub async fn h3_server() -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     h3_server_with(|_req, _body| (http::StatusCode::OK, Bytes::new())).await
@@ -48,9 +55,10 @@ pub async fn h3_server_on(
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     server_tls_config.max_early_data_size = 0;
 
-    let server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
+    let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
         h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
+    server_config.transport_config(loopback_transport());
 
     let endpoint = h3_quinn::quinn::Endpoint::server(server_config, bind).unwrap();
     let addr = endpoint.local_addr().unwrap();
@@ -175,6 +183,8 @@ where
     ));
     if let Some(transport) = transport {
         server_config.transport_config(transport);
+    } else {
+        server_config.transport_config(loopback_transport());
     }
     let endpoint =
         h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -239,9 +249,10 @@ pub async fn h3_server_stop_sending(
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     server_tls_config.max_early_data_size = 0;
 
-    let server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
+    let mut server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
         h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
+    server_config.transport_config(loopback_transport());
 
     let endpoint =
         h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();

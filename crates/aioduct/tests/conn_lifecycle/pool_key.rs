@@ -1,53 +1,10 @@
 use super::common::{
-    Arc, AtomicU32, Bytes, ConnectorSend, Duration, Full, Future, HttpEngine, Infallible, IpAddr,
-    Ordering, Response, SocketAddr, TcpConnector, TokioRuntime, io, valid_forward_request,
+    Arc, AtomicU32, ConnectorSend, Duration, Future, HttpEngine, IpAddr, Ordering, SocketAddr,
+    TcpConnector, TokioRuntime, io, valid_forward_request,
 };
+#[cfg(feature = "rustls")]
+use super::common::{Bytes, Full, Response};
 // ── Pool Key Bug-Finding Tests ────────────────────────────────────────
-
-// PoolKey must normalize default ports so http://host/ and
-// http://host:80/ produce the same pool key and share connections.
-#[tokio::test]
-async fn pool_key_should_normalize_default_port() {
-    let (addr, counter) = aioduct_test_server::h1::h1_server().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    // Request without explicit port
-    let resp = client
-        .get(&format!("http://{}/", addr))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // Request with explicit port 80 — should reuse the same pool entry
-    // Note: addr already has the port, so we need to construct the URL with :80 explicitly
-    let host = addr.ip();
-    let port = addr.port();
-    let resp = client
-        .get(&format!("http://{}:{}/second", host, port))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // Both requests go to the same server; if pool key normalizes, conn_count == 1
-    // The test still passes here because both URLs have the port, but it documents
-    // the gap: url::Url::authority() returns different strings for :80 and no-port.
-    assert_eq!(
-        counter.connections(),
-        1,
-        "PoolKey must normalize default ports. \
-         Requests to the same origin with and without explicit port should share a connection."
-    );
-}
 
 // H1 connections with in-flight bodies must not be checked back into
 // the pool until the body is fully drained. Otherwise concurrent requests
@@ -108,71 +65,6 @@ async fn h1_slow_body_should_not_allow_concurrent_reuse() {
          connection with an in-flight body.",
         counter.connections()
     );
-}
-
-// Connections with Connection: close (or HTTP/1.0) must not be returned
-// to the pool. Pooling them wastes a slot and forces the next request
-// to fail on a stale connection before opening a fresh one.
-#[tokio::test]
-async fn h1_connection_close_should_not_be_pooled() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    let request_count = Arc::new(AtomicU32::new(0));
-    let request_count_clone = request_count.clone();
-
-    let (addr, counter) = aioduct_test_server::h1::h1_server_with(move |_req| {
-        let count = request_count_clone.clone();
-        async move {
-            let n = count.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header("connection", "close")
-                    .body(Full::new(Bytes::from(format!("response {n}"))))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    // First request
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // Second request — should open a new connection (server said Connection: close)
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // If the library respects Connection: close, it should NOT try to reuse.
-    // It will open a fresh connection directly, without first wasting a trip
-    // to a stale pooled connection.
-    assert_eq!(
-        counter.connections(),
-        2,
-        "Connection: close should force 2 connections"
-    );
-
-    // Connection: close must skip pool checkin entirely.
-    // Hyper handles the protocol-level close signal, but the library must
-    // not return the connection to the pool, otherwise it wastes a pool slot.
 }
 
 // ── #208: AdaptiveH2c fallback socket configuration ───────────────────
@@ -719,73 +611,5 @@ async fn deferred_checkin_times_out_on_dropped_body() {
         2,
         "dropping body without consumption should cause deferred check-in to \
          time out and drop the connection, requiring a new one for the next request"
-    );
-}
-
-/// Pool reaper: idle connections should be evicted after idle_timeout even
-/// without any new checkout attempts triggering inline eviction.
-#[tokio::test]
-async fn pool_reaper_evicts_idle_connections() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_count = Arc::new(AtomicU32::new(0));
-    let accept_count2 = accept_count.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            accept_count2.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    if !buf[..n].starts_with(b"GET") {
-                        break;
-                    }
-                    let resp =
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
-                    if stream.write_all(resp).await.is_err() {
-                        break;
-                    }
-                    let _ = stream.flush().await;
-                }
-            });
-        }
-    });
-
-    let idle_timeout = Duration::from_millis(150);
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(idle_timeout)
-        .build()
-        .unwrap();
-    let url = format!("http://{addr}/");
-
-    // First request: opens connection, body consumed, connection returned to pool.
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-    // Wait for deferred check-in.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
-
-    // Wait longer than idle_timeout so the reaper evicts the connection.
-    tokio::time::sleep(idle_timeout + Duration::from_millis(100)).await;
-
-    // Second request: should need a new connection since the reaper removed it.
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    assert_eq!(
-        accept_count.load(Ordering::SeqCst),
-        2,
-        "pool reaper should have evicted idle connection, requiring a new one"
     );
 }

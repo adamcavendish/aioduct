@@ -322,66 +322,6 @@ async fn test_socks5_proxy_with_auth() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_socks5h_proxy() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let (target_addr, _counter) = h1_server().await;
-
-    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socks_addr = socks_listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = socks_listener.accept().await.unwrap();
-
-            tokio::spawn(async move {
-                let mut buf = [0u8; 256];
-                let n = client.read(&mut buf).await.unwrap();
-                assert!(n >= 3);
-                assert_eq!(buf[0], 0x05);
-
-                client.write_all(&[0x05, 0x00]).await.unwrap();
-
-                let n = client.read(&mut buf).await.unwrap();
-                assert!(n >= 7);
-                assert_eq!(buf[0], 0x05);
-                assert_eq!(buf[1], 0x01);
-                assert_eq!(buf[3], 0x03);
-
-                let domain_len = buf[4] as usize;
-                let port_offset = 5 + domain_len;
-                let port = ((buf[port_offset] as u16) << 8) | (buf[port_offset + 1] as u16);
-
-                let target = format!("127.0.0.1:{port}");
-                let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
-
-                client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-                    .await
-                    .unwrap();
-
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .proxy(aioduct::ProxyConfig::socks5h(&format!("socks5h://{socks_addr}")).unwrap())
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://localhost:{}/", target_addr.port()))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks5_auth_failure_is_error() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

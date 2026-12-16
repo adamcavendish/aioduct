@@ -65,7 +65,7 @@ fn check(version: Version, upload: Upload, send: impl FnOnce(String) -> AioductE
 
 // The native request builders expose streaming and h2c on their concrete types.
 macro_rules! cases {
-    ($name:ident, $runtime:ident, $client:ident, $post:ident) => {
+    ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             use super::{Duration, RuntimeCompletion, Upload, Version, body, check};
             use aioduct::runtime::$runtime;
@@ -76,11 +76,11 @@ macro_rules! cases {
                     $runtime::block_on(async {
                         let client = $client::new();
                         let request = client
-                            .$post(&url)
+                            .post(&url)
                             .unwrap()
                             .body_stream(body(upload))
-                            .timeout(Duration::from_millis(500))
-                            .write_timeout(Duration::from_millis(100));
+                            .timeout(Duration::from_millis(300))
+                            .write_timeout(Duration::from_millis(75));
                         let request = if version == Version::HTTP_2 {
                             request.h2c_prior_knowledge()
                         } else {
@@ -121,8 +121,8 @@ macro_rules! cases {
 }
 
 #[cfg(feature = "tokio")]
-cases!(tokio_client, TokioRuntime, TokioClient, post);
+cases!(tokio_client, TokioRuntime, TokioClient);
 #[cfg(feature = "smol")]
-cases!(smol_client, SmolRuntime, SmolClient, post);
+cases!(smol_client, SmolRuntime, SmolClient);
 #[cfg(feature = "compio")]
-cases!(compio_client, CompioRuntime, CompioClient, post);
+cases!(compio_client, CompioRuntime, CompioClient);

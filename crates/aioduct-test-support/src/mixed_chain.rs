@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -329,6 +329,49 @@ fn expected_target(kind: ProxyKind, remote_host: &str, port: u16) -> String {
     }
 }
 
+fn cached_tls_server_config(
+    host: &'static str,
+    alpn: &'static [&'static [u8]],
+) -> (
+    rustls::pki_types::CertificateDer<'static>,
+    Arc<rustls::ServerConfig>,
+) {
+    type CachedServerTls = (
+        rustls::pki_types::CertificateDer<'static>,
+        Arc<rustls::ServerConfig>,
+    );
+    static ORIGIN_H1: OnceLock<CachedServerTls> = OnceLock::new();
+    static ORIGIN_H2: OnceLock<CachedServerTls> = OnceLock::new();
+    static FIRST_PROXY: OnceLock<CachedServerTls> = OnceLock::new();
+    static SECOND_PROXY: OnceLock<CachedServerTls> = OnceLock::new();
+
+    let build = || {
+        aioduct_test_server::tls::install_crypto_provider();
+        let certificate = aioduct_test_server::tls::generate_self_signed(&[host]);
+        let certificate_der = certificate.cert_der.clone();
+        let mut config = rustls::ServerConfig::builder_with_provider(
+            aioduct_test_server::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert_der], certificate.key_der)
+        .unwrap();
+        config.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
+        (certificate_der, Arc::new(config))
+    };
+
+    let slot = match (host, alpn) {
+        (ORIGIN_HOST, [b"http/1.1"]) => &ORIGIN_H1,
+        (ORIGIN_HOST, [b"h2"]) => &ORIGIN_H2,
+        (FIRST_PROXY_HOST, [b"http/1.1"]) => &FIRST_PROXY,
+        (SECOND_PROXY_HOST, [b"http/1.1"]) => &SECOND_PROXY,
+        _ => return build(),
+    };
+    let (cert, config) = slot.get_or_init(build);
+    (cert.clone(), Arc::clone(config))
+}
+
 async fn start_origin(
     protocol: OriginProtocol,
     events: Arc<Mutex<Vec<WireEvent>>>,
@@ -345,22 +388,13 @@ async fn start_origin(
         };
     }
 
-    aioduct_test_server::tls::install_crypto_provider();
-    let certificate = aioduct_test_server::tls::generate_self_signed(&[ORIGIN_HOST]);
-    let certificate_der = certificate.cert_der.clone();
-    let mut config =
-        rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate.cert_der], certificate.key_der)
-            .unwrap();
-    config.alpn_protocols = match protocol {
-        OriginProtocol::HttpsHttp1 => vec![b"http/1.1".to_vec()],
-        OriginProtocol::HttpsHttp2 => vec![b"h2".to_vec()],
+    let alpn: &'static [&'static [u8]] = match protocol {
+        OriginProtocol::HttpsHttp1 => &[b"http/1.1"],
+        OriginProtocol::HttpsHttp2 => &[b"h2"],
         OriginProtocol::Http1 => unreachable!(),
     };
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let (certificate_der, config) = cached_tls_server_config(ORIGIN_HOST, alpn);
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -435,19 +469,8 @@ async fn start_proxy(
     let addr = listener.local_addr().unwrap();
 
     if kind == ProxyKind::Https {
-        aioduct_test_server::tls::install_crypto_provider();
-        let certificate = aioduct_test_server::tls::generate_self_signed(&[certificate_name]);
-        let certificate_der = certificate.cert_der.clone();
-        let mut config = rustls::ServerConfig::builder_with_provider(
-            aioduct_test_server::tls::crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate.cert_der], certificate.key_der)
-        .unwrap();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (certificate_der, config) = cached_tls_server_config(certificate_name, &[b"http/1.1"]);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 stream.set_nodelay(true).unwrap();

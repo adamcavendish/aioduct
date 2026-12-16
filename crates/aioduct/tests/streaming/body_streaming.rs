@@ -322,29 +322,6 @@ async fn test_multipart_file_upload() {
     );
 }
 #[tokio::test]
-async fn test_bytes_stream() {
-    let (addr, _counter) = h1_server_with(|_req| async move {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("chunk1chunk2chunk3"))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let mut stream = resp.into_bytes_stream();
-    let mut collected = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        collected.extend_from_slice(&chunk.unwrap());
-    }
-
-    assert_eq!(String::from_utf8(collected).unwrap(), "chunk1chunk2chunk3");
-}
-#[tokio::test]
 async fn test_bytes_stream_empty() {
     let (addr, _counter) = h1_server_with(|_req| async move {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
@@ -361,111 +338,6 @@ async fn test_bytes_stream_empty() {
 
     let mut stream = resp.into_bytes_stream();
     assert!(stream.next().await.is_none());
-}
-#[tokio::test]
-async fn test_streaming_body_upload() {
-    use http_body_util::BodyExt;
-
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let body = req.into_body().collect().await.unwrap().to_bytes();
-        Ok::<_, Infallible>(Response::new(Full::new(body)))
-    })
-    .await;
-
-    let chunks: Vec<Result<hyper::body::Frame<Bytes>, aioduct::AioductError>> = vec![
-        Ok(hyper::body::Frame::data(Bytes::from("hello "))),
-        Ok(hyper::body::Frame::data(Bytes::from("streaming "))),
-        Ok(hyper::body::Frame::data(Bytes::from("world"))),
-    ];
-
-    let stream = futures_util::stream::iter(chunks);
-    let stream_body: aioduct::body::StreamingBody =
-        http_body_util::StreamBody::new(stream).boxed_unsync();
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .post(&format!("http://{addr}/"))
-        .unwrap()
-        .body_stream(stream_body)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "hello streaming world");
-}
-#[tokio::test]
-async fn test_streaming_body_from_request_body() {
-    use http_body_util::BodyExt;
-
-    let (addr, _counter) = h1_server_with(|req| async move {
-        let body = req.into_body().collect().await.unwrap().to_bytes();
-        Ok::<_, Infallible>(Response::new(Full::new(body)))
-    })
-    .await;
-
-    let data = "buffered body content";
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .post(&format!("http://{addr}/"))
-        .unwrap()
-        .body(data)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.text().await.unwrap(), "buffered body content");
-}
-#[tokio::test]
-async fn test_chunk_download() {
-    let data = "abcdefghijklmnopqrstuvwxyz0123456789";
-
-    let (addr, _counter) = h1_server_with(move |req| async move {
-        let total = data.len();
-        if req.method() == http::Method::HEAD {
-            return Ok::<_, Infallible>(
-                Response::builder()
-                    .header("content-length", total.to_string())
-                    .header("accept-ranges", "bytes")
-                    .header("etag", "\"v1\"")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            );
-        }
-
-        if let Some(range) = req.headers().get("range") {
-            let range_str = range.to_str().unwrap();
-            let range_str = range_str.trim_start_matches("bytes=");
-            let parts: Vec<&str> = range_str.split('-').collect();
-            let start: usize = parts[0].parse().unwrap();
-            let end: usize = parts[1].parse().unwrap();
-            let slice = &data[start..=end];
-            return Ok(Response::builder()
-                .status(206)
-                .header("content-range", format!("bytes {start}-{end}/{total}"))
-                .header("etag", "\"v1\"")
-                .body(Full::new(Bytes::from(slice.to_owned())))
-                .unwrap());
-        }
-
-        Ok(Response::new(Full::new(Bytes::from(data))))
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let result = client
-        .chunk_download(&format!("http://{addr}/"))
-        .chunks(4)
-        .download()
-        .await
-        .unwrap();
-
-    assert_eq!(result.total_size, 36);
-    assert_eq!(
-        String::from_utf8(result.data.to_vec()).unwrap(),
-        "abcdefghijklmnopqrstuvwxyz0123456789"
-    );
 }
 #[tokio::test]
 async fn test_chunk_download_fallback_no_range() {
@@ -777,58 +649,6 @@ async fn test_chunk_download_debug() {
     let dbg = format!("{dl:?}");
     assert!(dbg.contains("ChunkDownload"));
     assert!(dbg.contains("example.com"));
-}
-#[tokio::test]
-async fn test_chunk_download_with_custom_chunks() {
-    let data = "x".repeat(10000);
-    let data_clone = data.clone();
-
-    let (addr, _counter) = h1_server_with(move |req| {
-        let data = data_clone.clone();
-        async move {
-            if req.method() == http::Method::HEAD {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("accept-ranges", "bytes")
-                        .header("content-length", data.len().to_string())
-                        .header("etag", "\"custom-v1\"")
-                        .body(Full::new(Bytes::new()))
-                        .unwrap(),
-                )
-            } else if let Some(range) = req.headers().get("range") {
-                let range_str = range.to_str().unwrap();
-                let range_str = range_str.strip_prefix("bytes=").unwrap();
-                let parts: Vec<&str> = range_str.split('-').collect();
-                let start: usize = parts[0].parse().unwrap();
-                let end: usize = parts[1].parse().unwrap();
-                let chunk = &data.as_bytes()[start..=end];
-                Ok(Response::builder()
-                    .status(206)
-                    .header(
-                        "content-range",
-                        format!("bytes {start}-{end}/{}", data.len()),
-                    )
-                    .header("etag", "\"custom-v1\"")
-                    .body(Full::new(Bytes::copy_from_slice(chunk)))
-                    .unwrap())
-            } else {
-                Ok(Response::new(Full::new(Bytes::from(data.clone()))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let result = client
-        .chunk_download(&format!("http://{addr}/file"))
-        .chunks(2)
-        .download()
-        .await
-        .unwrap();
-
-    assert_eq!(result.total_size, 10000);
-    assert_eq!(result.data.len(), 10000);
-    assert_eq!(result.data, Bytes::from(data));
 }
 #[tokio::test]
 async fn test_chunk_download_range_request_fails() {
@@ -1208,46 +1028,6 @@ async fn upload_echo_large() {
 }
 
 // ── Trailers via the byte stream ────────────────────────────────────────────
-
-/// A chunked response with trailers exposes them through
-/// `BodyStream::trailers()` after the stream is drained.
-#[tokio::test]
-async fn bytes_stream_exposes_trailers() {
-    use aioduct_test_server::raw::raw_streaming_server;
-    use tokio::io::AsyncWriteExt;
-
-    let addr = raw_streaming_server(move |_req, mut stream| async move {
-        let headers =
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-checksum\r\n\r\n";
-        stream.write_all(headers.as_bytes()).await.unwrap();
-        // One data chunk.
-        stream.write_all(b"5\r\nhello\r\n").await.unwrap();
-        // Last-chunk marker, then a trailer field, then the terminating CRLF.
-        stream.write_all(b"0\r\n").await.unwrap();
-        stream.write_all(b"x-checksum: abc123\r\n").await.unwrap();
-        stream.write_all(b"\r\n").await.unwrap();
-        stream.flush().await.unwrap();
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    let mut stream = resp.into_bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk.unwrap());
-    }
-    assert_eq!(body, b"hello");
-
-    let trailers = stream.trailers().expect("trailers should be captured");
-    assert_eq!(trailers.get("x-checksum").unwrap(), "abc123");
-}
 
 /// A response without trailers leaves `trailers()` as `None`.
 #[tokio::test]

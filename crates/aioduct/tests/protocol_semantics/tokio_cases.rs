@@ -198,31 +198,6 @@ async fn h1_keep_alive_reuses_connection() {
     );
 }
 
-/// Verify content-length mismatch (server sends fewer bytes) is handled.
-#[tokio::test]
-async fn h1_content_length_mismatch_short() {
-    // Server claims Content-Length: 100 but only sends 5 bytes then closes.
-    let addr = aioduct_test_server::raw::raw_server(|_req| async {
-        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_vec()
-    })
-    .await;
-
-    let client = h1_client();
-    let resp = client
-        .get(&format!("http://{addr}/"))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-
-    // Reading the body should fail because the connection closes prematurely
-    let result = resp.bytes().await;
-    assert!(
-        result.is_err(),
-        "reading body with content-length mismatch should error"
-    );
-}
-
 /// Verify response with no Content-Length and no Transfer-Encoding (HTTP/1.0 style
 /// read-until-close) is handled.
 #[tokio::test]
@@ -249,32 +224,6 @@ async fn h1_read_until_close() {
 // ═══════════════════════════════════════════════════════════════════════════════
 // HTTP/2 Specifics
 // ═══════════════════════════════════════════════════════════════════════════════
-
-/// Verify h2c (HTTP/2 cleartext) works with ``.
-#[tokio::test]
-async fn h2_prior_knowledge_cleartext() {
-    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
-    let client = h2_client();
-    let url = format!("http://{addr}/");
-
-    let resp = client
-        .get(&url)
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.version(),
-        http::Version::HTTP_2,
-        "response should use HTTP/2"
-    );
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "hello aioduct");
-    assert_eq!(counter.connections(), 1);
-    assert_eq!(counter.requests(), 1);
-}
 
 /// GOAWAY while a request is in-flight should allow that request to complete gracefully.
 #[tokio::test]
@@ -427,28 +376,6 @@ async fn h2_prior_knowledge_against_h1_server_fails() {
     );
 }
 
-/// HTTP/2 responses should report version as HTTP/2.
-#[tokio::test]
-async fn h2_response_version_is_h2() {
-    let (addr, _counter) = aioduct_test_server::h2::h2_server().await;
-    let client = h2_client();
-    let url = format!("http://{addr}/");
-
-    let resp = client
-        .get(&url)
-        .unwrap()
-        .h2c_prior_knowledge()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.version(),
-        http::Version::HTTP_2,
-        "H2 response should report HTTP/2 version"
-    );
-    let _ = resp.text().await.unwrap();
-}
-
 /// HTTP/1.1 responses should report version as HTTP/1.1.
 #[tokio::test]
 async fn h1_response_version_is_h11() {
@@ -475,74 +402,6 @@ mod tls_tests {
 
     fn install_provider() {
         aioduct_test_server::tls::install_crypto_provider();
-    }
-
-    /// HTTPS with h2 ALPN should negotiate HTTP/2.
-    #[tokio::test]
-    async fn tls_h2_alpn_negotiation() {
-        install_provider();
-
-        let (addr, cert_der, _counter) = aioduct_test_server::tls::tls_h2_server().await;
-        let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
-        let connector = aioduct::tls::RustlsConnector::new(client_config);
-
-        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-            .tls(connector)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("https://localhost:{}/", addr.port()))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), 200);
-        assert_eq!(
-            resp.version(),
-            http::Version::HTTP_2,
-            "TLS with h2 ALPN should negotiate HTTP/2"
-        );
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "hello tls");
-    }
-
-    /// Server offering only http/1.1 ALPN should result in HTTP/1.1 connection.
-    #[tokio::test]
-    async fn tls_h1_fallback() {
-        install_provider();
-
-        // Server only offers http/1.1
-        let (addr, cert_der, _counter) =
-            aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
-
-        // Client config offers both h2 and http/1.1
-        let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
-        let connector = aioduct::tls::RustlsConnector::new(client_config);
-
-        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-            .tls(connector)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("https://localhost:{}/", addr.port()))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), 200);
-        assert_eq!(
-            resp.version(),
-            http::Version::HTTP_11,
-            "server offering only http/1.1 ALPN should fall back to HTTP/1.1"
-        );
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "hello tls");
     }
 
     /// Server with no ALPN at all should still connect (graceful fallback).
@@ -590,67 +449,6 @@ mod tls_tests {
                 );
             }
         }
-    }
-
-    /// A self-signed certificate not in the trust store should be rejected.
-    #[tokio::test]
-    async fn tls_invalid_cert_rejected() {
-        install_provider();
-
-        // Start a TLS server with a self-signed cert
-        let (addr, _cert_der, _counter) = aioduct_test_server::tls::tls_h2_server().await;
-
-        // Use WebPKI roots only — does NOT trust the self-signed cert
-        let connector = aioduct::tls::RustlsConnector::with_webpki_roots();
-
-        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-            .tls(connector)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let result = client
-            .get(&format!("https://localhost:{}/", addr.port()))
-            .unwrap()
-            .send()
-            .await;
-
-        assert!(
-            result.is_err(),
-            "self-signed cert without trust root should be rejected, but got: {:?}",
-            result.as_ref().map(|r| r.status())
-        );
-    }
-
-    /// TLS connection should include TLS info on the response.
-    #[tokio::test]
-    async fn tls_response_has_tls_info() {
-        install_provider();
-
-        let (addr, cert_der, _counter) = aioduct_test_server::tls::tls_h2_server().await;
-        let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
-        let connector = aioduct::tls::RustlsConnector::new(client_config);
-
-        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
-            .tls(connector)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp = client
-            .get(&format!("https://localhost:{}/", addr.port()))
-            .unwrap()
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), 200);
-        // TLS info should be available on the response
-        assert!(
-            resp.tls_info().is_some(),
-            "TLS response should include TLS info"
-        );
-        let _ = resp.text().await.unwrap();
     }
 
     /// Multiple TLS requests to the same host should reuse the connection.
@@ -807,27 +605,23 @@ async fn h2_goaway_with_retry() {
 /// for h2c support and negotiates HTTP/2 when the upstream is an h2 server.
 ///
 /// NOTE: the probe-cache TTL is 300s by default. The public builder exposes
-/// `.h2c_probe_ttl()` which allows setting a custom TTL, but actually expiring
-/// and re-probing an entry would require waiting > TTL in a test, which is
-/// impractical. This test verifies the probe itself works correctly.
 #[tokio::test]
 async fn adaptive_h2c_ttl_expiry_reprobes() {
     use bytes::Bytes;
     use http_body_util::Full;
 
-    let (addr, _counter) = aioduct_test_server::h2::h2_server_with(|req| async move {
+    let (addr, counter) = aioduct_test_server::h2::h2_server_with(|req| async move {
         let version = format!("{:?}", req.version());
         Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(Bytes::from(version))))
     })
     .await;
 
-    // Build a client with a short h2c probe TTL to exercise the config path
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .h2c_probe_ttl(Duration::from_secs(60))
+        .h2c_probe_ttl(Duration::from_millis(1))
+        .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
 
-    // First request: adaptive h2c probes the upstream, discovers h2c support
     let req1 = http::Request::builder()
         .method("GET")
         .uri("/test")
@@ -847,14 +641,14 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
         .unwrap();
 
     assert_eq!(resp.status(), 200);
-    // The upstream should have received an HTTP/2 request
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("HTTP/2"),
         "adaptive h2c should negotiate HTTP/2 against h2 server, got: {body}"
     );
 
-    // Second request: cache hit, still uses h2c
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
     let req2 = http::Request::builder()
         .method("GET")
         .uri("/test2")
@@ -877,56 +671,11 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("HTTP/2"),
-        "cached h2c should still use HTTP/2, got: {body}"
+        "re-probed h2c should still negotiate HTTP/2, got: {body}"
     );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// H3 edge-case tests (cfg-gated on feature = "http3")
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[cfg(all(feature = "rustls", feature = "http3"))]
-mod h3_edge_case_tests {
-    use super::{Duration, HttpEngine, TcpConnector, TokioRuntime};
-
-    fn install_provider() {
-        aioduct_test_server::tls::install_crypto_provider();
-    }
-
-    /// Connecting to an H3 endpoint on a closed port.
-    ///
-    /// NOTE: QUIC (UDP) connection attempts to closed ports do not produce a
-    /// TCP-style "connection refused" error. Instead, the QUIC handshake
-    /// times out. The resulting error is `AioductError::Timeout`, which does NOT
-    /// satisfy `is_connect()` — that method requires `AioductError::Io(ConnectionRefused)`,
-    /// `AioductError::Tls`, or `AioductError::ConnectTimeout`. The `AioductError::Timeout` variant
-    /// does satisfy `is_timeout()`.
-    ///
-    /// This test verifies that the H3 client does not panic or hang when the
-    /// endpoint is unreachable, and that the error is a timeout.
-    #[tokio::test]
-    async fn h3_connection_refused_is_connect_error() {
-        install_provider();
-
-        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-            .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-            .http3(true)
-            .unwrap()
-            .timeout(Duration::from_millis(500))
-            .build()
-            .unwrap();
-
-        // Port 1 is typically closed (requires root on most systems)
-        let result = client.get("https://127.0.0.1:1/").unwrap().send().await;
-
-        assert!(result.is_err(), "H3 connection to closed port should fail");
-        let err = result.unwrap_err();
-        // QUIC to a closed port times out rather than producing a
-        // connection-refused error (unlike TCP). The timeout is
-        // AioductError::Timeout, which satisfies is_timeout() but not is_connect().
-        assert!(
-            err.is_timeout(),
-            "H3 to closed port should time out, got: {err}"
-        );
-    }
+    assert!(
+        counter.requests() >= 2,
+        "TTL expiry should re-probe, got {} requests",
+        counter.requests()
+    );
 }

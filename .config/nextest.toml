@@ -6,10 +6,6 @@ filter = "test(test_connect_tunnel)"
 slow-timeout = { period = "10s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-filter = "test(blocking_send_error)"
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-[[profile.default.overrides]]
 # This test deliberately starts 64 OS threads sharing the test's Tokio runtime.
 filter = "test(request_callbacks_work_across_64_concurrent_threads)"
 slow-timeout = { period = "30s", terminate-after = 2 }

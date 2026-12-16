@@ -119,6 +119,7 @@ fn capped_client<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
@@ -164,7 +165,7 @@ async fn check_deadline() {
     assert!(futures_util::poll!(&mut post).is_pending());
     assert_eq!(client.pool_stats().checkout_hits, 1);
     let after_send = Instant::now();
-    sleep(Duration::from_millis(300)).await;
+    sleep(Duration::from_millis(100)).await;
 
     h3.shutdown(1).await.unwrap();
     std::future::poll_fn(|cx| {
@@ -195,7 +196,7 @@ async fn check_deadline() {
         received = receive => received,
     };
     // Withhold response headers. A timer restarted at GOAWAY or on the new
-    // stream still has at least 300 ms left at the original limit.
+    // stream still has at least 100 ms left at the original limit.
     pause();
     assert!(Instant::now() < before_send + budget);
     let result = timeout_at(after_send + budget + Duration::from_millis(10), post)
@@ -217,8 +218,8 @@ enum FirstExpiry {
 }
 
 impl FirstExpiry {
-    const EARLY: Duration = Duration::from_millis(800);
-    const LATE: Duration = Duration::from_secs(2);
+    const EARLY: Duration = Duration::from_millis(350);
+    const LATE: Duration = Duration::from_millis(900);
 
     fn budget(self, phase: Self) -> Duration {
         if phase == self {

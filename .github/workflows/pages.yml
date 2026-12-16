@@ -37,26 +37,6 @@ jobs:
       - uses: taiki-e/install-action@mdbook
       - run: just book
 
-      # --- Verify code snippets compile ---
-      - name: Check aioduct snippets
-        run: |
-          failed=0
-          for snippet in site/snippets/*_aioduct.rs; do
-            # Extract features from header comment
-            features=$(head -1 "$snippet" | sed -n 's|^// features: ||p')
-            if [ -z "$features" ]; then
-              continue
-            fi
-            echo "Checking $snippet with features: $features"
-            if ! cargo check -p aioduct --features "$features" 2>&1; then
-              echo "FAILED: $snippet"
-              failed=1
-            fi
-          done
-          if [ "$failed" -eq 1 ]; then
-            exit 1
-          fi
-
       - name: Check site configurator and benchmark dashboard
         run: just check-site
 

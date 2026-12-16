@@ -1,5 +1,6 @@
 use std::net::UdpSocket;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -48,6 +49,7 @@ pub(crate) fn endpoint_on(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
     ));
     let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(25));
     if let Some(timeout) = idle_timeout {
         transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
     }
@@ -69,9 +71,13 @@ pub(crate) fn endpoint_on(
         runtime,
     )
     .unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
-    )));
+    ));
+    let mut client_transport = quinn::TransportConfig::default();
+    client_transport.initial_rtt(Duration::from_millis(25));
+    client_config.transport_config(Arc::new(client_transport));
+    endpoint.set_default_client_config(client_config);
     endpoint
 }
 

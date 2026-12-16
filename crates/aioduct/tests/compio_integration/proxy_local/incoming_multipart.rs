@@ -68,6 +68,7 @@ impl CompioProxyForwardingBroker {
                     loop {
                         phase.set("accepting Compio forwarding broker connections");
                         let (stream, _) = listener.accept().await.unwrap();
+                        let _ = stream.set_nodelay(true);
                         if server_shutdown.load(Ordering::SeqCst) {
                             phase.set("shutting down Compio forwarding broker runtime");
                             return;
@@ -156,6 +157,7 @@ fn bad_gateway(error: String) -> Response<Full<Bytes>> {
 
 fn raw_request(addr: SocketAddr, head: &[u8], body: &[u8]) -> (u16, Bytes) {
     let mut stream = std::net::TcpStream::connect_timeout(&addr, support::TEST_TIMEOUT).unwrap();
+    let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(support::TEST_TIMEOUT))
         .unwrap();

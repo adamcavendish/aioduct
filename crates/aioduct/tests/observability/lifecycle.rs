@@ -1,5 +1,3 @@
-#![cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
-
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -450,10 +448,10 @@ async fn selected_body_failures_bypass_retry_with_and_without_cache_or_observati
                 builder = builder.cache(aioduct::HttpCache::new());
             }
             if matches!(failure, SelectedBodyFailure::ReadTimeout) {
-                builder = builder.read_timeout(Duration::from_millis(100));
+                builder = builder.read_timeout(Duration::from_millis(40));
             }
             if matches!(failure, SelectedBodyFailure::ProcessingTimeout) {
-                builder = builder.timeout(Duration::from_millis(200));
+                builder = builder.timeout(Duration::from_millis(80));
             }
             let error = if matches!(mode, ObservationMode::Noop) {
                 let result = builder.build().unwrap().get(&url).unwrap().send().await;
@@ -520,10 +518,10 @@ async fn local_selected_body_failures_bypass_retry_with_and_without_cache_or_obs
                         builder = builder.cache(aioduct::HttpCache::new());
                     }
                     if matches!(failure, SelectedBodyFailure::ReadTimeout) {
-                        builder = builder.read_timeout(Duration::from_millis(100));
+                        builder = builder.read_timeout(Duration::from_millis(40));
                     }
                     if matches!(failure, SelectedBodyFailure::ProcessingTimeout) {
-                        builder = builder.timeout(Duration::from_millis(200));
+                        builder = builder.timeout(Duration::from_millis(80));
                     }
                     if matches!(mode, ObservationMode::Noop) {
                         let result = builder.build().unwrap().get(&url).unwrap().send().await;

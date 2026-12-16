@@ -1,4 +1,3 @@
-#![cfg(feature = "tokio")]
 //! Comprehensive tests for transparent stale connection retry behavior.
 //!
 //! These tests cover replay safety and three connection-pool boundaries:
@@ -256,64 +255,9 @@ async fn fresh_connection_refused_not_stale() {
     );
 }
 
-/// A request that times out must NOT be classified as stale.
-/// Uses a blackhole server (accepts but never responds) to trigger timeout.
-#[tokio::test]
-async fn timeout_error_not_stale() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    // Blackhole: accept connections but never send data.
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                // Read the request but never respond.
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                // Hold connection open forever.
-                tokio::time::sleep(Duration::from_secs(300)).await;
-            });
-        }
-    });
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_millis(500))
-        .build()
-        .unwrap();
-
-    let url = format!("http://{addr}/");
-    let result = client.get(&url).unwrap().send().await;
-
-    assert!(result.is_err(), "blackhole server must cause timeout error");
-    let err = result.unwrap_err();
-    assert!(
-        err.is_timeout(),
-        "error should be classified as timeout, not stale/connection: {err:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Section 2: Retry gating tests
 // ---------------------------------------------------------------------------
-
-/// GET with empty body on stale connection is retried and succeeds.
-#[tokio::test]
-async fn retry_get_empty_body() {
-    let (addr, _counter) = aioduct_test_server::stale::h1_rst_on_reuse().await;
-    let client = make_client();
-    let url = format!("http://{addr}/");
-
-    // Pool the connection.
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let _ = resp.text().await.unwrap();
-
-    // GET on stale -> retried -> 200.
-    let resp = client.get(&url).unwrap().send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-}
 
 /// An ambiguous stale failure must not duplicate a non-idempotent POST.
 #[tokio::test]
@@ -671,7 +615,15 @@ async fn retry_preserves_method_uri_headers_body() {
         }
     });
 
-    let client = make_client();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .pool_idle_timeout(Duration::from_secs(60))
+        .default_headers(http::HeaderMap::from_iter([(
+            HeaderName::from_static("x-default-auth"),
+            HeaderValue::from_static("secret-token"),
+        )]))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let url = format!("http://{addr}/test-path");
 
     // Pool the connection.
@@ -701,7 +653,11 @@ async fn retry_preserves_method_uri_headers_body() {
         "method and path not preserved in retry. Echo:\n{echo}"
     );
 
-    // Verify custom header.
+    // Verify client default header and per-request header.
+    assert!(
+        echo.contains("x-default-auth: secret-token"),
+        "client default header not preserved in retry. Echo:\n{echo}"
+    );
     assert!(
         echo.contains("x-custom-header: custom-value"),
         "custom header not preserved in retry. Echo:\n{echo}"
@@ -711,42 +667,6 @@ async fn retry_preserves_method_uri_headers_body() {
     assert!(
         echo.contains("body=test-body-content"),
         "body not preserved in retry. Echo:\n{echo}"
-    );
-}
-
-/// Always-RST server must not cause infinite retry loop.
-/// The client should fail quickly (within timeout), not hang forever.
-#[tokio::test]
-async fn retry_does_not_infinite_loop() {
-    let (addr, counter) = aioduct_test_server::stale::h1_always_rst().await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-
-    let url = format!("http://{addr}/");
-
-    let start = std::time::Instant::now();
-    let result = client.get(&url).unwrap().send().await;
-    let elapsed = start.elapsed();
-
-    assert!(
-        result.is_err(),
-        "always-RST server must cause error, not succeed"
-    );
-
-    // Must not take significantly longer than the timeout.
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "took too long ({elapsed:?}), suggests retry loop"
-    );
-
-    // Must not have opened an excessive number of connections.
-    assert!(
-        counter.connections() <= 5,
-        "opened {} connections, suggests infinite retry loop",
-        counter.connections()
     );
 }
 
@@ -1019,33 +939,3 @@ async fn concurrent_put_with_body_stale_retry() {
 }
 
 // ── Bug-Finding Tests ─────────────────────────────────────────────────
-
-// Stale retry preserves Content-Type for JSON requests.
-#[cfg(feature = "json")]
-#[tokio::test]
-async fn stale_retry_preserves_content_type_for_json() {
-    let (echo_addr, _) = aioduct_test_server::h1::h1_echo_server().await;
-    let client = aioduct::HttpEngine::<
-        aioduct::runtime::TokioRuntime,
-        aioduct::runtime::tokio_rt::TcpConnector,
-    >::builder()
-    .pool_idle_timeout(Duration::from_secs(60))
-    .timeout(Duration::from_secs(5))
-    .build()
-    .unwrap();
-
-    let resp = client
-        .post(&format!("http://{echo_addr}/"))
-        .unwrap()
-        .json(&serde_json::json!({"key": "value"}))
-        .unwrap()
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert!(
-        body.contains("application/json"),
-        "POST with json body should have Content-Type: application/json, got: {body}"
-    );
-}

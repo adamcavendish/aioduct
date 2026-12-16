@@ -93,6 +93,7 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(physical)
         .pool_max_in_flight_requests_per_connection(streams)
@@ -110,7 +111,7 @@ async fn exercise(action: BeforeClaim) {
     let client = client(
         1,
         2,
-        (action == BeforeClaim::Lifetime).then_some(Duration::from_millis(500)),
+        (action == BeforeClaim::Lifetime).then_some(Duration::from_millis(400)),
     );
     let (a, (old, mut h3, mut sse)) = join(
         client.get(&format!("{origin}/events")).unwrap().send(),
@@ -126,9 +127,9 @@ async fn exercise(action: BeforeClaim) {
     assert_eq!(client.pool_stats().checkout_hits, 1);
     let timeout = Duration::from_secs(4);
     let c_timeout = match action {
-        BeforeClaim::RequestTimeout | BeforeClaim::GoawayThenTimeout => Duration::from_millis(400),
+        BeforeClaim::RequestTimeout | BeforeClaim::GoawayThenTimeout => Duration::from_millis(300),
         // Allow the old QUIC connection to drain before the caller's deadline.
-        BeforeClaim::ExpireReplacementDial => Duration::from_secs(2),
+        BeforeClaim::ExpireReplacementDial => Duration::from_millis(900),
         _ => timeout,
     };
     let (c, c_polls) = post(&client, &origin, "/oldest", c_timeout);
@@ -458,12 +459,12 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
     let work = async {
         let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
         let origin = format!("https://{}", server.local_addr().unwrap());
-        let client = client(2, 3, Some(Duration::from_millis(600)));
+        let client = client(2, 3, Some(Duration::from_millis(450)));
         let url = format!("{origin}/events");
         let (a, (old, mut old_h3, mut stream_a)) = join(client.get(&url).unwrap().send(), async {
             // Separate the physical candidate's birthday from H3 sender publication.
             until(|| client.pool_stats().connections == 1).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             accept_sse(&server).await
         })
         .await;

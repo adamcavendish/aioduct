@@ -403,6 +403,7 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let finish = Arc::new(tokio::sync::Notify::new());
         let unblock = finish.clone();
         let mut transport = quinn::TransportConfig::default();
+        transport.initial_rtt(Duration::from_millis(25));
         transport.max_concurrent_bidi_streams(1u32.into());
         let delay = Duration::from_millis(1250);
         let (edge, edge_root, incoming) = h3_server_streaming_with_transport(
@@ -452,6 +453,7 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
             .tls(RustlsConnector::with_extra_roots(&roots))
             .alt_svc_h3(true)
             .unwrap()
+            .http3_config(super::loopback_quic_config())
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
             })

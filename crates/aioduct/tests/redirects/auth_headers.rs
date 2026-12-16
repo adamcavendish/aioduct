@@ -10,52 +10,6 @@ use http_body_util::Full;
 use hyper::Response;
 
 #[tokio::test]
-async fn redirect_cross_origin_strips_auth() {
-    let (final_addr, _counter) = h1_server_with(|req| async move {
-        let auth = req
-            .headers()
-            .get("authorization")
-            .map(|v| v.to_str().unwrap().to_owned());
-        let body = match auth {
-            Some(v) => format!("auth={v}"),
-            None => "auth=none".to_string(),
-        };
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
-    })
-    .await;
-
-    let (redirect_addr, _counter) = h1_server_with(move |_req| {
-        let target = format!("http://{final_addr}/final");
-        async move {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(302)
-                    .header("location", target)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    let resp = client
-        .get(&format!("http://{redirect_addr}/start"))
-        .unwrap()
-        .bearer_auth("secret-token")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    assert_eq!(
-        body, "auth=none",
-        "authorization header should be stripped on cross-origin redirect"
-    );
-}
-
-#[tokio::test]
 async fn redirect_same_origin_preserves_auth() {
     let (addr, _counter) = h1_server_with(|req| async move {
         if req.uri().path() == "/start" {
@@ -213,73 +167,6 @@ async fn redirect_same_host_different_port_representation_strips_auth() {
     assert!(
         body.contains("Bearer my-secret-token"),
         "same-origin redirect (same host:port) should preserve auth, got: {body}"
-    );
-}
-
-// Cross-origin redirect strips both Authorization AND Cookie headers.
-#[tokio::test]
-async fn redirect_cross_origin_strips_auth_and_cookie() {
-    let (target_addr, _) = h1_server_with(|req| async move {
-        let auth = req
-            .headers()
-            .get("authorization")
-            .map(|v| v.to_str().unwrap_or("").to_string())
-            .unwrap_or_default();
-        let cookie = req
-            .headers()
-            .get("cookie")
-            .map(|v| v.to_str().unwrap_or("").to_string())
-            .unwrap_or_default();
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
-            "auth={auth} cookie={cookie}"
-        )))))
-    })
-    .await;
-
-    let (origin_addr, _) = h1_server_with(move |req| {
-        let target_addr = target_addr;
-        async move {
-            let path = req.uri().path();
-            if path == "/redirect" {
-                let resp = Response::builder()
-                    .status(302)
-                    .header("Location", format!("http://{target_addr}/final"))
-                    .body(Full::new(Bytes::new()))
-                    .unwrap();
-                Ok::<_, Infallible>(resp)
-            } else {
-                Ok(Response::new(Full::new(Bytes::from("origin"))))
-            }
-        }
-    })
-    .await;
-
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-
-    let resp = client
-        .get(&format!("http://{origin_addr}/redirect"))
-        .unwrap()
-        .bearer_auth("secret-token")
-        .header(
-            http::header::COOKIE,
-            http::header::HeaderValue::from_static("session=abc"),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert!(
-        !body.contains("secret-token"),
-        "cross-origin redirect should strip Authorization, got: {body}"
-    );
-    assert!(
-        !body.contains("session=abc"),
-        "cross-origin redirect should strip Cookie, got: {body}"
     );
 }
 

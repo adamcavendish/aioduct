@@ -1,76 +1,24 @@
 #![cfg(feature = "tokio")]
 
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
 use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server;
-
+use aioduct_test_server::h2::h2_server_with;
 use aioduct_test_support::observation::TestObserver;
-
-#[tokio::test]
-async fn typed_observer_reports_selected_headers_and_one_body_finish() {
-    let (addr, _) = h1_server().await;
-    let observer = TestObserver::default();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .observer(observer.clone())
-        .build()
-        .unwrap();
-    // The response can be held in another structure without its Observer type.
-    struct Holder {
-        response: Option<aioduct::Response>,
-    }
-    let mut holder = Holder {
-        response: Some(
-            client
-                .get(&format!("http://{addr}/"))
-                .unwrap()
-                .send()
-                .await
-                .unwrap(),
-        ),
-    };
-    let before = observer.phases();
-    assert_eq!(
-        before
-            .iter()
-            .filter(|fact| **fact == "RequestStart")
-            .count(),
-        1
-    );
-    assert_eq!(
-        before
-            .iter()
-            .filter(|fact| **fact == "ResponseHeaders")
-            .count(),
-        1
-    );
-    assert!(!before.iter().any(|fact| fact.starts_with("RequestFinish")));
-    assert_eq!(
-        holder.response.take().unwrap().text().await.unwrap(),
-        "hello aioduct"
-    );
-    let after = observer.phases();
-    assert_eq!(
-        after
-            .iter()
-            .filter(|fact| **fact == "ResponseBodyEnded")
-            .count(),
-        1
-    );
-    assert_eq!(
-        after
-            .iter()
-            .filter(|fact| **fact == "RequestFinish(Ended)")
-            .count(),
-        1
-    );
-}
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
 
 #[tokio::test]
 async fn pool_stats_report_hit_miss_and_inventory() {
     let (addr, _counter) = h1_server().await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
     let url = format!("http://{addr}/");
@@ -111,11 +59,13 @@ async fn pool_stats_report_hit_miss_and_inventory() {
 }
 
 #[tokio::test]
-async fn observer_no_events_when_not_configured() {
+async fn observer_fires_connection_metrics_on_checkin() {
     let (addr, _counter) = h1_server().await;
+    let obs = TestObserver::default();
 
-    // Client without observer — should not panic or error
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .observer(obs.clone())
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
 
@@ -125,5 +75,59 @@ async fn observer_no_events_when_not_configured() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+    let _ = resp.bytes().await.unwrap();
+
+    let conn_events = obs.conn_events.lock().unwrap();
+    assert!(
+        !conn_events.is_empty(),
+        "observer should receive connection metrics events on checkin, got: {conn_events:?}"
+    );
+    assert!(
+        conn_events
+            .iter()
+            .any(|e| e.contains("PoolEligibilityChanged")),
+        "expected PoolEligibilityChanged connection event, got: {conn_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn observer_fires_connection_metrics_on_h2_multiplex_clone() {
+    let (addr, _counter) = h2_server_with(|_req| async {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("h2 metrics"))))
+    })
+    .await;
+
+    let obs = TestObserver::default();
+
+    let client = Arc::new(
+        HttpEngine::<TokioRuntime, TcpConnector>::builder()
+            .pool_idle_timeout(Duration::from_secs(60))
+            .observer(obs.clone())
+            .build()
+            .unwrap(),
+    );
+
+    let resp = client
+        .get(&format!("http://{addr}/first"))
+        .unwrap()
+        .h2c_prior_knowledge()
+        .send()
+        .await
+        .unwrap();
+    let _ = resp.bytes().await.unwrap();
+
+    let resp = client
+        .get(&format!("http://{addr}/second"))
+        .unwrap()
+        .h2c_prior_knowledge()
+        .send()
+        .await
+        .unwrap();
+    let _ = resp.bytes().await.unwrap();
+
+    let conn_events = obs.conn_events.lock().unwrap();
+    assert!(
+        !conn_events.is_empty(),
+        "observer should receive connection metrics for H2 multiplex"
+    );
 }
