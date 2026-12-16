@@ -419,10 +419,14 @@ macro_rules! retry_contract {
                 use std::sync::{Arc, Mutex};
                 use std::time::{Duration, Instant};
 
+                use aioduct::retry::is_retryable_status;
                 use aioduct::runtime::$runtime;
                 use aioduct::$client as Client;
-                use aioduct::{CookieJar, ResolveRequest, RetryBudget, RetryConfig, RetryDecision};
-                use http::header::{HeaderMap, HeaderName, HeaderValue};
+                use aioduct::{
+                    CookieJar, ResolveRequest, RetryBudget, RetryConfig, RetryDecision,
+                    RetryOutcome,
+                };
+                use http::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
                 use http::{Method, StatusCode};
 
                 use super::super::super::{
@@ -864,6 +868,152 @@ macro_rules! retry_contract {
                     assert!(authorizations[1].contains("nc=00000002"));
                     assert!(authorizations[2].contains("nc=00000003"));
                     assert_ne!(authorizations[0], authorizations[1]);
+                }
+
+                #[test]
+                fn public_status_predicate_matches_retry_loop_and_preserves_final_response() {
+                    $runtime::block_on(async {
+                        let client = Client::new();
+                        let cases = [
+                            (StatusCode::NOT_FOUND, 1usize, false),
+                            (StatusCode::MISDIRECTED_REQUEST, 1, false),
+                            (StatusCode::REQUEST_TIMEOUT, 3, true),
+                            (StatusCode::TOO_EARLY, 3, true),
+                            (StatusCode::TOO_MANY_REQUESTS, 3, true),
+                            (StatusCode::SERVICE_UNAVAILABLE, 3, true),
+                        ];
+
+                        for (status, expected_attempts, expected_retryable) in cases {
+                            let recorder = RetryRecorder::spawn(move |attempt| {
+                                if attempt + 1 == expected_attempts {
+                                    (status, Some("120"), b"final-body")
+                                } else {
+                                    (status, Some("0"), b"transient-body")
+                                }
+                            });
+
+                            let response = client
+                                .get(&recorder.url())
+                                .unwrap()
+                                .retry(
+                                    RetryConfig::default()
+                                        .max_retries(2)
+                                        .initial_backoff(Duration::ZERO),
+                                )
+                                .send()
+                                .await
+                                .unwrap();
+
+                            assert_eq!(response.status(), status);
+                            assert_eq!(
+                                is_retryable_status(response.status()),
+                                expected_retryable,
+                                "predicate mismatch for {status}"
+                            );
+                            assert_eq!(
+                                recorder.attempts().len(),
+                                expected_attempts,
+                                "attempt count mismatch for {status}"
+                            );
+                            assert_eq!(
+                                response
+                                    .headers()
+                                    .get(RETRY_AFTER)
+                                    .and_then(|value| value.to_str().ok()),
+                                Some("120"),
+                                "Retry-After header must be preserved on final {status} response"
+                            );
+                            assert_eq!(response.text().await.unwrap(), "final-body");
+                        }
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn public_status_predicate_is_status_only_for_non_idempotent_and_classifier_paths()
+                {
+                    $runtime::block_on(async {
+                        let client = Client::new();
+
+                        // Non-idempotent POST is not retried by default even when the
+                        // status code itself satisfies is_retryable_status().
+                        let non_idempotent = RetryRecorder::spawn(|_| {
+                            (StatusCode::TOO_MANY_REQUESTS, Some("60"), b"slow down")
+                        });
+                        let response = client
+                            .post(&non_idempotent.url())
+                            .unwrap()
+                            .body("payload")
+                            .retry(
+                                RetryConfig::default()
+                                    .max_retries(2)
+                                    .initial_backoff(Duration::ZERO),
+                            )
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                        assert!(is_retryable_status(response.status()));
+                        assert_eq!(non_idempotent.attempts().len(), 1);
+                        assert_eq!(
+                            response
+                                .headers()
+                                .get(RETRY_AFTER)
+                                .and_then(|value| value.to_str().ok()),
+                            Some("60")
+                        );
+                        assert_eq!(response.text().await.unwrap(), "slow down");
+
+                        // A custom classifier can inspect is_retryable_status() directly
+                        // to opt a replayable POST into the default retryable status set.
+                        let policy = RetryConfig::default()
+                            .max_retries(2)
+                            .initial_backoff(Duration::ZERO)
+                            .classify(|ctx| match ctx.outcome() {
+                                RetryOutcome::Status(status) if is_retryable_status(*status) => {
+                                    RetryDecision::Retry
+                                }
+                                _ => RetryDecision::DoNotRetry,
+                            });
+
+                        let transient_post = RetryRecorder::spawn_fail_then_succeed(
+                            1,
+                            StatusCode::TOO_MANY_REQUESTS,
+                            b"post-recovered",
+                        );
+                        let recovered = client
+                            .post(&transient_post.url())
+                            .unwrap()
+                            .body("payload")
+                            .retry(policy.clone())
+                            .send()
+                            .await
+                            .unwrap();
+                        transient_post
+                            .assert_retried_post_attempts(
+                                recovered,
+                                "post-recovered",
+                                b"payload",
+                                2,
+                            )
+                            .await;
+
+                        let permanent_post =
+                            RetryRecorder::spawn_always_status(StatusCode::NOT_FOUND, b"missing");
+                        let not_found = client
+                            .post(&permanent_post.url())
+                            .unwrap()
+                            .body("payload")
+                            .retry(policy)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+                        assert!(!is_retryable_status(not_found.status()));
+                        assert_eq!(permanent_post.attempts().len(), 1);
+                        assert_eq!(not_found.text().await.unwrap(), "missing");
+                    })
+                    .unwrap();
                 }
             }
         }

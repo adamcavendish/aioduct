@@ -60,6 +60,39 @@ These status rules apply to idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS 
 
 The classifier can decline recovery. `max_retries` and the shared retry budget apply. With no configured retry policy, the client returns the original 421. In every case the pool remembers which connection rejected that origin. [Connection coalescing](connection_pool.md#connection-coalescing)
 
+### Inspecting the default status predicate
+
+Call `aioduct::retry::is_retryable_status(status)` to check whether an HTTP
+status code belongs to aioduct's default retryable status set (`408`, `425`,
+`429`, and `5xx`). This lets callers distinguish transient upstream failures
+from permanent errors on a final response without duplicating the status list,
+and lets custom `classify()` callbacks inspect the built-in status rule:
+
+```rust,no_run
+use aioduct::{RetryConfig, TokioClient};
+
+# async fn fetch(client: &TokioClient, url: &str) -> Result<(), aioduct::AioductError> {
+let response = client
+    .get(url)?
+    .retry(RetryConfig::default().max_retries(2))
+    .send()
+    .await?;
+
+if aioduct::retry::is_retryable_status(response.status()) {
+    // Transient upstream failure (408, 425, 429, or 5xx);
+    // status, headers (including Retry-After), and body remain intact.
+}
+# Ok(())
+# }
+```
+
+`is_retryable_status` classifies the status code alone: it returns `false` for
+`421 Misdirected Request` (whose one-shot recovery depends on connection
+coalescing state), and a `true` result does not imply that retries were
+configured, attempted, or exhausted. Method idempotency, request replayability,
+`retry_on_status`, custom classifiers, `max_retries`, and `RetryBudget` still
+govern whether another attempt occurs.
+
 ### Endpoint discovery errors
 
 `AioductError::EndpointDiscovery { kind, message }` reports a failed initial

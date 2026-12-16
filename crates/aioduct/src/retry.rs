@@ -24,7 +24,7 @@ pub struct RetryConfig {
     pub max_backoff: Duration,
     /// Multiplier applied to backoff on each attempt.
     pub backoff_multiplier: f64,
-    /// Whether to retry on 5xx server errors.
+    /// Whether to retry on default retryable HTTP statuses (see [`is_retryable_status`]).
     pub retry_on_status: bool,
     /// Optional budget limiting total retry rate.
     pub budget: Option<RetryBudget>,
@@ -149,7 +149,7 @@ impl RetryConfig {
         self
     }
 
-    /// Enable or disable retry on server errors.
+    /// Enable or disable retry on default retryable HTTP statuses (see [`is_retryable_status`]).
     pub fn retry_on_status(mut self, enabled: bool) -> Self {
         self.retry_on_status = enabled;
         self
@@ -173,7 +173,8 @@ impl RetryConfig {
     ///   any [`budget`]). This is an explicit opt-in, so it applies even to
     ///   non-idempotent methods.
     /// - [`RetryDecision::DoNotRetry`] to stop and return the response or error.
-    /// - [`RetryDecision::UseDefault`] to defer to the built-in classification.
+    /// - [`RetryDecision::UseDefault`] to defer to the built-in classification
+    ///   (see [`is_retryable_status`] for the default status predicate).
     ///
     /// [`max_retries`]: Self::max_retries
     /// [`budget`]: Self::budget
@@ -282,7 +283,35 @@ pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
     }
 }
 
-pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
+/// Returns `true` if `status` is in `aioduct`'s default retryable HTTP status set.
+///
+/// The default predicate matches `408 Request Timeout`, `425 Too Early`,
+/// `429 Too Many Requests`, and all `5xx` server errors (`500..=599`). It
+/// returns `false` for all other status codes, including `421 Misdirected
+/// Request` (one-shot recovery for `421` applies only to coalesced HTTP/2 and
+/// HTTP/3 connections, not as a status-only rule).
+///
+/// This function classifies the status code alone. Whether a request is
+/// actually retried still depends on [`RetryConfig::retry_on_status`], HTTP
+/// method idempotency, request body replayability, any custom
+/// [`RetryConfig::classify`] callback, [`RetryConfig::max_retries`], and any
+/// attached [`RetryBudget`]. Returning `true` for a final response therefore
+/// does not imply that retries were configured, attempted, or exhausted.
+///
+/// # Examples
+///
+/// ```
+/// use aioduct::StatusCode;
+/// use aioduct::retry::is_retryable_status;
+///
+/// assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+/// assert!(is_retryable_status(StatusCode::TOO_EARLY));
+/// assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+/// assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+/// assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+/// assert!(!is_retryable_status(StatusCode::MISDIRECTED_REQUEST));
+/// ```
+pub fn is_retryable_status(status: StatusCode) -> bool {
     status.is_server_error()
         || matches!(
             status,
@@ -837,6 +866,24 @@ mod tests {
     #[test]
     fn is_retryable_status_moved_permanently_not_retryable() {
         assert!(!is_retryable_status(StatusCode::MOVED_PERMANENTLY));
+    }
+
+    #[test]
+    fn is_retryable_status_misdirected_request_not_retryable() {
+        assert!(!is_retryable_status(StatusCode::MISDIRECTED_REQUEST));
+    }
+
+    #[test]
+    fn is_retryable_status_matches_exact_default_set_across_all_codes() {
+        for code in 100..=999u16 {
+            let status = StatusCode::from_u16(code).unwrap();
+            let expected = matches!(code, 408 | 425 | 429 | 500..=599);
+            assert_eq!(
+                is_retryable_status(status),
+                expected,
+                "unexpected retryable classification for HTTP {code}"
+            );
+        }
     }
 
     // ────────────────────────────────────────────────────────
