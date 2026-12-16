@@ -273,6 +273,7 @@ enum ReuseTarget {
 /// Ordered waiters retain their original ticket through pre-claim invalidation.
 /// There is no request/body owner in this table.
 pub(super) struct State<T> {
+    now: fn() -> Instant,
     #[cfg(feature = "rustls")]
     this: Weak<Mutex<Self>>,
     #[cfg(feature = "rustls")]
@@ -303,6 +304,12 @@ pub(super) struct State<T> {
     waiter_deadlines: BTreeSet<(Instant, WaiterId)>,
     deadline_changed: Option<Arc<event_listener::Event>>,
     waiting: HashMap<CapacityKey, VecDeque<WaiterId>>,
+}
+
+impl<T> State<T> {
+    pub(super) fn now(&self) -> Instant {
+        (self.now)()
+    }
 }
 
 /// Unclaimed native senders return to the ordinary cache with their original
@@ -516,9 +523,14 @@ impl<T> Scheduler<T> {
         self.lock_state()
     }
 
+    pub(in crate::pool) fn set_clock(&self, now: fn() -> Instant) {
+        self.lock_state().now = now;
+    }
+
     pub(super) fn new(limits: Limits) -> Self {
         Self(Arc::new_cyclic(|_this| {
             Mutex::new(State {
+                now: Instant::now,
                 #[cfg(feature = "rustls")]
                 this: _this.clone(),
                 #[cfg(feature = "rustls")]
@@ -556,7 +568,8 @@ impl<T> Scheduler<T> {
         let mut effects = Effects::default();
         let ticket = {
             let mut state = self.lock_state();
-            (!state.waiters_full(Instant::now(), &mut effects)).then(|| {
+            let now = state.now();
+            (!state.waiters_full(now, &mut effects)).then(|| {
                 let ticket = (deadline, state.next_id());
                 state.discovery.insert(ticket, key);
                 DiscoveryWait {
@@ -652,8 +665,9 @@ impl<T> Scheduler<T> {
         let mut effects = Effects::default();
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let now = state.now();
             state.retire(id, &mut effects);
-            state.schedule(Instant::now(), &mut effects);
+            state.schedule(now, &mut effects);
         }
         effects.run();
     }
@@ -1576,11 +1590,22 @@ impl<T> Future for Acquire<T> {
     type Output = Result<Acquired<T>, AcquireError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().poll_with_clock(cx, Instant::now)
+        let this = self.get_mut();
+        let mut waker = Some(cx.waker().clone());
+        let mut effects = Effects::default();
+        loop {
+            if let ControlFlow::Break(result) =
+                this.poll_deferred_with(None, &mut waker, &mut effects)
+            {
+                effects.run();
+                return result;
+            }
+        }
     }
 }
 
 impl<T> Acquire<T> {
+    #[cfg(test)]
     fn poll_with_clock(
         &mut self,
         cx: &mut Context<'_>,
@@ -1590,7 +1615,7 @@ impl<T> Acquire<T> {
         let mut effects = Effects::default();
         loop {
             if let ControlFlow::Break(result) =
-                self.poll_deferred(&mut clock, &mut waker, &mut effects)
+                self.poll_deferred_with(Some(&mut clock), &mut waker, &mut effects)
             {
                 effects.run();
                 return result;
@@ -1608,6 +1633,15 @@ impl<T> Acquire<T> {
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
     ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
+        self.poll_deferred_with(Some(&mut clock), waker, effects)
+    }
+
+    fn poll_deferred_with(
+        &mut self,
+        mut clock: Option<&mut dyn FnMut() -> Instant>,
+        waker: &mut Option<Waker>,
+        effects: &mut Effects<T>,
+    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
         assert!(!self.completed, "acquisition polled after completion");
         let Some(pool) = self.pool.upgrade() else {
             self.completed = true;
@@ -1615,8 +1649,13 @@ impl<T> Acquire<T> {
         };
         let result = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let state_now = state.now;
+            let mut sample = || match clock.as_deref_mut() {
+                Some(clock) => clock(),
+                None => state_now(),
+            };
             // Time spent waiting for the scheduler lock cannot extend a DNS permission.
-            let now = clock();
+            let now = sample();
             let capacity = CapacityKey::from(&self.key);
             if state.waiting.contains_key(&capacity) {
                 effects.insert_changed(capacity.clone());
@@ -1649,7 +1688,7 @@ impl<T> Acquire<T> {
                 let at_h1_cap = self.key.can_negotiate_h1() && state.h1_cap_is_terminal(&capacity);
                 // Scheduling can span a DNS cutoff, even while holding this lock.
                 // Keep the offer on its original ticket for FIFO revocation.
-                if self.member_until.is_some_and(|end| clock() >= end) {
+                if self.member_until.is_some_and(|end| sample() >= end) {
                     return ControlFlow::Continue(());
                 }
                 if let Some(waiter) = state.waiters.get_mut(&id) {
@@ -1691,9 +1730,9 @@ impl<T> Acquire<T> {
             {
                 // A stream can first become available after its member expires.
                 // Refund the reservation before retrying the full lookup.
-                if self.member_until.is_some_and(|end| clock() >= end) {
+                if self.member_until.is_some_and(|end| sample() >= end) {
                     state.return_assignment(assignment, effects);
-                    state.schedule(clock(), effects);
+                    state.schedule(sample(), effects);
                     return ControlFlow::Continue(());
                 }
                 state.members.advance(&self.key, self.balance, self.member);
@@ -1816,8 +1855,9 @@ impl<T> Drop for Acquire<T> {
             let mut effects = Effects::default();
             {
                 let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+                let now = state.now();
                 state.cancel_waiter(id, false, &mut effects);
-                state.schedule(Instant::now(), &mut effects);
+                state.schedule(now, &mut effects);
             }
             effects.run();
         }
@@ -1891,12 +1931,11 @@ impl<T> Reservation<T> {
         let pool = self.pool.upgrade().ok_or(AcquireError::Closed)?;
         let group = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let now = state.now();
             if let Some(record) = state.physical.get(&self.id)
                 && let Some(member) = record.member
             {
-                state
-                    .members
-                    .claim_window(&record.lookup, member, Instant::now())?;
+                state.members.claim_window(&record.lookup, member, now)?;
             }
             let Some(record) = state.physical.get_mut(&self.id) else {
                 return Err(if self.member.is_some() && !state.closed {
@@ -2071,7 +2110,8 @@ impl<T> Completion<T> {
                 }
                 state.release_if_disposed(self.id, &mut effects);
             }
-            state.schedule(Instant::now(), &mut effects);
+            let now = state.now();
+            state.schedule(now, &mut effects);
         }
         effects.run();
     }
@@ -2099,10 +2139,10 @@ impl<T> Lease<T> {
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
-        let now = Instant::now();
         let mut effects = Effects::default();
         {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let now = state.now();
             let lifetime = state.limits.lifetime;
             if let Some(record) = state.physical.get_mut(&self.id)
                 && record.phase == Phase::Leased

@@ -45,6 +45,7 @@ where
 }
 
 struct CompletionSignal {
+    now: fn() -> Instant,
     completed_at: OnceLock<Instant>,
     changed: event_listener::Event,
 }
@@ -62,21 +63,22 @@ impl CompletionSignal {
     ) {
         let completed_at = loop {
             if let Some(at) = self.completed_at.get() {
-                break at;
+                break *at;
             }
             let listener = self.changed.listen();
             if self.completed_at.get().is_none() {
                 listener.await;
             }
         };
-        let remaining = duration.saturating_sub(completed_at.elapsed());
-        if !remaining.is_zero() {
-            R::sleep(remaining).await;
+        if let Some(sleep) =
+            crate::runtime::time::DeadlineSleep::<R>::for_elapsed(completed_at, duration)
+        {
+            sleep.await;
         }
     }
 
     fn finish(&self) {
-        if self.completed_at.get().is_none() && self.completed_at.set(Instant::now()).is_ok() {
+        if self.completed_at.get().is_none() && self.completed_at.set((self.now)()).is_ok() {
             self.changed.notify(usize::MAX);
         }
     }
@@ -86,13 +88,24 @@ impl CompletionSignal {
 /// Hyper can return that exact body before submission. A reconstructed request
 /// starts a separate wait when its new body reaches the transport.
 pub(crate) struct FirstByte {
+    now: fn() -> Instant,
     duration: Duration,
     active: parking_lot::Mutex<Option<Arc<CompletionSignal>>>,
 }
 
 impl FirstByte {
+    #[cfg(test)]
     pub(crate) fn new(duration: Duration) -> Self {
         Self {
+            now: Instant::now,
+            duration,
+            active: Default::default(),
+        }
+    }
+
+    pub(crate) fn for_runtime<R: crate::runtime::RuntimeCompletion>(duration: Duration) -> Self {
+        Self {
+            now: R::now,
             duration,
             active: Default::default(),
         }
@@ -108,7 +121,7 @@ impl FirstByte {
             return request;
         }
         let (mut head, body) = request.into_parts();
-        let (body, signal) = mark_body_completion(body);
+        let (body, signal) = mark_body_completion(body, self.now);
         *self.active.lock() = Some(signal.clone());
         head.extensions.insert(signal);
         http::Request::from_parts(head, wrap(body))
@@ -158,11 +171,15 @@ pin_project! {
     }
 }
 
-fn mark_body_completion<B>(body: B) -> (BodyCompletion<B>, Arc<CompletionSignal>)
+fn mark_body_completion<B>(
+    body: B,
+    now: fn() -> Instant,
+) -> (BodyCompletion<B>, Arc<CompletionSignal>)
 where
     B: Body,
 {
     let complete = Arc::new(CompletionSignal {
+        now,
         completed_at: OnceLock::new(),
         changed: Default::default(),
     });

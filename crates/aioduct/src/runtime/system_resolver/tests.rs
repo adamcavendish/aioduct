@@ -1,7 +1,7 @@
-use std::future::{Future, Ready, ready};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::lookup_all;
 use crate::{AioductError, ResolveRequest, RuntimeCompletion};
@@ -20,10 +20,18 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
 
     impl RuntimeCompletion for CustomRuntime {
         type Mode = crate::mode::SendMode;
-        type Sleep = Ready<()>;
+        type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
-        fn sleep(_: Duration) -> Self::Sleep {
-            ready(())
+        fn now() -> Instant {
+            crate::runtime::resolve_plan::TestRuntime::now()
+        }
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            crate::runtime::resolve_plan::TestRuntime::sleep(duration)
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            crate::runtime::resolve_plan::TestRuntime::sleep_until(deadline)
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {

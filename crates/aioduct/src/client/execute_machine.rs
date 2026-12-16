@@ -1333,6 +1333,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     response: final_resp,
                     source: ResponseSource::Transport,
                     processing_timeout: None,
+                    processing_deadline: None,
                     awaiting_handoff,
                     processing,
                 }))

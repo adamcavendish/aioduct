@@ -45,6 +45,7 @@ pub(crate) struct PendingResponse<M: ExecutionMode = SendMode> {
     pub(crate) source: crate::observer::ResponseSource,
     pub(crate) processing: Option<Box<ResponseProcessing>>,
     pub(crate) processing_timeout: Option<std::time::Duration>,
+    pub(crate) processing_deadline: Option<std::time::Instant>,
     pub(crate) awaiting_handoff: bool,
 }
 
@@ -69,6 +70,7 @@ impl<M: ExecutionMode> PendingResponse<M> {
             source,
             processing: None,
             processing_timeout: None,
+            processing_deadline: None,
             awaiting_handoff: false,
         }
     }
@@ -91,6 +93,7 @@ impl<M: ExecutionMode> PendingResponse<M> {
 
     pub(crate) fn with_remaining_timeout(mut self, timeouts: AttemptTimeouts) -> Self {
         self.processing_timeout = timeouts.request_remaining();
+        self.processing_deadline = timeouts.request_deadline().end;
         self
     }
 }

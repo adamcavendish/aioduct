@@ -14,7 +14,7 @@ use std::rc::Rc;
 #[cfg(feature = "doh")]
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::Instant;
 
 use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
@@ -389,8 +389,13 @@ pub(super) trait DnsTransport: 'static {
     #[cfg(feature = "doh")]
     type H2Exec: InlineH2Executor<crate::tls::TlsStream<Self::TcpStream>>;
 
-    /// Sleep for `duration`.
-    fn sleep(duration: Duration) -> Self::Sleep;
+    /// Return the current monotonic instant on this transport's clock.
+    ///
+    /// Must share the exact same monotonic clock as [`Self::sleep_until`].
+    fn now() -> Instant;
+
+    /// Sleep until an absolute monotonic `deadline` on this transport's clock.
+    fn sleep_until(deadline: Instant) -> Self::Sleep;
 
     /// Bind a fresh ephemeral local UDP socket and `connect()` it to `server`
     /// so the OS selects a concrete local egress IP and enforces full 4-tuple
@@ -495,8 +500,8 @@ fn zero_length_frame_error() -> ExchangeTransportError {
 pub(super) struct TimerSleep(async_io::Timer);
 
 impl TimerSleep {
-    pub(super) fn after(duration: Duration) -> Self {
-        Self(async_io::Timer::after(duration))
+    pub(super) fn at(deadline: Instant) -> Self {
+        Self(async_io::Timer::at(deadline))
     }
 }
 
@@ -519,14 +524,18 @@ pub(super) struct TokioTransport;
 #[cfg(feature = "tokio")]
 impl DnsTransport for TokioTransport {
     type UdpSocket = tokio::net::UdpSocket;
-    type Sleep = tokio::time::Sleep;
+    type Sleep = crate::runtime::tokio_rt::TokioSleep;
     #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
 
-    fn sleep(duration: Duration) -> Self::Sleep {
-        tokio::time::sleep(duration)
+    fn now() -> Instant {
+        <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::now()
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -597,8 +606,12 @@ impl DnsTransport for SmolTransport {
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
 
-    fn sleep(duration: Duration) -> Self::Sleep {
-        TimerSleep::after(duration)
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        TimerSleep::at(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -674,8 +687,12 @@ impl DnsTransport for CompioTransport {
     #[cfg(feature = "doh")]
     type H2Exec = LocalInlineExecutor;
 
-    fn sleep(duration: Duration) -> Self::Sleep {
-        TimerSleep::after(duration)
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        TimerSleep::at(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -746,8 +763,12 @@ impl DnsTransport for AsyncIoTransport {
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
 
-    fn sleep(duration: Duration) -> Self::Sleep {
-        TimerSleep::after(duration)
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        TimerSleep::at(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -863,6 +884,8 @@ async fn async_io_read_exact(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     async fn verify_connected_udp_enforces_four_tuple<T: DnsTransport>(
@@ -985,7 +1008,7 @@ mod tests {
     #[test]
     fn timer_sleep_completes_and_error_mappers_classify_transport_errors() {
         smol::block_on(async {
-            TimerSleep::after(Duration::from_millis(2)).await;
+            TimerSleep::at(Instant::now() + Duration::from_millis(2)).await;
         });
 
         let connect_err =
@@ -1111,7 +1134,7 @@ mod tests {
             send_res.unwrap();
             let _ = futures_util::future::select(
                 std::pin::pin!(SmolTransport::udp_recv(&sock, Vec::with_capacity(64))),
-                std::pin::pin!(TimerSleep::after(Duration::from_millis(100))),
+                std::pin::pin!(TimerSleep::at(Instant::now() + Duration::from_millis(100))),
             )
             .await;
         });

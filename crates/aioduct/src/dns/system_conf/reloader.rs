@@ -53,7 +53,7 @@ struct SystemConfigState {
     snapshot: Arc<SystemConfigSnapshot>,
     view: EndpointView,
     generation: u64,
-    last_checked: Instant,
+    last_checked: Option<Instant>,
     stamp: Option<ReloadStamp>,
     reload_in_flight: bool,
 }
@@ -68,8 +68,8 @@ impl SystemConfigState {
     }
 
     fn apply_outcome(&mut self, now: Instant, outcome: Result<ReloadOutcome, AioductError>) {
-        if now > self.last_checked {
-            self.last_checked = now;
+        if self.last_checked.is_none_or(|prev| now > prev) {
+            self.last_checked = Some(now);
         }
         match outcome {
             Ok(ReloadOutcome::Unchanged) | Err(_) => {
@@ -157,20 +157,21 @@ impl fmt::Debug for SystemConfig {
 
 impl SystemConfig {
     /// Loads the current OS DNS configuration and returns a lazily reloadable
-    /// [`SystemConfig`] initialized at `now`.
-    pub(crate) fn from_system(now: Instant) -> Result<Self, AioductError> {
+    /// [`SystemConfig`] whose reload interval anchors on the first runtime-clock
+    /// check.
+    pub(crate) fn from_system() -> Result<Self, AioductError> {
         let loader: Arc<dyn SystemConfLoader> = Arc::new(OsSystemConfLoader);
-        Self::from_loader(loader, now)
+        Self::from_loader_with_initial(loader, None)
     }
 
     /// Creates a non-reloading [`SystemConfig`] backed by an explicit snapshot.
-    pub(crate) fn from_snapshot(snapshot: SystemConfigSnapshot, now: Instant) -> Self {
+    pub(crate) fn from_snapshot(snapshot: SystemConfigSnapshot) -> Self {
         Self {
             state: Arc::new(Mutex::new(SystemConfigState {
                 snapshot: Arc::new(snapshot),
                 view: EndpointView::new(),
                 generation: 0,
-                last_checked: now,
+                last_checked: None,
                 stamp: None,
                 reload_in_flight: false,
             })),
@@ -180,7 +181,15 @@ impl SystemConfig {
         }
     }
 
+    #[cfg(test)]
     fn from_loader(loader: Arc<dyn SystemConfLoader>, now: Instant) -> Result<Self, AioductError> {
+        Self::from_loader_with_initial(loader, Some(now))
+    }
+
+    fn from_loader_with_initial(
+        loader: Arc<dyn SystemConfLoader>,
+        last_checked: Option<Instant>,
+    ) -> Result<Self, AioductError> {
         let (snapshot, stamp) = match loader.reload_if_changed(None)? {
             ReloadOutcome::Updated { snapshot, stamp } => (Arc::from(snapshot), Some(stamp)),
             ReloadOutcome::Unchanged => (Arc::new(SystemConfigSnapshot::default()), None),
@@ -190,7 +199,7 @@ impl SystemConfig {
                 snapshot,
                 view: EndpointView::new(),
                 generation: 0,
-                last_checked: now,
+                last_checked,
                 stamp,
                 reload_in_flight: false,
             })),
@@ -279,8 +288,17 @@ impl SystemConfig {
         if !self.reloads_enabled
             || guard.snapshot.config.options.no_reload
             || guard.reload_in_flight
-            || now.saturating_duration_since(guard.last_checked) < self.reload_interval
         {
+            return ReloadAction::UseCurrent(guard.current());
+        }
+        let Some(last_checked) = guard.last_checked else {
+            // Anchor lazily on the first runtime-clock check so constructors
+            // stay runtime-independent and virtual clocks that already advanced
+            // before construction do not trigger a spurious immediate reload.
+            guard.last_checked = Some(now);
+            return ReloadAction::UseCurrent(guard.current());
+        };
+        if now.saturating_duration_since(last_checked) < self.reload_interval {
             return ReloadAction::UseCurrent(guard.current());
         }
         guard.reload_in_flight = true;
@@ -548,7 +566,7 @@ mod tests {
             ..SystemConfigSnapshot::default()
         };
         let t0 = Instant::now();
-        let cfg = SystemConfig::from_snapshot(snap.clone(), t0);
+        let cfg = SystemConfig::from_snapshot(snap.clone());
         let after = cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
         assert_eq!(after.generation, 0);
         assert_eq!(*after.snapshot, snap);
@@ -686,14 +704,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lazy_initial_check_anchors_without_immediate_reload_then_reloads_after_interval() {
+        let loader = SequenceLoader::new(vec![
+            updated(snapshot_with_ns("1.1.1.1:53")),
+            updated(snapshot_with_ns("8.8.8.8:53")),
+        ]);
+
+        let cfg = SystemConfig::from_loader_with_initial(
+            Arc::clone(&loader) as Arc<dyn SystemConfLoader>,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loader.call_count(), 1);
+
+        // Even if the runtime clock is far ahead of wall-clock construction,
+        // the first check anchors `last_checked` without triggering a reload.
+        let t_first = Instant::now() + Duration::from_secs(60);
+        let first = cfg.reload_sync_if_needed(t_first);
+        assert_eq!(first.generation, 0);
+        assert_eq!(loader.call_count(), 1);
+
+        // Before `reload_interval` elapses from `t_first`, still no reload.
+        let before = cfg.reload_sync_if_needed(t_first + Duration::from_secs(4));
+        assert_eq!(before.generation, 0);
+        assert_eq!(loader.call_count(), 1);
+
+        // Once `reload_interval` (5s) elapses from `t_first`, reload runs.
+        let after = cfg.reload_sync_if_needed(t_first + Duration::from_secs(5));
+        assert_eq!(after.generation, 1);
+        assert_eq!(loader.call_count(), 2);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn from_system_smoke_loads_live_config() {
         let now = Instant::now();
-        let cfg = SystemConfig::from_system(now).expect("from_system should load live OS config");
+        let cfg = SystemConfig::from_system().expect("from_system should load live OS config");
         let cur = cfg.current();
         assert_eq!(cur.generation, 0);
-        // Immediate check within 5s does not rotate view.
+        // Immediate check anchors and does not rotate view.
         let again = cfg.reload_sync_if_needed(now + Duration::from_secs(1));
         assert_eq!(again.generation, 0);
         assert_eq!(again.view, cur.view);

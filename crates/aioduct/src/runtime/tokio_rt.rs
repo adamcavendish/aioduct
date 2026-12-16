@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
@@ -18,6 +18,13 @@ use super::{
 };
 
 /// Tokio async runtime implementation.
+///
+/// [`RuntimeCompletion::now`], [`RuntimeCompletion::sleep`], and
+/// [`RuntimeCompletion::sleep_until`] delegate to `tokio::time`, so they
+/// automatically track `tokio::time::pause()` and `tokio::time::advance()`.
+/// Sleeps require an active Tokio runtime with its timer driver enabled, while
+/// `TokioRuntime::now()` safely falls back to [`std::time::Instant::now()`]
+/// outside a Tokio runtime context.
 pub struct TokioRuntime;
 
 #[derive(Clone)]
@@ -30,9 +37,31 @@ impl RuntimeCompletion for TokioRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = TokioSleep;
 
+    fn now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioSleep {
             inner: tokio::time::sleep(duration),
+        }
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        // Tokio's `TimeSource::deadline_to_tick` unconditionally adds
+        // `Duration::from_nanos(999_999)` on poll, which panics if `deadline`
+        // is within 999_999 ns of host `Instant::MAX`. Clamp away from that
+        // upper boundary so near-MAX deadlines never panic; all reachable
+        // deadlines pass through unchanged.
+        let safe_deadline = if deadline.checked_add(Duration::from_millis(1)).is_some() {
+            deadline
+        } else {
+            deadline
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or(deadline)
+        };
+        TokioSleep {
+            inner: tokio::time::sleep_until(tokio::time::Instant::from_std(safe_deadline)),
         }
     }
 
@@ -381,9 +410,62 @@ mod tests {
     #[tokio::test]
     async fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
-        let start = std::time::Instant::now();
+        let start = <TokioRuntime as RuntimeCompletion>::now();
         <TokioRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;
-        assert!(start.elapsed() >= Duration::from_millis(10));
+        assert!(
+            <TokioRuntime as RuntimeCompletion>::now().saturating_duration_since(start)
+                >= Duration::from_millis(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_completion_now_and_sleep_until_track_paused_tokio_clock() {
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeClock;
+
+        // Advance first so `checked_sub(1s)` is unconditionally `Some` even on
+        // freshly booted hosts with < 1s uptime.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let start = <TokioRuntime as RuntimeCompletion>::now();
+
+        // Past deadline completes immediately without advancing virtual time.
+        let past = start
+            .checked_sub(Duration::from_secs(1))
+            .expect("advanced paused clock has 2s of headroom");
+        <TokioRuntime as RuntimeCompletion>::sleep_until(past).await;
+        assert_eq!(<TokioRuntime as RuntimeCompletion>::now(), start);
+
+        // `sleep_until` auto-advances paused Tokio time to the exact deadline.
+        let deadline = start + Duration::from_secs(42);
+        <TokioRuntime as RuntimeCompletion>::sleep_until(deadline).await;
+        assert_eq!(<TokioRuntime as RuntimeCompletion>::now(), deadline);
+
+        // `sleep` tracks explicit `tokio::time::advance` on the same clock.
+        let mut relative = pin!(<TokioRuntime as RuntimeCompletion>::sleep(
+            Duration::from_secs(10)
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(relative.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(relative.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(
+            <TokioRuntime as RuntimeCompletion>::now(),
+            deadline + Duration::from_secs(10)
+        );
+
+        // Near-`Instant::MAX` deadlines and `Duration::MAX` must never panic on poll.
+        let clock = FakeClock::new();
+        clock.advance(Duration::MAX);
+        let max_instant = clock.now();
+        let mut far = pin!(<TokioRuntime as RuntimeCompletion>::sleep_until(
+            max_instant
+        ));
+        assert!(far.as_mut().poll(&mut cx).is_pending());
+        let mut max_rel = pin!(<TokioRuntime as RuntimeCompletion>::sleep(Duration::MAX));
+        assert!(max_rel.as_mut().poll(&mut cx).is_pending());
     }
 
     #[tokio::test]

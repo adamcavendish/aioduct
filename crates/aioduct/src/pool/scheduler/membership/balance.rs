@@ -227,7 +227,7 @@ impl<T> State<T> {
         reuse: bool,
         mut include_backup: impl FnMut(PoolMember) -> bool,
     ) -> (Vec<PoolMember>, bool) {
-        let now = Instant::now();
+        let now = self.now();
         let mut order = vec![first];
         if self.mark_available(key, reuse, None, now).is_err() {
             return (order, false);

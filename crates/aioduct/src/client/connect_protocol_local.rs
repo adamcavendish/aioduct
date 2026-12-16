@@ -126,7 +126,7 @@ where
         };
 
         let handoff = crate::upgrade::LocalH1Handoff::default();
-        let mut pooled = PooledConnection::new_h1(sender);
+        let mut pooled = PooledConnection::new_h1(sender).with_created_at(R::now());
         pooled.local_h1_handoff = Some(handoff.clone());
         if let Some(observation) = observation {
             let connection = crate::observer::ConnectionAssociation::allocate();
@@ -245,7 +245,7 @@ where
             }
         }
 
-        let mut pooled = PooledConnection::new_h2(sender);
+        let mut pooled = PooledConnection::new_h2(sender).with_created_at(R::now());
         if let Some(observation) = observation {
             let connection = crate::observer::ConnectionAssociation::allocate();
             pooled

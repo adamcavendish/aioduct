@@ -46,7 +46,7 @@ jobs:
       
       - uses: taiki-e/install-action@just
       
-      - name: Run Miri on observer unsafe code
+      - name: Run Miri on unsafe code and deterministic runtime clock/fake tests
         run: just miri
       
       - name: Report success

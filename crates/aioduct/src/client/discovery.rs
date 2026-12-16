@@ -22,6 +22,7 @@ use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, Rou
 use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
+use crate::runtime::time::SleepUntil;
 use crate::runtime::{
     EndpointAnswer, EndpointAnswers, EndpointPlan, LocalEndpointAnswers, Resolve,
     RuntimeCompletion, RuntimeLocal, RuntimePoll,
@@ -40,14 +41,19 @@ pub(crate) trait AnswerStream:
 impl<S> AnswerStream for S where S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin {}
 
 pub(super) struct Discovery<B, S: AnswerStream> {
+    now: fn() -> Instant,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
     origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B, S>>>>,
 }
 
 impl<B, S: AnswerStream> Discovery<B, S> {
-    pub(super) fn new(config: ClientSideLoadBalancingConfig, drive: fn(EndpointPlan) -> S) -> Self {
+    pub(super) fn new<R: RuntimeCompletion>(
+        config: ClientSideLoadBalancingConfig,
+        drive: fn(EndpointPlan) -> S,
+    ) -> Self {
         Self {
+            now: R::now,
             config,
             drive,
             origins: Mutex::default(),
@@ -64,6 +70,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             return Ok(origin.clone());
         }
         let origin = Arc::new(Origin {
+            now: self.now,
             publisher: core.pool.member_publisher(key),
             config: self.config.clone(),
             family: core.address_family,
@@ -107,6 +114,7 @@ impl<B, S: AnswerStream> Drop for Discovery<B, S> {
 }
 
 struct Origin<B, S: AnswerStream> {
+    now: fn() -> Instant,
     publisher: MemberPublisher<B>,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
@@ -160,8 +168,12 @@ enum Outcome {
 }
 
 impl<B, S: AnswerStream> State<B, S> {
-    fn admit(&mut self, uri: &Uri, config: &ClientSideLoadBalancingConfig) -> Admission {
-        let now = Instant::now();
+    fn admit(
+        &mut self,
+        uri: &Uri,
+        config: &ClientSideLoadBalancingConfig,
+        now: Instant,
+    ) -> Admission {
         self.uri = Some(uri.clone());
         // A blocking session stops on return. Join a due pinned recheck so
         // repeated requests cannot keep returning an empty view forever.
@@ -217,7 +229,7 @@ impl<B, S: AnswerStream> Activity<B, S> {
         select: impl FnOnce(&mut dyn Iterator<Item = &Member>) -> T,
     ) -> T {
         let state = self.0.state.lock();
-        select(&mut state.table.eligible(Instant::now(), &self.0.config))
+        select(&mut state.table.eligible((self.0.now)(), &self.0.config))
     }
 }
 
@@ -276,7 +288,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 state.drivers.push(session);
             }
             state.active += 1;
-            (start, state.admit(uri, &origin.config))
+            (start, state.admit(uri, &origin.config, (origin.now)()))
         };
         let activity = Activity(origin);
         if start {
@@ -292,12 +304,9 @@ impl<B: 'static> HttpEngineCore<B> {
                         .then(|| self.pool.wait_for_discovery(key.clone(), deadline.end))
                         .transpose()?;
                     let result = if let Some(end) = deadline.end {
-                        race_deadline(
-                            receive,
-                            R::sleep(end.saturating_duration_since(Instant::now())),
-                        )
-                        .await
-                        .ok_or_else(|| deadline.timeout_error())?
+                        race_deadline(receive, SleepUntil::<R>::new(end))
+                            .await
+                            .ok_or_else(|| deadline.timeout_error())?
                     } else {
                         receive.await
                     };
@@ -310,7 +319,12 @@ impl<B: 'static> HttpEngineCore<B> {
                     }
                     // An answer may expire before a parked caller resumes. Rejoin
                     // discovery under the original deadline and waiter budget.
-                    admission = activity.0.state.lock().admit(uri, &activity.0.config);
+                    admission =
+                        activity
+                            .0
+                            .state
+                            .lock()
+                            .admit(uri, &activity.0.config, (activity.0.now)());
                 }
             }
         };

@@ -134,7 +134,8 @@ where
                 return Err(error);
             }
         };
-        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation);
+        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation)
+            .with_created_at(R::now());
         pooled.observe_established();
         if let Some(transport) = &transport {
             transport.established();
@@ -239,7 +240,8 @@ where
             }
         }
 
-        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation);
+        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation)
+            .with_created_at(R::now());
         pooled.observe_established();
         let metrics = std::sync::Arc::clone(&pooled.metrics);
         let driver = group.track(async move {

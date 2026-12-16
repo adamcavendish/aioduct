@@ -229,8 +229,14 @@ impl RuntimeCompletion for DiscardUploadRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
+    fn now() -> std::time::Instant {
+        TokioRuntime::now()
+    }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
+    }
+    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+        TokioRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
@@ -294,8 +300,14 @@ impl RuntimeCompletion for CapturedRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
+    fn now() -> std::time::Instant {
+        TokioRuntime::now()
+    }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
+    }
+    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+        TokioRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)
@@ -385,8 +397,14 @@ impl RuntimeCompletion for DiscardTasks {
     type Mode = crate::mode::SendMode;
     type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
 
+    fn now() -> std::time::Instant {
+        TokioRuntime::now()
+    }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
+    }
+    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
+        TokioRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
         TokioRuntime::block_on(future)

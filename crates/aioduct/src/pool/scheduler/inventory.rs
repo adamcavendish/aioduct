@@ -1,7 +1,6 @@
 //! Read occupancy from physical owners, even after their cached senders leave.
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::{Effects, HttpUse, Phase, PhysicalId, Scheduler, State};
 use crate::pool::{ExchangeBudget, PoolInner, PoolKey, PooledConnection};
@@ -88,7 +87,7 @@ impl<B> Scheduler<PooledConnection<B>> {
 
     pub(in crate::pool) fn inventory(&self, pool: &PoolInner<B>) -> HashMap<PoolKey, Inventory> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
+        let now = state.now();
         let cached: HashMap<_, _> = state
             .cached
             .values()

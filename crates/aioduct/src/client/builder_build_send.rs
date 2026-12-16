@@ -192,6 +192,7 @@ where
                 pool
             }
         }
+        .with_clock(R::now)
         .with_max_active_streams_per_connection(exchange_limit)
         .with_max_active_per_host(self.pool_max_connections_per_key)
         .with_tcp_wait(
@@ -286,7 +287,7 @@ where
             discovery: self_
                 .client_side_load_balancing
                 .map(|config| {
-                    Discovery::new(config, |plan: EndpointPlan| {
+                    Discovery::new::<R>(config, |plan: EndpointPlan| {
                         Box::pin(plan.drive::<R>()) as crate::runtime::EndpointAnswers
                     })
                 })

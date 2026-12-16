@@ -441,7 +441,7 @@ impl<B> State<PooledConnection<B>> {
         previous: Option<&HashMap<PoolMember, Permit>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
-        let now = Instant::now();
+        let now = self.now();
         let view = self.members.by_origin.get(origin).map(|view| &view.permits);
         // A newly usable member can serve a balanced ticket even if its
         // previous destination is still eligible and busy.

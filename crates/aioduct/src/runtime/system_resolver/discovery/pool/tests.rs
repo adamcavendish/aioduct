@@ -14,17 +14,11 @@ const WAIT: Duration = Duration::from_secs(2);
 fn stalled(pool: &Arc<Pool>, client: &Arc<Client>, host: &str, port: u16) -> mpsc::Sender<()> {
     let (started, ready) = mpsc::channel();
     let (release, gate) = mpsc::channel();
-    let lookup = pool.lookup(
-        Some(client.clone()),
-        host.into(),
-        port,
-        None,
-        move |_, _| {
-            started.send(()).unwrap();
-            gate.recv_timeout(WAIT).unwrap();
-            Ok(Vec::new())
-        },
-    );
+    let lookup = pool.lookup(Some(client.clone()), host.into(), port, move |_, _| {
+        started.send(()).unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+        Ok(Vec::new())
+    });
     let mut lookup = Box::pin(lookup);
     assert!(lookup.as_mut().now_or_never().is_none());
     ready.recv_timeout(WAIT).unwrap();
@@ -58,31 +52,18 @@ fn unrelated_completions_leave_client_and_name_waiters_asleep() {
                 Some(client.clone()),
                 format!("next-{i}.test"),
                 443,
-                None,
                 successful,
             ))
         })
         .collect();
-    let mut same = Box::pin(pool.lookup(
-        Some(client.clone()),
-        "FIRST.test".into(),
-        443,
-        None,
-        successful,
-    ));
+    let mut same =
+        Box::pin(pool.lookup(Some(client.clone()), "FIRST.test".into(), 443, successful));
     let name_wakes = park(same.as_mut());
     for _ in 0..10 {
         for lookup in &mut waiting {
             assert!(lookup.as_mut().poll(&mut cx).is_pending());
         }
-        block_on(pool.lookup(
-            Some(other.clone()),
-            "other.test".into(),
-            443,
-            None,
-            successful,
-        ))
-        .unwrap();
+        block_on(pool.lookup(Some(other.clone()), "other.test".into(), 443, successful)).unwrap();
     }
     assert_eq!(wakes.try_iter().count(), 0);
     second.send(()).unwrap();
@@ -100,8 +81,8 @@ fn unrelated_completions_leave_client_and_name_waiters_asleep() {
 fn cancelling_a_notified_waiter_passes_on_the_free_slot() {
     let pool = Arc::new(Pool::new(1, 1, WAIT));
     let release = stalled(&pool, &Arc::default(), "busy.test", 80);
-    let mut cancelled = Box::pin(pool.lookup(None, "first.test".into(), 80, None, successful));
-    let mut survivor = Box::pin(pool.lookup(None, "second.test".into(), 80, None, successful));
+    let mut cancelled = Box::pin(pool.lookup(None, "first.test".into(), 80, successful));
+    let mut survivor = Box::pin(pool.lookup(None, "second.test".into(), 80, successful));
     let first = park(cancelled.as_mut());
     let second = park(survivor.as_mut());
     release.send(()).unwrap();
@@ -123,14 +104,13 @@ fn a_name_that_became_busy_after_wake_does_not_strand_another_waiter() {
         Some(client.clone()),
         "same.test".into(),
         80,
-        None,
         move |host, port| {
             gate.recv_timeout(WAIT).unwrap();
             successful(host, port)
         },
     ));
-    let mut same = Box::pin(pool.lookup(Some(client), "same.test".into(), 80, None, successful));
-    let mut other = Box::pin(pool.lookup(None, "other.test".into(), 80, None, successful));
+    let mut same = Box::pin(pool.lookup(Some(client), "same.test".into(), 80, successful));
+    let mut other = Box::pin(pool.lookup(None, "other.test".into(), 80, successful));
     let first_wake = park(first.as_mut());
     let same_wake = park(same.as_mut());
     let other_wake = park(other.as_mut());
@@ -159,12 +139,11 @@ fn active_calls_own_capacity_after_cancellation() {
     let b = Arc::new(Client::default());
     let first = stalled(&pool, &a, "first.test", 443);
     let second = stalled(&pool, &a, "second.test", 443);
-    let mut next =
-        Box::pin(pool.lookup(Some(a.clone()), "next.test".into(), 443, None, successful));
+    let mut next = Box::pin(pool.lookup(Some(a.clone()), "next.test".into(), 443, successful));
     assert!(next.as_mut().now_or_never().is_none());
     // A different client can still use the same name.
     let third = stalled(&pool, &b, "first.test", 443);
-    let mut independent = Box::pin(pool.lookup(None, "direct.test".into(), 443, None, successful));
+    let mut independent = Box::pin(pool.lookup(None, "direct.test".into(), 443, successful));
     assert!(independent.as_mut().now_or_never().is_none());
     assert_eq!(pool.state.lock().workers, 3);
     third.send(()).unwrap();
@@ -185,7 +164,6 @@ fn same_service_stays_busy_but_another_port_can_progress() {
             Some(client.clone()),
             "example.test".into(),
             port,
-            None,
             successful,
         )
     };
@@ -202,20 +180,20 @@ fn cancelling_a_waiter_never_submits_it() {
     let pool = Arc::new(Pool::new(1, 1, WAIT));
     let release = stalled(&pool, &Arc::default(), "busy.test", 80);
     let (started, observed) = mpsc::channel();
-    let cancelled = pool.lookup(None, "cancelled.test".into(), 80, None, move |_, _| {
+    let cancelled = pool.lookup(None, "cancelled.test".into(), 80, move |_, _| {
         started.send(()).unwrap();
         Ok(Vec::new())
     });
     assert!(cancelled.now_or_never().is_none());
     assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     release.send(()).unwrap();
-    block_on(pool.lookup(None, "after.test".into(), 80, None, successful)).unwrap();
+    block_on(pool.lookup(None, "after.test".into(), 80, successful)).unwrap();
 }
 
 #[test]
 fn workers_start_on_demand_and_retire_after_idle() {
     let pool = Arc::new(Pool::new(1, 1, Duration::from_millis(10)));
-    let lookup = || pool.lookup(None, "wait.test".into(), 80, None, successful);
+    let lookup = || pool.lookup(None, "wait.test".into(), 80, successful);
     drop(lookup());
     assert_eq!(pool.state.lock().workers, 0);
     block_on(lookup()).unwrap();
@@ -230,11 +208,11 @@ fn workers_start_on_demand_and_retire_after_idle() {
 #[test]
 fn lookup_errors_and_unwinding_do_not_strand_the_worker() {
     let pool = Arc::new(Pool::new(1, 1, WAIT));
-    let failure = pool.lookup(None, "failure.test".into(), 80, None, |_, _| {
+    let failure = pool.lookup(None, "failure.test".into(), 80, |_, _| {
         Err(io::Error::from_raw_os_error(42))
     });
     assert_eq!(block_on(failure).unwrap_err().raw_os_error(), Some(42));
-    let panicking = pool.lookup(None, "panic.test".into(), 80, None, |_, _| panic!("lookup"));
+    let panicking = pool.lookup(None, "panic.test".into(), 80, |_, _| panic!("lookup"));
     assert!(block_on(panicking).is_err());
-    block_on(pool.lookup(None, "next.test".into(), 80, None, successful)).unwrap();
+    block_on(pool.lookup(None, "next.test".into(), 80, successful)).unwrap();
 }

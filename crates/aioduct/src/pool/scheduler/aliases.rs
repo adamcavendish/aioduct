@@ -159,7 +159,8 @@ impl<T> Check<T> {
             }
         } else {
             state.unlink_alias(self.id, self.ticket, effects);
-            state.schedule(Instant::now(), effects);
+            let now = state.now();
+            state.schedule(now, effects);
         }
     }
 }
@@ -240,8 +241,9 @@ impl<B> Scheduler<PooledConnection<B>> {
                 }
             }
         }
+        let now = state.now();
         for id in state.aliases.requests[&ticket].sources.clone() {
-            state.offer_alias_streams(id, None, Instant::now(), effects);
+            state.offer_alias_streams(id, None, now, effects);
         }
     }
 
@@ -264,7 +266,8 @@ impl<B> Scheduler<PooledConnection<B>> {
         for ticket in tickets {
             state.unlink_alias(id, ticket, effects);
         }
-        state.schedule(Instant::now(), effects);
+        let now = state.now();
+        state.schedule(now, effects);
     }
 }
 

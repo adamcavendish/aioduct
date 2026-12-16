@@ -555,7 +555,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                 .find_map(|hint| {
                     source.protocol = hint;
                     let queue = state.cached.get(&source)?;
-                    let eligible = state.h1_waiters(&capacity, hint, Instant::now());
+                    let eligible = state.h1_waiters(&capacity, hint, state.now());
                     queue.iter().position(|entry| {
                         entry.connection.is_h1()
                             && entry.connection.physical_id.is_some()
@@ -589,6 +589,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     ) -> Option<RetiredIdle<B>> {
         let mut state = self.lock_state();
         state.schedule_key(key, id, effects);
+        let now = state.now();
         let mut queue_len = 0;
         let entry = state.cached.get_mut(key).and_then(|queue| {
             let removed = if withdraw
@@ -600,11 +601,9 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                         .is_some_and(|existing| Arc::ptr_eq(existing, budget))
                 }) {
                 let entry = queue.remove(i)?;
-                if let Some(expiry) = entry.expiry(
-                    Instant::now(),
-                    meta.policy.idle_timeout,
-                    meta.policy.max_lifetime,
-                ) {
+                if let Some(expiry) =
+                    entry.expiry(now, meta.policy.idle_timeout, meta.policy.max_lifetime)
+                {
                     expiry.record(meta.counters);
                 }
                 Some(entry)
@@ -893,11 +892,7 @@ impl<B: 'static> State<PooledConnection<B>> {
         let Some(member) = conn.member.filter(|_| key.h3_endpoint.is_some()) else {
             return matches!(demand, SpareDemand::Queued);
         };
-        if self
-            .members
-            .claim_window(key, member, Instant::now())
-            .is_err()
-        {
+        if self.members.claim_window(key, member, self.now()).is_err() {
             return true;
         }
         if matches!(demand, SpareDemand::StaleH3) {
@@ -981,7 +976,7 @@ impl<B: 'static> State<PooledConnection<B>> {
             return None;
         }
         let len = self.cached.get(key).map(VecDeque::len)?;
-        let now = Instant::now();
+        let now = self.now();
         let eligible = self.h1_waiters(&CapacityKey::from(key), key.protocol, now);
         if !eligible.ordinary && eligible.members.is_empty() {
             return None;
@@ -1080,11 +1075,13 @@ impl<B: 'static> State<PooledConnection<B>> {
 
         let (result, remove_idle_key) = {
             let Self {
+                now: clock,
                 cached,
                 recycled_queue,
                 members,
                 ..
             } = self;
+            let clock = *clock;
             let queue = cached.get_mut(owner)?;
 
             // Fast path: check out a ready multiplexed sender in place without
@@ -1102,7 +1099,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                     && (ctx.matches)(&entry.connection)
                     && !(legacy_at_capacity && entry.connection.physical_id.is_none());
                 if matched && entry.connection.is_ready() {
-                    let now = Instant::now();
+                    let now = clock();
                     let stream = if let Some(budget) = &entry.connection.exchange_budget {
                         let lifetime_end = entry
                             .connection
@@ -1155,7 +1152,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                 let ready = matched && entry.connection.is_ready();
                 // Readiness can observe the budget's deadline. Sample expiry afterwards
                 // so a boundary crossing keeps its time-based eviction reason.
-                let now = Instant::now();
+                let now = clock();
                 if let Some(expiry) = entry.expiry(
                     now,
                     ctx.meta.policy.idle_timeout,

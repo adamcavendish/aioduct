@@ -214,33 +214,8 @@ impl<T: DnsTransport> Future for SleepUntil<T> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        let mut rearmed = false;
-        loop {
-            let now = Instant::now();
-            if now >= *this.end {
-                this.sleep.set(None);
-                return Poll::Ready(());
-            }
-            if this.sleep.is_none() {
-                this.sleep
-                    .set(Some(T::sleep(this.end.saturating_duration_since(now))));
-            }
-            if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
-                if sleep.poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                this.sleep.set(None);
-                if Instant::now() >= *this.end {
-                    return Poll::Ready(());
-                }
-                if rearmed {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                rearmed = true;
-            }
-        }
+        let this = self.project();
+        crate::runtime::time::poll_until_deadline(T::now, T::sleep_until, *this.end, this.sleep, cx)
     }
 }
 
@@ -260,7 +235,7 @@ impl<T: DnsTransport, F: Future> Future for RaceDeadline<T, F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if Instant::now() >= this.timer.end {
+        if T::now() >= this.timer.end {
             return Poll::Ready(None);
         }
         if let Poll::Ready(output) = this.fut.poll(cx) {
@@ -481,7 +456,7 @@ async fn run_udp_start<T: DnsTransport>(
     packet: Vec<u8>,
     deadline: Instant,
 ) -> ExchangeStepOutcome<T> {
-    if Instant::now() >= deadline {
+    if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -545,7 +520,7 @@ async fn recv_udp_once<T: DnsTransport>(
     buf: Vec<u8>,
     deadline: Instant,
 ) -> ExchangeStepOutcome<T> {
-    if Instant::now() >= deadline {
+    if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
     }
 
@@ -576,7 +551,7 @@ async fn run_tcp_exchange<T: DnsTransport>(
     packet: Vec<u8>,
     deadline: Instant,
 ) -> ExchangeStepOutcome<T> {
-    if Instant::now() >= deadline {
+    if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -628,7 +603,7 @@ async fn run_dot_exchange<T: DnsTransport>(
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
 ) -> ExchangeStepOutcome<T> {
-    if Instant::now() >= deadline {
+    if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -671,7 +646,7 @@ async fn run_doh_exchange<T: DnsTransport>(
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
 ) -> ExchangeStepOutcome<T> {
-    if Instant::now() >= deadline {
+    if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -743,7 +718,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
     let overall_deadline = mode.deadline();
     let is_endpoints = mode.is_endpoints();
 
-    let now = Instant::now();
+    let now = T::now();
     if overall_deadline.is_some_and(|end| now >= end) {
         return finish_error(is_endpoints, AioductError::Timeout, &mut answer_sink).await;
     }
@@ -771,7 +746,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         }
     };
 
-    let start_now = Instant::now();
+    let start_now = T::now();
     state.with_shared_state(|cache, tracker| {
         machine.start(cache, tracker, &mut rng, start_now);
     });
@@ -852,7 +827,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         }
 
         let wake = poll_fn(|cx| {
-            if overall_deadline.is_some_and(|end| Instant::now() >= end) {
+            if overall_deadline.is_some_and(|end| T::now() >= end) {
                 return Poll::Ready(DriverWake::OverallDeadline);
             }
             let len = in_flight.len();
@@ -878,7 +853,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         })
         .await;
 
-        let event_now = Instant::now();
+        let event_now = T::now();
         match wake {
             DriverWake::OverallDeadline => {
                 consecutive_udp_continues = 0;
@@ -1066,7 +1041,7 @@ mod tests {
             unhandled_policy: UnhandledOsPolicy::default(),
         };
         Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            system_config: SystemConfig::from_snapshot(snapshot),
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
@@ -1163,7 +1138,7 @@ mod tests {
                 unhandled_policy: UnhandledOsPolicy::default(),
             };
             let state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+                system_config: SystemConfig::from_snapshot(snapshot),
                 cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
                 tracker: SharedServerTracker::new(),
                 machine_config: LookupMachineConfig::default(),
@@ -1211,7 +1186,7 @@ mod tests {
             unhandled_policy: UnhandledOsPolicy::default(),
         };
         let state = Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            system_config: SystemConfig::from_snapshot(snapshot),
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
@@ -1298,7 +1273,7 @@ mod tests {
             unhandled_policy: UnhandledOsPolicy::default(),
         };
         let state = Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot, Instant::now()),
+            system_config: SystemConfig::from_snapshot(snapshot),
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
@@ -1332,9 +1307,12 @@ mod tests {
 
     // ── Single unified scripted transport for error/retry/timer paths ───────
 
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeRuntime, FakeSleep};
+
     #[derive(Clone, Copy)]
     enum ScriptedSleepMode {
-        RealTimer,
+        FakeClock,
         ImmediateEarlyWake,
     }
 
@@ -1363,7 +1341,7 @@ mod tests {
     std::thread_local! {
         static SCRIPTED_CFG: std::cell::Cell<ScriptedConfig> = const {
             std::cell::Cell::new(ScriptedConfig {
-                sleep: ScriptedSleepMode::RealTimer,
+                sleep: ScriptedSleepMode::FakeClock,
                 connect: ScriptedConnectMode::Ok,
                 send: ScriptedSendMode::RetryEintr,
             })
@@ -1371,14 +1349,18 @@ mod tests {
     }
 
     fn with_scripted_cfg<T>(cfg: ScriptedConfig, f: impl FnOnce() -> T) -> T {
-        let prev = SCRIPTED_CFG.with(|c| c.replace(cfg));
-        let out = f();
-        SCRIPTED_CFG.with(|c| c.set(prev));
-        out
+        struct Reset(ScriptedConfig);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SCRIPTED_CFG.with(|c| c.set(self.0));
+            }
+        }
+        let _reset = Reset(SCRIPTED_CFG.with(|c| c.replace(cfg)));
+        f()
     }
 
     enum ScriptedSleep {
-        Real(super::super::transport::TimerSleep),
+        Fake(FakeSleep),
         Immediate,
     }
 
@@ -1387,7 +1369,7 @@ mod tests {
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             match &mut *self {
-                Self::Real(timer) => Pin::new(timer).poll(cx),
+                Self::Fake(timer) => Pin::new(timer).poll(cx),
                 Self::Immediate => Poll::Ready(()),
             }
         }
@@ -1409,10 +1391,14 @@ mod tests {
         #[cfg(feature = "doh")]
         type H2Exec = super::super::transport::SendInlineExecutor;
 
-        fn sleep(duration: Duration) -> Self::Sleep {
+        fn now() -> Instant {
+            FakeRuntime::now()
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
             match SCRIPTED_CFG.with(std::cell::Cell::get).sleep {
-                ScriptedSleepMode::RealTimer => {
-                    ScriptedSleep::Real(super::super::transport::TimerSleep::after(duration))
+                ScriptedSleepMode::FakeClock => {
+                    ScriptedSleep::Fake(FakeRuntime::sleep_until(deadline))
                 }
                 ScriptedSleepMode::ImmediateEarlyWake => ScriptedSleep::Immediate,
             }
@@ -1522,34 +1508,56 @@ mod tests {
 
     #[test]
     fn sleep_until_handles_past_deadline_early_wake_rearm_and_race_timeout() {
-        with_scripted_cfg(
-            ScriptedConfig {
-                sleep: ScriptedSleepMode::ImmediateEarlyWake,
-                connect: ScriptedConnectMode::Ok,
-                send: ScriptedSendMode::RetryEintr,
-            },
-            || {
-                smol::block_on(async {
+        FakeRuntime::enter(|rt| {
+            // Advance virtual time slightly so `past` is strictly before `now`.
+            rt.advance(Duration::from_millis(10));
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::ImmediateEarlyWake,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
                     // Already-elapsed deadline finishes immediately.
-                    SleepUntil::<ScriptedTransport>::new(Instant::now() - Duration::from_millis(5))
-                        .await;
+                    let past = FakeRuntime::now() - Duration::from_millis(5);
+                    assert!(
+                        std::pin::pin!(SleepUntil::<ScriptedTransport>::new(past))
+                            .poll(&mut cx)
+                            .is_ready()
+                    );
 
                     // Early-waking underlying timer re-arms and cooperatively yields
-                    // until monotonic clock passes `end`.
-                    let end = Instant::now() + Duration::from_millis(10);
-                    SleepUntil::<ScriptedTransport>::new(end).await;
-                    assert!(Instant::now() >= end);
+                    // until virtual clock passes `end` (zero busy-spin).
+                    let end = FakeRuntime::now() + Duration::from_millis(10);
+                    let mut sleep = std::pin::pin!(SleepUntil::<ScriptedTransport>::new(end));
+                    assert!(sleep.as_mut().poll(&mut cx).is_pending());
+                    rt.advance(Duration::from_millis(10));
+                    assert!(sleep.as_mut().poll(&mut cx).is_ready());
+                    assert!(FakeRuntime::now() >= end);
+                },
+            );
 
-                    // `race_until_deadline` returns `None` when timer fires while fut is pending.
-                    let timed_out: Option<()> = race_until_deadline::<ScriptedTransport, _>(
-                        Instant::now() + Duration::from_millis(5),
-                        std::future::pending(),
-                    )
-                    .await;
+            // `race_until_deadline` returns `None` when FakeClock reaches deadline.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::FakeClock,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    let end = FakeRuntime::now() + Duration::from_secs(5);
+                    let timed_out: Option<()> =
+                        rt.block_on(race_until_deadline::<ScriptedTransport, _>(
+                            end,
+                            std::future::pending(),
+                        ));
                     assert!(timed_out.is_none());
-                });
-            },
-        );
+                    assert_eq!(FakeRuntime::now(), end);
+                    assert_eq!(rt.pending_timers(), 0);
+                },
+            );
+        });
     }
 
     #[test]
@@ -1618,101 +1626,108 @@ mod tests {
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
     fn encrypted_dns_step_guards_past_deadline_invalid_target_and_connect_timeout() {
-        let id = sample_exchange_id();
-        let addr: SocketAddr = "127.0.0.1:8853".parse().unwrap();
-        let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
-        let past = Instant::now() - Duration::from_millis(5);
-        let future = Instant::now() + Duration::from_secs(2);
-        let tls = Arc::new(DnsTlsConfig::default_lazy());
+        FakeRuntime::enter(|rt| {
+            rt.advance(Duration::from_millis(10));
+            let id = sample_exchange_id();
+            let addr: SocketAddr = "127.0.0.1:8853".parse().unwrap();
+            let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
+            let past = FakeRuntime::now() - Duration::from_millis(5);
+            let tls = Arc::new(DnsTlsConfig::default_lazy());
 
-        smol::block_on(async {
-            #[cfg(feature = "dot")]
-            {
-                assert!(matches!(
-                    run_dot_exchange::<ScriptedTransport>(
-                        id,
-                        addr,
-                        "dns.example".to_owned(),
-                        vec![0u8; 12],
-                        past,
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::Timeout { .. }
-                ));
-                assert!(matches!(
-                    run_dot_exchange::<ScriptedTransport>(
-                        id,
-                        invalid,
-                        "dns.example".to_owned(),
-                        vec![0u8; 12],
-                        future,
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::TransportError {
-                        transport: QueryTransportKind::DoT,
-                        error: ExchangeTransportError::Connect { .. },
-                        ..
-                    }
-                ));
-                assert!(matches!(
-                    run_dot_exchange::<ScriptedTransport>(
-                        id,
-                        addr,
-                        "dns.example".to_owned(),
-                        vec![0u8; 12],
-                        Instant::now() + Duration::from_millis(15),
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::Timeout { .. }
-                ));
-            }
+            rt.block_on(async {
+                #[cfg(feature = "dot")]
+                {
+                    assert!(matches!(
+                        run_dot_exchange::<ScriptedTransport>(
+                            id,
+                            addr,
+                            "dns.example".to_owned(),
+                            vec![0u8; 12],
+                            past,
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                    assert!(matches!(
+                        run_dot_exchange::<ScriptedTransport>(
+                            id,
+                            invalid,
+                            "dns.example".to_owned(),
+                            vec![0u8; 12],
+                            FakeRuntime::now() + Duration::from_secs(2),
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::TransportError {
+                            transport: QueryTransportKind::DoT,
+                            error: ExchangeTransportError::Connect { .. },
+                            ..
+                        }
+                    ));
+                    let dot_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                    assert!(matches!(
+                        run_dot_exchange::<ScriptedTransport>(
+                            id,
+                            addr,
+                            "dns.example".to_owned(),
+                            vec![0u8; 12],
+                            dot_deadline,
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                    assert_eq!(FakeRuntime::now(), dot_deadline);
+                }
 
-            #[cfg(feature = "doh")]
-            {
-                assert!(matches!(
-                    run_doh_exchange::<ScriptedTransport>(
-                        id,
-                        addr,
-                        "https://dns.example/dns-query".to_owned(),
-                        vec![0u8; 12],
-                        past,
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::Timeout { .. }
-                ));
-                assert!(matches!(
-                    run_doh_exchange::<ScriptedTransport>(
-                        id,
-                        invalid,
-                        "https://dns.example/dns-query".to_owned(),
-                        vec![0u8; 12],
-                        future,
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::TransportError {
-                        transport: QueryTransportKind::DoH,
-                        error: ExchangeTransportError::Connect { .. },
-                        ..
-                    }
-                ));
-                assert!(matches!(
-                    run_doh_exchange::<ScriptedTransport>(
-                        id,
-                        addr,
-                        "https://dns.example/dns-query".to_owned(),
-                        vec![0u8; 12],
-                        Instant::now() + Duration::from_millis(15),
-                        Arc::clone(&tls),
-                    )
-                    .await,
-                    ExchangeStepOutcome::Timeout { .. }
-                ));
-            }
+                #[cfg(feature = "doh")]
+                {
+                    assert!(matches!(
+                        run_doh_exchange::<ScriptedTransport>(
+                            id,
+                            addr,
+                            "https://dns.example/dns-query".to_owned(),
+                            vec![0u8; 12],
+                            past,
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                    assert!(matches!(
+                        run_doh_exchange::<ScriptedTransport>(
+                            id,
+                            invalid,
+                            "https://dns.example/dns-query".to_owned(),
+                            vec![0u8; 12],
+                            FakeRuntime::now() + Duration::from_secs(2),
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::TransportError {
+                            transport: QueryTransportKind::DoH,
+                            error: ExchangeTransportError::Connect { .. },
+                            ..
+                        }
+                    ));
+                    let doh_deadline = FakeRuntime::now() + Duration::from_secs(3);
+                    assert!(matches!(
+                        run_doh_exchange::<ScriptedTransport>(
+                            id,
+                            addr,
+                            "https://dns.example/dns-query".to_owned(),
+                            vec![0u8; 12],
+                            doh_deadline,
+                            Arc::clone(&tls),
+                        )
+                        .await,
+                        ExchangeStepOutcome::Timeout { .. }
+                    ));
+                    assert_eq!(FakeRuntime::now(), doh_deadline);
+                }
+            });
+            assert_eq!(rt.pending_timers(), 0);
         });
     }
 
@@ -1720,35 +1735,48 @@ mod tests {
     fn udp_and_tcp_step_error_retry_and_timeout_branches() {
         let id = sample_exchange_id();
         let addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
-        let past = Instant::now() - Duration::from_millis(5);
-        let future = Instant::now() + Duration::from_secs(2);
 
+        // 1. Past deadlines short-circuit immediately on real AsyncIoTransport too.
         smol::block_on(async {
-            // 1. Past deadlines short-circuit immediately on UDP start, UDP continue, and TCP.
+            let wall_past = Instant::now() - Duration::from_millis(5);
             assert!(matches!(
-                run_udp_start::<AsyncIoTransport>(id, addr, vec![1, 2, 3], past).await,
-                ExchangeStepOutcome::Timeout { .. }
-            ));
-            let dummy_sock = ScriptedTransport::udp_connect(addr).await.unwrap();
-            assert!(matches!(
-                recv_udp_once::<ScriptedTransport>(id, addr, dummy_sock, Vec::new(), past).await,
+                run_udp_start::<AsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
                 ExchangeStepOutcome::Timeout { .. }
             ));
             assert!(matches!(
-                run_tcp_exchange::<AsyncIoTransport>(id, addr, vec![1, 2, 3], past).await,
+                run_tcp_exchange::<AsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
+                ExchangeStepOutcome::Timeout { .. }
+            ));
+        });
+
+        FakeRuntime::enter(|rt| {
+            rt.advance(Duration::from_millis(10));
+            let past = FakeRuntime::now() - Duration::from_millis(5);
+            let future = FakeRuntime::now() + Duration::from_secs(10);
+
+            // Past deadline short-circuits on UDP continue as well.
+            let dummy_sock = rt.block_on(ScriptedTransport::udp_connect(addr)).unwrap();
+            assert!(matches!(
+                rt.block_on(recv_udp_once::<ScriptedTransport>(
+                    id,
+                    addr,
+                    dummy_sock,
+                    Vec::new(),
+                    past,
+                )),
                 ExchangeStepOutcome::Timeout { .. }
             ));
 
             // 2. UDP connect error and UDP connect timeout.
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Error,
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
                     assert!(matches!(
-                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                        rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
@@ -1763,37 +1791,39 @@ mod tests {
             );
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Hang,
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
+                    let deadline = FakeRuntime::now() + Duration::from_secs(2);
                     assert!(matches!(
-                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                        rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            Instant::now() + Duration::from_millis(15),
+                            deadline,
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
+                    assert_eq!(FakeRuntime::now(), deadline);
                 },
             );
 
             // 3. UDP short send, send error, and send timeout.
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Ok,
                     send: ScriptedSendMode::ShortWrite,
                 },
                 || {
                     assert!(matches!(
-                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                        rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            future,
+                            FakeRuntime::now() + Duration::from_secs(10),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: ExchangeTransportError::Io { ref message },
@@ -1804,17 +1834,17 @@ mod tests {
             );
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Ok,
                     send: ScriptedSendMode::Error,
                 },
                 || {
                     assert!(matches!(
-                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                        rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            future,
+                            FakeRuntime::now() + Duration::from_secs(10),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: ExchangeTransportError::Io { .. },
@@ -1825,36 +1855,38 @@ mod tests {
             );
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Ok,
                     send: ScriptedSendMode::Hang,
                 },
                 || {
+                    let deadline = FakeRuntime::now() + Duration::from_secs(2);
                     assert!(matches!(
-                        smol::block_on(run_udp_start::<ScriptedTransport>(
+                        rt.block_on(run_udp_start::<ScriptedTransport>(
                             id,
                             addr,
                             vec![1, 2, 3],
-                            Instant::now() + Duration::from_millis(15),
+                            deadline,
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
+                    assert_eq!(FakeRuntime::now(), deadline);
                 },
             );
 
             // 4. UDP EINTR retry loop + cooperative yield on both send and recv.
             with_scripted_cfg(
                 ScriptedConfig {
-                    sleep: ScriptedSleepMode::RealTimer,
+                    sleep: ScriptedSleepMode::FakeClock,
                     connect: ScriptedConnectMode::Ok,
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
-                    let eintr_outcome = smol::block_on(run_udp_start::<ScriptedTransport>(
+                    let eintr_outcome = rt.block_on(run_udp_start::<ScriptedTransport>(
                         id,
                         addr,
                         vec![1, 2, 3, 4],
-                        future,
+                        FakeRuntime::now() + Duration::from_secs(10),
                     ));
                     assert!(matches!(
                         eintr_outcome,
@@ -1866,28 +1898,29 @@ mod tests {
             // 5. TCP oversized frame (>65535 bytes) yields Framing error, and
             //    pending TCP exchange hits deadline Timeout.
             assert!(matches!(
-                run_tcp_exchange::<ScriptedTransport>(
+                rt.block_on(run_tcp_exchange::<ScriptedTransport>(
                     id,
                     addr,
                     vec![0u8; usize::from(u16::MAX) + 1],
-                    future,
-                )
-                .await,
+                    FakeRuntime::now() + Duration::from_secs(10),
+                )),
                 ExchangeStepOutcome::TransportError {
                     error: ExchangeTransportError::Framing { .. },
                     ..
                 }
             ));
+            let tcp_deadline = FakeRuntime::now() + Duration::from_secs(3);
             assert!(matches!(
-                run_tcp_exchange::<ScriptedTransport>(
+                rt.block_on(run_tcp_exchange::<ScriptedTransport>(
                     id,
                     addr,
                     vec![1, 2, 3, 4],
-                    Instant::now() + Duration::from_millis(15),
-                )
-                .await,
+                    tcp_deadline,
+                )),
                 ExchangeStepOutcome::Timeout { .. }
             ));
+            assert_eq!(FakeRuntime::now(), tcp_deadline);
+            assert_eq!(rt.pending_timers(), 0);
         });
     }
 
@@ -1994,5 +2027,94 @@ mod tests {
             ),
             "expected RNG failure on TC=1 TCP fallback, got {res:?}"
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn tokio_paused_time_advances_dns_driver_without_busy_spin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::dns::driver::transport::TokioTransport;
+
+        // 1. SleepUntil<TokioTransport> advances cleanly with zero busy-spin.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_check = Arc::clone(&polls);
+        let end = TokioTransport::now() + Duration::from_secs(30);
+        let mut timer = std::pin::pin!(SleepUntil::<TokioTransport>::new(end));
+        poll_fn(|cx| {
+            polls_check.fetch_add(1, Ordering::SeqCst);
+            timer.as_mut().poll(cx)
+        })
+        .await;
+        assert_eq!(TokioTransport::now(), end);
+        assert!(
+            polls.load(Ordering::SeqCst) <= 2,
+            "SleepUntil<TokioTransport> must not busy-spin under paused Tokio time (polled {} times)",
+            polls.load(Ordering::SeqCst)
+        );
+
+        // 2. race_until_deadline::<TokioTransport, _> fires at virtual deadline.
+        let race_end = TokioTransport::now() + Duration::from_secs(10);
+        let timed_out: Option<()> =
+            race_until_deadline::<TokioTransport, _>(race_end, std::future::pending()).await;
+        assert!(timed_out.is_none());
+        assert_eq!(TokioTransport::now(), race_end);
+
+        // 3. Full DNS driver loop (resolve + endpoints) times out cleanly on a
+        //    silent socket under paused Tokio time without spinning on wall clock.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = DnsConfig::from_name_servers([NameServer::udp(silent.local_addr().unwrap())])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(30))
+            .with_attempts(1)
+            .with_cache_max_entries(0);
+        let snapshot = SystemConfigSnapshot {
+            config,
+            hosts: Default::default(),
+            unhandled_policy: UnhandledOsPolicy::default(),
+        };
+        let state = Arc::new(DnsResolverState {
+            system_config: SystemConfig::from_snapshot(snapshot),
+            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
+        });
+
+        let resolve_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let resolve_res = drive_lookup_machine::<TokioTransport>(
+            Arc::clone(&state),
+            DriverMode::Resolve(
+                ResolveRequest::new("paused-tokio.test.", 443)
+                    .with_address_family(AddressFamily::Ipv4Only)
+                    .with_deadline(Some(resolve_deadline)),
+            ),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            resolve_res,
+            LookupResult::Addresses(Err(AioductError::Timeout))
+        ));
+        assert!(TokioTransport::now() >= resolve_deadline);
+
+        let ep_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let mut stream = drive_endpoints::<TokioTransport>(
+            state,
+            EndpointQuery {
+                host: "paused-tokio-ep.test.".to_owned(),
+                port: 443,
+                address_family: AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                deadline: Some(ep_deadline),
+            },
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(AioductError::Timeout))
+        ));
+        assert!(stream.next().await.is_none());
+        assert!(TokioTransport::now() >= ep_deadline);
     }
 }

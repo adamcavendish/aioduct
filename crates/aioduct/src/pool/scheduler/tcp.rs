@@ -26,6 +26,7 @@ use crate::error::PoolLimitKind;
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection, ProtocolHint};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
+use crate::runtime::time::SleepUntil;
 use crate::runtime::transport::DialTicket;
 use crate::timeout::race_deadline;
 
@@ -47,8 +48,9 @@ impl<T> Scheduler<T> {
         if state.closed {
             return Err(io::Error::other("connection pool is closed").into());
         }
+        let now = state.now();
         let id = state
-            .reserve(key, None, DialProtocol::Negotiate, Instant::now(), effects)
+            .reserve(key, None, DialProtocol::Negotiate, now, effects)
             .ok_or_else(|| AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxConnectionsPerKey,
                 limit: Some(state.limits.connections),
@@ -142,13 +144,15 @@ impl<B> State<PooledConnection<B>> {
                     &mut self.waiters,
                     effects,
                 );
-                self.offer_alias_streams(id, None, Instant::now(), effects);
+                let now = self.now();
+                self.offer_alias_streams(id, None, now, effects);
             }
         }
         let capacity = CapacityKey::from(key);
         effects.extend_notify(self.dial_capacity.remove(&capacity));
         effects.insert_changed(capacity);
-        self.schedule(Instant::now(), effects);
+        let now = self.now();
+        self.schedule(now, effects);
     }
 }
 
@@ -157,8 +161,9 @@ impl<T> Scheduler<T> {
         let mut effects = Effects::default();
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let now = state.now();
             state.withdraw_streams(id, &mut effects);
-            state.schedule(Instant::now(), &mut effects);
+            state.schedule(now, &mut effects);
         }
         effects.run();
     }
@@ -177,9 +182,10 @@ impl<T> State<T> {
         effects: &mut Effects<T>,
     ) -> bool {
         if !self.waiting.is_empty() {
+            let now = self.now();
             #[cfg(feature = "rustls")]
             if let Some(id) = physical {
-                self.offer_alias_streams(id, None, Instant::now(), effects);
+                self.offer_alias_streams(id, None, now, effects);
             } else {
                 let mut stream_owner = owner.clone();
                 for protocol in owner.stream_hints() {
@@ -187,7 +193,7 @@ impl<T> State<T> {
                     if let Some(len) = self.cached.get(&stream_owner).map(VecDeque::len) {
                         for index in (0..len).rev() {
                             if let Some(id) = self.cached[&stream_owner][index].stream_id {
-                                self.offer_alias_streams(id, None, Instant::now(), effects);
+                                self.offer_alias_streams(id, None, now, effects);
                             }
                         }
                     }
@@ -201,7 +207,7 @@ impl<T> State<T> {
                     effects.insert_changed(capacity);
                 }
             }
-            self.schedule(Instant::now(), effects);
+            self.schedule(now, effects);
             if self.awaits_reuse(owner, None) {
                 return false;
             }
@@ -276,7 +282,7 @@ impl<T> State<T> {
         if self.waiting.is_empty() && self.dial_capacity.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = self.now();
         #[cfg(feature = "rustls")]
         if let Some(id) = _id {
             self.offer_alias_streams(id, None, now, effects);
@@ -324,7 +330,8 @@ impl<T> Scheduler<T> {
                     }
                 }
                 effects.insert_changed(capacity);
-                state.schedule(Instant::now(), &mut effects);
+                let now = state.now();
+                state.schedule(now, &mut effects);
             }
         }
         effects.run();
@@ -350,7 +357,8 @@ impl<T> Scheduler<T> {
         for id in assigned {
             state.retire(id, effects);
         }
-        state.schedule(Instant::now(), effects);
+        let now = state.now();
+        state.schedule(now, effects);
     }
 }
 
@@ -490,7 +498,7 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                let now = Instant::now();
+                let now = R::now();
                 let until = match self.member {
                     Some(member) => state
                         .members
@@ -528,7 +536,7 @@ impl<T> DialCandidates<T> {
                 Err((listener, Some(until))) => {
                     // Renewal may have moved the cutoff. Recheck under the
                     // same lock as the reservation whichever wakes us first.
-                    let timer = R::sleep(until.saturating_duration_since(Instant::now()));
+                    let timer = SleepUntil::<R>::new(until);
                     let _ = race_deadline(listener, timer).await;
                 }
             }
@@ -613,13 +621,14 @@ impl<B> Candidate<PooledConnection<B>> {
         let mut effects = Effects::default();
         {
             let mut state = pool.lock().unwrap_or_else(|error| error.into_inner());
+            let now = state.now();
             let Some(record) = state.physical.get(&id) else {
                 return false;
             };
             if let Some(member) = record.member
                 && (state
                     .members
-                    .claim_window(&record.lookup, member, Instant::now())
+                    .claim_window(&record.lookup, member, now)
                     .is_err()
                     || record.phase != Phase::Dialing
                     || record.group.is_closing()
@@ -639,7 +648,7 @@ impl<B> Candidate<PooledConnection<B>> {
                 record.phase = Phase::Attached;
             }
             state.release_if_disposed(id, &mut effects);
-            state.schedule(Instant::now(), &mut effects);
+            state.schedule(now, &mut effects);
         }
         effects.run();
         self.armed = false;

@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{Method, StatusCode};
 use http_body::Body;
@@ -25,6 +25,7 @@ use crate::retry::{
     parse_retry_after,
 };
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::DeadlineSleep;
 use crate::timeout::Timeout;
 
 /// Resolved per-request timeout and Content-Digest settings after applying
@@ -46,11 +47,12 @@ pub(super) enum RetryBackoff {
     /// Sleep for `delay`, complete the backoff observation, and dispatch.
     Sleep(Duration),
     /// A coalesced 421 recovery's inherited deadline expires before `delay`.
-    /// Observe backoff with `delay`, sleep for `remaining`, and fail with
-    /// [`AioductError::Timeout`].
+    /// Observe backoff with `delay`, sleep until `end` (falling back to
+    /// `remaining`), and fail with [`AioductError::Timeout`].
     DeadlineExceeded {
         delay: Duration,
         remaining: Duration,
+        end: Option<Instant>,
     },
 }
 
@@ -95,6 +97,7 @@ pub(super) enum RetryStepOutcome<M: ExecutionMode> {
 /// recovery across both [`SendMode`](crate::SendMode) and
 /// [`LocalMode`](crate::LocalMode).
 pub(super) struct RetryMachine<M: ExecutionMode> {
+    now: fn() -> Instant,
     config: RetryConfig,
     connect_timeout: Option<Duration>,
     timeout: Option<Duration>,
@@ -109,7 +112,47 @@ pub(super) struct RetryMachine<M: ExecutionMode> {
 }
 
 impl<M: ExecutionMode> RetryMachine<M> {
+    pub(super) fn for_runtime<R: RuntimeCompletion>(
+        method: &Method,
+        body: Option<RequestBody<M>>,
+        config: RetryConfig,
+        connect_timeout: Option<Duration>,
+        timeout: Option<Duration>,
+        first_attempt: u32,
+    ) -> Self {
+        Self::with_clock(
+            R::now,
+            method,
+            body,
+            config,
+            connect_timeout,
+            timeout,
+            first_attempt,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
+        method: &Method,
+        body: Option<RequestBody<M>>,
+        config: RetryConfig,
+        connect_timeout: Option<Duration>,
+        timeout: Option<Duration>,
+        first_attempt: u32,
+    ) -> Self {
+        Self::with_clock(
+            Instant::now,
+            method,
+            body,
+            config,
+            connect_timeout,
+            timeout,
+            first_attempt,
+        )
+    }
+
+    fn with_clock(
+        now: fn() -> Instant,
         method: &Method,
         body: Option<RequestBody<M>>,
         config: RetryConfig,
@@ -132,6 +175,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
             .with_retry_attempt(first_attempt),
         );
         Self {
+            now,
             config,
             connect_timeout,
             timeout,
@@ -155,12 +199,15 @@ impl<M: ExecutionMode> RetryMachine<M> {
         let delay = self
             .retry_after_delay
             .unwrap_or_else(|| self.config.delay_for_attempt(self.attempt - 1));
-        if let Some(remaining) = self
-            .recovery_timeouts
-            .and_then(AttemptTimeouts::request_remaining)
+        if let Some(recovery) = self.recovery_timeouts
+            && let Some(remaining) = recovery.request_remaining()
             && delay >= remaining
         {
-            return RetryBackoff::DeadlineExceeded { delay, remaining };
+            return RetryBackoff::DeadlineExceeded {
+                delay,
+                remaining,
+                end: recovery.request_deadline().end,
+            };
         }
         self.retry_after_delay = None;
         RetryBackoff::Sleep(delay)
@@ -168,9 +215,9 @@ impl<M: ExecutionMode> RetryMachine<M> {
 
     pub(super) fn begin_attempt(&mut self) -> Result<RetryAttempt<M>, AioductError> {
         let recovering = self.recovery_timeouts.is_some();
-        let timeouts = self
-            .recovery_timeouts
-            .unwrap_or_else(|| AttemptTimeouts::new(self.connect_timeout, self.timeout));
+        let timeouts = self.recovery_timeouts.unwrap_or_else(|| {
+            AttemptTimeouts::with_clock(self.now, self.connect_timeout, self.timeout)
+        });
         let attempt_timeout = timeouts.request_remaining();
         if recovering && attempt_timeout == Some(Duration::ZERO) {
             return Err(AioductError::Timeout);
@@ -347,12 +394,13 @@ struct AttemptSnapshot {
 
 pub(super) fn with_optional_timeout<R: RuntimeCompletion, F>(
     future: F,
+    deadline: Option<Instant>,
     timeout: Option<Duration>,
-) -> Timeout<F, R::Sleep> {
+) -> Timeout<F, DeadlineSleep<R>> {
     match timeout {
         Some(duration) => Timeout::WithTimeout {
             future,
-            sleep: R::sleep(duration),
+            sleep: DeadlineSleep::<R>::new(deadline, duration),
         },
         None => Timeout::NoTimeout { future },
     }
@@ -366,15 +414,19 @@ pub(super) async fn sleep_backoff<R: RuntimeCompletion, O: AttemptRetryObserver>
         RetryBackoff::None => Ok(()),
         RetryBackoff::Sleep(delay) => {
             let guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            R::sleep(delay).await;
+            DeadlineSleep::<R>::new(R::now().checked_add(delay), delay).await;
             if let Some(guard) = guard {
                 guard.complete();
             }
             Ok(())
         }
-        RetryBackoff::DeadlineExceeded { delay, remaining } => {
+        RetryBackoff::DeadlineExceeded {
+            delay,
+            remaining,
+            end,
+        } => {
             let _guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            R::sleep(remaining).await;
+            DeadlineSleep::<R>::new(end, remaining).await;
             Err(AioductError::Timeout)
         }
     }
@@ -445,11 +497,13 @@ pub(super) fn finalize_pending_response<'a, R: RuntimeCompletion, M: BoxRuntimeB
     core: &'a HttpEngineCore<M::BoxBody>,
     response: Response<ResponseBody<M>>,
     processing: ResponseProcessing,
+    processing_deadline: Option<Instant>,
     processing_timeout: Option<Duration>,
     max_download_bytes: Option<u64>,
 ) -> impl Future<Output = Result<(Response<ResponseBody<M>>, bool), AioductError>> + 'a {
     with_optional_timeout::<R, _>(
         core.finalize_response::<R, M>(response, processing, max_download_bytes),
+        processing_deadline,
         processing_timeout,
     )
 }
@@ -480,7 +534,6 @@ fn discard_ready_frames<M: ExecutionMode>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -498,6 +551,7 @@ mod tests {
         SendAttemptObserver, SendRequestObservationHandle,
     };
     use crate::retry::{RetryBudget, RetryOutcome};
+    use crate::runtime::fake::FakeRuntime;
 
     use super::*;
 
@@ -741,61 +795,6 @@ mod tests {
         )
         .unwrap();
         (handle, events)
-    }
-
-    thread_local! {
-        static RECORDED_SLEEPS: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
-    }
-
-    struct ClearRecordedSleeps;
-
-    impl ClearRecordedSleeps {
-        fn new() -> Self {
-            RECORDED_SLEEPS.with(|sleeps| sleeps.borrow_mut().clear());
-            Self
-        }
-    }
-
-    impl Drop for ClearRecordedSleeps {
-        fn drop(&mut self) {
-            RECORDED_SLEEPS.with(|sleeps| sleeps.borrow_mut().clear());
-        }
-    }
-
-    fn take_recorded_sleeps() -> Vec<Duration> {
-        RECORDED_SLEEPS.with(|sleeps| std::mem::take(&mut *sleeps.borrow_mut()))
-    }
-
-    struct ImmediateSleepRuntime;
-
-    impl RuntimeCompletion for ImmediateSleepRuntime {
-        type Mode = SendMode;
-        type Sleep = std::future::Ready<()>;
-
-        fn sleep(duration: Duration) -> Self::Sleep {
-            RECORDED_SLEEPS.with(|sleeps| sleeps.borrow_mut().push(duration));
-            std::future::ready(())
-        }
-
-        fn block_on<F: Future>(_: F) -> Result<F::Output, AioductError> {
-            unreachable!("stub runtime is polled synchronously")
-        }
-    }
-
-    struct PendingSleepRuntime;
-
-    impl RuntimeCompletion for PendingSleepRuntime {
-        type Mode = SendMode;
-        type Sleep = std::future::Pending<()>;
-
-        fn sleep(duration: Duration) -> Self::Sleep {
-            RECORDED_SLEEPS.with(|sleeps| sleeps.borrow_mut().push(duration));
-            std::future::pending()
-        }
-
-        fn block_on<F: Future>(_: F) -> Result<F::Output, AioductError> {
-            unreachable!("stub runtime is polled synchronously")
-        }
     }
 
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
@@ -1069,8 +1068,11 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 machine.next_backoff(),
-                RetryBackoff::DeadlineExceeded { delay, remaining }
-                    if delay == Duration::from_secs(10) && remaining <= Duration::from_millis(50)
+                RetryBackoff::DeadlineExceeded {
+                    delay,
+                    remaining,
+                    end: Some(_),
+                } if delay == Duration::from_secs(10) && remaining <= Duration::from_millis(50)
             ));
         }
 
@@ -1105,13 +1107,14 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
+        assert!(matches!(
             expired_machine.next_backoff(),
             RetryBackoff::DeadlineExceeded {
                 delay: Duration::ZERO,
                 remaining: Duration::ZERO,
+                end: Some(_),
             }
-        );
+        ));
         // Repeated begin_attempt() continues to fail closed with Timeout.
         for _ in 0..2 {
             assert!(matches!(
@@ -1503,6 +1506,7 @@ mod tests {
         };
         assert_eq!(spent, 1);
         assert!(pending.processing_timeout.is_some());
+        assert!(pending.processing_deadline.is_some());
     }
 
     #[test]
@@ -1583,130 +1587,220 @@ mod tests {
 
     #[test]
     fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
-        let _clear = ClearRecordedSleeps::new();
-        let (handle, events) = test_send_observation_handle();
-        let observer = handle.attempt_observer().unwrap();
+        FakeRuntime::enter(|rt| {
+            let (handle, events) = test_send_observation_handle();
+            let observer = handle.attempt_observer().unwrap();
 
-        {
-            let mut fut = std::pin::pin!(sleep_backoff::<ImmediateSleepRuntime, _>(
-                RetryBackoff::None,
-                Some(&observer),
-            ));
-            assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-        }
-        assert!(events.lock().unwrap().is_empty());
-        assert!(take_recorded_sleeps().is_empty());
+            let t0 = FakeRuntime::now();
+            {
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                    RetryBackoff::None,
+                    Some(&observer),
+                ));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
+            }
+            assert!(events.lock().unwrap().is_empty());
+            assert_eq!(FakeRuntime::now(), t0);
+            assert_eq!(rt.pending_timers(), 0);
 
-        // Sleep completes normally -> Started + Completed.
-        {
-            let mut fut = std::pin::pin!(sleep_backoff::<ImmediateSleepRuntime, _>(
-                RetryBackoff::Sleep(Duration::from_millis(30)),
-                Some(&observer),
-            ));
-            assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-        }
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(30),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(30),
-                    state: "completed",
-                },
-            ]
-        );
-        assert_eq!(take_recorded_sleeps(), vec![Duration::from_millis(30)]);
-        events.lock().unwrap().clear();
+            // Sleep completes normally -> Started + Completed at exact virtual deadline.
+            {
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                    RetryBackoff::Sleep(Duration::from_millis(30)),
+                    Some(&observer),
+                ));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
+                assert_eq!(rt.pending_timers(), 1);
+                rt.advance(Duration::from_millis(29));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
+                rt.advance(Duration::from_millis(1));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(30),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(30),
+                        state: "completed",
+                    },
+                ]
+            );
+            assert_eq!(FakeRuntime::now(), t0 + Duration::from_millis(30));
+            assert_eq!(rt.pending_timers(), 0);
+            events.lock().unwrap().clear();
 
-        // Dropped mid-sleep -> Started + Cancelled.
-        {
-            let mut fut = std::pin::pin!(sleep_backoff::<PendingSleepRuntime, _>(
-                RetryBackoff::Sleep(Duration::from_millis(45)),
-                Some(&observer),
-            ));
-            assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
-        }
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(45),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(45),
-                    state: "cancelled",
-                },
-            ]
-        );
-        assert_eq!(take_recorded_sleeps(), vec![Duration::from_millis(45)]);
-        events.lock().unwrap().clear();
+            // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
+            {
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                    RetryBackoff::Sleep(Duration::from_millis(45)),
+                    Some(&observer),
+                ));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
+                assert_eq!(rt.pending_timers(), 1);
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(45),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(45),
+                        state: "cancelled",
+                    },
+                ]
+            );
+            assert_eq!(rt.pending_timers(), 0);
+            events.lock().unwrap().clear();
 
-        // DeadlineExceeded observes `delay`, sleeps `remaining`, drops guard as Cancelled,
-        // and returns Timeout.
-        {
-            let mut fut = std::pin::pin!(sleep_backoff::<ImmediateSleepRuntime, _>(
-                RetryBackoff::DeadlineExceeded {
-                    delay: Duration::from_secs(10),
-                    remaining: Duration::from_millis(12),
-                },
-                Some(&observer),
-            ));
-            assert!(matches!(
-                poll_once(fut.as_mut()),
-                Poll::Ready(Err(AioductError::Timeout))
-            ));
-        }
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_secs(10),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_secs(10),
-                    state: "cancelled",
-                },
-            ]
-        );
-        assert_eq!(take_recorded_sleeps(), vec![Duration::from_millis(12)]);
+            // DeadlineExceeded observes `delay`, sleeps until absolute `end`, drops
+            // guard as Cancelled, and returns Timeout.
+            let t_deadline_start = FakeRuntime::now();
+            let deadline_end = t_deadline_start + Duration::from_millis(12);
+            {
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                    RetryBackoff::DeadlineExceeded {
+                        delay: Duration::from_secs(10),
+                        remaining: Duration::from_millis(12),
+                        end: Some(deadline_end),
+                    },
+                    Some(&observer),
+                ));
+                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
+                assert_eq!(rt.pending_timers(), 1);
+                rt.advance(Duration::from_millis(12));
+                assert!(matches!(
+                    poll_once(fut.as_mut()),
+                    Poll::Ready(Err(AioductError::Timeout))
+                ));
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(10),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(10),
+                        state: "cancelled",
+                    },
+                ]
+            );
+            assert_eq!(FakeRuntime::now(), deadline_end);
+            assert_eq!(rt.pending_timers(), 0);
 
-        // LocalAttemptObserver exercises the same AttemptRetryObserver backoff path.
-        let (local_handle, local_events) = test_local_observation_handle();
-        let local_observer = local_handle.attempt_observer().unwrap();
-        {
-            let mut fut = std::pin::pin!(sleep_backoff::<ImmediateSleepRuntime, _>(
+            // LocalAttemptObserver exercises the same AttemptRetryObserver backoff path.
+            let (local_handle, local_events) = test_local_observation_handle();
+            let local_observer = local_handle.attempt_observer().unwrap();
+            let t_local = FakeRuntime::now();
+            rt.block_on(sleep_backoff::<FakeRuntime, _>(
                 RetryBackoff::Sleep(Duration::from_millis(7)),
                 Some(&local_observer),
-            ));
-            assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-        }
-        assert_eq!(
-            *local_events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(7),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(7),
-                    state: "completed",
-                },
-            ]
-        );
-        assert_eq!(take_recorded_sleeps(), vec![Duration::from_millis(7)]);
+            ))
+            .unwrap();
+            assert_eq!(
+                *local_events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(7),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_millis(7),
+                        state: "completed",
+                    },
+                ]
+            );
+            assert_eq!(FakeRuntime::now(), t_local + Duration::from_millis(7));
 
-        // No observer still sleeps for the requested duration.
-        let mut fut = std::pin::pin!(sleep_backoff::<ImmediateSleepRuntime, _>(
-            RetryBackoff::Sleep(Duration::from_millis(1)),
-            None::<&SendAttemptObserver>,
-        ));
-        assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-        assert_eq!(take_recorded_sleeps(), vec![Duration::from_millis(1)]);
+            // No observer still sleeps for the requested virtual duration.
+            let t_unobserved = FakeRuntime::now();
+            rt.block_on(sleep_backoff::<FakeRuntime, _>(
+                RetryBackoff::Sleep(Duration::from_millis(1)),
+                None::<&SendAttemptObserver>,
+            ))
+            .unwrap();
+            assert_eq!(FakeRuntime::now(), t_unobserved + Duration::from_millis(1));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn for_runtime_tracks_virtual_clock_across_recovery_backoff_and_attempt_timeout() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let config = RetryConfig::default()
+                .max_retries(2)
+                .initial_backoff(Duration::from_secs(5));
+            let mut machine = RetryMachine::<SendMode>::for_runtime::<FakeRuntime>(
+                &Method::POST,
+                None,
+                config,
+                None,
+                Some(Duration::from_secs(10)),
+                0,
+            );
+            record_snapshot(&machine, Method::POST, BodyReplayability::Empty);
+
+            let attempt0 = machine.begin_attempt().unwrap();
+            let attempt0_end = attempt0.active.timeouts().request_deadline().end;
+            assert_eq!(attempt0_end, Some(start + Duration::from_secs(10)));
+
+            // Advance 6s of virtual time during attempt 0 before receiving a
+            // coalesced 421; inherited recovery budget now has 4s remaining (< 5s backoff).
+            rt.advance(Duration::from_secs(6));
+            let outcome = machine.on_attempt_result(
+                attempt0.active,
+                Ok(pending_response(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    None,
+                    Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+                )),
+                None,
+            );
+            assert!(matches!(
+                outcome,
+                RetryStepOutcome::RetryResponse {
+                    coalesced_421: true,
+                    ..
+                }
+            ));
+
+            let backoff = machine.next_backoff();
+            assert_eq!(
+                backoff,
+                RetryBackoff::DeadlineExceeded {
+                    delay: Duration::from_secs(5),
+                    remaining: Duration::from_secs(4),
+                    end: Some(start + Duration::from_secs(10)),
+                }
+            );
+            let err = rt
+                .block_on(sleep_backoff::<FakeRuntime, SendAttemptObserver>(
+                    backoff, None,
+                ))
+                .unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(FakeRuntime::now(), start + Duration::from_secs(10));
+
+            // `with_optional_timeout` honors absolute virtual deadlines on `FakeRuntime`.
+            let t1 = FakeRuntime::now();
+            let end = t1 + Duration::from_secs(3);
+            let timed_out = rt.block_on(with_optional_timeout::<FakeRuntime, _>(
+                std::future::pending::<Result<(), AioductError>>(),
+                Some(end),
+                Some(Duration::from_secs(3)),
+            ));
+            assert!(matches!(timed_out, Err(AioductError::Timeout)));
+            assert_eq!(FakeRuntime::now(), end);
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 
     #[test]

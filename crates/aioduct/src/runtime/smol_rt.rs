@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
@@ -33,9 +33,19 @@ impl RuntimeCompletion for SmolRuntime {
     type Mode = crate::mode::SendMode;
     type Sleep = SmolSleep;
 
+    fn now() -> Instant {
+        Instant::now()
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         SmolSleep {
             inner: async_io::Timer::after(duration),
+        }
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        SmolSleep {
+            inner: async_io::Timer::at(deadline),
         }
     }
 
@@ -388,9 +398,22 @@ mod tests {
     fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
         smol::block_on(async {
-            let start = std::time::Instant::now();
+            let start = <SmolRuntime as RuntimeCompletion>::now();
             <SmolRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;
-            assert!(start.elapsed() >= Duration::from_millis(10));
+            assert!(
+                <SmolRuntime as RuntimeCompletion>::now().saturating_duration_since(start)
+                    >= Duration::from_millis(10)
+            );
+
+            let deadline = <SmolRuntime as RuntimeCompletion>::now() + Duration::from_millis(5);
+            <SmolRuntime as RuntimeCompletion>::sleep_until(deadline).await;
+            assert!(<SmolRuntime as RuntimeCompletion>::now() >= deadline);
+
+            if let Some(past) =
+                <SmolRuntime as RuntimeCompletion>::now().checked_sub(Duration::from_secs(1))
+            {
+                <SmolRuntime as RuntimeCompletion>::sleep_until(past).await;
+            }
         });
     }
 

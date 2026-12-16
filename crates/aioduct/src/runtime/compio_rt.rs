@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
@@ -33,8 +33,16 @@ impl RuntimeCompletion for CompioRuntime {
     type Mode = crate::mode::LocalMode;
     type Sleep = CompioSleep;
 
+    fn now() -> Instant {
+        Instant::now()
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         CompioSleep::new(async_io::Timer::after(duration))
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        CompioSleep::new(async_io::Timer::at(deadline))
     }
 
     fn default_resolver() -> Option<Arc<dyn Resolve>> {
@@ -605,9 +613,22 @@ mod tests {
     fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let start = std::time::Instant::now();
+            let start = <CompioRuntime as RuntimeCompletion>::now();
             <CompioRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;
-            assert!(start.elapsed() >= Duration::from_millis(10));
+            assert!(
+                <CompioRuntime as RuntimeCompletion>::now().saturating_duration_since(start)
+                    >= Duration::from_millis(10)
+            );
+
+            let deadline = <CompioRuntime as RuntimeCompletion>::now() + Duration::from_millis(5);
+            <CompioRuntime as RuntimeCompletion>::sleep_until(deadline).await;
+            assert!(<CompioRuntime as RuntimeCompletion>::now() >= deadline);
+
+            if let Some(past) =
+                <CompioRuntime as RuntimeCompletion>::now().checked_sub(Duration::from_secs(1))
+            {
+                <CompioRuntime as RuntimeCompletion>::sleep_until(past).await;
+            }
         });
     }
 

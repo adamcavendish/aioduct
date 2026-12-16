@@ -76,16 +76,13 @@ where
         request = observe_request_source(request, attempt_observer);
         if let Some(ref limiter) = self.core.rate_limiter {
             let admission = attempt_observer.and_then(|observer| observer.rate_limit());
-            while !limiter.try_acquire() {
-                let wait = limiter.wait_duration();
-                R::sleep(wait).await;
-            }
+            limiter.acquire::<R>().await;
             if let Some(admission) = admission {
                 admission.admitted();
             }
         }
 
-        let first_byte = first_byte_timeout.map(FirstByte::new);
+        let first_byte = first_byte_timeout.map(FirstByte::for_runtime::<R>);
         let mut timer = std::pin::pin!(async {
             if let Some(clock) = &first_byte {
                 clock.expired::<R>().await;
@@ -1304,7 +1301,7 @@ where
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
     ) -> Result<Response, AioductError> {
-        let (request, upload) = UploadProgress::prepare(
+        let (request, upload) = UploadProgress::prepare::<R, _>(
             request,
             conn.version(),
             write_timeout,
@@ -1343,7 +1340,7 @@ where
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
     ) -> Result<Response, PooledSendError<BoxBodySend>> {
-        let (request, upload) = UploadProgress::prepare(
+        let (request, upload) = UploadProgress::prepare::<R, _>(
             request,
             conn.version(),
             write_timeout,

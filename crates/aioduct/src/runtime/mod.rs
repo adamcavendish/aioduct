@@ -1,5 +1,7 @@
 pub(crate) mod endpoint_resolution;
 pub(crate) mod executor;
+#[cfg(test)]
+pub(crate) mod fake;
 mod fallback_resolver;
 #[cfg(any(
     test,
@@ -15,6 +17,7 @@ pub(crate) mod system_resolver;
 pub(crate) mod task_group;
 #[cfg(any(test, feature = "tokio", feature = "smol"))]
 pub(crate) mod tcp_transport;
+pub(crate) mod time;
 mod traits;
 pub(crate) mod transport;
 pub use transport::TransportLifetime;
@@ -221,9 +224,20 @@ mod plan_tests {
         type Mode = crate::mode::LocalMode;
         type Sleep = LocalSleep;
 
+        fn now() -> Instant {
+            TestRuntime::now()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             LocalSleep {
                 inner: TestRuntime::sleep(duration),
+                _not_send: PhantomData,
+            }
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            LocalSleep {
+                inner: TestRuntime::sleep_until(deadline),
                 _not_send: PhantomData,
             }
         }
@@ -239,7 +253,15 @@ mod plan_tests {
         type Mode = crate::mode::SendMode;
         type Sleep = std::future::Ready<()>;
 
+        fn now() -> Instant {
+            Instant::now()
+        }
+
         fn sleep(_duration: Duration) -> Self::Sleep {
+            std::future::ready(())
+        }
+
+        fn sleep_until(_deadline: Instant) -> Self::Sleep {
             std::future::ready(())
         }
 
@@ -337,6 +359,13 @@ mod plan_tests {
             "local-only.example",
             "10.0.0.7:8080".parse().unwrap(),
         );
+        LocalOnlyRuntime::block_on(async {
+            let past = LocalOnlyRuntime::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(LocalOnlyRuntime::now);
+            LocalOnlyRuntime::sleep_until(past).await;
+        })
+        .unwrap();
     }
 
     #[test]
@@ -366,13 +395,17 @@ mod plan_tests {
 
     #[test]
     fn ready_plan_polled_after_deadline_returns_timeout() {
-        let addr: SocketAddr = "10.0.0.9:80".parse().unwrap();
-        let fut = ResolvePlan::ready(Ok(vec![addr]))
-            .with_deadline(Some(Instant::now() + Duration::from_millis(10)))
-            .drive::<LocalOnlyRuntime>();
-        std::thread::sleep(Duration::from_millis(20));
-        let err = LocalOnlyRuntime::block_on(fut).unwrap().unwrap_err();
-        assert!(matches!(err, AioductError::Timeout));
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        FakeLocalRuntime::enter(|rt| {
+            let addr: SocketAddr = "10.0.0.9:80".parse().unwrap();
+            let fut = ResolvePlan::ready(Ok(vec![addr]))
+                .with_deadline(Some(FakeLocalRuntime::now() + Duration::from_millis(10)))
+                .drive::<FakeLocalRuntime>();
+            rt.advance(Duration::from_millis(20));
+            let err = rt.block_on(fut).unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+        });
     }
 
     #[test]

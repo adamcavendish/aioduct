@@ -6,32 +6,66 @@ use crate::runtime::RuntimeCompletion;
 
 /// The overall clock starts once per request attempt. Each new connection
 /// acquisition starts its own connect clock, including after protocol fallback.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct AttemptTimeouts {
+    now: fn() -> Instant,
     connect: Option<Duration>,
     request: Option<(Instant, Duration)>,
 }
 
-impl AttemptTimeouts {
-    pub(crate) fn new(connect: Option<Duration>, total: Option<Duration>) -> Self {
+impl Default for AttemptTimeouts {
+    fn default() -> Self {
         Self {
+            now: Instant::now,
+            connect: None,
+            request: None,
+        }
+    }
+}
+
+impl AttemptTimeouts {
+    #[cfg(test)]
+    pub(crate) fn new(connect: Option<Duration>, total: Option<Duration>) -> Self {
+        Self::with_clock(Instant::now, connect, total)
+    }
+
+    pub(crate) fn for_runtime<R: RuntimeCompletion>(
+        connect: Option<Duration>,
+        total: Option<Duration>,
+    ) -> Self {
+        Self::with_clock(R::now, connect, total)
+    }
+
+    pub(crate) fn with_clock(
+        now: fn() -> Instant,
+        connect: Option<Duration>,
+        total: Option<Duration>,
+    ) -> Self {
+        Self {
+            now,
             connect,
-            request: total.map(|limit| (Instant::now(), limit)),
+            request: total.map(|limit| (now(), limit)),
         }
     }
 
     pub(crate) fn request_remaining(self) -> Option<Duration> {
+        let now = (self.now)();
         self.request
-            .map(|(start, limit)| limit.saturating_sub(start.elapsed()))
+            .map(|(start, limit)| limit.saturating_sub(now.saturating_duration_since(start)))
     }
 
-    pub(super) fn request_deadline(self) -> DispatchDeadline {
+    pub(crate) fn request_deadline(self) -> DispatchDeadline {
         DispatchDeadline {
+            now: self.now,
             end: self
                 .request
                 .and_then(|(start, limit)| start.checked_add(limit)),
             kind: DeadlineKind::Request,
         }
+    }
+
+    pub(super) fn no_recovery_deadline(self) -> DispatchDeadline {
+        DispatchDeadline::with_clock(self.now)
     }
 
     pub(super) fn recovery_deadline(
@@ -50,14 +84,15 @@ impl AttemptTimeouts {
 
     #[cfg(test)]
     pub(crate) fn start_connection(self) -> ConnectionDeadline {
-        self.start_connection_for(DispatchDeadline::default())
+        self.start_connection_for(DispatchDeadline::with_clock(self.now))
     }
 
     /// A fresh connect clock can start while an earlier send's first-byte
     /// deadline is still running. The pool needs that absolute deadline too.
     pub(super) fn start_connection_for(self, recovery: DispatchDeadline) -> ConnectionDeadline {
         ConnectionDeadline {
-            started: Instant::now(),
+            now: self.now,
+            started: (self.now)(),
             timeout: self.connect,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             pool_wait_end: None,
@@ -81,18 +116,40 @@ enum DeadlineKind {
 
 /// The earliest absolute deadline for the current phase of dispatch.
 /// Guards preparation only. A submitted request can have a final response ready.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DispatchDeadline {
+    now: fn() -> Instant,
     pub(crate) end: Option<Instant>,
     kind: DeadlineKind,
 }
 
+#[cfg(test)]
+impl Default for DispatchDeadline {
+    fn default() -> Self {
+        Self::with_clock(Instant::now)
+    }
+}
+
 impl DispatchDeadline {
+    fn with_clock(now: fn() -> Instant) -> Self {
+        Self {
+            now,
+            end: None,
+            kind: DeadlineKind::Request,
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn none_for_runtime<R: RuntimeCompletion>() -> Self {
+        Self::with_clock(R::now)
+    }
+
     fn with_earlier(self, other: Option<Instant>, kind: DeadlineKind) -> Self {
         if let Some(end) = other
             && self.end.is_none_or(|current| end < current)
         {
             return Self {
+                now: self.now,
                 end: Some(end),
                 kind,
             };
@@ -110,7 +167,7 @@ impl DispatchDeadline {
     }
 
     pub(super) fn check(self) -> Result<(), AioductError> {
-        if self.end.is_some_and(|end| Instant::now() >= end) {
+        if self.end.is_some_and(|end| (self.now)() >= end) {
             return Err(self.timeout_error());
         }
         Ok(())
@@ -158,6 +215,7 @@ impl<F: Future> Future for BeforeDispatch<F> {
 /// value is created only when dispatch starts a distinct fresh acquisition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnectionDeadline {
+    now: fn() -> Instant,
     started: Instant,
     timeout: Option<Duration>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -179,7 +237,7 @@ impl ConnectionDeadline {
         if self.pool_wait_end.is_some() {
             return self.pool_wait_end;
         }
-        Instant::now().checked_add(wait)
+        (self.now)().checked_add(wait)
     }
 
     pub(crate) fn acquisition_deadline(self) -> DispatchDeadline {
@@ -193,7 +251,7 @@ impl ConnectionDeadline {
         let Some(timeout) = self.timeout else {
             return Ok(None);
         };
-        let elapsed = self.started.elapsed();
+        let elapsed = (self.now)().saturating_duration_since(self.started);
         if elapsed >= timeout {
             return Err(AioductError::ConnectTimeout);
         }
@@ -285,6 +343,7 @@ mod tests {
     fn recovery_reports_the_earlier_of_two_expired_deadlines() {
         let end = Instant::now();
         let total = AttemptTimeouts {
+            now: Instant::now,
             connect: None,
             request: Some((end, Duration::ZERO)),
         }

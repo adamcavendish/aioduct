@@ -525,3 +525,60 @@ mod contract {
         build
     );
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn paused_tokio_system_discovery_follows_runtime_clock_not_wall_clock() {
+    use crate::runtime::{RuntimeCompletion, TokioRuntime};
+
+    // 1. Wall clock ahead of virtual deadline: paused Tokio time stays before
+    // `deadline` while real wall time sleeps past it; the lookup must still
+    // submit and succeed instead of failing with a wall-clock `TimedOut`.
+    let before_wall_sleep = TokioRuntime::now();
+    let mut still_valid = query();
+    still_valid.deadline = Some(before_wall_sleep + Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(40));
+    let (gate, started) = channel::unbounded();
+    let mut answers = GATE.set(&gate, || {
+        let mut answers = SystemResolver
+            .resolve_endpoints(still_valid)
+            .drive::<TokioRuntime>();
+        // Poll once without letting Tokio auto-advance paused time:
+        // wall clock is already past `deadline`, yet submission must proceed.
+        assert!(answers.next().now_or_never().is_none());
+        answers
+    });
+    drop(gate);
+    let (waker, wakes) = wake_signal();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut answers).poll_next(&mut cx).is_pending());
+    // Release the OS DNS worker and wait for it to wake the stream, still
+    // without auto-advancing Tokio's paused clock past `deadline`.
+    started.recv_blocking().unwrap().send(()).unwrap();
+    wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+    let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
+    assert!(matches!(
+        answer.outcome,
+        EndpointOutcome::Addresses(ref addrs) if !addrs.is_empty()
+    ));
+
+    // 2. Virtual clock ahead of wall clock: advance Tokio's paused clock far
+    // ahead, then submit a deadline behind `TokioRuntime::now()` (still far in
+    // the future on wall clock). It must time out immediately without reaching
+    // a worker thread.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let (gate, started) = channel::unbounded();
+    let mut expired = query();
+    expired.deadline = Some(TokioRuntime::now() - Duration::from_secs(1));
+    let mut expired_answers = GATE.set(&gate, || {
+        SystemResolver
+            .resolve_endpoints(expired)
+            .drive::<TokioRuntime>()
+    });
+    drop(gate);
+    assert!(matches!(
+        expired_answers.next().await,
+        Some(Err(AioductError::Timeout))
+    ));
+    assert!(started.is_closed() && started.is_empty());
+}

@@ -28,6 +28,7 @@ use crate::pool::scheduler::{
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::{DeadlineSleep, RaceDeadline, SleepUntil};
 use crate::runtime::transport::DialTicket;
 use crate::timeout::race_deadline;
 
@@ -62,7 +63,7 @@ impl Change {
 
     async fn wait<R: RuntimeCompletion>(self) {
         if let Some(until) = self.until {
-            let timer = R::sleep(until.saturating_duration_since(Instant::now()));
+            let timer = SleepUntil::<R>::new(until);
             let _ = race_deadline(self.listener, timer).await;
         } else {
             self.listener.await;
@@ -107,7 +108,7 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                let now = Instant::now();
+                let now = R::now();
                 let Ok(until) = state.members.claim_window(&self.key, member, now) else {
                     return Ok(self.skipped(&state, within, now));
                 };
@@ -145,7 +146,7 @@ impl<T> DialCandidates<T> {
                             let claimed =
                                 self.claim_current(&mut state, member, assignment, &mut effects);
                             Ok(claimed.map_or_else(
-                                || self.skipped(&state, within, Instant::now()),
+                                || self.skipped(&state, within, R::now()),
                                 Admission::Ready,
                             ))
                         }
@@ -202,10 +203,7 @@ impl<T> DialCandidates<T> {
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
-                let Ok(until) = state
-                    .members
-                    .claim_window(&self.key, member, Instant::now())
-                else {
+                let Ok(until) = state.members.claim_window(&self.key, member, R::now()) else {
                     return;
                 };
                 if state.closed {
@@ -280,7 +278,7 @@ impl<T> DialCandidates<T> {
         !state.closed
             && state
                 .members
-                .claim_window(&self.key, member, Instant::now())
+                .claim_window(&self.key, member, state.now())
                 .is_ok()
     }
 
@@ -288,7 +286,7 @@ impl<T> DialCandidates<T> {
         let state = self.pool.lock_state();
         if state.closed {
             Attempt::Fatal(io::Error::other("connection pool is closed").into())
-        } else if self.route_available(&state, within, Instant::now()) {
+        } else if self.route_available(&state, within, state.now()) {
             Attempt::SkipMember
         } else {
             Attempt::Reroute
@@ -313,7 +311,7 @@ impl<T> DialCandidates<T> {
         assignment: Assignment<T>,
         effects: &mut Effects<T>,
     ) -> Option<Acquired<T>> {
-        let now = Instant::now();
+        let now = state.now();
         if state.members.claim_window(&self.key, member, now).is_err() {
             state.return_assignment(assignment, effects);
             state.schedule(now, effects);
@@ -337,7 +335,7 @@ impl<T> DialCandidates<T> {
         if state.closed {
             return None;
         }
-        let now = Instant::now();
+        let now = state.now();
         let member = state
             .select_member(
                 &self.key,
@@ -369,7 +367,8 @@ impl<T> DialCandidates<T> {
             let mut state = self.pool.lock_state();
             if state.waiting.contains_key(&capacity) {
                 effects.insert_changed(capacity.clone());
-                state.schedule(Instant::now(), &mut effects);
+                let now = state.now();
+                state.schedule(now, &mut effects);
             }
             self.claim_warm(&mut state, &capacity, Some(exclude), within, &mut effects)
         };
@@ -427,14 +426,16 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let mut connect = pin!(connect);
         if let Some((started, tcp)) = fallback {
             let delay = async {
-                if let Ok(at) = started.await {
-                    R::sleep(HAPPY_EYEBALLS_DELAY.saturating_sub(at.elapsed())).await;
+                if let Ok(at) = started.await
+                    && let Some(sleep) = DeadlineSleep::<R>::for_elapsed(at, HAPPY_EYEBALLS_DELAY)
+                {
+                    sleep.await;
                 }
             };
             match race_deadline(connect.as_mut(), delay).await {
                 Some(result) => return ControlFlow::Continue(result),
                 None => {
-                    if tcp.stalled_at(Instant::now())
+                    if tcp.stalled_at(R::now())
                         && let Some(sender) = self.warm(member, None)
                     {
                         return ControlFlow::Break(sender);
@@ -477,7 +478,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let dial = |resource, member: PoolMember, index, mut started: AttemptStart| {
             let (won, spawn, connect, report) = (&won, &spawn, &connect, &report);
             let Acquired::Dial(reservation) = resource else {
-                let _ = won.set(Instant::now());
+                let _ = won.set(R::now());
                 return ControlFlow::Break(Winner::Warm(resource));
             };
             ControlFlow::Continue(async move {
@@ -554,7 +555,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     }
                 };
                 if track && !solo {
-                    let _ = won.set(Instant::now());
+                    let _ = won.set(R::now());
                 }
                 Attempt::Connected(winner)
             })
@@ -575,8 +576,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let budget = deadline.acquisition_deadline();
         let guarded = budget.before_dispatch(race);
         let result = if let Some(end) = budget.end {
-            let timer = R::sleep(end.saturating_duration_since(Instant::now()));
-            race_deadline(guarded, timer)
+            RaceDeadline::<R, _>::new(end, guarded)
                 .await
                 .unwrap_or_else(|| Err(budget.timeout_error()))
         } else {
