@@ -3,7 +3,7 @@
 
 use std::sync::Barrier;
 
-use aioduct_dpdk::{DpdkEalConfig, DpdkError, DpdkPortConfig, DpdkRuntime, MemoryMode};
+use aioduct_dpdk::{AioductDpdkError, DpdkEalConfig, DpdkPortConfig, DpdkRuntime, MemoryMode};
 use aioduct_dpdk_net::{PacketDevice, TxPacket};
 
 #[test]
@@ -27,7 +27,7 @@ fn concurrent_open_claims_one_port_and_eal_cleanup_is_terminal() {
     assert!(
         results
             .iter()
-            .any(|r| matches!(r, Err(DpdkError::InvalidConfig(_))))
+            .any(|r| matches!(r, Err(AioductDpdkError::InvalidConfig(_))))
     );
 
     // Exercise the inline mbuf and burst APIs and the port counters across DPDK ABIs.
@@ -45,6 +45,6 @@ fn concurrent_open_claims_one_port_and_eal_cleanup_is_terminal() {
     drop(results);
     assert!(matches!(
         DpdkRuntime::init(&config),
-        Err(DpdkError::AlreadyInitialized)
+        Err(AioductDpdkError::AlreadyInitialized)
     ));
 }

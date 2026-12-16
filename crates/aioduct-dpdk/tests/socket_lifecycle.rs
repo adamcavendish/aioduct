@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use aioduct::H3UdpSocketFactory;
 use aioduct_dpdk::{
-    DpdkError, DpdkWorker, FlowHook, HybridH3SocketFactory, HybridUdpSocket, NoopFlowHook, PollMode,
+    AioductDpdkError, DpdkWorker, FlowHook, HybridH3SocketFactory, HybridUdpSocket, NoopFlowHook,
+    PollMode,
 };
 use aioduct_dpdk_net::{
     DpdkUdpSocket, LinkProfile, MacAddr, NetConfig, NetStack, OffloadCaps, PacketDevice, RxPacket,
@@ -124,7 +125,7 @@ struct Recorder {
 }
 
 impl FlowHook for Recorder {
-    fn on_bind_udp(&self, p: u16) -> Result<(), DpdkError> {
+    fn on_bind_udp(&self, p: u16) -> Result<(), AioductDpdkError> {
         self.events.lock().unwrap().push(format!("bind({p})"));
         self.stage.fetch_add(1, SeqCst);
         Ok(())

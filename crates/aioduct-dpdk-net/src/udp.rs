@@ -14,7 +14,7 @@ use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::arp::ArpTable;
-use crate::error::NetError;
+use crate::error::AioductDpdkNetError;
 
 /// Inbound UDP datagram delivered from the packet engine to a [`DpdkUdpSocket`].
 ///
@@ -409,7 +409,7 @@ impl UdpPoller for DpdkUdpPoller {
 }
 
 impl DpdkUdpSocket {
-    /// Queue UDP datagrams, reporting [`NetError::DatagramTooLarge`] when a
+    /// Queue UDP datagrams, reporting [`AioductDpdkNetError::DatagramTooLarge`] when a
     /// segment exceeds the interface MTU. The Quinn [`AsyncUdpSocket`]
     /// adapter additionally handles MTU discovery probes as packet loss.
     pub fn try_send_datagrams(&self, transmit: &Transmit<'_>) -> io::Result<()> {
@@ -447,7 +447,7 @@ impl DpdkUdpSocket {
             let payload_len = seg_size;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                NetError::DatagramTooLarge {
+                AioductDpdkNetError::DatagramTooLarge {
                     payload_len,
                     max_payload_len,
                 },
@@ -544,8 +544,10 @@ impl AsyncUdpSocket for DpdkUdpSocket {
             Err(error)
                 if transmit.segment_size.is_none()
                     && matches!(
-                        error.get_ref().and_then(|e| e.downcast_ref::<NetError>()),
-                        Some(NetError::DatagramTooLarge {
+                        error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<AioductDpdkNetError>()),
+                        Some(AioductDpdkNetError::DatagramTooLarge {
                             payload_len: 1201..=65507,
                             max_payload_len: 1200..
                         })
@@ -805,13 +807,16 @@ impl UdpPortTable {
     }
 
     /// Bind a specific UDP port (`Some(port)`) or allocate a free ephemeral port (`None`).
-    pub fn bind(&mut self, requested_port: Option<u16>) -> Result<DpdkUdpSocket, NetError> {
+    pub fn bind(
+        &mut self,
+        requested_port: Option<u16>,
+    ) -> Result<DpdkUdpSocket, AioductDpdkNetError> {
         self.reap_closed();
         let port = match requested_port {
             Some(0) | None => self.alloc_ephemeral()?,
             Some(p) => {
                 if self.slots.contains_key(&p) {
-                    return Err(NetError::PortInUse { port: p });
+                    return Err(AioductDpdkNetError::PortInUse { port: p });
                 }
                 p
             }
@@ -956,7 +961,7 @@ impl UdpPortTable {
         self.slots.keys().copied().collect()
     }
 
-    fn alloc_ephemeral(&mut self) -> Result<u16, NetError> {
+    fn alloc_ephemeral(&mut self) -> Result<u16, AioductDpdkNetError> {
         let span = usize::from(self.ephemeral_end.saturating_sub(self.ephemeral_start)) + 1;
         for _ in 0..span {
             let candidate = self.next_ephemeral;
@@ -969,7 +974,7 @@ impl UdpPortTable {
                 return Ok(candidate);
             }
         }
-        Err(NetError::EphemeralPortsExhausted)
+        Err(AioductDpdkNetError::EphemeralPortsExhausted)
     }
 }
 

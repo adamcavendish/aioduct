@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 use aioduct::HttpEngine;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
 use aioduct_dpdk::{
-    DpdkEalConfig, DpdkError, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream, DpdkWorker,
-    HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode, PortOwnershipMode,
-    pin_current_thread, read_linux_proc_arp, split_port_range,
+    AioductDpdkError, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream,
+    DpdkWorker, HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
+    PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{ArpTable, MacAddr, NetConfig};
 use bytes::Bytes;
@@ -623,7 +623,7 @@ fn make_client_tls(args: &Args) -> Result<Option<aioduct::tls::RustlsConnector>,
     Ok(Some(aioduct::tls::RustlsConnector::new(Arc::new(cfg))))
 }
 
-fn init_dpdk(args: &Args) -> Result<(DpdkRuntime, Arc<DpdkPort>), DpdkError> {
+fn init_dpdk(args: &Args) -> Result<(DpdkRuntime, Arc<DpdkPort>), AioductDpdkError> {
     let memory = if args.hugepages {
         MemoryMode::HugePages {
             file_prefix: args.file_prefix.clone(),

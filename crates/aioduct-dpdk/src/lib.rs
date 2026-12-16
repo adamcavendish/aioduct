@@ -34,7 +34,7 @@ pub use config::{
     DpdkEalConfig, DpdkPortConfig, Ipv4Cidr, MemoryMode, OffloadOverrides, PortOwnershipMode,
     parse_proc_arp, split_port_range,
 };
-pub use error::DpdkError;
+pub use error::AioductDpdkError;
 pub use hybrid::{HybridH3SocketFactory, HybridUdpSocket};
 pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin_current_thread};
 #[cfg(all(target_os = "linux", feature = "dpdk"))]

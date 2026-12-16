@@ -12,7 +12,7 @@ use quinn::udp::EcnCodepoint;
 use crate::arp::{ArpLookup, ArpTable, PendingUdp};
 use crate::checksum::ipv4_header_checksum;
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxPacket};
-use crate::error::NetError;
+use crate::error::AioductDpdkNetError;
 use crate::tcp::tcb::{MAX_SAFE_TSO_PAYLOAD, OutboundTcpSegment};
 use crate::tcp::{
     DpdkTcpConnect, DpdkTcpListener, TcpConfig, TcpPortEvent, TcpState, TcpTable, TcpTuple,
@@ -82,32 +82,38 @@ impl NetConfig {
     }
 
     /// Validate configuration invariants.
-    pub fn validate(&self) -> Result<(), NetError> {
+    pub fn validate(&self) -> Result<(), AioductDpdkNetError> {
         if self.prefix_len > 32 {
-            return Err(NetError::InvalidConfig("IPv4 prefix_len must be <= 32"));
+            return Err(AioductDpdkNetError::InvalidConfig(
+                "IPv4 prefix_len must be <= 32",
+            ));
         }
         if *self.ephemeral_ports.start() == 0
             || self.ephemeral_ports.start() > self.ephemeral_ports.end()
         {
-            return Err(NetError::InvalidConfig("invalid ephemeral port range"));
+            return Err(AioductDpdkNetError::InvalidConfig(
+                "invalid ephemeral port range",
+            ));
         }
         if let Some(vid) = self.vlan_id
             && vid > 4095
         {
-            return Err(NetError::InvalidConfig("802.1Q VLAN ID must be <= 4095"));
+            return Err(AioductDpdkNetError::InvalidConfig(
+                "802.1Q VLAN ID must be <= 4095",
+            ));
         }
         if self.tcp.rx_buffer_bytes == 0 || self.tcp.tx_buffer_bytes == 0 {
-            return Err(NetError::InvalidConfig(
+            return Err(AioductDpdkNetError::InvalidConfig(
                 "TCP buffer sizes must be greater than zero",
             ));
         }
         if self.tcp.listen_backlog == 0 {
-            return Err(NetError::InvalidConfig(
+            return Err(AioductDpdkNetError::InvalidConfig(
                 "TCP listen backlog must be greater than zero",
             ));
         }
         if self.tcp.max_tso_payload > MAX_SAFE_TSO_PAYLOAD {
-            return Err(NetError::InvalidConfig(
+            return Err(AioductDpdkNetError::InvalidConfig(
                 "TCP max_tso_payload exceeds IPv4 u16 frame length limit",
             ));
         }
@@ -258,12 +264,12 @@ pub struct NetStack<D: PacketDevice> {
 
 impl<D: PacketDevice> NetStack<D> {
     /// Create a new [`NetStack`] owning `device`.
-    pub fn new(device: D, config: NetConfig) -> Result<Self, NetError> {
+    pub fn new(device: D, config: NetConfig) -> Result<Self, AioductDpdkNetError> {
         config.validate()?;
         let mtu = device.mtu();
         let min_ip_len = (IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16;
         if mtu <= min_ip_len {
-            return Err(NetError::InvalidConfig(
+            return Err(AioductDpdkNetError::InvalidConfig(
                 "device MTU too small for IPv4/UDP/TCP",
             ));
         }
@@ -298,7 +304,9 @@ impl<D: PacketDevice> NetStack<D> {
             let mut routes = ArpTable::new(config.local_ip, config.prefix_len, config.gateway);
             for &(ip, mac) in &config.static_neighbors {
                 if mac == MacAddr::ZERO || mac.is_broadcast() {
-                    return Err(NetError::InvalidConfig("invalid static next-hop MAC"));
+                    return Err(AioductDpdkNetError::InvalidConfig(
+                        "invalid static next-hop MAC",
+                    ));
                 }
                 routes.insert_static(ip, mac);
             }
@@ -357,7 +365,7 @@ impl<D: PacketDevice> NetStack<D> {
     }
 
     /// Bind a local UDP socket (`Some(port)` for fixed port, `None` for ephemeral port).
-    pub fn bind_udp(&mut self, port: Option<u16>) -> Result<DpdkUdpSocket, NetError> {
+    pub fn bind_udp(&mut self, port: Option<u16>) -> Result<DpdkUdpSocket, AioductDpdkNetError> {
         let socket = self.udp.bind(port)?;
         let bound = socket.bound_addr().port();
         self.paths.recent.retain(|sent| sent.path.0 != bound);
@@ -383,7 +391,10 @@ impl<D: PacketDevice> NetStack<D> {
     }
 
     /// Bind a passive TCP listener (`Some(port)` for fixed port, `None` for ephemeral port).
-    pub fn listen_tcp(&mut self, port: Option<u16>) -> Result<DpdkTcpListener, NetError> {
+    pub fn listen_tcp(
+        &mut self,
+        port: Option<u16>,
+    ) -> Result<DpdkTcpListener, AioductDpdkNetError> {
         self.tcp.listen(port)
     }
 
@@ -392,7 +403,7 @@ impl<D: PacketDevice> NetStack<D> {
         &mut self,
         remote: SocketAddrV4,
         local_port: Option<u16>,
-    ) -> Result<DpdkTcpConnect, NetError> {
+    ) -> Result<DpdkTcpConnect, AioductDpdkNetError> {
         match self.connect_tcp_with_hook(remote, local_port, |_| Ok::<(), Infallible>(()))? {
             Ok(conn) => Ok(conn),
             Err(never) => match never {},
@@ -409,11 +420,11 @@ impl<D: PacketDevice> NetStack<D> {
         remote: SocketAddrV4,
         local_port: Option<u16>,
         install_flow: impl FnOnce(TcpTuple) -> Result<(), E>,
-    ) -> Result<Result<DpdkTcpConnect, E>, NetError> {
+    ) -> Result<Result<DpdkTcpConnect, E>, AioductDpdkNetError> {
         if !self.device.receives_arp() {
             let next_hop = self.arp.next_hop(*remote.ip());
             if self.arp.lookup_pinned(next_hop).is_none() {
-                return Err(NetError::NeighborUnreachable { next_hop });
+                return Err(AioductDpdkNetError::NeighborUnreachable { next_hop });
             }
         }
         let mut scratch = mem::take(&mut self.tx_tcp_scratch);
@@ -432,7 +443,7 @@ impl<D: PacketDevice> NetStack<D> {
         let Some(local_addr) = conn.local_addr() else {
             scratch.clear();
             self.tx_tcp_scratch = scratch;
-            return Err(NetError::InvalidConfig(
+            return Err(AioductDpdkNetError::InvalidConfig(
                 "active TCP connect future missing local address",
             ));
         };
