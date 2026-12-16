@@ -212,6 +212,13 @@ impl CheckConfig {
                 .strip_prefix(&self.package)
                 .is_some_and(|rest| rest.starts_with("::"))
     }
+
+    fn is_bundled_binary(&self, suite_key: &str) -> bool {
+        suite_key
+            .strip_prefix(&self.package)
+            .and_then(|rest| rest.strip_prefix("::"))
+            .is_some_and(|bin| bin == "integration" || bin.starts_with("integration_"))
+    }
 }
 
 type GroupKey = (String, String, Capability);
@@ -578,46 +585,74 @@ fn verify_matrix(
     }
 
     let mut index = ContractIndex::default();
+    let mut discovered_suites: BTreeSet<String> = BTreeSet::new();
+    let mut runnable_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for (suite_key, suite) in &list.rust_suites {
         if !config.belongs_to_package(suite_key) {
             continue;
         }
+        let bundled = config.is_bundled_binary(suite_key);
+        if !bundled {
+            discovered_suites.insert(suite_key.clone());
+        }
         for (test_name, testcase) in &suite.testcases {
-            match parse_contract_path(test_name) {
+            let (logical_suite_key, scoped_test_name) = if bundled {
+                match test_name.split_once("::") {
+                    Some((CONTRACT_SEGMENT, _)) => {
+                        violations.push(format!(
+                            "{suite_key}: contract test `{test_name}` must live inside a top-level suite module"
+                        ));
+                        continue;
+                    }
+                    Some((module_suite, rest)) => (config.suite_key(module_suite), rest),
+                    None => (suite_key.clone(), test_name.as_str()),
+                }
+            } else {
+                (suite_key.clone(), test_name.as_str())
+            };
+
+            discovered_suites.insert(logical_suite_key.clone());
+            if !testcase.ignored && testcase.filter_match.status == "matches" {
+                *runnable_counts
+                    .entry(logical_suite_key.clone())
+                    .or_default() += 1;
+            }
+
+            match parse_contract_path(scoped_test_name) {
                 Ok(None) => {}
                 Ok(Some(path)) => {
                     if testcase.ignored {
                         violations.push(format!(
-                            "{suite_key}: contract test `{test_name}` must not be ignored"
+                            "{logical_suite_key}: contract test `{scoped_test_name}` must not be ignored"
                         ));
                         continue;
                     }
                     if testcase.filter_match.status != "matches" {
                         violations.push(format!(
-                            "{suite_key}: contract test `{test_name}` was filtered out (`{}`)",
+                            "{logical_suite_key}: contract test `{scoped_test_name}` was filtered out (`{}`)",
                             testcase.filter_match.status
                         ));
                         continue;
                     }
                     if !enabled_runtimes.contains(&path.runtime) {
                         violations.push(format!(
-                            "{suite_key}: contract test `{test_name}` targets disabled runtime `{}`",
+                            "{logical_suite_key}: contract test `{scoped_test_name}` targets disabled runtime `{}`",
                             path.runtime
                         ));
                         continue;
                     }
                     if !path.capability.is_enabled(&config.features) {
                         violations.push(format!(
-                            "{suite_key}: contract test `{test_name}` targets disabled capability `{}`",
+                            "{logical_suite_key}: contract test `{scoped_test_name}` targets disabled capability `{}`",
                             path.capability
                         ));
                         continue;
                     }
-                    index.insert(suite_key, path);
+                    index.insert(&logical_suite_key, path);
                 }
                 Err(error) => {
-                    violations.push(format!("{suite_key}: {error}"));
+                    violations.push(format!("{logical_suite_key}: {error}"));
                 }
             }
         }
@@ -647,11 +682,11 @@ fn verify_matrix(
         }
     }
 
-    for binary in &config.required_suites {
-        let suite_key = config.suite_key(binary);
-        if !list.rust_suites.contains_key(&suite_key) {
+    for suite_name in &config.required_suites {
+        let suite_key = config.suite_key(suite_name);
+        if !discovered_suites.contains(&suite_key) {
             violations.push(format!(
-                "missing required test binary `{suite_key}` in nextest discovery output"
+                "missing required test suite `{suite_key}` in nextest discovery output"
             ));
             continue;
         }
@@ -666,10 +701,10 @@ fn verify_matrix(
 
     if Capability::Tls.is_enabled(&config.features) {
         let tls_suite_key = config.suite_key("tls");
-        let has_tls_suite = list.rust_suites.contains_key(&tls_suite_key);
+        let has_tls_suite = discovered_suites.contains(&tls_suite_key);
         if !has_tls_suite {
             violations.push(format!(
-                "missing required TLS test binary `{tls_suite_key}` in nextest discovery output while `rustls` is enabled"
+                "missing required TLS test suite `{tls_suite_key}` in nextest discovery output while `rustls` is enabled"
             ));
         }
         for runtime in &enabled_runtimes {
@@ -688,10 +723,10 @@ fn verify_matrix(
 
     if Capability::Dns.is_enabled(&config.features) {
         let dns_suite_key = config.suite_key("dns");
-        let has_dns_suite = list.rust_suites.contains_key(&dns_suite_key);
+        let has_dns_suite = discovered_suites.contains(&dns_suite_key);
         if !has_dns_suite {
             violations.push(format!(
-                "missing required DNS test binary `{dns_suite_key}` in nextest discovery output while `dns` is enabled"
+                "missing required DNS test suite `{dns_suite_key}` in nextest discovery output while `dns` is enabled"
             ));
         }
         for runtime in &enabled_runtimes {
@@ -728,23 +763,14 @@ fn verify_matrix(
         && matches!(isolated_rt, Runtime::Smol | Runtime::Compio)
     {
         let integration_key = config.suite_key(&format!("{isolated_rt}_integration"));
-        match list.rust_suites.get(&integration_key) {
-            None => violations.push(format!(
-                "missing isolated runtime integration binary `{integration_key}`"
-            )),
-            Some(suite) => {
-                let runnable: Vec<&str> = suite
-                    .testcases
-                    .iter()
-                    .filter(|(_, tc)| !tc.ignored && tc.filter_match.status == "matches")
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if runnable.is_empty() {
-                    violations.push(format!(
-                        "{integration_key}: no runnable tests discovered for isolated `{isolated_rt}` build"
-                    ));
-                }
-            }
+        if !discovered_suites.contains(&integration_key) {
+            violations.push(format!(
+                "missing isolated runtime integration suite `{integration_key}`"
+            ));
+        } else if runnable_counts.get(&integration_key).copied().unwrap_or(0) == 0 {
+            violations.push(format!(
+                "{integration_key}: no runnable tests discovered for isolated `{isolated_rt}` build"
+            ));
         }
     }
 
@@ -1000,7 +1026,7 @@ mod tests {
         assert!(
             violations
                 .iter()
-                .any(|msg| msg.contains("missing required TLS test binary `aioduct::tls`")),
+                .any(|msg| msg.contains("missing required TLS test suite `aioduct::tls`")),
             "unexpected violations: {violations:?}"
         );
 
@@ -1213,7 +1239,7 @@ mod tests {
         assert!(
             violations
                 .iter()
-                .any(|msg| msg.contains("missing required DNS test binary `aioduct::dns`")),
+                .any(|msg| msg.contains("missing required DNS test suite `aioduct::dns`")),
             "unexpected violations: {violations:?}"
         );
 
@@ -1277,5 +1303,154 @@ mod tests {
         let dns_only = resolve_features("dns");
         assert!(dns_only.contains("dns"));
         assert!(!dns_only.contains("tokio"));
+    }
+
+    #[test]
+    fn validates_bundled_integration_binaries_and_isolated_runtime_modules() {
+        let bundled = NextestList {
+            rust_suites: BTreeMap::from([
+                (
+                    "aioduct::integration_client".to_owned(),
+                    suite(&[
+                        (
+                            "basic_requests::multi_runtime::contract::tokio::core::basic_get",
+                            false,
+                        ),
+                        (
+                            "basic_requests::multi_runtime::contract::smol::core::basic_get",
+                            false,
+                        ),
+                        (
+                            "basic_requests::multi_runtime::contract::compio::core::basic_get",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::tokio::core::follows_302",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::smol::core::follows_302",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::compio::core::follows_302",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::tokio::tls::https_only",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::smol::tls::https_only",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::compio::tls::https_only",
+                            false,
+                        ),
+                    ]),
+                ),
+                (
+                    "aioduct::integration_transport".to_owned(),
+                    suite(&[
+                        (
+                            "tls::multi_runtime::contract::tokio::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "tls::multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "tls::multi_runtime::contract::compio::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "transport::dns_tests::contract::tokio::core::localhost",
+                            false,
+                        ),
+                        (
+                            "transport::dns_tests::contract::smol::core::localhost",
+                            false,
+                        ),
+                        (
+                            "transport::dns_tests::contract::compio::core::localhost",
+                            false,
+                        ),
+                    ]),
+                ),
+            ]),
+        };
+
+        let config = all_runtimes_config();
+        let (baseline_index, summary) = verify_matrix(&bundled, &config).unwrap();
+        assert_eq!(summary.total_contract_tests, 15);
+        assert_eq!(summary.groups, 5);
+
+        let isolated_config = CheckConfig {
+            package: "aioduct".to_owned(),
+            features: resolve_features("wasmtime,smol,rustls,rustls-ring"),
+            required_suites: vec![
+                "basic_requests".to_owned(),
+                "redirects".to_owned(),
+                "transport".to_owned(),
+            ],
+        };
+        let isolated_bundled = NextestList {
+            rust_suites: BTreeMap::from([
+                (
+                    "aioduct::integration_client".to_owned(),
+                    suite(&[
+                        (
+                            "basic_requests::multi_runtime::contract::smol::core::basic_get",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::smol::core::follows_302",
+                            false,
+                        ),
+                        (
+                            "redirects::multi_runtime::contract::smol::tls::https_only",
+                            false,
+                        ),
+                    ]),
+                ),
+                (
+                    "aioduct::integration_transport".to_owned(),
+                    suite(&[
+                        (
+                            "tls::multi_runtime::contract::smol::tls::custom_ca_https_get_http1",
+                            false,
+                        ),
+                        (
+                            "transport::dns_tests::contract::smol::core::localhost",
+                            false,
+                        ),
+                    ]),
+                ),
+                (
+                    "aioduct::integration_http".to_owned(),
+                    suite(&[("smol_integration::explicit_h3_unsupported", false)]),
+                ),
+            ]),
+        };
+        let (isolated_index, _) = verify_matrix(&isolated_bundled, &isolated_config).unwrap();
+        assert_eq!(
+            verify_against_baseline(&isolated_index, &isolated_config, &baseline_index, &config)
+                .unwrap(),
+            5
+        );
+
+        let mut missing_smol_module = isolated_bundled;
+        missing_smol_module
+            .rust_suites
+            .remove("aioduct::integration_http");
+        let violations = verify_matrix(&missing_smol_module, &isolated_config).unwrap_err();
+        assert!(
+            violations.iter().any(|msg| msg.contains(
+                "missing isolated runtime integration suite `aioduct::smol_integration`"
+            )),
+            "unexpected violations: {violations:?}"
+        );
     }
 }

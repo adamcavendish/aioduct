@@ -65,7 +65,9 @@ async fn forward_all_ingress_versions_canonicalize_to_http11() {
         http::Version::HTTP_3,
     ] {
         let response = client
-            .forward(crate::common::valid_forward_request(empty_request(ingress)))
+            .forward(crate::forwarding::common::valid_forward_request(
+                empty_request(ingress),
+            ))
             .upstream(upstream.clone())
             .send()
             .await
@@ -80,9 +82,9 @@ async fn forward_unrelated_hook_does_not_pin_the_ingress_protocol() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_3,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_3),
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| {
             parts
@@ -108,9 +110,9 @@ async fn forward_http3_ingress_canonicalizes_to_h2c() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_3,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_3),
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -141,9 +143,9 @@ async fn forward_hook_uri_is_finalized_after_upstream_rewrite() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(format!("http://{addr}/base").parse::<http::Uri>().unwrap())
         .on_request(|parts| {
             parts.uri = "/hooked?q=yes".parse().unwrap();
@@ -163,9 +165,9 @@ async fn invalid_post_hook_protocol_metadata_fails_before_io() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
     let error = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| {
             parts
@@ -252,9 +254,9 @@ async fn forward_exact_tls_protocols_reuse_only_compatible_negotiated_connection
         .unwrap();
 
     let auto = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(upstream.clone())
         .send()
         .await
@@ -262,9 +264,9 @@ async fn forward_exact_tls_protocols_reuse_only_compatible_negotiated_connection
     assert_eq!(auto.text().await.unwrap(), "HTTP/2.0");
 
     let exact_h1 = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_2,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_2),
+        ))
         .upstream(upstream.clone())
         .on_request(|parts| parts.version = http::Version::HTTP_11)
         .send()
@@ -274,9 +276,9 @@ async fn forward_exact_tls_protocols_reuse_only_compatible_negotiated_connection
 
     for _ in 0..2 {
         let exact_h2 = client
-            .forward(crate::common::valid_forward_request(empty_request(
-                http::Version::HTTP_11,
-            )))
+            .forward(crate::forwarding::common::valid_forward_request(
+                empty_request(http::Version::HTTP_11),
+            ))
             .upstream(upstream.clone())
             .on_request(|parts| parts.version = http::Version::HTTP_2)
             .send()
@@ -310,9 +312,9 @@ async fn forward_negotiated_https_h2_uses_https_scheme() {
         HttpEngine::builder().tls(connector).build().unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -345,9 +347,9 @@ async fn forward_hook_authority_rewrites_host_to_final_authority() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream("http://original.invalid".parse::<http::Uri>().unwrap())
         .on_request(move |parts| parts.uri = final_uri.clone())
         .send()
@@ -372,9 +374,9 @@ async fn forward_h2c_to_https_fails_before_io() {
         .build()
         .unwrap();
     let error = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -404,9 +406,9 @@ async fn forward_exact_http2_rejects_http11_only_tls_upstream() {
         HttpEngine::builder().tls(connector).build().unwrap();
 
     let error = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -443,9 +445,9 @@ async fn forward_hook_can_select_exact_http3() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request(
-            http::Version::HTTP_11,
-        )))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(http::Version::HTTP_11),
+        ))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()

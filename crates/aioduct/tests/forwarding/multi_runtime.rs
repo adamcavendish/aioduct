@@ -21,7 +21,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::common::{LoopbackThread, valid_forward_request};
+use crate::forwarding::common::{LoopbackThread, valid_forward_request};
 
 const STALLED_UPLOAD_LENGTH: u64 = 65_536;
 const FIRST_CHUNK: &[u8] = b"first-chunk";

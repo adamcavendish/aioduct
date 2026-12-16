@@ -17,7 +17,7 @@ use http_body_util::Full;
 use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
 
-use crate::common::LoopbackThread;
+use crate::forwarding::common::LoopbackThread;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_GREETING: &[u8] = b"upstream-to-downstream";
@@ -619,7 +619,7 @@ macro_rules! forwarding_upgrades_contract {
                     hyper_shutdown, open_raw_h1_upgrade, send_report, start_h1_upgrade_upstream,
                     start_h2_connect_echo_server, start_reusable_upgrade_server,
                 };
-                use crate::common::valid_forward_request;
+                use crate::forwarding::common::valid_forward_request;
 
                 #[test]
                 fn rejects_invalid_or_hook_mutated_connect_protocol_before_io() {
@@ -1304,7 +1304,7 @@ macro_rules! forwarding_upgrades_contract {
                 use super::super::super::{
                     assert_upgrade_echo, await_with_timeout, start_tls_h2_connect_echo_server,
                 };
-                use crate::common::valid_forward_request;
+                use crate::forwarding::common::valid_forward_request;
 
                 fn assert_tls_h2_connect(
                     expected_protocol: Option<&'static str>,

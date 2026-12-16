@@ -10,6 +10,7 @@ readme = "../../README.md"
 keywords = ["http", "client", "async", "hyper", "rustls"]
 categories = ["network-programming", "web-programming::http-client"]
 exclude = ["docs/", "target/"]
+autotests = false
 
 [features]
 default = []
@@ -153,6 +154,18 @@ time.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "test-util", "macros", "io-util", "sync"] }
 tokio-rustls.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[test]]
+name = "integration_http"
+path = "tests/integration_http.rs"
+
+[[test]]
+name = "integration_transport"
+path = "tests/integration_transport.rs"
+
+[[test]]
+name = "integration_client"
+path = "tests/integration_client.rs"
 
 [package.metadata.docs.rs]
 features = [

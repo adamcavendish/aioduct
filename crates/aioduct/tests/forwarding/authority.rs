@@ -80,7 +80,7 @@ async fn forward_preserve_host_sets_http2_authority() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -121,7 +121,7 @@ async fn forward_preserve_host_uses_inbound_http2_authority_without_host() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -159,7 +159,7 @@ async fn forward_http2_normalizes_equivalent_default_port_host() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .preserve_host()
         .h2c()
@@ -194,7 +194,7 @@ async fn forward_h1_absolute_form_ignores_mismatched_host() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .preserve_host()
         .send()
@@ -235,7 +235,7 @@ async fn forward_preserve_host_sets_negotiated_http2_authority() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -276,7 +276,7 @@ async fn forward_hook_host_sets_negotiated_http2_authority() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -331,7 +331,7 @@ async fn forward_preserve_host_sets_http3_authority() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -375,7 +375,7 @@ async fn forward_preserve_host_uses_inbound_http3_authority_without_host() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -420,7 +420,7 @@ async fn forward_hook_host_sets_http3_authority() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -460,7 +460,7 @@ async fn forward_preserve_host_signature_covers_http1_wire_authority() {
         .unwrap();
 
     client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .preserve_host()
         .send()
@@ -491,7 +491,7 @@ async fn forward_preserve_host_signature_covers_negotiated_http2_wire_authority(
         .unwrap();
 
     client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -526,7 +526,7 @@ async fn forward_preserve_host_signature_covers_exact_http2_wire_authority() {
         .unwrap();
 
     client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -563,7 +563,7 @@ async fn forward_preserve_host_signature_covers_http3_wire_authority() {
         .unwrap();
 
     client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()

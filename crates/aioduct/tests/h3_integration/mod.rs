@@ -1,5 +1,3 @@
-#![cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
-
 use std::time::Duration;
 
 use bytes::Bytes;

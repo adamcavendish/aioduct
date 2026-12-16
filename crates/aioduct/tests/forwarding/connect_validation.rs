@@ -364,7 +364,7 @@ async fn forward_h2_connect_rejects_success_statuses_without_upgrade_support() {
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             HttpEngine::<TokioRuntime, TcpConnector>::new()
-                .forward(crate::common::valid_forward_request(request))
+                .forward(crate::forwarding::common::valid_forward_request(request))
                 .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
                 .h2c()
                 .send(),
@@ -488,7 +488,9 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
         .body(Full::new(Bytes::new()))
         .unwrap();
     let warm = client
-        .forward(crate::common::valid_forward_request(warm_request))
+        .forward(crate::forwarding::common::valid_forward_request(
+            warm_request,
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -510,7 +512,7 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
             .body(Full::new(Bytes::new()))
             .unwrap();
         client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
             .send()
@@ -523,7 +525,7 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
         .body(Full::new(Bytes::new()))
         .unwrap();
     let connect = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send();
@@ -547,7 +549,9 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         client
-            .forward(crate::common::valid_forward_request(next_request))
+            .forward(crate::forwarding::common::valid_forward_request(
+                next_request,
+            ))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
             .send(),
@@ -581,7 +585,7 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(
                 format!("https://127.0.0.1:{}", addr.port())
                     .parse::<http::Uri>()

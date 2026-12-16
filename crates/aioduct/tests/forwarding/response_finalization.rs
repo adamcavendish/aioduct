@@ -132,7 +132,9 @@ async fn forward_response_signature_covers_response_hook_and_strips_hop_by_hop()
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -214,7 +216,9 @@ async fn forward_response_content_digest_is_signed_and_preserves_body() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -270,7 +274,9 @@ async fn forward_response_content_digest_rejects_body_over_limit() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -296,7 +302,9 @@ async fn forward_response_content_digest_rejects_connect_before_upstream() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream("http://127.0.0.1:9".parse::<http::Uri>().unwrap())
         .response_content_digest(1024)
         .send()
@@ -341,7 +349,9 @@ async fn forward_response_content_digest_preserves_existing_field() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -392,7 +402,9 @@ async fn forward_response_content_digest_skips_head_response() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -439,7 +451,9 @@ async fn forward_response_content_digest_skips_not_modified_response() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -501,7 +515,9 @@ async fn forward_response_signature_related_request_uses_inbound_request() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}/api", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -564,7 +580,9 @@ async fn forward_response_signature_uses_semantic_h2_options_target() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(incoming_request))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_request,
+        ))
         .upstream(
             format!("http://{upstream_addr}/proxy/base")
                 .parse::<http::Uri>()
@@ -634,7 +652,9 @@ async fn forward_response_signature_accepts_absolute_inbound_target_uri() {
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -667,7 +687,9 @@ async fn forward_response_signature_requires_downstream_uri_before_upstream() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream("http://127.0.0.1:9".parse::<http::Uri>().unwrap())
         .response_message_signature(config, unused_signature)
         .send()
@@ -694,7 +716,9 @@ async fn forward_response_signature_rejects_trailers_before_upstream() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream("http://127.0.0.1:9".parse::<http::Uri>().unwrap())
         .response_message_signature(config, unused_signature)
         .send()
@@ -759,7 +783,9 @@ async fn forward_response_signature_replaces_owned_label_and_preserves_others() 
         .unwrap();
 
     let resp = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -804,7 +830,9 @@ async fn forward_response_signature_rechecks_request_after_on_request() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream("http://127.0.0.1:9".parse::<http::Uri>().unwrap())
         .on_request(|parts| {
             parts.method = http::Method::CONNECT;
@@ -857,7 +885,9 @@ async fn forward_response_async_signing_is_included_in_timeout() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()
@@ -902,7 +932,9 @@ async fn forward_response_signing_failure_returns_error() {
         .unwrap();
 
     let result = client
-        .forward(crate::common::valid_forward_request(incoming_req))
+        .forward(crate::forwarding::common::valid_forward_request(
+            incoming_req,
+        ))
         .upstream(
             format!("http://127.0.0.1:{}", upstream_addr.port())
                 .parse::<http::Uri>()

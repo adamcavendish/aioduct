@@ -1,5 +1,3 @@
-#![cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-
 #[cfg(feature = "tokio")]
 mod auth_headers;
 mod content_headers;

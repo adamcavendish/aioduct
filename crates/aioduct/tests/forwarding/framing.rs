@@ -51,7 +51,9 @@ async fn start_h1_forwarder(
                             let upstream = upstream.clone();
                             async move {
                                 let mut forward = client
-                                    .forward(crate::common::valid_forward_request(request))
+                                    .forward(crate::forwarding::common::valid_forward_request(
+                                        request,
+                                    ))
                                     .upstream(upstream);
                                 match protocol {
                                     ForwardProtocol::Auto => {}
@@ -194,7 +196,7 @@ async fn successful_h1_connect_ignores_framing_without_losing_tunnel_bytes() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
                 .parse::<http::Uri>()
@@ -364,7 +366,7 @@ async fn post_hook_content_length_mismatch_is_rejected_before_h1_request_io() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{upstream_addr}")
                 .parse::<http::Uri>()
@@ -642,7 +644,7 @@ async fn end_stream_forward_removes_trailer_declaration_on_h1_and_h2_wire() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let mut forward = client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(
                 format!("http://{upstream_addr}")
                     .parse::<http::Uri>()
@@ -686,7 +688,7 @@ async fn h1_response_rejects_non_chunked_transfer_codings_before_handoff() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -728,7 +730,7 @@ async fn h1_chunked_response_ignores_removed_content_length_while_streaming() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
