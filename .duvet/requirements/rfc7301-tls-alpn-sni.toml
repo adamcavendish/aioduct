@@ -1,0 +1,137 @@
+# Curated RFC 6066 Server Name Indication (SNI) and RFC 7301
+# Application-Layer Protocol Negotiation (ALPN) client requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6066.txt#section-3"
+level = "MUST"
+quote = '''
+The ServerNameList MUST NOT contain more than one name of the same
+name_type.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6066.txt#section-3"
+level = "MUST"
+quote = '''
+"HostName" contains the fully qualified DNS hostname of the server,
+as understood by the client.  The hostname is represented as a byte
+string using ASCII encoding without a trailing dot.  This allows the
+support of internationalized domain names through the use of A-labels
+defined in [RFC5890].  DNS hostnames are case-insensitive.  The
+algorithm to compare hostnames is described in [RFC5890], Section
+2.3.2.4.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6066.txt#section-3"
+level = "MUST"
+quote = '''
+Literal IPv4 and IPv6 addresses are not permitted in "HostName".
+'''
+
+[[spec]]
+target = "references/rfc/rfc6066.txt#section-3"
+level = "SHOULD"
+quote = '''
+It is RECOMMENDED that clients include an extension of type
+"server_name" in the client hello whenever they locate a server by a
+supported name type.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6066.txt#section-3"
+level = "SHOULD"
+quote = '''
+The client SHOULD
+include the same server_name extension in the session resumption
+request as it did in the full handshake that established the session.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.1"
+level = "MAY"
+quote = '''
+A new extension type ("application_layer_protocol_negotiation(16)")
+is defined and MAY be included by the client in its "ClientHello"
+message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.1"
+level = "MUST"
+quote = '''
+The "extension_data" field of the
+("application_layer_protocol_negotiation(16)") extension SHALL
+contain a "ProtocolNameList" value.
+
+opaque ProtocolName<1..2^8-1>;
+
+struct {
+    ProtocolName protocol_name_list<2..2^16-1>
+} ProtocolNameList;
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.1"
+level = "MUST"
+quote = '''
+"ProtocolNameList" contains the list of protocols advertised by the
+client, in descending order of preference.  Protocols are named by
+IANA-registered, opaque, non-empty byte strings, as described further
+in Section 6 ("IANA Considerations") of this document.  Empty strings
+MUST NOT be included and byte strings MUST NOT be truncated.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.1"
+level = "MUST"
+quote = '''
+The "extension_data"
+field of the ("application_layer_protocol_negotiation(16)") extension
+is structured the same as described above for the client
+"extension_data", except that the "ProtocolNameList" MUST contain
+exactly one "ProtocolName".
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.1"
+level = "MUST"
+quote = '''
+Unlike many other TLS extensions, this extension does not establish
+properties of the session, only of the connection.  When session
+resumption or session tickets [RFC5077] are used, the previous
+contents of this extension are irrelevant, and only the values in the
+new handshake messages are considered.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.2"
+level = "MUST"
+quote = '''
+In the event that the server supports no
+protocols that the client advertises, then the server SHALL respond
+with a fatal "no_application_protocol" alert.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-3.2"
+level = "MUST"
+quote = '''
+The protocol identified in the
+"application_layer_protocol_negotiation" extension type in the
+ServerHello SHALL be definitive for the connection, until
+renegotiated.  The server SHALL NOT respond with a selected protocol
+and subsequently use a different protocol for application data
+exchange.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7301.txt#section-6"
+level = "MUST"
+quote = '''
+Protocol:  HTTP/1.1
+Identification Sequence:
+   0x68 0x74 0x74 0x70 0x2f 0x31 0x2e 0x31 ("http/1.1")
+Reference:  [RFC7230]
+'''

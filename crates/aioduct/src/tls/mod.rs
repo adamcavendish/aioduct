@@ -34,11 +34,141 @@ pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider
 }
 
 #[cfg(feature = "rustls")]
+fn strip_ipv6_zone(host: &str, allow_pct_encoded_prefix: bool) -> Option<&str> {
+    let (addr, raw_zone) = host.split_once('%')?;
+    let zone = if allow_pct_encoded_prefix {
+        raw_zone.strip_prefix("25").unwrap_or(raw_zone)
+    } else {
+        raw_zone
+    };
+    if zone.is_empty()
+        || zone
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'[' || b == b']')
+    {
+        return None;
+    }
+    addr.parse::<std::net::Ipv6Addr>().ok().map(|_| addr)
+}
+
+//= references/rfc/rfc6066.txt#section-3
+//# "HostName" contains the fully qualified DNS hostname of the server,
+//# as understood by the client.  The hostname is represented as a byte
+//# string using ASCII encoding without a trailing dot.  This allows the
+//# support of internationalized domain names through the use of A-labels
+//# defined in [RFC5890].  DNS hostnames are case-insensitive.  The
+//# algorithm to compare hostnames is described in [RFC5890], Section
+//# 2.3.2.4.
+//
+//= references/rfc/rfc6066.txt#section-3
+//# Literal IPv4 and IPv6 addresses are not permitted in "HostName".
+#[cfg(feature = "rustls")]
 pub(crate) fn server_name_host(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .filter(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
-        .unwrap_or(host)
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner;
+        }
+        if let Some(addr) = strip_ipv6_zone(inner, true) {
+            return addr;
+        }
+        return host;
+    }
+
+    if let Some(addr) = strip_ipv6_zone(host, false) {
+        return addr;
+    }
+
+    if let Some(stripped) = host.strip_suffix('.')
+        && !stripped.is_empty()
+        && !stripped.ends_with('.')
+        && !stripped.starts_with('[')
+        && stripped.parse::<std::net::IpAddr>().is_err()
+        && host.parse::<std::net::IpAddr>().is_err()
+        && strip_ipv6_zone(stripped, false).is_none()
+    {
+        return stripped;
+    }
+
+    host
+}
+
+//= references/rfc/rfc6066.txt#section-3
+//# "HostName" contains the fully qualified DNS hostname of the server,
+//# as understood by the client.  The hostname is represented as a byte
+//# string using ASCII encoding without a trailing dot.  This allows the
+//# support of internationalized domain names through the use of A-labels
+//# defined in [RFC5890].  DNS hostnames are case-insensitive.  The
+//# algorithm to compare hostnames is described in [RFC5890], Section
+//# 2.3.2.4.
+//
+//= references/rfc/rfc6066.txt#section-3
+//# Literal IPv4 and IPv6 addresses are not permitted in "HostName".
+#[cfg(feature = "rustls")]
+pub(crate) fn parse_server_name(host: &str) -> io::Result<rustls::pki_types::ServerName<'static>> {
+    use rustls::pki_types::ServerName;
+
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TLS server name",
+        ));
+    }
+
+    let normalized = server_name_host(host);
+    if normalized.is_ascii() {
+        return match ServerName::try_from(normalized)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+        {
+            ServerName::DnsName(dns) => Ok(ServerName::DnsName(dns.to_lowercase_owned())),
+            other => Ok(other.to_owned()),
+        };
+    }
+
+    if normalized.starts_with('[') || normalized.ends_with("..") || normalized.contains('%') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TLS server name",
+        ));
+    }
+
+    let ascii = match url::Host::parse(normalized) {
+        Ok(url::Host::Domain(domain)) => domain,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid internationalized TLS server name",
+            ));
+        }
+    };
+
+    let candidate = if let Some(stripped) = ascii.strip_suffix('.') {
+        if stripped.is_empty()
+            || stripped.ends_with('.')
+            || stripped.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid internationalized TLS server name",
+            ));
+        }
+        stripped
+    } else {
+        ascii.as_str()
+    };
+
+    match ServerName::try_from(candidate)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+    {
+        ServerName::DnsName(dns) => Ok(ServerName::DnsName(dns.to_lowercase_owned())),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid internationalized TLS server name",
+        )),
+    }
 }
 
 #[cfg(feature = "rustls")]
@@ -192,7 +322,7 @@ pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
         .general_names
         .iter()
         .filter_map(|name| match name {
-            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
+            GeneralName::DNSName(dns) => normalize_san_dns_name(dns),
             GeneralName::IPAddress(bytes) => match bytes.len() {
                 4 => <[u8; 4]>::try_from(*bytes)
                     .ok()
@@ -206,6 +336,27 @@ pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
         })
         .collect();
     std::sync::Arc::from(sans)
+}
+
+#[cfg(feature = "rustls")]
+fn normalize_san_dns_name(dns: &str) -> Option<String> {
+    if dns.is_empty()
+        || !dns.is_ascii()
+        || dns
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let trimmed = if let Some(stripped) = dns.strip_suffix('.') {
+        if stripped.is_empty() || stripped.ends_with('.') {
+            return None;
+        }
+        stripped
+    } else {
+        dns
+    };
+    Some(trimmed.to_ascii_lowercase())
 }
 
 /// Async TLS handshake abstraction.
@@ -439,6 +590,12 @@ impl Identity {
         let certs = rustls_pemfile::certs(&mut reader)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(pem_parse_error)?;
+        if certs.is_empty() {
+            return Err(pem_parse_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no certificate found in PEM",
+            )));
+        }
         let mut reader = io::BufReader::new(pem);
         let key = rustls_pemfile::private_key(&mut reader)
             .map_err(pem_parse_error)?
@@ -680,6 +837,178 @@ mod tests {
             Some(TlsPemBundleError::Malformed(source))
                 if source.kind() == std::io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn identity_from_pem_no_cert_fails() {
+        install_crypto();
+        let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
+        let pem = ca.signing_key.serialize_pem();
+        let err = Identity::from_pem(pem.as_bytes()).unwrap_err();
+        assert!(matches!(
+            err.tls_pem_bundle(),
+            Some(TlsPemBundleError::Malformed(source))
+                if source.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    //= references/rfc/rfc6066.txt#section-3
+    //= type=test
+    //# "HostName" contains the fully qualified DNS hostname of the server,
+    //# as understood by the client.  The hostname is represented as a byte
+    //# string using ASCII encoding without a trailing dot.  This allows the
+    //# support of internationalized domain names through the use of A-labels
+    //# defined in [RFC5890].  DNS hostnames are case-insensitive.  The
+    //# algorithm to compare hostnames is described in [RFC5890], Section
+    //# 2.3.2.4.
+    #[test]
+    fn server_name_normalizes_dns_trailing_dot_case_and_idna() {
+        use rustls::pki_types::ServerName;
+
+        assert_eq!(server_name_host("example.com."), "example.com");
+        assert_eq!(server_name_host("EXAMPLE.COM."), "EXAMPLE.COM");
+        assert_eq!(server_name_host("example.com.."), "example.com..");
+        assert_eq!(server_name_host("."), ".");
+
+        let cases = [
+            ("example.com", "example.com"),
+            ("EXAMPLE.COM", "example.com"),
+            ("example.com.", "example.com"),
+            ("EXAMPLE.COM.", "example.com"),
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("bücher.example.", "xn--bcher-kva.example"),
+            ("MÜNCHEN.DE", "xn--mnchen-3ya.de"),
+            ("bücher.example。", "xn--bcher-kva.example"),
+        ];
+        for (input, expected) in cases {
+            let parsed = parse_server_name(input).unwrap_or_else(|e| {
+                panic!("expected valid DNS server name for `{input}`, got {e}")
+            });
+            match parsed {
+                ServerName::DnsName(dns) => assert_eq!(dns.as_ref(), expected, "input: {input}"),
+                other => panic!("expected DnsName for `{input}`, got {other:?}"),
+            }
+        }
+
+        // Maximum 253-octet DNS name with an additional trailing dot (254 bytes).
+        let label63 = "a".repeat(63);
+        let max_fqdn = format!("{label63}.{label63}.{label63}.{}", "a".repeat(61));
+        assert_eq!(max_fqdn.len(), 253);
+        let with_dot = format!("{max_fqdn}.");
+        let parsed = parse_server_name(&with_dot).expect("253-char FQDN with trailing dot");
+        assert!(matches!(parsed, ServerName::DnsName(dns) if dns.as_ref() == max_fqdn));
+
+        let invalid = [
+            "",
+            " ",
+            ".",
+            "example.com..",
+            "bücher.example..",
+            "bücher.example.。",
+            "bad host.example",
+            "example.com\n",
+            "bücher%61.example",
+            "１２７.０.０.１",
+        ];
+        for bad in invalid {
+            let err = parse_server_name(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected invalid server name `{bad}` to fail"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "input: {bad}");
+        }
+    }
+
+    //= references/rfc/rfc6066.txt#section-3
+    //= type=test
+    //# Literal IPv4 and IPv6 addresses are not permitted in "HostName".
+    #[test]
+    fn server_name_parses_ip_literals_and_strips_brackets_and_zones() {
+        use rustls::pki_types::ServerName;
+
+        assert_eq!(server_name_host("[::1]"), "::1");
+        assert_eq!(server_name_host("[fe80::1%eth0]"), "fe80::1");
+        assert_eq!(server_name_host("[fe80::1%25eth0]"), "fe80::1");
+        assert_eq!(server_name_host("[fe80::1%2525]"), "fe80::1");
+        assert_eq!(server_name_host("fe80::1%en0"), "fe80::1");
+        assert_eq!(server_name_host("fe80::1%25"), "fe80::1");
+
+        let valid_ips = [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("[::1]", "::1"),
+            ("[fe80::1%eth0]", "fe80::1"),
+            ("[fe80::1%25eth0]", "fe80::1"),
+            ("[fe80::1%2525]", "fe80::1"),
+            ("fe80::1%en0", "fe80::1"),
+            ("fe80::1%25", "fe80::1"),
+        ];
+        for (input, expected) in valid_ips {
+            let parsed = parse_server_name(input)
+                .unwrap_or_else(|e| panic!("expected valid IP server name for `{input}`, got {e}"));
+            match parsed {
+                ServerName::IpAddress(ip) => {
+                    assert_eq!(std::net::IpAddr::from(ip).to_string(), expected);
+                }
+                other => panic!("expected IpAddress for `{input}`, got {other:?}"),
+            }
+        }
+
+        let invalid_ips = [
+            "127.0.0.1.",
+            "::1.",
+            "[::1].",
+            "[127.0.0.1]",
+            "[fe80::1%]",
+            "[fe80::1%25]",
+            "fe80::1%",
+            "127.0.0.1%eth0",
+            "[fe80::1%eth 0]",
+        ];
+        for bad in invalid_ips {
+            let err = parse_server_name(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected invalid IP literal `{bad}` to fail"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "input: {bad}");
+        }
+    }
+
+    #[test]
+    fn normalize_san_dns_name_handles_case_trailing_dot_and_invalid_entries() {
+        assert_eq!(
+            normalize_san_dns_name("EXAMPLE.COM"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            normalize_san_dns_name("EXAMPLE.COM."),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            normalize_san_dns_name("*.EXAMPLE.COM"),
+            Some("*.example.com".into())
+        );
+        assert_eq!(normalize_san_dns_name(""), None);
+        assert_eq!(normalize_san_dns_name("."), None);
+        assert_eq!(normalize_san_dns_name("example.com.."), None);
+        assert_eq!(normalize_san_dns_name("bücher.example"), None);
+        assert_eq!(normalize_san_dns_name("bad host.example"), None);
+    }
+
+    #[test]
+    fn extract_sans_includes_ip_and_normalized_dns_names() {
+        install_crypto();
+        let names = vec![
+            "EXAMPLE.COM".into(),
+            "*.Sub.Example.Com".into(),
+            "127.0.0.1".into(),
+            "::1".into(),
+        ];
+        let cert = rcgen::generate_simple_self_signed(names).unwrap();
+        let sans = extract_sans_from_der(cert.cert.der().as_ref());
+        assert!(sans.contains(&"example.com".to_string()));
+        assert!(sans.contains(&"*.sub.example.com".to_string()));
+        assert!(sans.contains(&"127.0.0.1".to_string()));
+        assert!(sans.contains(&"::1".to_string()));
+        assert_eq!(sans.len(), 4);
     }
 
     #[test]
